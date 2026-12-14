@@ -359,3 +359,144 @@ def test_the_command_shows_a_spinner_while_it_works(tmp_path, monkeypatch):
     G.main(argv)
     assert "building the generator's training file" in err.getvalue()
     assert out.exists()
+
+
+# --- hard calls counted twice, and the list of kept designs (14 Dec 2026) ------
+# Task A11 of graded_oracle/harder_starting_designs_plan_2026-12-14.md: a
+# kept call whose design is hard (by hardness.py's measure) is written K
+# times, as build_sft.py --engine-hard-copies does for solving rows; and
+# --designs-out lists the kept calls' designs, so prover readings or the
+# judge's tries can run on exactly those.
+
+def made(line):
+    """The design a written call line made, by its module's name."""
+    answer = json.loads(json.loads(line)["completion"][0]["content"])
+    return answer["verilog"].split("(")[0].split()[-1]
+
+
+def keys(*names):
+    return {key_of(design(n)) for n in names}
+
+
+def test_hard_calls_repeated():
+    """A hard design's call is written K times, the copies right after it;
+    the others once."""
+    lines, report = G.build([fact_line("f1")], [call(name="a"), call(name="b")],
+                            labels(a="good", b="weak"), hard=keys("a"),
+                            copies=3)
+    assert [made(l) for l in lines[1:]] == ["a", "a", "a", "b"]
+    assert len(set(lines[1:4])) == 1
+    assert (report["hard_calls"], report["hard_repeated"],
+            report["hard_held"]) == (1, 1, 0)
+
+
+def test_held_back_never_repeated():
+    """A call that shows a design the facts file holds back is held back
+    too, and a copy of it in training would leak it: it is never repeated,
+    hard or not."""
+    facts = [fact_line("f1"), fact_line("held", held=True)]
+    lines, report = G.build(facts, [call(name="held"), call(name="a")],
+                            labels(held="good", a="good"),
+                            hard=keys("held", "a"), copies=2)
+    assert [(made(l), json.loads(l)["holdout"]) for l in lines[2:]] == [
+        ("held", True), ("a", False), ("a", False)]
+    assert (report["hard_calls"], report["hard_repeated"],
+            report["hard_held"]) == (2, 1, 1)
+
+
+def test_facts_lines_unchanged():
+    """The facts lines stay first and byte for byte, even when their design
+    is hard, and with copies every line carries a held-back mark."""
+    facts = [fact_line("f1"), fact_line("f2", held=True)]
+    lines, _ = G.build(facts, [call(name="f1"), call(name="a")],
+                       labels(f1="good", a="good"), hard=keys("f1", "a"),
+                       copies=2)
+    assert lines[:2] == facts
+    assert [made(l) for l in lines[2:]] == ["f1", "f1", "a", "a"]
+    assert all("holdout" in json.loads(l) for l in lines)
+
+
+def hardness_file(tmp_path, **by_name):
+    """hardness.py --out rows, {key, hard}, for the designs named here."""
+    return write(tmp_path / "hardness.jsonl", [
+        {"key": key_of(design(n)), "id": n, "hard": h}
+        for n, h in by_name.items()])
+
+
+def test_the_command_writes_hard_calls_twice(tmp_path, capsys):
+    _, out, argv = files(tmp_path)
+    hard = hardness_file(tmp_path, a=True, g=None, bad=True)
+    G.main(argv + ["--hard-copies", "2", "--hardness", str(hard)])
+    lines = out.read_text().splitlines()
+    assert [json.loads(l)["kind"] for l in lines[2:]] == [
+        "generate", "generate", "extend"]
+    said = capsys.readouterr().out
+    assert "1 kept call(s) with a hard design: 1 written 2 times" in said
+
+
+def test_hard_copies_needs_hardness_file(tmp_path):
+    _, out, argv = files(tmp_path)
+    with pytest.raises(SystemExit, match="--hardness"):
+        G.main(argv + ["--hard-copies", "2"])
+    with pytest.raises(SystemExit, match="1 or more"):
+        G.main(argv + ["--hard-copies", "0"])
+    assert not out.exists()
+
+
+def answered(name, **fields):
+    """A design call whose answer names its module and checks, as the
+    initiator's answers do."""
+    c = call(name=name)
+    c["response"] = json.dumps(dict(json.loads(c["response"]), **fields))
+    return c
+
+
+def test_designs_out_lists_kept_designs(tmp_path):
+    """One row per kept call's design: from a corpus row with the same
+    design when one is given (a growing call saves only the design's text),
+    its prover reading too, else from the call's own answer."""
+    facts = tmp_path / "facts.jsonl"
+    facts.write_text(fact_line("f1") + "\n")
+    calls = write(tmp_path / "distill_calls.jsonl", [
+        answered("a", top_module="a", clock="clk", antecedents=["c != 0"],
+                 sanity_covers=["c == 2'd3"]),
+        answered("a", top_module="a"),        # the same design again
+        call(name="bad"), call(kind="extend", name="g")])
+    labs = write(tmp_path / "labels.jsonl", [
+        {"key": key_of(design(n)), "label": lab}
+        for n, lab in (("a", "good"), ("bad", "wrong"), ("g", "weak"))])
+    corpus = write(tmp_path / "corpus.jsonl", [
+        {"id": "p1_000", "verilog": design("g"), "top_module": "g",
+         "clock": "clk", "antecedents": [], "sanity_covers": ["c == 2'd1"],
+         "metrics": {"engine_alone": "timed_out", "other": 1}}])
+    out, listed = tmp_path / "generator.jsonl", tmp_path / "designs.jsonl"
+    G.main(["--facts", str(facts), "--calls", str(calls), "--labels",
+            str(labs), "--out", str(out), "--designs-out", str(listed),
+            "--corpus", str(corpus)])
+    ka, kg = key_of(design("a")), key_of(design("g"))
+    assert [json.loads(l) for l in listed.read_text().splitlines()] == [
+        {"key": ka, "id": ka, "verilog": design("a"), "top_module": "a",
+         "clock": "clk", "antecedents": ["c != 0"],
+         "sanity_covers": ["c == 2'd3"]},
+        {"key": kg, "id": kg, "verilog": design("g"), "top_module": "g",
+         "clock": "clk", "antecedents": [], "sanity_covers": ["c == 2'd1"],
+         "metrics": {"engine_alone": "timed_out"}}]
+
+
+def test_a_kept_design_with_no_module_name_stops_the_list(tmp_path):
+    """A growing call's design found in no corpus has no module name, so
+    no reading could run on it: nothing is written."""
+    _, out, argv = files(tmp_path)
+    listed = tmp_path / "designs.jsonl"
+    with pytest.raises(SystemExit, match="--corpus"):
+        G.main(argv + ["--designs-out", str(listed)])
+    assert not out.exists() and not listed.exists()
+
+
+def test_designs_out_never_writes_over_a_file(tmp_path):
+    _, out, argv = files(tmp_path)
+    listed = tmp_path / "designs.jsonl"
+    listed.write_text("an earlier list\n")
+    with pytest.raises(SystemExit, match="exists"):
+        G.main(argv + ["--designs-out", str(listed)])
+    assert not out.exists() and listed.read_text() == "an earlier list\n"

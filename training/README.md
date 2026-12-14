@@ -81,7 +81,12 @@ curl -L -O https://github.com/YosysHQ/oss-cad-suite-build/releases/download/2026
 tar -xzf oss-cad-suite-linux-x64-20260710.tgz     # makes ~/oss-cad-suite
 ~/oss-cad-suite/bin/yosys -V                       # Yosys 0.67+4, as on the laptop
 cd ~/graded_oracle && git pull
+mkdir -p runs                                      # once, before the first sbatch
 ```
+
+Make `runs/` once before the first `sbatch`: Slurm opens the job's output
+file there (`runs/make_designs_<jobid>.out`) before the job starts, so
+without the folder the job has nowhere to write and its log is lost.
 
 That build has the laptop's date (`oss-cad-suite/VERSION` there says
 20260710). If it is no longer offered, take the nearest date from the

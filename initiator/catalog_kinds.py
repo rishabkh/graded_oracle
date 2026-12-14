@@ -32,7 +32,7 @@ import os
 import random
 import re
 import sys
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -493,13 +493,15 @@ def held_out_lists(logs=LOGS):
     return sorted(Path(logs).glob("kinds_unseen_*.txt"))
 
 
-def reusable_kinds(catalog=CATEGORIES, keep_out=None):
+def reusable_kinds(catalog=CATEGORIES, keep_out=None, leave_out=()):
     """(category, kind) pairs a run may use whether or not designs of that
     kind exist: every checked kind of the catalog, the original 32 too,
     minus the 10 adders with no state of their own, minus the kinds the two
     judges put in different areas, minus every kind a held-out list names
-    (`keep_out`, by default held_out_lists()). Raises ValueError when there
-    is no held-out list to read."""
+    (`keep_out`, by default held_out_lists()), minus the kind names in
+    `leave_out` (14 Dec 2026: the drops Rishab approves, read with
+    read_leave_out). Raises ValueError when there is no held-out list to
+    read."""
     lists = held_out_lists() if keep_out is None else list(keep_out)
     if not lists:
         raise ValueError("no held-out kinds list to keep out "
@@ -510,7 +512,8 @@ def reusable_kinds(catalog=CATEGORIES, keep_out=None):
         held |= _names(Path(path).read_text().splitlines())
     out = []
     for k in json.loads(Path(catalog).read_text())["kinds"]:
-        if k["name"] in STATELESS_ADDERS or k["name"] in held:
+        if k["name"] in STATELESS_ADDERS or k["name"] in held \
+                or k["name"] in leave_out:
             continue
         if (k.get("judge1") or {}).get("primary") != \
                 (k.get("judge2") or {}).get("primary"):
@@ -520,21 +523,23 @@ def reusable_kinds(catalog=CATEGORIES, keep_out=None):
 
 
 def draw_reusable(n, seed, name, out_dir=OUT_DIR, catalog=CATEGORIES,
-                  keep_out=None):
+                  keep_out=None, leave_out=None):
     """even_draw(reusable_kinds(), n, seed) written as generator lines to
     out_dir/<name>.txt, with a note of the pool, the held-out lists, the
     rule and the seed beside it. `n` None takes every reusable kind.
-    Returns the list's path. The list goes to the catalog folder, which is
-    kept in git, so it reaches the cluster with the code; initiator/logs,
-    where the held-out lists are, is not, so a draw is made on the laptop."""
-    lists = held_out_lists() if keep_out is None else list(keep_out)
-    pool = reusable_kinds(catalog, lists)
+    `leave_out`, leave-out files (read_leave_out), takes their kinds out
+    of the pool first: the cleaned list (14 Dec 2026). Returns the list's
+    path; an existing list is never written over. The list goes to the
+    catalog folder, which is kept in git, so it reaches the cluster with
+    the code; initiator/logs, where the held-out lists are, is not, so a
+    draw is made on the laptop."""
+    lists, gone, pool = _cleaned_pool(catalog, keep_out, leave_out)
     n = len(pool) if n is None else n
     if n > len(pool):
         raise ValueError(f"only {len(pool)} kinds can be reused; nothing "
                          "was drawn")
+    out = _new_list_path(out_dir, name)
     drawn = even_draw(pool, n, seed)
-    out = Path(out_dir) / f"{name}.txt"
     out.write_text("".join(construct_line(k) + "\n" for _, k in drawn))
     note = {"timestamp": datetime.now(timezone.utc).isoformat(),
             "what": f"{n} kinds for a run that may use a kind again: they "
@@ -543,13 +548,204 @@ def draw_reusable(n, seed, name, out_dir=OUT_DIR, catalog=CATEGORIES,
             "pool": "every checked kind of the catalog, minus the 10 adders "
                     "with no state, minus the kinds the judges disagreed "
                     "on, minus every kind in a held-out list "
-                    "(catalog_kinds.reusable_kinds)",
+                    "(catalog_kinds.reusable_kinds)"
+                    + (", minus every kind in a leave-out list" if gone
+                       else ""),
             "left": len(pool),
-            "held_out": {Path(p).name: len(_names(
-                Path(p).read_text().splitlines())) for p in lists},
+            "held_out": _held_out_counts(lists),
             "rule": f"catalog_kinds.even_draw(reusable, {n}, seed)",
             "seed": seed,
             "categories_covered": len({c for c, _ in drawn})}
+    if gone:
+        note["left_out"] = {Path(p).name: len(names) for p, names in gone}
+    (Path(out_dir) / f"{name}_note.json").write_text(json.dumps(note, indent=1)
+                                                    + "\n")
+    return out
+
+
+# --- the cleaned pool and the 100-kind test list (14 Dec 2026) ----------------
+# graded_oracle/harder_starting_designs_plan_2026-12-14.md, task A8. The
+# 6 Dec check found at least 36 of the 911 reusable kinds say in their own
+# text that they hold no state (the prover alone solved all 28 of their
+# designs), and 31 old hand-written kinds (source original_32) that spell
+# out the rule a design should hide; they already have 220 designs. Rishab
+# reads the candidates and decides the drops; a drop list is a file of kind
+# names given with --leave-out.
+
+# Words with which a kind's own text says it holds no state. The 6 Dec
+# count also caught "with no stored state", "no clocked registers" and
+# "purely combinationally", which a first pattern missed.
+STATELESS_WORDS = (
+    r"\bstateless\b",
+    r"\bno (?:\w+ ){0,2}state\b",
+    r"\bno (?:\w+ ){0,2}(?:registers?|flip-?flops?)\b",
+    r"\bno memory\b",
+    r"\bwithout (?:\w+ ){0,2}(?:state|registers?)\b",
+    r"\b(?:purely|pure|entirely|fully|strictly) combinational(?:ly)?\b",
+)
+# A weaker sign: a decoder "works combinationally", but so does the read
+# port of a RAM that keeps its words.
+WEAK_STATELESS_WORDS = (r"\bcombinational(?:ly)?\b",)
+
+
+def _found(patterns, text):
+    """The phrases the patterns find, as written, in the text's order."""
+    hits = sorted((m.start(), m.group(0)) for pat in patterns
+                  for m in re.finditer(pat, text, re.I))
+    out = []
+    for _, words in hits:
+        if words not in out:
+            out.append(words)
+    return out
+
+
+def stateless_candidates(catalog=CATEGORIES, keep_out=None):
+    """[(kind, words, strong)] for the kinds of the reusable pool whose own
+    text says they hold no state: `words` are the phrases as written,
+    `strong` False when the only sign is "combinational". Strong ones
+    first, each group by area, then name. Candidates for Rishab to read,
+    never dropped by this."""
+    rows = []
+    for _, k in reusable_kinds(catalog, keep_out):
+        text = f"{k['name']}: {k['description']}"
+        strong = _found(STATELESS_WORDS, text)
+        words = strong or _found(WEAK_STATELESS_WORDS, text)
+        if words:
+            rows.append((k, words, bool(strong)))
+    rows.sort(key=lambda r: (not r[2], r[0]["category"], r[0]["name"]))
+    return rows
+
+
+def write_stateless_candidates(out, catalog=CATEGORIES, keep_out=None):
+    """The candidates as a file to read: one line per kind, its name, the
+    words that flagged it, then its area and text, apart by tabs. With
+    only the lines of the kinds to drop kept, the same file serves as a
+    leave-out list. Never writes over a file. Returns (path, kinds,
+    strong)."""
+    out = Path(out)
+    if out.exists():
+        raise FileExistsError(f"{out} exists; nothing was written")
+    rows = stateless_candidates(catalog, keep_out)
+    strong = sum(s for _, _, s in rows)
+    head = [f"# Kinds of the reusable pool whose own text says they hold no "
+            f"state ({date.today().isoformat()}).",
+            "# Each line: the kind's name, the words that flagged it, then "
+            "its area and text, apart by tabs.",
+            f"# The first {strong} say it outright; the last "
+            f"{len(rows) - strong} only say 'combinational': read those "
+            "with care.",
+            "# To drop kinds: keep their lines, delete the rest, save it as "
+            "a new file and give it to --leave-out.",
+            "# Made by: initiator/catalog_kinds.py --stateless-candidates"]
+    out.write_text("\n".join(head + [
+        f"{k['name']}\t{', '.join(words)}\t{k['category']}: "
+        f"{k['description']}" for k, words, _ in rows]) + "\n")
+    return out, len(rows), strong
+
+
+def old_kinds_in_pool(catalog=CATEGORIES, keep_out=None):
+    """The old hand-written kinds (source original_32) still in the reusable
+    pool: 31 of the 32 on 14 Dec 2026."""
+    return [k for _, k in reusable_kinds(catalog, keep_out)
+            if k["source"] == "original_32"]
+
+
+def write_old_kinds_leave_out(out_dir=OUT_DIR, catalog=CATEGORIES,
+                              keep_out=None, day=None):
+    """The old kinds as a leave-out list,
+    out_dir/kinds_leave_out_original_<n>_<day>.txt, names one per line.
+    Never writes over a file. Returns its path."""
+    kinds = old_kinds_in_pool(catalog, keep_out)
+    out = Path(out_dir) / (f"kinds_leave_out_original_{len(kinds)}_"
+                           f"{day or date.today().isoformat()}.txt")
+    if out.exists():
+        raise FileExistsError(f"{out} exists; nothing was written")
+    out.write_text(
+        "# The old hand-written kinds (source original_32 in "
+        "kind_categories_2026-10-09.json) still in the reusable pool.\n"
+        "# The 6 Dec 2026 check found they spell out the rule a design "
+        "should hide; they already have designs.\n"
+        "# Made by: initiator/catalog_kinds.py --old-kinds-leave-out\n"
+        + "".join(k["name"] + "\n" for k in kinds))
+    return out
+
+
+def read_leave_out(paths, catalog=CATEGORIES):
+    """{path as given: set of kind names} from leave-out files: one kind
+    name per line; text after a tab is a note; blank lines and lines
+    starting with # are skipped. Every name must be a kind of the catalog:
+    an unknown name raises ValueError naming it, so a misspelt name never
+    leaves its kind in the pool unnoticed."""
+    known = {k["name"] for k in json.loads(Path(catalog).read_text())["kinds"]}
+    out, unknown = {}, []
+    for path in paths:
+        names = set()
+        for line in Path(path).read_text().splitlines():
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            name = line.split("\t", 1)[0].strip()
+            if name in known:
+                names.add(name)
+            else:
+                unknown.append(f"{name!r} ({Path(path).name})")
+        out[str(path)] = names
+    if unknown:
+        raise ValueError(f"{len(unknown)} name(s) in the leave-out lists are "
+                         f"not kinds of the catalog: {', '.join(unknown[:5])}"
+                         "; nothing was drawn")
+    return out
+
+
+def _cleaned_pool(catalog, keep_out, leave_out):
+    """(held-out lists, [(leave-out path, names)], pool)."""
+    lists = held_out_lists() if keep_out is None else list(keep_out)
+    gone = list(read_leave_out(leave_out or [], catalog).items())
+    names = set().union(*(n for _, n in gone)) if gone else set()
+    return lists, gone, reusable_kinds(catalog, lists, leave_out=names)
+
+
+def _held_out_counts(lists):
+    return {Path(p).name: len(_names(Path(p).read_text().splitlines()))
+            for p in lists}
+
+
+def _new_list_path(out_dir, name):
+    out = Path(out_dir) / f"{name}.txt"
+    for path in (out, Path(out_dir) / f"{name}_note.json"):
+        if path.exists():
+            raise FileExistsError(f"{path} exists; nothing was drawn")
+    return out
+
+
+def one_per_area(n, seed, name, out_dir=OUT_DIR, catalog=CATEGORIES,
+                 keep_out=None, leave_out=None):
+    """One kind from each of `n` areas of the cleaned pool (reusable kinds
+    minus the `leave_out` files' kinds), never a held-out kind: even_draw
+    takes one kind per area in an order fixed by `seed`, so with `n` no
+    more than the areas left, no area gives two. Written as generator lines
+    to out_dir/<name>.txt with a note; never over a file. Returns the
+    list's path."""
+    lists, gone, pool = _cleaned_pool(catalog, keep_out, leave_out)
+    areas = len({c for c, _ in pool})
+    if n > areas:
+        raise ValueError(f"only {areas} areas have a kind left; nothing was "
+                         "drawn")
+    out = _new_list_path(out_dir, name)
+    drawn = even_draw(pool, n, seed)
+    assert len({c for c, _ in drawn}) == n, "an area gave two kinds"
+    out.write_text("".join(construct_line(k) + "\n" for _, k in drawn))
+    note = {"timestamp": datetime.now(timezone.utc).isoformat(),
+            "what": f"{n} kinds, one from each of {n} areas, for a test of "
+                    "starting designs; none is held out for a test",
+            "pool": "the cleaned pool: every reusable kind "
+                    "(catalog_kinds.reusable_kinds) minus every kind in a "
+                    "leave-out list",
+            "left": len(pool), "areas": areas, "areas_drawn": n,
+            "held_out": _held_out_counts(lists),
+            "left_out": {Path(p).name: len(names) for p, names in gone},
+            "rule": f"catalog_kinds.even_draw(cleaned, {n}, seed): one kind "
+                    "from each area, areas in an order fixed by the seed",
+            "seed": seed}
     (Path(out_dir) / f"{name}_note.json").write_text(json.dumps(note, indent=1)
                                                     + "\n")
     return out
@@ -586,13 +782,56 @@ def main(argv=None):
                         "(logs/kinds_unseen_*.txt); 0 takes every such "
                         "kind; no call")
     p.add_argument("--name", default=None,
-                   help="with --draw-unused or --draw-reusable: the list's "
-                        "name, e.g. kinds_unused_20_even_2026-11-08")
+                   help="with --draw-unused, --draw-reusable or "
+                        "--one-per-area: the list's name, e.g. "
+                        "kinds_unused_20_even_2026-11-08")
+    p.add_argument("--leave-out", action="append", default=None,
+                   metavar="FILE",
+                   help="with --draw-reusable or --one-per-area: kind names "
+                        "to take out of the pool, one per line (text after "
+                        "a tab is a note); an unknown name stops the draw; "
+                        "may be given more than once")
+    p.add_argument("--one-per-area", type=int, default=None, metavar="N",
+                   help="one kind from each of N areas of the cleaned pool "
+                        "(needs --leave-out), with --seed, into "
+                        "catalog/<--name>.txt and its note; never a held-out "
+                        "kind; no call")
+    p.add_argument("--stateless-candidates", action="store_true",
+                   help="write the kinds whose own text says they hold no "
+                        "state, with the words that flagged them, to "
+                        "catalog/<--name or kinds_stateless_candidates_"
+                        "<today>>.txt, for Rishab to read; no call")
+    p.add_argument("--old-kinds-leave-out", action="store_true",
+                   help="write the old hand-written kinds still in the pool "
+                        "as a leave-out list, catalog/kinds_leave_out_"
+                        "original_<n>_<today>.txt; no call")
     args = p.parse_args(argv)
+    if args.stateless_candidates:
+        name = args.name or \
+            f"kinds_stateless_candidates_{date.today().isoformat()}"
+        out, count, strong = write_stateless_candidates(OUT_DIR / f"{name}.txt")
+        print(f"{count} candidate kinds ({strong} say outright that they hold "
+              f"no state) -> {out}")
+        return
+    if args.old_kinds_leave_out:
+        print(f"old kinds leave-out list -> {write_old_kinds_leave_out()}")
+        return
+    if args.one_per_area is not None:
+        if not args.name:
+            sys.exit("--one-per-area needs --name; nothing was drawn")
+        if not args.leave_out:
+            sys.exit("--one-per-area draws from the cleaned pool: give the "
+                     "approved drops with --leave-out; nothing was drawn")
+        out = one_per_area(args.one_per_area, args.seed, args.name,
+                           leave_out=args.leave_out)
+        print(f"{args.one_per_area} kinds, one per area -> {out}")
+        return
     if args.draw_reusable is not None:
         if not args.name:
             sys.exit("--draw-reusable needs --name; nothing was drawn")
-        out = draw_reusable(args.draw_reusable or None, args.seed, args.name)
+        extra = {"leave_out": args.leave_out} if args.leave_out else {}
+        out = draw_reusable(args.draw_reusable or None, args.seed, args.name,
+                            **extra)
         print(f"reusable kinds -> {out}")
         return
     if args.draw_unused:

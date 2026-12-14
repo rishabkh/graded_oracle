@@ -73,7 +73,7 @@ def test_it_uses_the_environments_own_python_not_the_bundles():
     # the tool bundle puts its own python3 first on the path, and that one
     # has no openai package (10 Nov 2026: 20 steps failed that way)
     assert 'PY="$HOME/envs/vllm/bin/python"' in CODE
-    assert '"$PY" "${args[@]}"' in CODE
+    assert '"$PY" -u "${args[@]}"' in CODE
     assert not re.search(r"^\s*python3?\s", CODE, re.M)
 
 
@@ -116,7 +116,7 @@ def test_a_command_is_run_with_the_number_of_checks_filled_in(tmp_path):
                    "--max-calls", "5000")
     assert done.returncode == 0, done.stderr
     assert "checks at once: 44" in done.stdout
-    assert "ran: extender/batch.py --workers 44 --max-calls 5000" in \
+    assert "ran: -u extender/batch.py --workers 44 --max-calls 5000" in \
         done.stdout
 
 
@@ -131,3 +131,14 @@ def test_a_job_with_nothing_to_run_says_so(tmp_path):
     done = run_job(tmp_path)
     assert done.returncode != 0
     assert "nothing to run" in done.stdout + done.stderr
+
+
+def test_python_runs_unbuffered(tmp_path):
+    """14 Dec 2026 (task A10 of the harder-starting-designs plan): Python
+    holds its printing back when it writes to a file rather than a screen,
+    so the job's log showed nothing for hours. With -u every line reaches
+    runs/make_designs_<jobid>.out as it is printed."""
+    assert '"$PY" -u "${args[@]}"' in CODE
+    done = run_job(tmp_path, "extender/batch.py", "--max-calls", "5")
+    assert done.returncode == 0, done.stderr
+    assert "ran: -u extender/batch.py --max-calls 5" in done.stdout

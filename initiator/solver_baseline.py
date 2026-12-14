@@ -257,7 +257,9 @@ def solve_opus(prompt_text):
     return json.loads(text)["invariants"], None
 
 
-def solve_qwen(prompt_text):
+def solve_qwen(prompt_text, timeout_s=None):
+    """The served model's answer. `timeout_s`, when given, is the time
+    one request may take (the client's own default is 600 s)."""
     import os
     from openai import OpenAI
     client = solve_qwen.client or OpenAI(
@@ -268,6 +270,7 @@ def solve_qwen(prompt_text):
             model=os.environ["QWEN_MODEL"],
             max_tokens=16000,     # 2000 truncated 7 of 20 in the first run
             messages=[{"role": "user", "content": prompt_text}],
+            **({"timeout": timeout_s} if timeout_s else {}),
         )
         text = resp.choices[0].message.content or ""
         fin = resp.choices[0].finish_reason

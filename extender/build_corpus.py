@@ -23,6 +23,7 @@ import json
 import re
 import shutil
 import statistics
+import string
 import subprocess
 import sys
 import tempfile
@@ -212,6 +213,19 @@ def without_main_s(record):
 ENGINE_ALONE = ("timed_out", "error", "not_tried", "proved")
 
 
+def engine_word(rc):
+    """The word for one abc pdr run's rc: "proved" (0), "timed_out" (8, or
+    None when the outer guard stopped it) or "error" (anything else, a
+    refuted property and a missing rc included). One place for the mapping
+    since 14 Dec 2026: the prover reading tool (extender/prover_readings.py)
+    uses it too."""
+    if rc == 0:
+        return "proved"
+    if rc in (8, None):
+        return "timed_out"
+    return "error"
+
+
 def engine_alone(record):
     """What the abc pdr run on the without-invariants leg found: "proved"
     (rc 0: it proved the property with no helper facts), "timed_out" (rc 8,
@@ -224,12 +238,7 @@ def engine_alone(record):
             or {}).get("runs") or []
     for run in runs:
         if run.get("engine") == "abc pdr" and run.get("mode") == "prove":
-            rc = run.get("rc", "missing")
-            if rc == 0:
-                return "proved"
-            if rc in (8, None):
-                return "timed_out"
-            return "error"
+            return engine_word(run.get("rc", "missing"))
     return "not_tried"
 
 
@@ -412,6 +421,43 @@ def print_distributions(rows):
         print(f"  {n:3d}  {shape}")
 
 
+def used_letters(folder=None, skip=None):
+    """{first letter: names of the files} for the ids of every
+    corpus_*.jsonl in `folder` (default: the main corpus's folder,
+    extender/), leaving out `skip`, the file being rebuilt (14 Dec 2026)."""
+    folder = Path(folder or CORPUS.parent)
+    skip = Path(skip).resolve() if skip else None
+    used = {}
+    for path in sorted(folder.glob("corpus_*.jsonl")):
+        if skip is not None and path.resolve() == skip:
+            continue
+        for line in path.read_text().splitlines():
+            rid = str(json.loads(line).get("id") or "") if line.strip() else ""
+            if rid[:1].isalpha():
+                used.setdefault(rid[0].lower(), set()).add(path.name)
+    return used
+
+
+def letter_refusal(prefix, out):
+    """Why `prefix` cannot start the ids of a new file `out`, or None. A
+    grown design takes only its parent's first letter when the parent's id
+    starts with a letter and a digit (promote.py), so a new file needs a
+    first letter no other design file uses, or two designs would share an
+    id."""
+    if not re.match(r"[a-z]\d", prefix):
+        return (f"--id-prefix {prefix!r} must start with a letter and a "
+                "digit, such as q0: a grown design reads its parent's first "
+                "letter that way")
+    used = used_letters(skip=out)
+    if prefix[0] not in used:
+        return None
+    free = [c for c in string.ascii_lowercase if c not in used]
+    return (f"ids starting with {prefix[0]!r} are already in "
+            f"{', '.join(sorted(used[prefix[0]]))}: grown designs take "
+            "their parent's first letter, so two files sharing one give "
+            f"different designs the same id; free letters: {', '.join(free)}")
+
+
 def main(argv=None):
     p = argparse.ArgumentParser()
     p.add_argument("--no-yosys", action="store_true",
@@ -425,7 +471,9 @@ def main(argv=None):
     p.add_argument("--out", default=None,
                    help="corpus file to write instead of extender/corpus.jsonl")
     p.add_argument("--id-prefix", default="g0",
-                   help='row id prefix; the catalog run uses "c0"')
+                   help='row id prefix, a letter and a digit; its letter '
+                        'must start no ids in another extender/corpus_*.jsonl '
+                        '(the catalog run used "c0", the 14 Nov pilot "p0")')
     args = p.parse_args(argv)
     if args.source and not args.out:
         # 8 Oct 2026: --source alone rebuilt v2's corpus from the catalog
@@ -434,6 +482,9 @@ def main(argv=None):
                  "into extender/corpus.jsonl; nothing was written")
     source = Path(args.source) if args.source else SOURCE_LOG
     corpus = Path(args.out) if args.out else CORPUS
+    refusal = letter_refusal(args.id_prefix, corpus)
+    if refusal:
+        sys.exit(f"{refusal}; nothing was written")
 
     records = [json.loads(line) for line in source.read_text().splitlines()
                if line.strip()]

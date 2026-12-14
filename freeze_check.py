@@ -10,8 +10,10 @@ items just never move again.
   channels    each `x_valid` paired with its own `x_ready` by name (also
               xvalid/xready, x_vld/x_rdy, AXI's tvalid/tready, and names
               that say which way the port points: i_x_valid/o_x_ready,
-              x_valid_i/x_ready_o); a channel's side is "in" when the
-              design takes items, "out" when it hands them over
+              x_valid_i/x_ready_o, and since 14 Dec 2026 o_valid with
+              i_out_ready, i_valid with o_in_ready); a channel's side is
+              "in" when the design takes items, "out" when it hands them
+              over
   testbench   random inputs, every sender holding its item and its data
               until the item is taken, every receiver saying ready the
               cycle after it sees valid, any reset held for 3 cycles and
@@ -50,6 +52,7 @@ ready receivers got more items out than the waiting ones and both runs
 had long gone still; it is turned away like a freeze. Comparing the two
 runs leaves alone a design that rightly holds part of an item, or is slow.
 """
+import argparse
 import json
 import re
 import shutil
@@ -81,6 +84,12 @@ _VALID = ("_valid", "valid", "_vld", "vld")      # longest first
 _READY = ("_ready", "ready", "_rdy", "rdy")
 _FRONT = {"i_": "o_", "o_": "i_"}     # the other way's mark, in front
 _END = {"_i": "_o", "_o": "_i"}       # and at the end
+# a valid with no name of its own, only its way (o_valid, i_valid), whose
+# ready names the far side's way: o_valid with i_out_ready, i_valid with
+# o_in_ready (14 Dec 2026: p1_034 of the 15 Nov pilot hands its items out
+# so, and went unchecked)
+_FAR_SIDE = {"o_": "out", "i_": "in"}
+_FAR_READY = ("_ready", "_rdy")
 # a channel with no name of its own: any input could be its data or a
 # setting (8 Nov 2026: i_valid/i_ready held the clock enable i_ce), so it
 # holds none of them with its items
@@ -99,13 +108,25 @@ def _base(name, suffixes):
     return None
 
 
+def _far_side_names(valid):
+    """The ready names o_valid and i_valid have only since 14 Dec 2026:
+    i_out_ready and i_out_rdy for o_valid, o_in_ready and o_in_rdy for
+    i_valid (also o_vld and i_vld); none for any other valid."""
+    low = valid.lower()
+    if low[:2] not in _FAR_SIDE or _base(valid[2:], _VALID) != "":
+        return []
+    return [_FRONT[low[:2]] + _FAR_SIDE[low[:2]] + s for s in _FAR_READY]
+
+
 def _ready_names(valid):
     """(the channel's name, the names its ready may have, in the order
     tried) for a port named as a valid, else None: ready for valid
     (x_valid/x_ready, i_valid/i_ready where i_ names the channel), then
     with the other way's mark in front (i_x_valid/o_x_ready, i_valid/o_ready,
     where i_ and o_ say which way the port points) or at the end, as Ibex
-    names them (x_valid_i/x_ready_o)."""
+    names them (x_valid_i/x_ready_o), and last the far side's way in the
+    ready's name (o_valid/i_out_ready, i_valid/o_in_ready: _far_side_names),
+    so every pair found before is found first."""
     low = valid.lower()
     base = _base(valid, _VALID)
     if base is not None:
@@ -113,6 +134,7 @@ def _ready_names(valid):
         rest = _base(valid[2:], _VALID)
         if low[:2] in _FRONT and rest is not None:
             names += [_FRONT[low[:2]] + rest + s for s in _READY]
+            names += _far_side_names(valid)
     elif low[-2:] in _END and _base(valid[:-2], _VALID) is not None:
         base = _base(valid[:-2], _VALID)
         names = [base + s + _END[low[-2:]] for s in _READY]
@@ -140,6 +162,12 @@ def channels(ports):
                         "side": side})
             break
     return sorted(out, key=lambda c: c["name"])
+
+
+def tools_available():
+    """Whether the simulator and yosys, which the check needs, are on PATH."""
+    return shutil.which("iverilog") is not None and \
+        shutil.which("yosys") is not None
 
 
 def reset_level(name):
@@ -562,3 +590,146 @@ def gate(record, verilog, top, clock):
     record["error"] = lesson(result)
     record["reason"] = reason(result)
     return True
+
+
+# --- the command: every design of a corpus (14 Dec 2026) ---------------------
+# Step 3b of graded_oracle/harder_starting_designs_plan_2026-12-14.md checks
+# the 340 pilot designs again with the pairs above (task A9). The check is
+# the one the runs use; nothing is sent back or changed, it only reports.
+
+WORKERS = 6
+
+
+def _read_ids(path):
+    """An ids file: one id per line; blank lines and # lines are skipped."""
+    return {line.strip() for line in Path(path).read_text().splitlines()
+            if line.strip() and not line.lstrip().startswith("#")}
+
+
+def new_pair(channel):
+    """Whether a channel was found only by the 14 Dec 2026 pairs (its result
+    may differ from before; a design without one checks as before)."""
+    return channel["ready"].lower() in {
+        n.lower() for n in _far_side_names(channel["valid"])}
+
+
+def main(argv=None):
+    """Check every design of a corpus, or those an ids file names: one line
+    per design, written as it finishes, with what the check saw, whether
+    it turns the design away, and whether a valid/ready pair only found
+    since 14 Dec 2026 is among its channels."""
+    p = argparse.ArgumentParser(
+        description="Run the freeze check on the designs of a corpus.")
+    p.add_argument("--corpus", required=True, help="designs (jsonl)")
+    p.add_argument("--ids-file", default=None,
+                   help="only these designs: one id per line")
+    p.add_argument("--out", required=True,
+                   help="new file, one line per design; never written over")
+    p.add_argument("--labels", nargs="+", default=None,
+                   help="label files (LABELS or LABELS=CORPUS, as for "
+                        "training/build_generator_set.py): shows the label "
+                        "of each design turned away, and counts the good "
+                        "or weak ones")
+    p.add_argument("--workers", type=int, default=WORKERS,
+                   help=f"designs checked at once (default {WORKERS})")
+    args = p.parse_args(argv)
+
+    out = Path(args.out)
+    if out.exists():
+        print(f"{out} exists; nothing was run")
+        return 2
+    if not tools_available():
+        print("iverilog or yosys is not on PATH: activate hwtools first; "
+              "nothing was run")
+        return 2
+    rows = [json.loads(line) for line in
+            Path(args.corpus).read_text().splitlines() if line.strip()]
+    if args.ids_file:
+        ids = _read_ids(args.ids_file)
+        missing = sorted(ids - {str(r.get("id")) for r in rows})
+        if missing:
+            print(f"{len(missing)} id(s) in {args.ids_file} are not in "
+                  f"{args.corpus}: {', '.join(missing[:5])}; nothing was run")
+            return 2
+        rows = [r for r in rows if str(r.get("id")) in ids]
+
+    sys.path.insert(0, str(HERE / "extender"))
+    sys.path.insert(0, str(HERE / "training"))
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from all_designs import key_of                               # noqa: E402
+    from distractor import Spinner                               # noqa: E402
+    from label_designs import say                                # noqa: E402
+    labels = {}
+    if args.labels:
+        from build_generator_set import load_labels              # noqa: E402
+        labels = load_labels(args.labels)
+
+    def one(row):
+        result = check(row["verilog"], row["top_module"],
+                       row.get("clock") or "clk")
+        kept = {k: result[k] for k in KEPT if k in result}
+        return {"id": row.get("id"), "key": key_of(row["verilog"]), **kept,
+                "turned_away": result["result"] in TURNED_AWAY,
+                "new_pair": any(new_pair(c)
+                                for c in result.get("channels") or [])}
+
+    done = []
+    spinner = Spinner(f"freeze check: 0/{len(rows)} designs done",
+                      always=True)
+    pool = ThreadPoolExecutor(max_workers=max(1, args.workers))
+    try:
+        with open(out, "x") as fh, spinner:
+            futures = [pool.submit(one, row) for row in rows]
+            for fut in as_completed(futures):
+                line = fut.result()
+                fh.write(json.dumps(line) + "\n")
+                fh.flush()
+                done.append(line)
+                say(f"[{len(done)}/{len(rows)}] {line['id']}: "
+                    f"{line['result']}"
+                    + (" (a newly paired valid/ready)" if line["new_pair"]
+                       else ""))
+                spinner.label = (f"freeze check: {len(done)}/{len(rows)} "
+                                 "designs done")
+    except BaseException:
+        pool.shutdown(wait=False, cancel_futures=True)
+        raise
+    finally:
+        pool.shutdown(wait=True)
+
+    from collections import Counter
+    counts = Counter(line["result"] for line in done)
+    away = sorted((line for line in done if line["turned_away"]),
+                  key=lambda line: str(line["id"]))
+    fresh = [line for line in away if line["new_pair"]]
+    other = [line for line in away if not line["new_pair"]]
+
+    def named(line, why=False):
+        return (str(line["id"])
+                + (f" {labels[line['key']]}" if line["key"] in labels else "")
+                + (f": {line['result']}" if why else ""))
+
+    print("results: " + ", ".join(f"{k} {v}" for k, v in
+                                  sorted(counts.items())))
+    print(f"turned away: {len(away)} of {len(done)}")
+    # the quiet-sender rule (16 Nov) is newer than some designs' own check,
+    # so a design can be turned away now with no new pair at all
+    for text, group, why in (("with a newly paired valid/ready", fresh,
+                              False),
+                             ("with no newly paired valid/ready", other,
+                              True)):
+        shown = ", ".join(named(line, why) for line in group)
+        print(f"turned away {text}: {len(group)}"
+              + (f" ({shown})" if group else ""))
+    if labels:
+        def kept(group):
+            return sum(labels.get(line["key"]) in ("good", "weak")
+                       for line in group)
+        print(f"good or weak among the turned away: {kept(away)} "
+              f"({kept(fresh)} with a new pair, {kept(other)} with none)")
+    print(f"one line per design -> {out}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

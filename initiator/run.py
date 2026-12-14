@@ -19,6 +19,7 @@ silently rerouted to another model.
 """
 import argparse
 import contextlib
+import hashlib
 import itertools
 import json
 import os
@@ -153,14 +154,20 @@ def _pool(path):
             if s.strip() and not s.startswith("#")]
 
 
-def load_pools(constructs_path=None, even=False):
+def load_pools(constructs_path=None, even=False, patterns_path=None,
+               exemplars_path=None):
     """`constructs_path` swaps in another kinds file (the catalog run's
     picked kinds); the default is our 32. `even` keeps each distinct
     style, pattern and scope line once: the files weight lines by
     repeating them, and their own notes say the weights came from
     counting the evaluation sets (written 20 Sep 2026, before the rule
-    against shaping training data on the tests)."""
-    exemplars = json.loads((HERE / "exemplars.json").read_text())
+    against shaping training data on the tests). `patterns_path` and
+    `exemplars_path` swap in another rule-type file and another worked
+    example pool (14 Dec 2026). A rule-type file given here keeps its
+    repeated lines even with `even`: its weights come from our own pilot,
+    not from the tests."""
+    exemplars = json.loads(Path(exemplars_path or HERE / "exemplars.json")
+                           .read_text())
     constructs = [s.strip() for s in
                   Path(constructs_path or HERE / "constructs.txt")
                   .read_text().splitlines()
@@ -168,11 +175,12 @@ def load_pools(constructs_path=None, even=False):
     readmes = [json.loads(line) for line in
                (HERE / "readmes.jsonl").read_text().splitlines() if line.strip()]
     styles = _pool(HERE / "styles.txt")
-    patterns = _pool(HERE / "patterns.txt")
+    patterns = _pool(Path(patterns_path or HERE / "patterns.txt"))
     scopes = _pool(HERE / "scopes.txt")
     if even:
-        styles, patterns, scopes = (list(dict.fromkeys(x))
-                                    for x in (styles, patterns, scopes))
+        styles, scopes = (list(dict.fromkeys(x)) for x in (styles, scopes))
+        if patterns_path is None:
+            patterns = list(dict.fromkeys(patterns))
     return exemplars, constructs, readmes, styles, patterns, scopes
 
 
@@ -478,13 +486,18 @@ class BalancedSampler:
     ceil(N/len) times — no zero-hit seeds, no triple-hits, so seed
     coverage is not a noise source in the diversity measurement."""
 
-    def __init__(self, items):
+    def __init__(self, items, rng=None):
+        """`rng`, a random.Random of the sampler's own, makes its deal
+        depend on its seed alone; without one it draws from the shared
+        random state, as before."""
         self.items = list(items)
+        self.rng = rng
         self._bag = []
 
     def draw(self):
         if not self._bag:
-            self._bag = random.sample(self.items, len(self.items))
+            self._bag = (self.rng or random).sample(self.items,
+                                                    len(self.items))
         return self._bag.pop()
 
     def draw2(self):
@@ -495,10 +508,41 @@ class BalancedSampler:
         return [a, b]
 
 
-def make_samplers(exemplars, constructs, readmes, styles, patterns, scopes):
-    return (BalancedSampler(readmes), BalancedSampler(constructs),
-            BalancedSampler(styles), BalancedSampler(patterns),
-            BalancedSampler(scopes), BalancedSampler(list(exemplars.items())))
+def pool_rng(seed, pool):
+    """Each pool's own random.Random under `seed` (None: no seed, the
+    shared random state as before). One per pool, so a pool of another
+    size, such as another example pool, never changes what the others
+    deal: two runs with the same seed are paired try by try."""
+    return None if seed is None else random.Random(f"{seed}:{pool}")
+
+
+def make_samplers(exemplars, constructs, readmes, styles, patterns, scopes,
+                  seed=None):
+    return (BalancedSampler(readmes, pool_rng(seed, "readmes")),
+            BalancedSampler(constructs, pool_rng(seed, "constructs")),
+            BalancedSampler(styles, pool_rng(seed, "styles")),
+            BalancedSampler(patterns, pool_rng(seed, "patterns")),
+            BalancedSampler(scopes, pool_rng(seed, "scopes")),
+            BalancedSampler(list(exemplars.items()),
+                            pool_rng(seed, "exemplars")))
+
+
+# Every fixed text the initiator can send: the rules, the question, its
+# size and trait sections, the repair note and the two-step texts.
+QUESTION_TEXTS = ("SYSTEM_PROMPT", "USER_TEMPLATE", "SIZE_SECTION",
+                  "TRAIT_SECTION", "REPAIR_TEMPLATE", "IDEA_SYSTEM",
+                  "IDEA_TEMPLATE", "IMPLEMENT_TEMPLATE", "NO_SIZE_SEED",
+                  "NO_TRAIT_SEED")
+
+
+def question_sha():
+    """A fingerprint of the question: sha1 of the texts in QUESTION_TEXTS
+    as this module sends them, joined by newlines, first 12 characters
+    (14 Dec 2026). Two rows with the same fingerprint were asked in the
+    same words, so two runs can be compared try by try; any edit to what
+    is sent changes it. The seeds and files are recorded separately."""
+    text = "\n".join(globals()[name] for name in QUESTION_TEXTS)
+    return hashlib.sha1(text.encode()).hexdigest()[:12]
 
 
 def sample_seeds(readme_s, construct_s, style_s, pattern_s, scope_s,
@@ -513,13 +557,27 @@ def sample_seeds(readme_s, construct_s, style_s, pattern_s, scope_s,
 
 
 def plan_attempts(n, *, cmd, grade, model, constructs_path, scales_path,
-                  even_seeds, traits_path=None):
+                  even_seeds, traits_path=None, seed=None, patterns_path=None,
+                  exemplars_path=None):
     """Draw every attempt's seeds and build its question, before any call.
-    Returns (exemplars, run_id, [(record, user_msg, scope)])."""
+    Returns (exemplars, run_id, [(record, user_msg, scope)]). With `seed`,
+    every pool deals from its own random.Random (pool_rng): the same seed
+    deals the same kinds, rule types, scopes, styles, traits, sizes and
+    themes, whatever the example pool."""
     exemplars, constructs, readmes, styles, patterns, scopes = load_pools(
-        constructs_path, even=even_seeds)
-    scale_s = BalancedSampler(_pool(Path(scales_path))) if scales_path else None
-    trait_s = BalancedSampler(load_traits(traits_path))
+        constructs_path, even=even_seeds, patterns_path=patterns_path,
+        exemplars_path=exemplars_path)
+    scale_s = (BalancedSampler(_pool(Path(scales_path)),
+                               pool_rng(seed, "scales"))
+               if scales_path else None)
+    trait_s = BalancedSampler(load_traits(traits_path),
+                              pool_rng(seed, "traits"))
+    files = {"seed": seed,
+             "patterns_file": Path(patterns_path or "patterns.txt").name,
+             "exemplars_file": Path(exemplars_path or "exemplars.json").name,
+             "traits_file": Path(traits_path or TRAITS_PATH).name,
+             "scales_file": Path(scales_path).name if scales_path else None,
+             "question_sha": question_sha()}
     # One id per invocation: attempts from different runs (one, grade-one,
     # pilot, the 200) all append to the same file and stay separable.
     # e.g. "2026-08-14_15h30m42s" (local wall clock; cmd is its own field).
@@ -529,7 +587,7 @@ def plan_attempts(n, *, cmd, grade, model, constructs_path, scales_path,
     print(f"run_id: {run_id}"
           + (f"   serving: {serving}" if serving else ""))
     samplers = make_samplers(exemplars, constructs, readmes, styles,
-                             patterns, scopes)
+                             patterns, scopes, seed=seed)
     plans = []
     for i in range(n):
         (readme, construct, style, pattern, scope, ex_id,
@@ -549,7 +607,7 @@ def plan_attempts(n, *, cmd, grade, model, constructs_path, scales_path,
             "prompt_version": prompt_version(),
             "readme_id": readme["repo"], "construct": construct,
             "style": style, "pattern": pattern, "scope": scope,
-            "trait": trait, "exemplar_id": ex_id,
+            "trait": trait, "exemplar_id": ex_id, **files,
         }
         if constructs_path:
             record["constructs_file"] = Path(constructs_path).name
@@ -692,7 +750,8 @@ def finish_attempt(i, record, raw_json, usage, stop, raw_text, *, grade,
 
 def run_attempts(n, grade=True, show_raw=False, cmd="", constructs_path=None,
                  scales_path=None, log_path=None, model=None,
-                 even_seeds=False, distill_path=None, traits_path=None):
+                 even_seeds=False, distill_path=None, traits_path=None,
+                 seed=None, patterns_path=None, exemplars_path=None):
     """`constructs_path`, `scales_path` and `log_path` are the catalog run's
     (task 5): its own kinds, a size seed per attempt, and its own log, so
     its designs never enter the main corpus. `model` swaps the writer
@@ -704,7 +763,8 @@ def run_attempts(n, grade=True, show_raw=False, cmd="", constructs_path=None,
     exemplars, run_id, plans = plan_attempts(
         n, cmd=cmd, grade=grade, model=model, constructs_path=constructs_path,
         scales_path=scales_path, even_seeds=even_seeds,
-        traits_path=traits_path)
+        traits_path=traits_path, seed=seed, patterns_path=patterns_path,
+        exemplars_path=exemplars_path)
     if grade:
         assert_exemplar_pool(exemplars, proof_root=proofs_dir(log_path)
                              / f"{run_id}_exemplars")
@@ -743,12 +803,14 @@ def _attempt_loop(plans, model, grade, show_raw, log_path, tally,
 
 def run_batch(n, grade=True, cmd="", constructs_path=None, scales_path=None,
               log_path=None, model=None, even_seeds=False, poll_s=60,
-              distill_path=None, traits_path=None):
+              distill_path=None, traits_path=None, seed=None,
+              patterns_path=None, exemplars_path=None):
     model = model or MODEL
     exemplars, run_id, plans = plan_attempts(
         n, cmd=cmd, grade=grade, model=model, constructs_path=constructs_path,
         scales_path=scales_path, even_seeds=even_seeds,
-        traits_path=traits_path)
+        traits_path=traits_path, seed=seed, patterns_path=patterns_path,
+        exemplars_path=exemplars_path)
     log = Path(log_path or LOG_PATH)
     if grade:
         assert_exemplar_pool(exemplars, proof_root=proofs_dir(log)
@@ -1139,7 +1201,8 @@ def run_pipeline(n, *, mode="initiate", repairs=0, workers=8, batch=False,
                  grade_slots=None, flush_after=30.0, grade=True, cmd="",
                  constructs_path=None, scales_path=None, log_path=None,
                  model=None, even_seeds=False, distill_path=None,
-                 traits_path=None):
+                 traits_path=None, seed=None, patterns_path=None,
+                 exemplars_path=None):
     from concurrent.futures import ThreadPoolExecutor
     if mode not in ("initiate", "two-step"):
         raise ValueError(f"mode must be initiate or two-step, not {mode!r}")
@@ -1147,7 +1210,8 @@ def run_pipeline(n, *, mode="initiate", repairs=0, workers=8, batch=False,
     exemplars, run_id, plans = plan_attempts(
         n, cmd=cmd, grade=grade, model=model, constructs_path=constructs_path,
         scales_path=scales_path, even_seeds=even_seeds,
-        traits_path=traits_path)
+        traits_path=traits_path, seed=seed, patterns_path=patterns_path,
+        exemplars_path=exemplars_path)
     log = Path(log_path or LOG_PATH)
     if grade:
         assert_exemplar_pool(exemplars, proof_root=proofs_dir(log)
@@ -1208,7 +1272,10 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("check-contract")
-    sub.add_parser("check-exemplars")
+    check_ex = sub.add_parser("check-exemplars")
+    check_ex.add_argument("--exemplars", default=None,
+                          help="example pool to check instead of "
+                               "exemplars.json")
     sub.add_parser("one")
     sub.add_parser("grade-one")
     pilot = sub.add_parser("pilot")
@@ -1237,7 +1304,18 @@ def main():
     pilot.add_argument("--distill-log", default=None,
                        help="training examples file (default: next to --log)")
     pilot.add_argument("--even-seeds", action="store_true",
-                       help="draw each style, pattern and scope equally often")
+                       help="draw each style, pattern and scope equally "
+                            "often (a --patterns file keeps its own weights)")
+    pilot.add_argument("--seed", type=int, default=None,
+                       help="each seed pool deals from its own random "
+                            "state under this number: the same number deals "
+                            "the same seeds try by try, whatever the "
+                            "example pool (14 Dec 2026); unset, as before")
+    pilot.add_argument("--patterns", default=None,
+                       help="rule-type file to draw from instead of "
+                            "patterns.txt; its repeated lines are kept")
+    pilot.add_argument("--exemplars", default=None,
+                       help="worked example pool instead of exemplars.json")
     pilot.add_argument("--model", default=None,
                        help=f"model that writes the designs (default {MODEL})")
     pilot.add_argument("--freeze-check", action="store_true",
@@ -1262,7 +1340,7 @@ def main():
     if args.cmd == "check-contract":
         check_contract()
     elif args.cmd == "check-exemplars":
-        assert_exemplar_pool(load_pools()[0])
+        assert_exemplar_pool(load_pools(exemplars_path=args.exemplars)[0])
     elif args.cmd == "one":
         run_attempts(1, grade=False, show_raw=True, cmd="one")
     elif args.cmd == "grade-one":
@@ -1279,7 +1357,9 @@ def main():
         common = dict(grade=True, cmd="pilot", constructs_path=args.constructs,
                       scales_path=args.scales, log_path=args.log,
                       model=args.model, even_seeds=args.even_seeds,
-                      distill_path=args.distill_log, traits_path=args.traits)
+                      distill_path=args.distill_log, traits_path=args.traits,
+                      seed=args.seed, patterns_path=args.patterns,
+                      exemplars_path=args.exemplars)
         if args.mode == "two-step" or args.repairs > 0:
             run_pipeline(args.n, mode=args.mode, repairs=args.repairs,
                          workers=args.workers, batch=args.batch,

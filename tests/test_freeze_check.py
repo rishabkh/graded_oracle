@@ -109,9 +109,10 @@ def test_i_and_o_in_front_can_say_which_way_a_port_points():
     assert fc.channels(by_channel) == [
         {"name": "i", "valid": "i_valid", "ready": "i_ready", "side": "in"},
         {"name": "o", "valid": "o_valid", "ready": "o_ready", "side": "out"}]
-    # names that differ are not guessed at (design 0: o_valid, i_out_ready)
+    # names that differ are not guessed at; o_valid with i_out_ready (design
+    # 0 here) pairs since 14 Dec 2026: tests/test_freeze_check_names_apart.py
     assert fc.channels({"o_valid": ("output", 1),
-                        "i_out_ready": ("input", 1)}) == []
+                        "i_result_ready": ("input", 1)}) == []
 
 
 def test_i_and_o_at_the_end_can_say_which_way_a_port_points():

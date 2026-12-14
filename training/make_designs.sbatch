@@ -59,4 +59,5 @@ unset CLAUDE_PROVIDER
 CHECK_SLOTS=$(( ${SLURM_CPUS_PER_TASK:-8} - 4 ))
 echo "checks at once: $CHECK_SLOTS"
 args=("${@//CHECK_SLOTS/$CHECK_SLOTS}")
-"$PY" "${args[@]}"
+# -u: print each line as it comes, not in blocks held back for the log file
+"$PY" -u "${args[@]}"

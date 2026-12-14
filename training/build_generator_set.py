@@ -21,6 +21,18 @@ What this file adds:
 - `--test-kinds`: a call for a kind set aside for the generation test is
   left out, so that test stays fair. A growing step records no kind of
   its own; it is kept.
+- `--hard-copies K --hardness FILE` (14 Dec 2026, decision 7 of the
+  harder-starting-designs plan): a kept call whose design the hardness
+  file (extender/hardness.py --out) marks hard is written K times, the
+  copies right after it, as build_sft.py --engine-hard-copies does for
+  solving rows. A held-back call is never repeated: a copy in training
+  would leak it. Every line carries a held-back mark, so the trainer
+  never splits the copies of one call across its two sides.
+- `--designs-out FILE`: one row per kept call's design, {key, id: key,
+  verilog, top_module, and its clock and checks when known}, so prover
+  readings or the judge's tries can run on exactly those. A growing call
+  saves only its design's text, so its details come from the corpus row
+  with the same design (`--corpus`), with that row's prover reading.
 
 A label file names designs by key (extender/all_designs.key_of: the design
 text with its spacing squeezed) or, written LABELS=CORPUS, by the ids of
@@ -190,9 +202,12 @@ def held_designs(facts_lines):
     return designs
 
 
-def build(facts_lines, examples, labels, test_kinds=frozenset()):
+def build(facts_lines, examples, labels, test_kinds=frozenset(),
+          hard=frozenset(), copies=1):
     """The file's lines - the facts lines as they are, then one line for
-    each kept call under Formal Disco's rules - and the report."""
+    each kept call under Formal Disco's rules, `copies` lines for a kept
+    call whose design key is in `hard` unless it is held back - and the
+    report, which also holds the kept calls ("calls")."""
     held = held_designs(facts_lines)
     chosen, report = choose_calls(examples, labels, test_kinds)
     fact_report = {}
@@ -218,9 +233,77 @@ def build(facts_lines, examples, labels, test_kinds=frozenset()):
         left_out["unreadable fact"] += unreadable
     if skipped - unreadable:
         left_out["no saved question"] += skipped - unreadable
+    lines, hard_calls, repeated, hard_held = [], 0, 0, 0
+    for record, c in zip(records, made_it):
+        lines.append(json.dumps(record))
+        if key_of(design_of_call(c)) not in hard:
+            continue
+        hard_calls += 1
+        if record["holdout"]:
+            hard_held += 1
+        elif copies > 1:
+            lines += [lines[-1]] * (copies - 1)
+            repeated += 1
     report = dict(_tally(made_it, labels), left_out=left_out,
-                  held_back=sum(r["holdout"] for r in records))
-    return list(facts_lines) + [json.dumps(r) for r in records], report
+                  held_back=sum(r["holdout"] for r in records),
+                  hard_calls=hard_calls, hard_repeated=repeated,
+                  hard_held=hard_held, calls=made_it)
+    return list(facts_lines) + lines, report
+
+
+def load_hardness(path):
+    """The design keys hardness.py --out marks hard (hard: true; false and
+    null are not hard)."""
+    rows = _rows(path)
+    if not all("key" in r and "hard" in r for r in rows):
+        sys.exit(f"{path} is not a hardness.py --out file (every row needs "
+                 "key and hard); nothing was written")
+    return {r["key"] for r in rows if r["hard"] is True}
+
+
+# a design's details beside its text, for a reading or a try on it
+DESIGN_FIELDS = ("top_module", "clock", "antecedents", "sanity_covers")
+
+
+def kept_designs(calls, corpora=()):
+    """One row per kept call's design, first seen first: {key, id: key,
+    verilog, top_module, clock, antecedents, sanity_covers as known}. The
+    details come from a corpus row with the same design key, with its
+    prover reading (metrics engine_alone) so a reading is filled only where
+    one is missing, else from the call's own answer. Raises ValueError
+    when a design has no module name from either."""
+    by_key = {}
+    for path in corpora:
+        for r in _rows(path):
+            if r.get("verilog"):
+                by_key.setdefault(key_of(r["verilog"]), r)
+    out, missing = {}, []
+    for c in calls:
+        verilog = design_of_call(c)
+        key = key_of(verilog)
+        if key in out:
+            continue
+        source = by_key.get(key)
+        if source is None:
+            try:
+                source = json.loads(c.get("response") or "")
+            except ValueError:
+                source = None
+            source = source if isinstance(source, dict) else {}
+        row = {"key": key, "id": key, "verilog": verilog}
+        row.update({f: source[f] for f in DESIGN_FIELDS
+                    if source.get(f) is not None})
+        reading = (source.get("metrics") or {}).get("engine_alone")
+        if reading is not None:
+            row["metrics"] = {"engine_alone": reading}
+        if not row.get("top_module"):
+            missing.append(key)
+        out[key] = row
+    if missing:
+        raise ValueError(f"{len(missing)} kept design(s) have no module "
+                         f"name (such as {missing[0]}): give the corpus "
+                         "files that hold them with --corpus")
+    return list(out.values())
 
 
 def _counts(counter):
@@ -247,17 +330,47 @@ def main(argv=None):
     p.add_argument("--out", required=True)
     p.add_argument("--max-len", type=int, default=MAX_LEN,
                    help="the trainer's length limit, for the warning")
+    p.add_argument("--hard-copies", type=int, default=1, metavar="K",
+                   help="write each kept call whose design --hardness marks "
+                        "hard K times; held-back calls never repeat. 1 (the "
+                        "default) changes nothing")
+    p.add_argument("--hardness", default=None,
+                   help="extender/hardness.py --out file: which designs are "
+                        "hard")
+    p.add_argument("--designs-out", default=None,
+                   help="new file listing the kept calls' designs, one row "
+                        "each, for readings or tries; never written over")
+    p.add_argument("--corpus", nargs="+", default=[],
+                   help="with --designs-out: corpus files that hold the "
+                        "kept designs, for their details (a growing call "
+                        "saves only the design's text)")
     args = p.parse_args(argv)
     out = Path(args.out)
     if out.exists():
         sys.exit(f"{out} exists; nothing was written")
+    if args.hard_copies < 1:
+        sys.exit("--hard-copies must be 1 or more; nothing was written")
+    if args.hard_copies > 1 and not args.hardness:
+        sys.exit("--hard-copies needs --hardness, the file that says which "
+                 "designs are hard; nothing was written")
+    listed = Path(args.designs_out) if args.designs_out else None
+    if listed is not None and listed.exists():
+        sys.exit(f"{listed} exists; nothing was written")
     with Spinner("building the generator's training file", always=True):
         facts = [line for line in Path(args.facts).read_text().splitlines()
                  if line.strip()]
         examples = [e for f in args.calls for e in distill_log.read(f)]
         labels = load_labels(args.labels)
         kinds = kind_names(args.test_kinds) if args.test_kinds else frozenset()
-        lines, report = build(facts, examples, labels, kinds)
+        hard = load_hardness(args.hardness) if args.hardness else frozenset()
+        lines, report = build(facts, examples, labels, kinds, hard,
+                              args.hard_copies)
+        designs = None
+        if listed is not None:
+            try:
+                designs = kept_designs(report["calls"], args.corpus)
+            except ValueError as exc:
+                sys.exit(f"{exc}; nothing was written")
     held = sum(json.loads(line)["holdout"] for line in facts)
     kept = sum(report["kept"].values())
     print(f"facts file: {len(facts)} lines kept as they are ({held} held back)")
@@ -268,10 +381,17 @@ def main(argv=None):
     print(f"  left out: {_counts(report['left_out'])}")
     print(f"  {report['held_back']} kept call(s) held back, because they "
           "show a design the facts file holds back")
+    if args.hardness:
+        print(f"  {report['hard_calls']} kept call(s) with a hard design: "
+              f"{report['hard_repeated']} written {args.hard_copies} times, "
+              f"{report['hard_held']} held back and written once")
     build_sft.report_lengths([json.loads(line) for line in lines],
                              args.max_len)
     out.write_text("".join(line + "\n" for line in lines))
     print(f"{len(lines)} lines -> {out}")
+    if designs is not None:
+        listed.write_text("".join(json.dumps(r) + "\n" for r in designs))
+        print(f"{len(designs)} kept designs -> {listed}")
 
 
 if __name__ == "__main__":

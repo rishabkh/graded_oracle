@@ -42,9 +42,13 @@ def sby_available() -> bool:
 # nothing-lost search turns traces off ("vcd off"), because abc found each
 # loss in 0.01 s but rebuilding its trace ran past the 120 s limit on the
 # real designs. The default writes exactly the text it wrote before.
+# 14 Dec 2026 plan (task A1): extra [script] lines right after "prep". abc
+# refuses a design with undefined bits; the prover reading tool reruns it
+# with "setundef -anyseq". No extra lines writes the text it wrote before.
 def make_sby_text(sv_name: str, top_module: str, mode: str, depth: int,
                   timeout_s: int, engine: str = DEFAULT_ENGINE,
-                  options: tuple[str, ...] = ()) -> str:
+                  options: tuple[str, ...] = (),
+                  script_extra: tuple[str, ...] = ()) -> str:
     return "\n".join([
         "[options]",
         f"mode {mode}",
@@ -58,6 +62,7 @@ def make_sby_text(sv_name: str, top_module: str, mode: str, depth: int,
         "[script]",
         f"read -formal {sv_name}",
         f"prep -top {top_module}",
+        *script_extra,
         "",
         "[files]",
         sv_name,
@@ -68,14 +73,15 @@ def make_sby_text(sv_name: str, top_module: str, mode: str, depth: int,
 def run_sby(name: str, sv_path: Path, top_module: str, mode: str, depth: int,
             timeout_s: int, workdir_root: Path,
             engine: str = DEFAULT_ENGINE,
-            options: tuple[str, ...] = ()) -> SbyOutcome:
+            options: tuple[str, ...] = (),
+            script_extra: tuple[str, ...] = ()) -> SbyOutcome:
     rundir = Path(workdir_root) / f"{name}_{mode}_{uuid.uuid4().hex[:8]}"
     rundir.mkdir(parents=True)
     shutil.copy(sv_path, rundir / sv_path.name)
     sby_file = rundir / "job.sby"
     sby_file.write_text(
         make_sby_text(sv_path.name, top_module, mode, depth, timeout_s, engine,
-                      options))
+                      options, script_extra))
     workdir = rundir / "job"
 
     start = time.monotonic()
