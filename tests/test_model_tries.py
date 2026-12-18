@@ -65,9 +65,11 @@ class FakeGrade:
         self.tier = tier
         self.sleep_s = sleep_s
         self.calls = []
+        self.limits = []
 
-    def __call__(self, row, invariants, workdir_root):
+    def __call__(self, row, invariants, workdir_root, timeout_s=None):
         self.calls.append((row["id"], tuple(invariants)))
+        self.limits.append((row["id"], timeout_s))
         if self.sleep_s:
             time.sleep(self.sleep_s)
         return {"tier": self.tier, "solved": self.tier == "PROVEN",
@@ -379,6 +381,182 @@ def test_dry_asks_nothing(monkeypatch, tmp_path, capsys):
     argv = _args(tmp_path, corpus, ids, tries=8) + ["--dry"]
     assert mt.main(argv) == 0
     assert "16 tries" in capsys.readouterr().out
+
+
+# --- time limits (15 Dec 2026) ---
+# The review he pasted on 15 Dec: give each right answer up to 15 minutes
+# in a rehearsal and record how long it takes; then give each design three
+# times that in the real run, never under 5 minutes. Three grown designs
+# (p1_017, p2_009, p1_048) were kept only by the extender's 900 s second
+# check, so at 300 s even a perfect answer may read "not solved".
+
+def test_each_check_gets_the_acceptance_time_limit_by_default(served,
+                                                              tmp_path):
+    _, grade = served()
+    corpus, ids = _files(tmp_path, ["a"])
+    assert mt.main(_args(tmp_path, corpus, ids, tries=1)) == 0
+    assert grade.limits == [("a", 300)]
+    [row] = _read(tmp_path / "tries.jsonl")
+    assert row["timeout_s"] == 300
+
+
+def test_the_rehearsal_gives_each_answer_longer(served, tmp_path):
+    _, grade = served()
+    corpus, ids = _files(tmp_path, ["a", "b"])
+    argv = _args(tmp_path, corpus, ids, tries=1) + ["--timeout-s", "900"]
+    assert mt.main(argv) == 0
+    assert sorted(grade.limits) == [("a", 900), ("b", 900)]
+    assert {r["timeout_s"] for r in _read(tmp_path / "tries.jsonl")} == {900}
+
+
+def test_the_time_limit_reaches_the_checker(monkeypatch, tmp_path):
+    seen = {}
+
+    def fake_grade(sv, prop, **kw):
+        seen.update(kw)
+        return SimpleNamespace(tier=mt.Tier.PROVEN, reason="fake")
+    monkeypatch.setattr(mt, "grade", fake_grade)
+    out = mt.grade_answer(_row("a"), GOOD, tmp_path, timeout_s=900)
+    assert seen["timeout_s"] == 900
+    # the rest stays at the acceptance settings
+    assert (seen["pdr_timeout_s"], seen["cover_depth"]) == (120, "auto")
+    assert out["solved"] is True
+
+
+def _rehearsal(tmp_path, entries):
+    """A rehearsal's tries log: (id, solved, grade_wall_s[, design])."""
+    path = tmp_path / "rehearsal.jsonl"
+    lines = []
+    for entry in entries:
+        id_, solved, wall = entry[:3]
+        design = entry[3] if len(entry) > 3 else V
+        lines.append(json.dumps({
+            "id": id_, "key": key_of(design), "try": 0,
+            "served_model": "/stand-in/right_answers",
+            "tier": "PROVEN" if solved else "TIMEOUT", "solved": solved,
+            "malformed": False, "grade_wall_s": wall}) + "\n")
+    path.write_text("".join(lines))
+    return path
+
+
+def test_each_design_gets_three_times_its_right_answers_time(served,
+                                                            tmp_path, capsys):
+    _, grade = served()
+    corpus, ids = _files(tmp_path, ["fast", "slow", "unproven", "absent"])
+    log = _rehearsal(tmp_path, [("fast", True, 40.0), ("slow", True, 401.2),
+                                ("unproven", False, 900.0)])
+    argv = (_args(tmp_path, corpus, ids, tries=1)
+            + ["--time-limits-from", str(log)])
+    assert mt.main(argv) == 0
+    # never under the acceptance setting; 3 x 401.2 s, rounded up
+    assert sorted(grade.limits) == [("fast", 300), ("slow", 1204)]
+    out = capsys.readouterr().out
+    # no answer can be proven where the right one was not: left out, named
+    assert "2 design(s) left out" in out
+    assert "unproven" in out and "absent" in out
+    # the summary holds the designs tried, so it is written
+    assert [s["id"] for s in _read(tmp_path / "summary.jsonl")] == \
+        ["fast", "slow"]
+
+
+def test_a_rehearsal_of_another_design_text_gives_no_time(served, tmp_path,
+                                                         capsys):
+    _, grade = served()
+    corpus, ids = _files(tmp_path, ["a", "changed"])
+    other = V.replace("s + 2'd1", "s + 2'd2")
+    log = _rehearsal(tmp_path, [("a", True, 10.0),
+                                ("changed", True, 10.0, other)])
+    argv = (_args(tmp_path, corpus, ids, tries=1)
+            + ["--time-limits-from", str(log)])
+    assert mt.main(argv) == 0
+    assert grade.limits == [("a", 300)]
+    out = capsys.readouterr().out
+    assert "1 design(s) left out" in out and "changed" in out
+
+
+def test_a_rehearsal_with_no_right_answer_stops_the_run(served, tmp_path):
+    solve, _ = served()
+    corpus, ids = _files(tmp_path, ["a"])
+    log = _rehearsal(tmp_path, [("a", False, 300.0)])
+    argv = (_args(tmp_path, corpus, ids, tries=1)
+            + ["--time-limits-from", str(log)])
+    assert mt.main(argv) == 2
+    assert solve.prompts == []
+    assert not (tmp_path / "tries.jsonl").exists()
+
+
+def test_a_missing_rehearsal_log_stops_the_run(served, tmp_path):
+    solve, _ = served()
+    corpus, ids = _files(tmp_path, ["a"])
+    argv = (_args(tmp_path, corpus, ids, tries=1)
+            + ["--time-limits-from", str(tmp_path / "no_such_log.jsonl")])
+    assert mt.main(argv) == 2
+    assert solve.prompts == []
+
+
+def test_dry_shows_the_designs_left_out(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(mt, "list_models", lambda: pytest.fail("asked"))
+    monkeypatch.setattr(mt, "solve", lambda p: pytest.fail("asked"))
+    corpus, ids = _files(tmp_path, ["a", "b"])
+    log = _rehearsal(tmp_path, [("a", True, 10.0)])
+    argv = (_args(tmp_path, corpus, ids, tries=8)
+            + ["--dry", "--time-limits-from", str(log)])
+    assert mt.main(argv) == 0
+    out = capsys.readouterr().out
+    assert "1 design(s) left out" in out and "= 8 tries" in out
+
+
+# --- broken tools (review note 103, 18 Dec 2026) ---
+# A checker ERROR counts as a failed try. If the tools break mid-run (a
+# full disk, a missing solver), every later check fails and those designs
+# would read "never solved", that is, hard. So after an ERROR the tool
+# checks a design known to pass; if that fails too, the run stops and the
+# broken try is not written.
+
+def test_a_checker_error_with_working_tools_is_a_failed_try(served,
+                                                            tmp_path,
+                                                            monkeypatch):
+    served(tier="ERROR")
+    asked = []
+    monkeypatch.setattr(mt, "tools_work",
+                        lambda workdir: asked.append(workdir) or True)
+    corpus, ids = _files(tmp_path, ["a"])
+    assert mt.main(_args(tmp_path, corpus, ids, tries=2)) == 0
+    rows = _read(tmp_path / "tries.jsonl")
+    assert [(r["tier"], r["solved"]) for r in rows] == \
+        [("ERROR", False), ("ERROR", False)]
+    assert len(asked) == 2
+    [s] = _read(tmp_path / "summary.jsonl")
+    assert (s["tries"], s["solved"]) == (2, 0)
+
+
+def test_a_checker_error_with_broken_tools_stops_the_run(served, tmp_path,
+                                                         monkeypatch,
+                                                         capsys):
+    served(tier="ERROR")
+    monkeypatch.setattr(mt, "tools_work", lambda workdir: False)
+    corpus, ids = _files(tmp_path, ["a", "b"])
+    assert mt.main(_args(tmp_path, corpus, ids, tries=2)) == 2
+    # nothing a broken checker said is kept, and no summary is written
+    assert not (tmp_path / "tries.jsonl").exists() or \
+        _read(tmp_path / "tries.jsonl") == []
+    assert not (tmp_path / "summary.jsonl").exists()
+    assert "known to pass" in capsys.readouterr().err
+
+
+def test_no_known_good_check_without_a_checker_error(served, tmp_path,
+                                                     monkeypatch):
+    served(tier="NOT_INDUCTIVE")
+    monkeypatch.setattr(mt, "tools_work",
+                        lambda workdir: pytest.fail("checked"))
+    corpus, ids = _files(tmp_path, ["a"])
+    assert mt.main(_args(tmp_path, corpus, ids, tries=1)) == 0
+
+
+@pytest.mark.skipif(not sby_available(),
+                    reason="sby not on PATH - activate hwtools first")
+def test_the_known_good_design_passes_with_working_tools(tmp_path):
+    assert mt.tools_work(tmp_path) is True
 
 
 # --- the real checker (run after hwtools) ---

@@ -115,6 +115,33 @@ def test_out_of_scope_accepts_top_level_names():
     assert out_of_scope(["on0 == 3'd1"], TWO_MOD, "outer") == set()
 
 
+# 15 Dec 2026, the judge's rehearsal: 4 pilot designs' own right answers
+# were turned away as naming a signal the design lacks (MOD_P, used_words,
+# LAST_PHASE). Each name sat on the line after a comment ending in a full
+# stop: the port-name mask read the full stop, the line break and the next
+# word as one ".name", so the next line joined the comment and was masked
+# with it.
+AFTER_A_FULL_STOP = """module top (input wire clk, input wire rst);
+    // The limit is fixed.
+    localparam [3:0] LIMIT = 4'd9;
+    reg [3:0] count = 4'd0;
+    // Wraps at the limit.
+    wire at_limit = (count == LIMIT);
+    always @(posedge clk) count <= (rst || at_limit) ? 4'd0 : count + 4'd1;
+    always @(posedge clk) assert (count != 4'd15);
+endmodule"""
+
+
+def test_a_name_on_the_line_after_a_full_stop_comment_is_in_scope():
+    assert out_of_scope(["count <= LIMIT"], AFTER_A_FULL_STOP, "top") == set()
+
+
+def test_a_name_only_in_a_comment_is_still_out_of_scope():
+    design = AFTER_A_FULL_STOP.replace("// Wraps at the limit.",
+                                       "// Wraps at the limit, ghost.")
+    assert out_of_scope(["ghost == 1'b0"], design, "top") == {"ghost"}
+
+
 def test_solving_checks_get_the_deeper_look_but_keep_their_time_limit():
     """8 Oct 2026: a big design's condition may need more than 20 steps;
     without the deeper look it went to pdr and could time out. The 120 s

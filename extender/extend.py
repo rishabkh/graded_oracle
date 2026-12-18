@@ -1744,7 +1744,11 @@ def out_of_scope(invariants, verilog, top_module):
     to the sub-module."""
     m = re.search(_TOP_MODULE_RE % re.escape(top_module), verilog, re.S)
     text = m.group(1) if m else verilog
-    text = re.sub(r"\.\s*[A-Za-z_]\w*", " ", text)
+    # comments first (15 Dec 2026): the port-name mask reads ".name" across
+    # a line break, so a comment ending in a full stop swallowed the next
+    # line's first word, that line joined the comment, and its names were
+    # masked with it (4 of the 254 sound pilot designs' own answers)
+    text = re.sub(r"\.\s*[A-Za-z_]\w*", " ", _mask_comments(text))
     return identifiers("\n".join(invariants)) - identifiers(text)
 
 
