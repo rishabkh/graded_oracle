@@ -59,7 +59,7 @@ ROOT = HERE.parent
 for _p in (ROOT, HERE, ROOT / "initiator", ROOT / "extender"):
     sys.path.insert(0, str(_p))
 from all_designs import key_of                                   # noqa: E402
-from distractor import Spinner                                   # noqa: E402
+from run import Spinner                                          # noqa: E402
 from hardness import registers                                   # noqa: E402
 from log_lines import (read_log, start_on_a_fresh_line,          # noqa: E402
                        unreadable_note)

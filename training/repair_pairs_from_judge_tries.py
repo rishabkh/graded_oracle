@@ -50,7 +50,7 @@ for _p in (ROOT, HERE, ROOT / "initiator", ROOT / "extender"):
 from add_designs_to_set import read_ids                          # noqa: E402
 from all_designs import key_of                                   # noqa: E402
 from build_sft import REPAIR_PROMPT                              # noqa: E402
-from distractor import Spinner                                   # noqa: E402
+from run import Spinner                                          # noqa: E402
 from extra_answers_from_judge_tries import same_facts            # noqa: E402
 from log_lines import read_log, unreadable_note                  # noqa: E402
 from one_step import prove, prove_true                           # noqa: E402

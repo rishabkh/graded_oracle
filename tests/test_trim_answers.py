@@ -55,6 +55,13 @@ def _row():
     return {"verilog": V, "top_module": "top"}
 
 
+def test_the_spinner_takes_a_status_line_that_changes():
+    # 18 Dec 2026: distractor.Spinner takes fixed text only; given a
+    # function, its drawing thread failed in a terminal (a log hid it)
+    assert ta.Spinner(lambda: "trimming answers: 3/9").text() == \
+        "trimming answers: 3/9"
+
+
 def test_the_design_comes_back_from_the_question():
     assert ta.design_of(SOLVER_PROMPT.format(verilog=V)) == V
     with pytest.raises(ValueError):

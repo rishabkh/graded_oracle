@@ -98,6 +98,11 @@ def _read(path):
     return [json.loads(l) for l in Path(path).read_text().splitlines()]
 
 
+def test_the_spinner_takes_a_status_line_that_changes():
+    assert rp.Spinner(lambda: "repair examples: 1/4 designs").text() == \
+        "repair examples: 1/4 designs"
+
+
 def test_a_false_fact_and_a_weak_answer_become_repair_pairs(tmp_path,
                                                             monkeypatch):
     tries = [_try("d0", V, 0, RIGHT, "PROVEN"),
