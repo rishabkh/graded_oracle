@@ -124,6 +124,25 @@ def test_an_unreadable_fact_is_named_not_called_false(tmp_path, fact, says):
     assert r["fact"] == fact and says in r["detail"]
 
 
+# 23 Dec 2026: each of these was PROVEN, with nothing proven; the shared
+# fact rule (oracle/fact_rule.py) refuses them before the proof tool runs
+@pytest.mark.parametrize("fact, says", [
+    ("$initstate || a == 3'd5", "$initstate"),
+    ("(a = 3'd0) == 3'd0", "assign"),
+    ("a == b); assume(a == 3'd0", ";"),
+])
+def test_a_fact_that_does_more_than_read_the_design_is_a_bad_fact(
+        tmp_path, fact, says):
+    r = one_step.prove_true(ROW, ["a == b", fact], tmp_path)
+    assert r["tier"] == "BAD_FACT"
+    assert r["fact"] == fact and says in r["detail"]
+
+
+def test_the_step_check_refuses_such_a_fact_without_crashing(tmp_path):
+    r = one_step.prove(ROW, ["a == b", "$initstate || a == 3'd5"], tmp_path)
+    assert r["tier"] == "ERROR" and "$initstate" in r["detail"]
+
+
 # --- keep everything (8 Oct 2026): proof folders were deleted after every
 # check, so 5,255 rows of 1-step results had no proof behind them ---
 

@@ -15,6 +15,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from .fact_rule import problem
+
 HEADER = "// ORACLE-INJECTED VACUITY CHECK"
 INVARIANT_HEADER = "// ORACLE-INJECTED INVARIANTS"
 
@@ -77,7 +79,15 @@ def inject_covers(source: str, top_module: str, clock: str,
 
 
 def inject_invariants(source: str, top_module: str,
-                      invariants: list[str]) -> Injection:
+                      invariants: list[str], check: bool = True) -> Injection:
+    """Raises InjectionError for a fact that does more than read the design
+    (oracle/fact_rule.py, 23 Dec 2026). check=False only for the grader's
+    own expressions (the negated covers of its reachability checks)."""
+    if check:
+        for e in invariants:
+            why = problem(e)
+            if why:
+                raise InjectionError(f"invariant {e!r} {why}")
     tagged = [("invariant", e) for e in invariants]
     return _inject_block(source, top_module, INVARIANT_HEADER,
                          "always @(*) begin", "assert", tagged)

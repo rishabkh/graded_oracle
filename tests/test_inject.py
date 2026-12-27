@@ -102,6 +102,26 @@ def test_invariant_injection_empty_list_is_identity():
     assert inj.line_map == {}
 
 
+# 23 Dec 2026: each of these made the 1-step check say PROVEN with nothing
+# proven; every checker that inserts facts goes through here
+@pytest.mark.parametrize("bad, says", [
+    ("$initstate || q", "$initstate"),
+    ("(q = 1'b0) == 1'b0", "assign"),
+    ("q); assume(!q", ";"),
+])
+def test_an_invariant_that_does_more_than_read_the_design_is_refused(bad, says):
+    with pytest.raises(InjectionError) as got:
+        inject_invariants(SIMPLE, "m", ["q == q", bad])
+    assert bad in str(got.value) and says in str(got.value)
+
+
+def test_the_graders_own_expressions_can_skip_the_fact_rule():
+    # the reachability checks negate the property's own covers; those are
+    # not facts a model wrote
+    inj = inject_invariants(SIMPLE, "m", ["!($initstate)"], check=False)
+    assert "assert (!($initstate));" in inj.text
+
+
 STRIP_SRC = """module m (input wire clk, input wire rst);
     reg [3:0] count = 0;
     always @(posedge clk) count <= count + 1;

@@ -37,6 +37,7 @@ class FakeOpenAI:
     def __init__(self, reply=None, batch_status="completed", output=None,
                  errors_file=None, failed_reasons=None):
         self.sent, self.uploads, self.batches_made = [], [], []
+        self.options = []
         self.reply = reply or completion()
         self.status = batch_status
         self.output, self.errors_file = output, errors_file
@@ -80,6 +81,10 @@ class FakeOpenAI:
         self.files = _Files()
         self.batches = _Batches()
 
+    def with_options(self, **options):
+        self.options.append(options)
+        return self
+
 
 @pytest.fixture
 def openai_route(monkeypatch):
@@ -110,6 +115,20 @@ def test_the_route_sends_one_strict_chat_request(openai_route):
     assert body["response_format"] == {
         "type": "json_schema",
         "json_schema": {"name": "output", "strict": True, "schema": SCHEMA}}
+
+
+def test_a_call_can_have_its_own_time_limit_and_retries(openai_route):
+    # 23 Dec 2026: two calls hung about an hour each on a sleeping laptop
+    # (the client waits up to an hour and tries 3 times); the solving rounds
+    # now give up on a call after 15 minutes and try it once more
+    fake = openai_route(FakeOpenAI())
+    llm_client.call_claude(model="claude-opus-5-5", max_tokens=100, user="u",
+                           schema=SCHEMA, limit_s=900, retries=1)
+    assert fake.options == [{"timeout": 900, "max_retries": 1}]
+    llm_client.call_claude(model="claude-opus-5-5", max_tokens=100, user="u",
+                           schema=SCHEMA)
+    assert len(fake.options) == 1       # a call without them keeps the defaults
+    assert len(fake.sent) == 2
 
 
 def test_an_answer_is_read_like_a_claude_answer(openai_route, tmp_path):

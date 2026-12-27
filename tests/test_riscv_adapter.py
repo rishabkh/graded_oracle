@@ -59,6 +59,18 @@ def test_trailing_semicolons_and_wrapping_are_tolerated():
     assert ";;" not in out
 
 
+@pytest.mark.parametrize("bad, says", [
+    ("$initstate || pc == 0", "$initstate"),
+    ("(pc = 0) == 0", "assign"),
+    ("pc == 0); assume(pc == 4", ";"),
+])
+def test_an_invariant_that_does_more_than_read_the_core_is_refused(bad, says):
+    # the shared fact rule (oracle/fact_rule.py, 23 Dec 2026)
+    with pytest.raises(ValueError) as got:
+        inject_invariants(TWO_MODULES, "nerv", "clock", "reset", ["pc < 4", bad])
+    assert says in str(got.value)
+
+
 def test_an_unknown_module_is_an_error_not_a_silent_no_op():
     with pytest.raises(ValueError):
         inject_invariants(TWO_MODULES, "picorv32", "clk", "resetn",

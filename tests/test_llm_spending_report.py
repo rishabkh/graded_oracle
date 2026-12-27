@@ -71,6 +71,13 @@ def test_each_call_is_counted_at_its_models_list_price(monkeypatch):
     assert s["spent"] == pytest.approx(2 * (10 * IN + 1000 * OUT))
 
 
+def test_the_models_of_the_real_block_rounds_have_list_prices():
+    # OpenAI's pricing page as found on 18 Dec 2026: GPT-6.2 Sol $2 in,
+    # $10 out; GPT-6.3 Astra $8 in, $40 out (per million tokens)
+    assert llm_client.dollars("openai:gpt-6.2-sol", 1e6, 1e6) == pytest.approx(12.0)
+    assert llm_client.dollars("openai:gpt-6.3-astra", 1e6, 1e6) == pytest.approx(48.0)
+
+
 def test_half_price_batches_are_counted_at_half(monkeypatch):
     anthropic_route(monkeypatch)
     monkeypatch.setattr(llm_client, "_gate", types.SimpleNamespace(

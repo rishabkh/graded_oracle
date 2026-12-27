@@ -100,6 +100,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
+from oracle.fact_rule import problem                           # noqa: E402
 from oracle.inject import inject_invariants                    # noqa: E402
 from oracle.trace import summarize_vcd                         # noqa: E402
 
@@ -163,6 +164,16 @@ def _text(x):
     return x.decode(errors="replace") if isinstance(x, bytes) else x
 
 
+def _refused(invariants):
+    """(fact, why) for the first fact that does more than read the design
+    (oracle/fact_rule.py, 23 Dec 2026), or None."""
+    for f in invariants:
+        why = problem(f)
+        if why:
+            return f, f"fact {f!r} {why}"
+    return None
+
+
 def _job(top, depth, engine, clock_edge_fix):
     """The sby job. Without the clock-edge fix it is, byte for byte, the
     job the 6 Oct log was made with."""
@@ -185,6 +196,10 @@ def prove(row, invariants, work, depth=1, name=None, clock_edge_fix=True):
     prove_true calls FALSE. It is safe where it is used: on answers
     already proven true and their subsets, and on TIMING_PROBE."""
     td = _folder(work, name)
+    bad = _refused(invariants)
+    if bad:
+        return {"tier": "ERROR", "trace": None, "broke": None, "secs": 0.0,
+                "proof_dir": td.name, "detail": bad[1]}
     src = inject_invariants(row["verilog"], row["top_module"],
                             list(invariants)).text
     (td / "design.sv").write_text(src)
@@ -238,6 +253,10 @@ def prove_true(row, invariants, work, depth=1, name=None,
     with `trace`, the proof tool's run, for FALSE and NOT_INDUCTIVE. The
     proof folder is kept under `work`; its name is in "proof_dir"."""
     td = _folder(work, name)
+    bad = _refused(invariants)
+    if bad:
+        return {"tier": "BAD_FACT", "fact": bad[0], "detail": bad[1],
+                "trace": None, "proof_dir": td.name, "secs": 0.0}
     inj = inject_invariants(row["verilog"], row["top_module"],
                             list(invariants))
     facts = {line: expr for line, (_, expr) in inj.line_map.items()}

@@ -88,8 +88,11 @@ def model_label(anthropic_model):
 # Opus 5.5 replaced Opus 5 for every call on 8 Oct 2026 at 20% less.
 # GPT-6.1 Sol: $2 in, $10 out (OpenAI's pricing page as quoted on 4 and 11
 # Oct 2026); its Batch API is half price too.
+# GPT-6.2 Sol $2/$10 and GPT-6.3 Astra $8/$40 (OpenAI's pricing page as
+# found on 18 Dec 2026), for the GPT rounds on real stuck proofs.
 PRICES = {"claude-opus-5": (5.0, 25.0), "claude-opus-5-5": (4.0, 20.0),
-          "gpt-6.1-sol": (2.0, 10.0)}
+          "gpt-6.1-sol": (2.0, 10.0), "gpt-6.2-sol": (2.0, 10.0),
+          "gpt-6.3-astra": (8.0, 40.0)}
 
 
 def dollars(model, tokens_in, tokens_out, batch=False):
@@ -184,11 +187,14 @@ def extract_json(text):
 
 
 def call_claude(*, model, max_tokens, user, system=None, schema=None,
-                effort=None):
+                effort=None, limit_s=None, retries=None):
     """One structured-output call. Returns (raw_json_text | None, usage,
     stop) where stop is "ok" or "refusal" and usage is
     {"input": int, "output": int}. raw_json_text is None only on refusal
-    or (OpenRouter path) unparseable output."""
+    or (OpenRouter path) unparseable output. limit_s and retries (a direct
+    OpenAI call only; None keeps the client's hour and its 2 retries): how
+    long one try may wait for the answer, and how many more tries follow
+    one that fails (24 Dec 2026: two calls hung an hour each on 23 Dec)."""
     global LAST_RAW
     batch = _gate is not None and provider() in BATCH_PROVIDERS
     label = model_label(model)
@@ -212,7 +218,7 @@ def call_claude(*, model, max_tokens, user, system=None, schema=None,
                     entry.update(stop=stop, usage=usage)
                     raise RuntimeError(f"batch {stop}")
             else:
-                text, usage, stop, raw, refusal = _call_openai(body)
+                text, usage, stop, raw, refusal = _call_openai(body, limit_s, retries)
                 entry["refusal"] = refusal
             LAST_RAW = raw
         elif provider() == "openrouter":
@@ -524,9 +530,15 @@ def read_openai_completion(body):
     return json.dumps(obj), usage, "ok", text, None
 
 
-def _call_openai(body):
-    """(text, usage, stop, raw, refusal), as _call_anthropic gives."""
-    resp = _openai().chat.completions.create(**body)
+def _call_openai(body, limit_s=None, retries=None):
+    """(text, usage, stop, raw, refusal), as _call_anthropic gives.
+    limit_s, retries: see call_claude."""
+    client = _openai()
+    options = {k: v for k, v in (("timeout", limit_s), ("max_retries", retries))
+               if v is not None}
+    if options:
+        client = client.with_options(**options)
+    resp = client.chat.completions.create(**body)
     return read_openai_completion(resp.model_dump())
 
 

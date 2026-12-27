@@ -28,6 +28,9 @@ import sys
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from oracle.fact_rule import problem                         # noqa: E402
+
 EBMC = os.getenv("EBMC_PATH", "ebmc")
 # their EBMC_TIMEOUT. Raising it is a deviation from their protocol, so
 # it is a setting rather than an edit: both sides of a before/after
@@ -98,7 +101,24 @@ def normalize(source):
     return _ONE_BIT_ENUM.sub("enum logic [0:0] {", source)
 
 
+def refused(lemma_exprs):
+    """Why the first lemma the shared fact rule refuses may not be used, or
+    None (oracle/fact_rule.py, 23 Dec 2026). A lemma is written as
+    `property lemmaN; (LEMMA); endproperty`, so one that closed its own
+    bracket could end the property and add an assumption. No answer ever
+    scored PROVEN used anything the rule refuses (checked 23 Dec 2026 on
+    23,694 saved answers)."""
+    for e in lemma_exprs:
+        why = problem(e)
+        if why:
+            return f"lemma {e!r} {why}"
+    return None
+
+
 def build_variant(source, lemma_exprs, mode):
+    why = refused(lemma_exprs)
+    if why:
+        raise ValueError(why)
     lines = normalize(source).splitlines(keepends=True)
     at = insert_index(lines)
     blocks = [b + "\n" for b in wrap_lemmas(lemma_exprs,
@@ -194,6 +214,10 @@ def judgeable(bench_path, cache=JUDGEABLE_CACHE, _run=None):
 
 
 def run(bench_path, lemma_exprs, mode, workdir):
+    why = refused(lemma_exprs)
+    if why:                       # as a lemma the tool cannot read: ERROR
+        return {"verdict": "ERROR", "time": 0.0, "cmd": None, "info": why,
+                "stdout_tail": "", "stdout": "", "stderr": why}
     source = Path(bench_path).read_text()
     variant = build_variant(source, lemma_exprs, mode)
     out = Path(workdir) / f"{Path(bench_path).stem}_{mode}.sv"

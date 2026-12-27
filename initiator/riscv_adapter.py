@@ -34,6 +34,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent))
+
+from oracle.fact_rule import problem                         # noqa: E402
 
 from riscv_survey import classify, prove_variant            # noqa: E402
 
@@ -75,6 +78,9 @@ def inject_invariants(source, module, clock, reset, invariants):
             f"always @(posedge {clock}) if ({guard}) begin\n"]
     for inv in invariants:
         expr = inv.strip().rstrip(";").strip()
+        why = problem(expr)       # the shared fact rule (23 Dec 2026)
+        if why:
+            raise ValueError(f"invariant {inv!r} {why}")
         body.append(f"    assert ({expr});\n")
     body += ["end\n", "`endif\n"]
     return "".join(lines[:end] + body + lines[end:])

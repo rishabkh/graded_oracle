@@ -209,3 +209,29 @@ def test_a_hung_scoring_run_keeps_what_it_printed(tmp_path, monkeypatch):
     monkeypatch.setattr(ebmc_eval.subprocess, "run", hang)
     res = ebmc_eval.run(bench, [], "one_inductive_with_prop", tmp_path)
     assert res["verdict"] == "TIMEOUT" and res["stdout"] == "partial"
+
+
+# 23 Dec 2026: the shared fact rule (oracle/fact_rule.py). A lemma is
+# written as `property lemmaN; (LEMMA); endproperty`, so a lemma that
+# closes its own bracket could end the property and add an assumption.
+BREAK_OUT = "x == 0); endproperty assume property (x == 4'd3); property pad; (1"
+
+
+def test_a_lemma_that_breaks_out_of_its_property_is_refused():
+    import pytest
+    with pytest.raises(ValueError) as got:
+        build_variant(BENCH, ["x <= 4'd8", BREAK_OUT], "one_inductive_with_prop")
+    assert ";" in str(got.value)
+
+
+def test_a_scoring_run_calls_a_refused_lemma_an_error_without_running(
+        tmp_path, monkeypatch):
+    import pytest
+    import ebmc_eval
+    bench = tmp_path / "b.sv"
+    bench.write_text(BENCH)
+    monkeypatch.setattr(ebmc_eval.subprocess, "run",
+                        lambda *a, **k: pytest.fail("the tool ran"))
+    res = ebmc_eval.run(bench, ["$initstate || x == 0"],
+                        "one_inductive_with_prop", tmp_path)
+    assert res["verdict"] == "ERROR" and "$initstate" in res["info"]

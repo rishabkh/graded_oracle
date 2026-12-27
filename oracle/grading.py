@@ -466,7 +466,9 @@ def _grade(verilog_file: Path, prop: PropertyInfo, depth: int,
     # decides only whether the WARNING fires — sanity never touches tiers.
     for s in unreached_sanities:
         stripped = strip_assertions(source)
-        neg = inject_invariants(stripped, prop.top_module, [f"!({s})"])
+        # the property's own cover, not a model's fact: no fact rule
+        neg = inject_invariants(stripped, prop.top_module, [f"!({s})"],
+                                check=False)
         with tempfile.TemporaryDirectory() as td:
             sanity_path = Path(td) / verilog_file.name
             sanity_path.write_text(neg.text)
@@ -508,7 +510,8 @@ def _grade(verilog_file: Path, prop: PropertyInfo, depth: int,
     deep_reachable: list[str] = []
     for ante in unreached_antecedents:
         stripped = strip_assertions(source)
-        neg = inject_invariants(stripped, prop.top_module, [f"!({ante})"])
+        neg = inject_invariants(stripped, prop.top_module, [f"!({ante})"],
+                                check=False)
         with tempfile.TemporaryDirectory() as td:
             unreach_path = Path(td) / verilog_file.name
             unreach_path.write_text(neg.text)

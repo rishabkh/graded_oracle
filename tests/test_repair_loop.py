@@ -443,3 +443,17 @@ def test_a_fact_check_keeps_the_tool_output(tmp_path, monkeypatch):
                         lambda o, e, m: {"verdict": "PROVEN", "info": None})
     res = rl.run_mode(bench, ["a == b"], "one_inductive_with_prop", tmp_path)
     assert res["stdout"] == "PROVED all" and res["stderr"] == ""
+
+
+def test_a_refused_fact_is_an_error_the_model_is_told_about(tmp_path,
+                                                            monkeypatch):
+    # the shared fact rule (oracle/fact_rule.py, 23 Dec 2026); `info`
+    # is what the next prompt shows
+    import subprocess
+    from tests.test_ebmc_eval import BENCH, BREAK_OUT
+    bench = tmp_path / "b.sv"
+    bench.write_text(BENCH)
+    monkeypatch.setattr(subprocess, "run",
+                        lambda *a, **k: pytest.fail("the tool ran"))
+    res = rl.run_mode(bench, [BREAK_OUT], "one_inductive_with_prop", tmp_path)
+    assert res["verdict"] == "ERROR" and ";" in res["info"]

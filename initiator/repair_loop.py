@@ -135,6 +135,10 @@ def ebmc_result(stdout, stderr, mode):
 
 
 def run_mode(bench_path, lemmas, mode, workdir, buechi=False):
+    why = ebmc_eval.refused(lemmas)   # the shared fact rule, 23 Dec 2026
+    if why:
+        return {"verdict": "ERROR", "info": why, "time": 0.0,
+                "stdout": "", "stderr": why}
     source = Path(bench_path).read_text()
     out = Path(workdir) / f"{Path(bench_path).stem}_{mode}_{uuid.uuid4().hex[:8]}.sv"
     out.write_text(ebmc_eval.build_variant(source, lemmas, mode))
