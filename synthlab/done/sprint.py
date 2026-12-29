@@ -1,0 +1,737 @@
+"""The 7-day sprint: which job a run takes, how much it may spend, and
+which changes are kept (29 Dec 2026). Six runs a day, overlapping, each on
+a machine of its own; they meet only in the branch synthlab-sprint.
+
+  bash synthlab/done/sprint.sh start        claim a job (commits, pushes)
+  bash synthlab/done/sprint.sh take NAME    test this new change in this run
+  bash synthlab/done/sprint.sh check NAME   can this change be applied?
+  bash synthlab/done/sprint.sh settle       judge every finished batch
+  bash synthlab/done/sprint.sh save WORDS   commit and push this run's files
+  bash synthlab/done/sprint.sh status       where the sprint stands
+  bash synthlab/done/sprint.sh end WHY      give up a job that cannot be done
+  bash synthlab/done/sprint.sh commit-test  what a commit made here shows
+
+A run claims its job by pushing synthlab/claims/<run>.json. GitHub takes
+only one of two pushes made at the same moment; the other run looks again
+and takes the next job, so no job is done twice. The claim also sets aside
+the run's money, before any paid call, so the day's cap holds even when a
+machine disappears.
+
+A day is 24 hours, counted from the first run's start; a run belongs to the
+day it started. After day 7 there is no job and no money.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent.parent
+sys.path.insert(0, str(ROOT))
+import asking                                                    # noqa: E402
+import spend_guard                                               # noqa: E402
+
+BRANCH = "synthlab-sprint"
+INDIA = ZoneInfo("Asia/Kolkata")
+DAYS, LEARNING_DAYS, RUNS_A_DAY = 7, 5, 6
+DAY = timedelta(hours=24)
+DAY_CAP = 64.0                  # dollars a day, all its runs together
+LEAST = 2.0                     # less than this buys no batch
+LEAST_TO_LEARN = 8.0            # and less than this none of 60 tries
+RUN_TIME = timedelta(hours=6)
+GONE_AFTER = timedelta(hours=7)     # its machine is surely gone by then
+# the bar a change clears on each of two batches: more hard designs than the
+# version it was added to, and at most this far below the starting setup in
+# the other two, so that small drops cannot add up over several kept changes
+HARD_UP, KEPT_DOWN, VARIETY_DOWN = 0.05, 0.05, 0.05
+BASELINES = 2
+FEWEST_TRIES = 60               # a smaller batch says too little to judge by
+FIRST_TRIES_ON_LAST_DAY = 4     # later ones have no time for a second batch
+APPROVED = "synthlab/done/approved_changes.txt"
+# Rishab, 30 Dec: nothing committed says which tool made it. Every commit has
+# this name, no signature and one line; saved words name no tool.
+NAME, EMAIL = "synthlab run", "synthlab@localhost"
+TOOLS = re.compile(r"\b(?:claude(?:[ -]code)?(?: (?:opus|sonnet|haiku|fable))?|"
+                   r"opus|sonnet|haiku|anthropic)\b(?: \d+(?:\.\d+)*)?", re.I)
+WAITS_FOR_OK = "waits for Rishab's OK: it lifts or rewords the assume ban"
+
+
+def _json(path):
+    return json.loads(Path(path).read_text())
+
+
+def _write(path, data):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=1) + "\n")
+
+
+# --- what the branch says --------------------------------------------------
+
+class State:
+    def __init__(self, root=ROOT):
+        self.root = Path(root)
+        lab = self.root / "synthlab"
+        self.claims = sorted((_json(p) for p in lab.glob("claims/*.json")),
+                             key=lambda c: (c["claimed"], c["run"]))
+        self.scores = {p.parent.name: _json(p)
+                       for p in lab.glob("batches/*/scores.json")}
+        self.checked = {p.parent.name: _json(p)
+                        for p in lab.glob("batches/*/checked_again.json")}
+        self.changes = {p.parent.name: _json(p)
+                        for p in lab.glob("changes/*/change.json")}
+        self.results = {p.parent.name: _json(p)
+                        for p in lab.glob("changes/*/results.json")}
+
+    # versions: the starting setup is [], and each kept change adds its name
+    def best(self):
+        kept = [(r["place"], n) for n, r in self.results.items()
+                if r["kept"] is True]
+        return [n for _, n in sorted(kept)]
+
+    def finished(self, version):
+        """Runs that scored a batch of exactly these changes."""
+        return [c["run"] for c in self.claims if c["run"] in self.scores
+                and sorted(c["version"]) == sorted(version)]
+
+    def unchecked(self, run):
+        """Its HARD designs that were not checked a second time yet."""
+        designs = self.scores.get(run, {}).get("designs", {})
+        return sorted(i for i, d in designs.items()
+                      if d["hard"] and i not in self.checked.get(run, {}))
+
+    def left_over(self, now):
+        """Runs whose time ran out before their HARD designs were checked
+        again, and that no run is seeing to."""
+        seen_to = {r for c in self.claims if self.running(c, now)
+                   for r in c.get("recheck", ())}
+        return [c["run"] for c in self.claims
+                if now - datetime.fromisoformat(c["claimed"]) > RUN_TIME
+                and self.unchecked(c["run"]) and c["run"] not in seen_to]
+
+    def running(self, claim, now):
+        return claim["run"] not in self.scores and not claim.get("ended") \
+            and now - datetime.fromisoformat(claim["claimed"]) < GONE_AFTER
+
+    def day(self, now):
+        """1 for the first 24 hours from the first run's start. A run that
+        broke before it spent anything does not start the clock."""
+        first = min((datetime.fromisoformat(c["claimed"]) for c in self.claims
+                     if not c.get("ended") or self.spent(c)), default=now)
+        return max(1, (now - first) // DAY + 1)
+
+    def spent(self, claim):
+        """What a run counts against its day: what it spent once it is over,
+        all it set aside until then (or for ever, if its machine went)."""
+        if claim["run"] in self.scores or claim.get("ended"):
+            return spend_guard.spent(self.root / spend_file(claim))
+        return claim["may_spend"]
+
+    def today(self, now):
+        day = self.day(now)
+        return [c for c in self.claims
+                if self.day(datetime.fromisoformat(c["claimed"])) == day]
+
+
+def spend_file(claim):
+    return f"synthlab/spend/{claim['date']}/{claim['run']}.jsonl"
+
+
+def money_for_a_run(state, now):
+    """An even share of what the day has left; what earlier runs did not
+    use goes to the later ones."""
+    today = state.today(now)
+    left = DAY_CAP - sum(state.spent(c) for c in today)
+    runs_left = max(1, RUNS_A_DAY - len(today))
+    return max(0.0, int(100 * left / runs_left) / 100)
+
+
+def pool(state, version):
+    """All finished batches of one version, as one."""
+    runs = state.finished(version)
+    got = [state.scores[r] for r in runs]
+    tries, kept, hard = (sum(s[k] for s in got)
+                         for k in ("tries", "kept", "hard"))
+    varied = sum((s["variety"] or 0) * s["kept"] for s in got)
+    return {"runs": runs, "tries": tries, "kept": kept, "hard": hard,
+            "hard_share": hard / tries if tries else None,
+            "kept_share": kept / tries if tries else None,
+            "variety": varied / kept if kept else None}
+
+
+# --- the next job ----------------------------------------------------------
+
+def _job(job, version, why, change=None):
+    return {"job": job, "change": change, "version": version, "why": why}
+
+
+def can_learn(state, name):
+    """A change that tells GPT about earlier batches needs one to tell of."""
+    asks = state.changes[name].get("batch") or {}
+    hard = sum(s["hard"] for s in state.scores.values())
+    return not (asks.get("common_reasons") and not state.scores
+                or asks.get("hard_examples") and not hard)
+
+
+def next_job(state, now):
+    day, best = state.day(now), state.best()
+    if day > DAYS:
+        return _job("stop", best, "the 7 days are over: no more paid calls "
+                                  "until Rishab has looked")
+    if day > LEARNING_DAYS:
+        return _job("make", best, f"day {day}: every run makes designs with "
+                                  "the best version")
+    live = [c for c in state.claims if state.running(c, now)]
+    of_best = [c for c in state.claims
+               if sorted(c["version"]) == sorted(best)
+               and (c["run"] in state.scores or c in live)]
+    if day == 1 and not best and len(of_best) < BASELINES:
+        return _job("baseline", [], "day 1 starts with two batches of the "
+                                    "starting setup")
+    if not of_best:
+        return _job("best", best, "the current best version has no batch of "
+                                  "its own yet to compare with")
+    if day > 1 and not any(c in of_best for c in state.today(now)):
+        return _job("best", best, "the day's batch of the current best "
+                                  "version, to compare with")
+    busy = {c["change"] for c in live}
+
+    def waiting(n):
+        """Batches of a change that may still be made, or None."""
+        r = state.results.get(n)
+        if n in busy or r and r["kept"] is not None:
+            return None
+        unjudged = [c for c in state.claims if c["change"] == n
+                    and c["run"] in state.scores and c["run"] not in
+                    {b["run"] for b in (r or {"batches": []})["batches"]}
+                    and state.scores[c["run"]]["tries"] >= FEWEST_TRIES]
+        return None if unjudged else len(r["batches"]) if r else 0
+    names = sorted(state.changes, key=lambda n: (
+        state.changes[n].get("order", 10), n))
+    first = next((n for n in names if waiting(n) == 0
+                  and can_learn(state, n)), None)
+    second = next((n for n in names if waiting(n)), None)
+    if second and not (day == 1 and first):     # day 1 is for first tries
+        return _job("second try", best + [second], "its first batch cleared "
+                                                   "the bar", second)
+    if day == LEARNING_DAYS and \
+            len(state.today(now)) >= FIRST_TRIES_ON_LAST_DAY:
+        return _job("best", best, "too late in the learning days for a "
+                                  "change to get its two batches")
+    if first:
+        return _job("first try", best + [first], "the next change in line",
+                    first)
+    return _job("new change", best, "no change is waiting: write one, aimed "
+                                    "at the biggest reason designs fail")
+
+
+# --- judging ---------------------------------------------------------------
+
+def compare(scores, base, start):
+    """Does one batch clear the bar? `base` is the version the change was
+    added to, `start` the starting setup. (yes or no, why not)"""
+    now = {"hard_share": scores["hard"] / scores["tries"],
+           "kept_share": scores["kept"] / scores["tries"],
+           "variety": scores["variety"] or 0}
+    tiny, why = 1e-9, []
+    if now["hard_share"] < base["hard_share"] + HARD_UP - tiny:
+        why.append(f"hard share {base['hard_share']:.1%} -> "
+                   f"{now['hard_share']:.1%}, less than 5 points up")
+    if now["kept_share"] < start["kept_share"] - KEPT_DOWN - tiny:
+        why.append(f"kept share {now['kept_share']:.1%}, more than 5 points "
+                   f"under the starting setup's {start['kept_share']:.1%}")
+    if now["variety"] < (start["variety"] or 0) - VARIETY_DOWN - tiny:
+        why.append(f"variety {now['variety']:.1%}, more than 5 points under "
+                   f"the starting setup's {start['variety'] or 0:.1%}")
+    return not why, why
+
+
+def judge(state, now):
+    """{change: its results} for every change with a batch not judged yet.
+    One batch under the bar ends a change; two over it keep it."""
+    out = {}
+    for name in state.changes:
+        r = state.results.get(name) or {"kept": None, "batches": []}
+        if r["kept"] is not None:
+            continue
+        r = {**r, "batches": list(r["batches"])}
+        done, new = {b["run"] for b in r["batches"]}, False
+        for c in state.claims:
+            run = c["run"]
+            if c["change"] != name or run in done or run not in state.scores:
+                continue
+            if state.scores[run]["tries"] < FEWEST_TRIES or r["kept"] is False:
+                continue
+            base = pool(state, [n for n in c["version"] if n != name])
+            start = pool(state, [])
+            waits = [x for x in state.claims if x["job"] == "baseline"
+                     and state.running(x, now)]
+            if not base["runs"] or not start["runs"] or \
+                    waits and len(start["runs"]) < BASELINES:
+                continue                    # nothing to compare with yet
+            passed, why = compare(state.scores[run], base, start)
+            s = state.scores[run]
+            r["batches"].append({
+                "run": run, "passed": passed, "why_not": why,
+                "tries": s["tries"], "kept": s["kept"], "hard": s["hard"],
+                "variety": s["variety"], "compared_with": base,
+                "starting_setup": start})
+            new = True
+            if not passed:
+                r["kept"] = False
+        if not new:
+            continue
+        if r["kept"] is None and \
+                sum(b["passed"] for b in r["batches"]) >= 2:
+            if needs_ok(state.root, name, state.changes[name]):
+                r["waits"] = WAITS_FOR_OK
+            else:
+                r["kept"], r["place"] = True, 1 + max(
+                    (x.get("place", 0) for x in [*state.results.values(),
+                                                 *out.values()]), default=0)
+        r["judged"] = now.isoformat(timespec="seconds")
+        out[name] = r
+    return out
+
+
+def needs_ok(root, name, change):
+    """A change that touches the assume ban is Rishab's to keep."""
+    if not asking.touches_assume({k: change.get(k)
+                                  for k in ("initiator", "extender")}):
+        return False
+    path = Path(root) / APPROVED
+    return not path.exists() or name not in path.read_text().split()
+
+
+# --- git -------------------------------------------------------------------
+
+class NotHere(SystemExit):
+    pass
+
+
+def git(root, *args, ok=False):
+    who = {f"GIT_{w}_{k}": v for w in ("AUTHOR", "COMMITTER")
+           for k, v in (("NAME", NAME), ("EMAIL", EMAIL))}
+    r = subprocess.run(["git", "-c", "commit.gpgsign=false", *args], cwd=root,
+                       capture_output=True, text=True,
+                       env={**os.environ, **who})
+    if r.returncode and not ok:
+        sys.exit(f"git {' '.join(args[:3])} failed: "
+                 f"{(r.stderr or r.stdout).strip()[-400:]}")
+    return r
+
+
+def no_tool(text):
+    return TOOLS.sub("the run", text)
+
+
+def commit_shows():
+    """A commit made on this machine and thrown away, as git stores it, and
+    whether it shows our name, our one line and nothing else."""
+    with tempfile.TemporaryDirectory() as d:
+        git(d, "init", "-q")
+        git(d, "commit", "--allow-empty", "-m", "a test")
+        commit = git(d, "cat-file", "-p", "HEAD").stdout
+    who = re.escape(f"{NAME} <{EMAIL}>") + r" \d+ [+-]\d+\n"
+    return commit, bool(re.fullmatch(
+        rf"tree \w+\nauthor {who}committer {who}\na test\n", commit))
+
+
+def _only_in_the_lab(root):
+    if os.environ.get("SYNTH_LAB") != "1":
+        raise NotHere("this commits and pushes, which only the synthlab's "
+                      "cloud runs may do (SYNTH_LAB=1); nothing was done")
+    if git(root, "branch", "--show-current").stdout.strip() != BRANCH:
+        raise NotHere(f"this machine is not on {BRANCH}; run `start` first")
+
+
+def fetch(root, ok=False):
+    """Bring in main and the shared branch as they are at GitHub now, by
+    name: a cloud machine's copy may hold only the newest commit of main and
+    know of no other branch. The * lets it work before the branch exists."""
+    short = git(root, "rev-parse",
+                "--is-shallow-repository").stdout.strip() == "true"
+    return git(root, "fetch", *(["--unshallow"] if short else []), "origin",
+               "+refs/heads/main:refs/remotes/origin/main",
+               f"+refs/heads/{BRANCH}*:refs/remotes/origin/{BRANCH}*", ok=ok)
+
+
+def _on_the_branch(root):
+    """Go to the shared branch as it is at GitHub now."""
+    if os.environ.get("SYNTH_LAB") != "1":
+        raise NotHere("only the synthlab's cloud runs claim jobs "
+                      "(SYNTH_LAB=1); nothing was done")
+    for k, v in (("user.name", NAME), ("user.email", EMAIL),
+                 ("commit.gpgsign", "false")):      # for a commit by hand
+        git(root, "config", k, v)
+    fetch(root)
+    there = git(root, "rev-parse", "--verify", f"origin/{BRANCH}",
+                ok=True).returncode == 0
+    here = git(root, "rev-parse", "--verify", f"refs/heads/{BRANCH}",
+               ok=True).returncode == 0
+    if here:
+        git(root, "switch", BRANCH)
+    else:
+        git(root, "switch", "--no-track", "-c", BRANCH,
+            f"origin/{BRANCH}" if there else "origin/main")
+    if there and here:
+        git(root, "rebase", f"origin/{BRANCH}")
+
+
+def _catch_up(root):
+    fetch(root)
+    if git(root, "rev-parse", "--verify", f"origin/{BRANCH}",
+           ok=True).returncode == 0:
+        if git(root, "rebase", "--autostash", f"origin/{BRANCH}",
+               ok=True).returncode:
+            git(root, "rebase", "--abort", ok=True)
+            return False
+    return True
+
+
+def _commit(root, paths, words):
+    for f in (Path(root) / "synthlab/NOTES.md",
+              *Path(root).glob("synthlab/changes/*/change.json")):
+        if f.exists() and TOOLS.search(f.read_text()):
+            f.write_text(no_tool(f.read_text()))
+    for p in paths:
+        if (Path(root) / p).exists():
+            git(root, "add", "-A", "--", p)
+    if not git(root, "diff", "--cached", "--name-only").stdout.strip():
+        return False
+    git(root, "commit", "-m", no_tool(words.strip().split("\n")[0]))
+    return True
+
+
+def _push(root):
+    return git(root, "push", "origin", f"HEAD:refs/heads/{BRANCH}",
+               ok=True).returncode == 0
+
+
+def save(root, paths, words, tries=8):
+    """Commit a run's own files and push them, after whatever other runs
+    pushed meanwhile. Files of different runs never clash."""
+    _only_in_the_lab(root)
+    _commit(root, paths, words)
+    for _ in range(tries):
+        if _push(root):
+            return
+        if not _catch_up(root):
+            sys.exit("another run pushed something that clashes with this "
+                     "run's files; look at `git status` and settle it by "
+                     "hand")
+    sys.exit(f"could not push to {BRANCH} after {tries} tries; the commit "
+             "is still here")
+
+
+def _decide_and_push(root, decide, tries=12):
+    """Decide something from the branch as it is now and push it; when
+    another run pushed first, take it back and decide again."""
+    for _ in range(tries):
+        got, paths, words = decide()
+        if not paths or not _commit(root, paths, words):
+            return got
+        if _push(root):
+            return got
+        git(root, "reset", "--keep", "HEAD~1")
+        if not _catch_up(root):
+            sys.exit("this machine's branch clashes with GitHub's; nothing "
+                     "was decided")
+    sys.exit(f"could not push to {BRANCH} after {tries} tries")
+
+
+# --- the commands ----------------------------------------------------------
+
+def job_file(root):
+    return Path(root) / "runs" / "synthlab" / "job.json"
+
+
+def current(root=ROOT):
+    """This machine's claim, or None."""
+    path = job_file(root)
+    return _json(path) if path.exists() else None
+
+
+def start(root=ROOT, clock=lambda: datetime.now(timezone.utc)):
+    root, mine = Path(root), current(root)
+    if mine:
+        return mine                 # the same run, going on
+    _on_the_branch(root)
+
+    def decide():
+        now, state, dropped = clock(), State(root), []
+        job, money = next_job(state, now), money_for_a_run(state, now)
+        while job["change"]:
+            why = change_problems(root, job["change"], state.best())
+            if not why:
+                break
+            # it does not fit on top of what was kept meanwhile
+            old = state.results.get(job["change"]) or {"batches": []}
+            path = f"synthlab/changes/{job['change']}/results.json"
+            _write(root / path, {**old, "kept": False, "cannot": why})
+            dropped.append(path)
+            state = State(root)
+            job = next_job(state, now)
+        least = LEAST if job["job"] == "make" else LEAST_TO_LEARN
+        if job["job"] != "stop" and money < least:
+            job = _job("stop", job["version"], f"too little of the day's "
+                       f"${DAY_CAP:.0f} is left for a batch")
+        if job["job"] == "stop":
+            return {**job, "run": None}, dropped, "changes that do not fit"
+        date = str(now.astimezone(INDIA).date())    # only for its name
+        n = 1 + max([int(c["run"].rsplit("_run", 1)[1])
+                     for c in state.claims if c["date"] == date], default=0)
+        claim = {"run": f"{date}_run{n}", "date": date,
+                 "day": state.day(now), "claimed": now.isoformat(
+                     timespec="seconds"), "may_spend": money,
+                 # without this, two machines claiming in the same second
+                 # make one and the same commit, and GitHub takes it from both
+                 "machine": uuid.uuid4().hex[:12], **job}
+        left = state.left_over(now)
+        if left:
+            claim["recheck"] = left
+        path = f"synthlab/claims/{claim['run']}.json"
+        _write(root / path, claim)
+        return claim, [path, *dropped], f"{claim['run']}: {job['job']}" + (
+            f" of {job['change']}" if job["change"] else "")
+    claim = _decide_and_push(root, decide)
+    if not claim["run"]:
+        return claim
+    claim["start_commit"] = git(root, "rev-parse", "HEAD").stdout.strip()
+    _write(job_file(root), claim)
+    return claim
+
+
+def take(name, root=ROOT):
+    """A run whose job is to write a new change tests it itself."""
+    root, mine = Path(root), current(root)
+    if not mine or mine["job"] != "new change" or mine["change"]:
+        sys.exit("this run's job is not to write a new change; nothing was "
+                 "done")
+    if (root / "synthlab" / "batches" / mine["run"]).exists():
+        sys.exit("this run has already made its batch; nothing was done")
+    problems = change_problems(root, name, mine["version"])
+    if problems:
+        sys.exit("\n".join(problems))
+    _only_in_the_lab(root)
+
+    def decide():
+        state = State(root)
+        if any(c["change"] == name for c in state.claims):
+            sys.exit(f"another run took {name}; nothing was done")
+        claim = {k: v for k, v in mine.items() if k != "start_commit"}
+        claim.update(change=name, version=mine["version"] + [name])
+        path = f"synthlab/claims/{mine['run']}.json"
+        _write(root / path, claim)
+        return claim, [path, f"synthlab/changes/{name}"], \
+            f"{mine['run']}: first try of {name}"
+    claim = _decide_and_push(root, decide)
+    _write(job_file(root), {**claim, "start_commit": mine["start_commit"]})
+    return claim
+
+
+def end(why, root=ROOT):
+    """A run that stops without scores: its job is free again, and what it
+    set aside and did not spend goes back to the day."""
+    root, mine = Path(root), current(root)
+    if not mine:
+        return
+    path, why = f"synthlab/claims/{mine['run']}.json", no_tool(why)
+    _write(root / path, {**_json(root / path), "ended": why})
+    save(root, [path, spend_file(mine)], f"{mine['run']} ended: {why}"[:200])
+
+
+def settle(root=ROOT, clock=lambda: datetime.now(timezone.utc)):
+    """Judge what can be judged and push it: {change: its results}."""
+    root = Path(root)
+    _only_in_the_lab(root)
+    _catch_up(root)
+
+    def decide():
+        got, paths = judge(State(root), clock()), []
+        for name, r in got.items():
+            paths.append(f"synthlab/changes/{name}/results.json")
+            _write(root / paths[-1], r)
+        return got, paths, "judged: " + ", ".join(
+            f"{n} {verdict(r)}" for n, r in got.items())
+    return _decide_and_push(root, decide)
+
+
+def verdict(r):
+    if r["kept"] is True:
+        return "kept"
+    if r["kept"] is False:
+        return "not kept"
+    return r.get("waits") or f"cleared {len(r['batches'])} batch of 2"
+
+
+# --- a change --------------------------------------------------------------
+
+BATCH_SETTINGS = {
+    "mode": lambda v, _: v in ("initiate", "two-step"),
+    "scales": lambda v, _: v in ("scales_real_hardware.txt",
+                                 "scales_biggest_for_trials.txt"),
+    "hard_examples": lambda v, _: type(v) is int and 1 <= v <= 8,
+    "common_reasons": lambda v, _: v is True,
+    "readmes": lambda v, folder: v == "readmes.jsonl"
+    and (folder / v).exists(),
+}
+CHANGE_KEYS = {"what", "why", "by", "order", "initiator", "extender", "batch"}
+
+
+# The starting setup: the extender as it is, but with none of the steps that
+# add logic the property does not need (30 Dec, Rishab): rule 4 never counts
+# such a design. The extender's own default stays as it was for other work.
+STARTING_SETUP = {"DISTRACTOR_RATE": 0}
+
+
+def together(root, version):
+    """The starting setup and the changes of a version as one: (what
+    asking.py reads, the batch's settings)."""
+    ask, batch = {"extender": {"settings": dict(STARTING_SETUP)}}, {}
+    for name in version:
+        change = _json(Path(root) / "synthlab/changes" / name / "change.json")
+        for part in ("initiator", "extender"):
+            mine, into = change.get(part) or {}, ask.setdefault(part, {})
+            if mine.get("extra"):
+                into["extra"] = "\n\n".join(
+                    x for x in (into.get("extra"), mine["extra"].strip()) if x)
+            into.setdefault("rewords", []).extend(mine.get("rewords") or [])
+            for k, v in (mine.get("settings") or {}).items():
+                into.setdefault("settings", {})
+                if isinstance(v, dict):
+                    v = {**into["settings"].get(k, {}), **v}
+                into["settings"][k] = v
+        for k, v in (change.get("batch") or {}).items():
+            batch[k] = f"synthlab/changes/{name}/{v}" if k == "readmes" else v
+    return {p: {k: v for k, v in x.items() if v}
+            for p, x in ask.items() if any(x.values())}, batch
+
+
+_LOADS = """
+import sys
+sys.path[:0] = ["initiator", "extender", "."]
+import run, extend, batch
+"""
+
+
+def change_problems(root, name, version):
+    """Why a change cannot be tested on top of `version`; [] when it can."""
+    folder = Path(root) / "synthlab" / "changes" / name
+    if not (folder / "change.json").exists():
+        return [f"there is no synthlab/changes/{name}/change.json"]
+    try:
+        change = _json(folder / "change.json")
+    except ValueError as exc:
+        return [f"{name}/change.json cannot be read: {exc}"]
+    out = [f"{name} does not know {k}" for k in sorted(
+        set(change) - CHANGE_KEYS)]
+    out += [f"{name} needs {k}, in a sentence" for k in ("what", "why")
+            if not str(change.get(k) or "").strip()]
+    for k, v in (change.get("batch") or {}).items():
+        if k not in BATCH_SETTINGS or not BATCH_SETTINGS[k](v, folder):
+            out.append(f"{name}: the batch setting {k} cannot be {v!r}")
+    if not any(change.get(k) for k in ("initiator", "extender", "batch")):
+        out.append(f"{name} changes nothing")
+    if out:
+        return out
+    ask, _ = together(root, [*version, name])
+    with tempfile.NamedTemporaryFile("w", suffix=".json") as fh:
+        json.dump(ask, fh)
+        fh.flush()
+        r = subprocess.run([sys.executable, "-c", _LOADS], cwd=root,
+                           env={**os.environ, asking.ENV: fh.name},
+                           capture_output=True, text=True)
+    if r.returncode:
+        out.append(f"{name} cannot be applied: "
+                   + (r.stderr.strip().splitlines() or ["?"])[-1])
+    return out
+
+
+# --- telling ---------------------------------------------------------------
+
+def _pct(x):
+    return "-" if x is None else f"{x:.1%}"
+
+
+def status(state, now):
+    best, out = state.best(), []
+    out.append(f"day {state.day(now)} of {DAYS}; best version: "
+               + (" + ".join(["starting setup", *best])))
+    p = pool(state, best)
+    out.append(f"its {len(p['runs'])} batches: {p['tries']} tries, kept "
+               f"{_pct(p['kept_share'])}, hard {_pct(p['hard_share'])}, "
+               f"variety {_pct(p['variety'])}")
+    out.append(f"today: ${sum(state.spent(c) for c in state.today(now)):.2f}"
+               f" of ${DAY_CAP:.0f} set aside or spent, "
+               f"{len(state.today(now))} runs started")
+    for c in state.claims:
+        s = state.scores.get(c["run"])
+        out.append(f"  {c['run']}: {c['job']} {c['change'] or ''} - " + (
+            f"kept {s['kept']}/{s['tries']}, hard {s['hard']}, "
+            f"${state.spent(c):.2f}" if s else "running" if
+            state.running(c, now) else "ended with no scores"))
+    for n in sorted(state.changes):
+        r = state.results.get(n)
+        out.append(f"  change {n}: " + (verdict(r) if r else "waiting"))
+        out += [f"    {w}" for w in (r or {}).get("cannot", [])]
+        for b in (r or {"batches": []})["batches"]:
+            out += [f"    {b['run']}: {w}" for w in b["why_not"]]
+    return "\n".join(out)
+
+
+def tell(claim):
+    if claim["job"] == "stop":
+        return f"NO JOB: {claim['why']}. End here; make no paid call."
+    return (f"{claim['run']} (day {claim['day']}): {claim['job']}"
+            + (f" of {claim['change']}" if claim["change"] else "")
+            + f"\nwhy: {claim['why']}\nmade with: "
+            + " + ".join(["starting setup", *claim["version"]])
+            + f"\nmay spend: ${claim['may_spend']:.2f}"
+            + (f"\nfirst checks again the HARD designs of "
+               f"{', '.join(claim['recheck'])}, whose time ran out"
+               if claim.get("recheck") else ""))
+
+
+def main(argv=None):
+    a = list(sys.argv[1:] if argv is None else argv)
+    if a[:1] == ["start"] and len(a) == 1:
+        print(tell(start()))
+    elif a[:1] == ["take"] and len(a) == 2:
+        print(tell(take(a[1])))
+    elif a[:1] == ["check"] and len(a) == 2:
+        problems = change_problems(ROOT, a[1], State().best())
+        print("\n".join(problems) or f"{a[1]} can be applied")
+        return 1 if problems else 0
+    elif a[:1] == ["settle"] and len(a) == 1:
+        got = settle()
+        print("\n".join(f"{n}: {verdict(r)}" for n, r in got.items())
+              or "nothing new to judge")
+    elif a[:1] == ["save"] and len(a) > 1:
+        save(ROOT, ["synthlab/NOTES.md", "synthlab/changes",
+                    "synthlab/spend", "synthlab/batches",
+                    "synthlab/evidence", "synthlab/claims"], " ".join(a[1:]))
+        print("saved and pushed")
+    elif a == ["commit-test"]:
+        commit, clean = commit_shows()
+        print(commit)
+        return 0 if clean else 1
+    elif a[:1] == ["end"] and len(a) > 1:
+        end(" ".join(a[1:]))
+        print("the job is free again")
+    elif a[:1] == ["status"] and len(a) == 1:
+        print(status(State(), datetime.now(timezone.utc)))
+    else:
+        print(__doc__)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

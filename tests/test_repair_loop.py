@@ -457,3 +457,15 @@ def test_a_refused_fact_is_an_error_the_model_is_told_about(tmp_path,
                         lambda *a, **k: pytest.fail("the tool ran"))
     res = rl.run_mode(bench, [BREAK_OUT], "one_inductive_with_prop", tmp_path)
     assert res["verdict"] == "ERROR" and ";" in res["info"]
+
+
+def test_a_fact_calling_a_function_that_writes_is_an_error_too(tmp_path,
+                                                               monkeypatch):
+    import subprocess
+    from tests.test_ebmc_eval import BENCH_WITH_WRITER
+    bench = tmp_path / "b.sv"
+    bench.write_text(BENCH_WITH_WRITER)
+    monkeypatch.setattr(subprocess, "run",
+                        lambda *a, **k: pytest.fail("the tool ran"))
+    res = rl.run_mode(bench, ["f(clk)"], "one_inductive_with_prop", tmp_path)
+    assert res["verdict"] == "ERROR" and "'x'" in res["info"]

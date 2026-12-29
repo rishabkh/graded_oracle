@@ -21,6 +21,10 @@ HEADER = "// ORACLE-INJECTED VACUITY CHECK"
 INVARIANT_HEADER = "// ORACLE-INJECTED INVARIANTS"
 
 
+# a text value or a \name is matched too, so a comment mark in it is skipped
+_COMMENT = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:[^"\\\n]|\\.)*"|\\\S+', re.S)
+
+
 class InjectionError(Exception):
     pass
 
@@ -36,9 +40,10 @@ def _mask_comments(source: str) -> str:
     def blank(m: re.Match) -> str:
         return "".join(c if c == "\n" else " " for c in m.group())
 
-    masked = re.sub(r"/\*.*?\*/", blank, source, flags=re.S)
-    masked = re.sub(r"//[^\n]*", blank, masked)
-    return masked
+    # in one pass from left to right, as a tool reads it (28 Dec 2026): a
+    # `/*` after `//` or inside a text value opens nothing
+    return _COMMENT.sub(lambda m: m.group() if m.group()[0] in "\"\\"
+                        else blank(m), source)
 
 
 def _insert_point(source: str, top_module: str) -> int:
@@ -81,16 +86,38 @@ def inject_covers(source: str, top_module: str, clock: str,
 def inject_invariants(source: str, top_module: str,
                       invariants: list[str], check: bool = True) -> Injection:
     """Raises InjectionError for a fact that does more than read the design
-    (oracle/fact_rule.py, 23 Dec 2026). check=False only for the grader's
+    (oracle/fact_rule.py, 23 Dec 2026), itself or through a function or
+    named constant of the design (27 Dec 2026). check=False only for the grader's
     own expressions (the negated covers of its reachability checks)."""
     if check:
         for e in invariants:
-            why = problem(e)
+            why = problem(e, source)
             if why:
                 raise InjectionError(f"invariant {e!r} {why}")
     tagged = [("invariant", e) for e in invariants]
     return _inject_block(source, top_module, INVARIANT_HEADER,
                          "always @(*) begin", "assert", tagged)
+
+
+def split_invariants(text: str) -> tuple[str, list[str]] | None:
+    """(the design as it was before inject_invariants put its block in,
+    the block's facts as they stand there), or None when the text holds no
+    such block (28 Dec 2026)."""
+    lines = text.splitlines(keepends=True)
+    head = next((i for i, l in enumerate(lines)
+                 if l.rstrip("\n") == INVARIANT_HEADER), None)
+    if head is None:
+        return None
+    end = next(i for i in range(head, len(lines))
+               if lines[i].rstrip("\n") == "end")
+    return "".join(lines[:head] + lines[end + 1:]), lines[head + 2:end]
+
+
+def without_invariants(text: str) -> str | None:
+    """The design as it was before inject_invariants, or None when the text
+    holds no facts of ours."""
+    split = split_invariants(text)
+    return split and split[0]
 
 
 def strip_assertions(source: str) -> str:

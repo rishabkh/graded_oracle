@@ -20,7 +20,9 @@ cd "$HOME/graded_oracle"
 mkdir -p runs
 
 MODEL="${MODEL:-Qwen/Qwen2.5-Coder-32B-Instruct}"
+source training/our_models.sh
 ADAPTER="${ADAPTER:?set ADAPTER to the folder training saved the adapter into}"
+ADAPTER="$(kept_copy "$ADAPTER")"
 OUT="${OUT:?set OUT to a folder in scratch, never in home}"
 echo "merging $ADAPTER into $MODEL -> $OUT"
 python training/merge_adapter.py --adapter "$ADAPTER" --model "$MODEL" --out "$OUT"

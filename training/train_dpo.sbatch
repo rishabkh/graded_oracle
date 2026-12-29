@@ -27,7 +27,9 @@ export CUDA_HOME=$(dirname $(dirname $(which nvcc)))
 cd "$HOME/graded_oracle"
 mkdir -p runs
 
-MODEL="${MODEL:?set MODEL to the run-4a merged model in scratch}"
+source training/our_models.sh
+MODEL="${MODEL:?set MODEL to the merged model to start from}"
+MODEL="$(kept_copy "$MODEL")"
 PAIRS="${PAIRS:-extender/pref_v4b.jsonl}"
 OUT="${OUT:?set OUT to a folder in scratch}"
 # --- guard ---

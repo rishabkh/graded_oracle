@@ -21,6 +21,13 @@ endmodule
 """
 
 
+@pytest.fixture(autouse=True)
+def the_same_design(monkeypatch):
+    """The prover is faked here, so the design comparison that follows it
+    is too; tests/test_same_design_in_the_checkers.py runs the real one."""
+    monkeypatch.setattr(grading, "design_problem", lambda *a, **k: None)
+
+
 @pytest.fixture
 def sv_file(tmp_path):
     p = tmp_path / "m.sv"

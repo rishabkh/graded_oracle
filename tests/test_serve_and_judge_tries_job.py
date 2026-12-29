@@ -69,7 +69,9 @@ exit 0
 
 def run_job(tmp_path, tools=True, **env):
     home = tmp_path / "home"
-    (home / "graded_oracle").mkdir(parents=True)
+    (home / "graded_oracle" / "training").mkdir(parents=True)
+    (home / "graded_oracle" / "training" / "our_models.sh").write_text(
+        (TRAINING / "our_models.sh").read_text())
     venv = home / "envs" / "vllm" / "bin"
     venv.mkdir(parents=True)
     (venv / "activate").write_text("")

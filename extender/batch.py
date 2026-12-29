@@ -59,6 +59,7 @@ from extend import (BIG_MOVES, MOVE_WEIGHTS, NEW_DEPTHS,          # noqa: E402
                     expose_for_wrapper, grade_compose, grade_replicate,
                     grade_step4, keep_reasoning, partner_prompt,
                     structural_schema, wrappable)
+import asking                                                     # noqa: E402
 import distill_log                                                # noqa: E402
 import llm_client                                                 # noqa: E402
 from build_corpus import (engine_alone_share, extract_asserts,    # noqa: E402
@@ -150,6 +151,9 @@ COPIES = False            # replicate: 2 good designs in 13, then 0 kept in 3
 # designs, or says none fits (extend.partner_prompt, 19 Oct 2026)
 PARTNER_CHOICES = 8
 PARTNER_MAX_LINES = 200
+
+# a synthlab run may set some of the numbers above (asking.py)
+asking.numbers("extender", globals())
 
 # What the reviewer and the design checks turned down on each design in
 # this run, for the next question about it (19 Oct 2026: the reviewer
@@ -599,7 +603,14 @@ def run_loop(corpus_rows, executor, *, max_calls, max_gen=MAX_GEN,
                 if on_task:
                     on_task(task)
             while True:
-                record = executor(task, corpus_rows)
+                try:
+                    record = executor(task, corpus_rows)
+                except llm_client.SpendStop as stop:
+                    # the run's money is spent: no new step for anyone
+                    with lock:
+                        state["calls"] = max_calls
+                    print(f"  task {task['task_id']}: not asked: {stop}")
+                    return
                 with lock:
                     retry = settle(parent, task, record)
                     if retry:
@@ -851,6 +862,8 @@ def _real_executor(task, corpus_rows):
               # who wrote this row: a corpus grown by two different models
               # is training data that cannot be reasoned about otherwise
               "model": llm_client.model_label(MODEL), "effort": EFFORT}
+    if asking.sha():                      # a synthlab run changed the question
+        record["asking"] = asking.sha()
     if llm_client._gate is not None:
         record["batch"] = True            # sent at half price
     # a retry's question ends with why the answer before it was sent back
@@ -1054,9 +1067,9 @@ def main(argv=None):
                    help="send the workers' calls as half-price Message "
                         "Batches (llm_client.batch_gate); --workers sets how "
                         "many requests can wait in one batch")
-    p.add_argument("--grade-slots", type=int,
-                   default=max(1, (os.cpu_count() or 4) - 2),
-                   help="with --batch: answers checked at the same time")
+    p.add_argument("--grade-slots", type=int, default=None,
+                   help="answers checked at the same time; without it, as "
+                        "many as --workers, or with --batch the cores less 2")
     p.add_argument("--flush-after", type=float, default=30.0,
                    help="with --batch: send the waiting requests once no new "
                         "one has arrived for this many seconds")
@@ -1186,8 +1199,10 @@ def main(argv=None):
             f.write(json.dumps(row) + "\n")
 
     gate = contextlib.nullcontext()
+    if args.batch or args.grade_slots:
+        GRADE_SLOTS = threading.BoundedSemaphore(
+            args.grade_slots or max(1, (os.cpu_count() or 4) - 2))
     if args.batch:
-        GRADE_SLOTS = threading.BoundedSemaphore(args.grade_slots)
         gate = llm_client.batch_gate(
             flush_after_s=args.flush_after, poll_s=60,
             manifest_dir=(args.log_dir or QUEUE_LOG.parent) / "batches")

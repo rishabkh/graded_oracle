@@ -21,6 +21,7 @@ sys.path.insert(0, str(ROOT / "extender"))
 import batch                                                    # noqa: E402
 import distill_log                                              # noqa: E402
 import extend                                                   # noqa: E402
+import step_checks                                             # noqa: E402
 from fact_format import all_plain                               # noqa: E402
 from oracle.types import (GradeResult, NecessityVerdict, Tier,  # noqa: E402
                           TripleResult)
@@ -97,13 +98,13 @@ def saved(monkeypatch, tmp_path):
 def checker(monkeypatch):
     """The real step check, with the proofs faked: NECESSARY, and the new
     state needs facts."""
-    monkeypatch.setattr(extend, "state_bits", lambda v, top: len(v))
+    monkeypatch.setattr(step_checks, "state_bits", lambda v, top: len(v))
     monkeypatch.setattr(
-        extend, "grade_triple_generated",
+        step_checks, "grade_triple_generated",
         lambda payload, **kw: TripleResult(
             verdict=NecessityVerdict.NECESSARY,
             reason="strengthening is load-bearing"))
-    monkeypatch.setattr(extend, "grade",
+    monkeypatch.setattr(step_checks, "grade",
                         lambda *a, **k: GradeResult(tier=Tier.NOT_INDUCTIVE,
                                                     reason="alone"))
 

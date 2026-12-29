@@ -28,6 +28,7 @@ sys.path.insert(0, str(ROOT / "extender"))
 
 import distractor                                               # noqa: E402
 import extend                                                   # noqa: E402
+import step_checks                                             # noqa: E402
 import nothing_lost                                             # noqa: E402
 from build_corpus import extract_asserts                        # noqa: E402
 from oracle.types import NecessityVerdict, TripleResult         # noqa: E402
@@ -96,7 +97,7 @@ def checker(monkeypatch):
     def search(*a, **k):
         seen["searched"] += 1
         return False
-    for module in (extend, distractor):
+    for module in (step_checks, distractor):
         monkeypatch.setattr(module, "state_bits", lambda v, top: len(v))
         monkeypatch.setattr(module, "grade_triple_generated", triple)
     monkeypatch.setattr(nothing_lost, "check", search)

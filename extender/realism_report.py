@@ -48,6 +48,7 @@ sys.path.insert(0, str(HERE))
 from build_corpus import (_mask_comments, engine_alone,          # noqa: E402
                           engine_alone_share, honest_lines)
 import extend                                                    # noqa: E402
+import step_checks                                              # noqa: E402
 import llm_client                                                # noqa: E402
 import sense_check                                               # noqa: E402
 
@@ -111,7 +112,7 @@ def has_handshake(verilog):
 def traits(verilog):
     """{trait: True or False} for one design, the traits of REAL_SHARES.
     Parameters count `parameter` and `localparam`, generate counts
-    `generate` and `genvar`, arrays are storage arrays (extend.declared_arrays:
+    `generate` and `genvar`, arrays are storage arrays (step_checks.declared_arrays:
     a constant table is not one)."""
     text = _mask_comments(verilog)
     return {"more than one module": len(module_texts(verilog)) > 1,
@@ -120,7 +121,7 @@ def traits(verilog):
             "generate loops": bool(_GENERATE.search(text)),
             "asynchronous reset": bool(_ASYNC_RESET.search(text)),
             "enum": bool(_ENUM.search(text)),
-            "arrays": bool(extend.declared_arrays(verilog))}
+            "arrays": bool(step_checks.declared_arrays(verilog))}
 
 
 def percentile(values, p):

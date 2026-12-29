@@ -471,9 +471,10 @@ def test_an_unreadable_child_sends_yosys_own_error_to_the_retry(monkeypatch):
     yosys's own line (two output ports with starting values on one line,
     a size from a localparam declared later) says what to fix."""
     import extend
-    monkeypatch.setattr(extend, "state_bits",
+    import step_checks
+    monkeypatch.setattr(step_checks, "state_bits",
                         lambda v, top: None if "c <=" in v else 1)
-    monkeypatch.setattr(extend, "yosys_read_error",
+    monkeypatch.setattr(step_checks, "yosys_read_error",
                         lambda v, top: "line 4: syntax error, unexpected TOK_ID")
     parent = {"verilog": ("module m (input wire clk, input wire b, "
                           "output reg a);\n"

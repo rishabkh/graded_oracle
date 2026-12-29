@@ -59,7 +59,7 @@ sys.path.insert(0, str(ROOT / "extender"))
 
 from oracle.inject import (InjectionError, _insert_point,   # noqa: E402
                            _mask_comments, strip_assertions)
-from extend import out_of_scope                           # noqa: E402
+from step_checks import out_of_scope                           # noqa: E402
 
 VERDICTS = ("REAL", "NO_BREAK", "STATE_IMPOSSIBLE", "R_TRUE", "P_FALSE",
             "NOT_ONE_STEP", "UNKNOWN_SIGNAL", "BAD_STATE", "ERROR",

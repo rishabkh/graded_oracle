@@ -16,6 +16,8 @@ or OpenAI - so the harness runs on whichever key the project has.
   export LLM_PROVIDER=openai
   export OPENAI_API_KEY=sk-proj-...
   export OPENAI_MODEL=gpt-6.1-sol        # optional; the default
+  # where a network secret adds the key to each request (cloud sessions):
+  export OPENAI_KEY_FROM_NETWORK=1       # in place of OPENAI_API_KEY
 
 Differences that matter, handled here:
 - Anthropic enforces the JSON schema server-side (output_config); OpenRouter
@@ -34,6 +36,9 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+
+import spend_guard
+from spend_guard import SpendStop                                # noqa: F401
 
 _or_client = None
 _an_client = None
@@ -205,6 +210,11 @@ def call_claude(*, model, max_tokens, user, system=None, schema=None,
              "batch_id": None, "custom_id": None, "request": None,
              "raw": None, "stop": None, "usage": None, "refusal": None}
     t0 = time.monotonic()
+    if spend_guard.on():        # the synthlab's cap (29 Dec 2026)
+        if provider() != "openai" or _gate is not None:
+            raise SpendStop("only OpenAI's direct calls are counted against "
+                            "the synthlab's cap; nothing was called")
+        max_tokens = min(max_tokens, spend_guard.MAX_ANSWER_TOKENS)
     try:
         if provider() == "openai":
             body = openai_request_body(max_tokens=max_tokens, user=user,
@@ -218,7 +228,13 @@ def call_claude(*, model, max_tokens, user, system=None, schema=None,
                     entry.update(stop=stop, usage=usage)
                     raise RuntimeError(f"batch {stop}")
             else:
-                text, usage, stop, raw, refusal = _call_openai(body, limit_s, retries)
+                if spend_guard.on():
+                    got = spend_guard.call(
+                        label, body, lambda s, n: _call_openai(body, s, n),
+                        dollars)
+                else:
+                    got = _call_openai(body, limit_s, retries)
+                text, usage, stop, raw, refusal = got
                 entry["refusal"] = refusal
             LAST_RAW = raw
         elif provider() == "openrouter":
@@ -480,10 +496,29 @@ OPENAI_EFFORT = {"low": "low", "medium": "medium", "high": "high",
 def _openai():
     global _oa_client
     if _oa_client is None:
-        from openai import OpenAI
+        from openai import DefaultHttpxClient, OpenAI
         # a long answer at high effort can take many minutes
-        _oa_client = OpenAI(api_key=os.environ["OPENAI_API_KEY"],
-                            timeout=3600)
+        if os.environ.get("OPENAI_KEY_FROM_NETWORK") == "1":
+            # 28 Dec 2026: in the cloud a network secret adds the key to
+            # each request on its way out, and no session holds it. The
+            # library insists on a key and a header, so the header is taken
+            # off again as each request leaves: a made-up key beside the
+            # real one could be the one that arrives.
+            def no_key(request):
+                request.headers.pop("Authorization", None)
+
+            _oa_client = OpenAI(
+                api_key="added by the network", timeout=3600,
+                http_client=DefaultHttpxClient(
+                    timeout=3600, event_hooks={"request": [no_key]}))
+        elif os.environ.get("OPENAI_API_KEY"):
+            _oa_client = OpenAI(api_key=os.environ["OPENAI_API_KEY"],
+                                timeout=3600)
+        else:
+            raise RuntimeError(
+                "no OpenAI key: set OPENAI_API_KEY in this terminal, or, "
+                "where a network secret adds the key to each request, "
+                "OPENAI_KEY_FROM_NETWORK=1; nothing was called")
     return _oa_client
 
 

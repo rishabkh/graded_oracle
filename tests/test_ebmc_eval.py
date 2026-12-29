@@ -235,3 +235,24 @@ def test_a_scoring_run_calls_a_refused_lemma_an_error_without_running(
     res = ebmc_eval.run(bench, ["$initstate || x == 0"],
                         "one_inductive_with_prop", tmp_path)
     assert res["verdict"] == "ERROR" and "$initstate" in res["info"]
+
+
+# 27 Dec 2026: the lemma only reads, the function it calls does not
+WRITER = "function f; input a; begin x = 0; f = 1; end endfunction\n"
+BENCH_WITH_WRITER = BENCH.replace("property prop;", WRITER + "property prop;")
+
+
+def test_a_lemma_calling_a_function_that_writes_is_an_error_without_running(
+        tmp_path, monkeypatch):
+    import pytest
+    import ebmc_eval
+    bench = tmp_path / "b.sv"
+    bench.write_text(BENCH_WITH_WRITER)
+    monkeypatch.setattr(ebmc_eval.subprocess, "run",
+                        lambda *a, **k: pytest.fail("the tool ran"))
+    res = ebmc_eval.run(bench, ["f(clk)"], "one_inductive_with_prop", tmp_path)
+    assert res["verdict"] == "ERROR" and "'x'" in res["info"]
+    with pytest.raises(ValueError):
+        build_variant(BENCH_WITH_WRITER, ["f(clk)"], "one_inductive_with_prop")
+    assert "(x <= 4'd8)" in build_variant(BENCH_WITH_WRITER, ["x <= 4'd8"],
+                                          "one_inductive_with_prop")

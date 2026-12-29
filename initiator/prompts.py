@@ -6,6 +6,11 @@ pairs rather than a free-form dict, because strict structured-output
 schemas require fixed keys on every object. Same information.
 """
 import re
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import asking                                                    # noqa: E402
 
 # The size-parameter rule at the end of the Verilog constraints (21 Oct 2026,
 # Rishab approved): 87% of 560 real open-source modules declare parameters
@@ -444,3 +449,6 @@ Return the complete corrected triple, with every field of the schema. Keep
 the same hardware idea; change whatever the checker's findings require: the
 design, the property, the helper facts (invariants) or the other fields.
 """
+
+# a synthlab run may change the words above (asking.py); nothing otherwise
+asking.words("initiator", globals())

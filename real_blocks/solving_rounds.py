@@ -238,8 +238,10 @@ def _balanced(text):
     return not depth
 
 
-def fact_problem(f, modules):
-    """Why the fact cannot be used, or None. `modules`: modules_in()."""
+def fact_problem(f, modules, files=None):
+    """Why the fact cannot be used, or None. `modules`: modules_in().
+    `files`: the block's files ({name: text}), so that the functions and
+    named constants the fact uses are read too (27 Dec 2026)."""
     if not isinstance(f, dict):
         return "a fact must be an object with module, clock, guard and expr"
     module, clock, guard, expr = (f.get(k) for k in ("module", "clock", "guard", "expr"))
@@ -256,7 +258,7 @@ def fact_problem(f, modules):
             continue
         if not isinstance(text, str):
             return f"the {part} must be text"
-        why = rule_problem(text)           # the shared fact rule, 23 Dec 2026
+        why = rule_problem(text, files and files.values())   # the shared fact rule, 23 Dec 2026
         if why:
             return f"the {part} {why}"
     if clock is None:
@@ -552,7 +554,7 @@ def check_answer(row, facts, work, round_no=None):
     reply = dict(_empty(), check=None, trace=None, seconds=0.0)
     modules = modules_in(files)
     for k, f in enumerate(facts):
-        why = fact_problem(f, modules)
+        why = fact_problem(f, modules, files)
         if why:
             return dict(reply, tier="BAD_FACT", fact=k, detail=why)
     files, where = insert_facts(files, facts, round_no)
@@ -637,7 +639,7 @@ def look_back(row, facts, work, steps=LOOK_BACK_STEPS, timeout_s=LOOK_BACK_TIMEO
     modules = modules_in(files)
     out_for_good = {}                   # fact -> why, at every number of steps
     for k, f in enumerate(facts):
-        why = fact_problem(f, modules)
+        why = fact_problem(f, modules, files)
         if why:
             out_for_good[k] = f"cannot be used: {why}"
     shutil.rmtree(work, ignore_errors=True)

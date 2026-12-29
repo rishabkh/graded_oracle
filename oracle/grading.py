@@ -17,6 +17,7 @@ from .inject import (InjectionError, inject_covers, inject_invariants,
                      strip_assertions)
 from .parse import (parse_assert_failures, parse_cover_log,
                     parse_induction_status, tail)
+from .same_design import CouldNotCheck, OutOfTime, design_problem
 from .sby import DEFAULT_ENGINE, PDR_ENGINE, SbyOutcome, run_sby, sby_available
 from .trace import summarize_vcd
 from .types import (GradeResult, NecessityVerdict, PropertyInfo, RunEvidence,
@@ -228,7 +229,8 @@ def grade_triple(verilog_file: Path | str, prop: PropertyInfo, *,
     if with_res.tier is not Tier.PROVEN:
         return TripleResult(
             NecessityVerdict.NOT_PROVEN,
-            f"with-invariants grade is {with_res.tier.name}, not PROVEN",
+            f"with-invariants grade is {with_res.tier.name}, not PROVEN"
+            + (f": {with_res.reason}" if with_res.tier is Tier.ERROR else ""),
             with_invariants=with_res)
 
     prop_without = PropertyInfo(top_module=prop.top_module, clock=prop.clock)
@@ -303,6 +305,24 @@ def _grade(verilog_file: Path, prop: PropertyInfo, depth: int,
         runs.append(ev)
         return GradeResult(Tier.TIMEOUT,
                            f"prove run hit sby timeout ({timeout_s}s)", runs)
+    if prove.rc in (0, 2, 4):
+        # 28 Dec 2026: a verdict only counts for the design as written. The
+        # tool settles a signal set from two places by picking one, with a
+        # warning this pipeline used to ignore.
+        try:
+            why = design_problem(verilog_file.read_text(), prop.top_module,
+                                 timeout_s=timeout_s)
+        except CouldNotCheck as exc:
+            if prove.rc != 2:
+                runs.append(_evidence("prove", prove, depth))
+                return GradeResult(
+                    Tier.TIMEOUT if isinstance(exc, OutOfTime)
+                    else Tier.ERROR,
+                    f"same-design check gave no answer: {exc}", runs)
+            why = None
+        if why:
+            runs.append(_evidence("prove", prove, depth))
+            return GradeResult(Tier.ERROR, why, runs)
     if prove.rc == 2:
         runs.append(_evidence("prove", prove, depth))
         return GradeResult(Tier.FALSE,

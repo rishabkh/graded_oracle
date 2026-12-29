@@ -43,6 +43,7 @@ from prompts import (IDEA_SYSTEM, IDEA_TEMPLATE,     # noqa: E402
                      TRAIT_SECTION, USER_TEMPLATE, prompt_version)
 from schema import TRIPLE_SCHEMA                   # noqa: E402
 
+import asking                                                # noqa: E402
 import llm_client                                            # noqa: E402
 import distill_log                                           # noqa: E402
 from fact_format import unreadable_facts                     # noqa: E402
@@ -155,7 +156,7 @@ def _pool(path):
 
 
 def load_pools(constructs_path=None, even=False, patterns_path=None,
-               exemplars_path=None):
+               exemplars_path=None, readmes_path=None):
     """`constructs_path` swaps in another kinds file (the catalog run's
     picked kinds); the default is our 32. `even` keeps each distinct
     style, pattern and scope line once: the files weight lines by
@@ -163,7 +164,8 @@ def load_pools(constructs_path=None, even=False, patterns_path=None,
     counting the evaluation sets (written 20 Sep 2026, before the rule
     against shaping training data on the tests). `patterns_path` and
     `exemplars_path` swap in another rule-type file and another worked
-    example pool (14 Dec 2026). A rule-type file given here keeps its
+    example pool (14 Dec 2026), and `readmes_path` another file of themes
+    (29 Dec 2026). A rule-type file given here keeps its
     repeated lines even with `even`: its weights come from our own pilot,
     not from the tests."""
     exemplars = json.loads(Path(exemplars_path or HERE / "exemplars.json")
@@ -173,7 +175,8 @@ def load_pools(constructs_path=None, even=False, patterns_path=None,
                   .read_text().splitlines()
                   if s.strip()]
     readmes = [json.loads(line) for line in
-               (HERE / "readmes.jsonl").read_text().splitlines() if line.strip()]
+               Path(readmes_path or HERE / "readmes.jsonl")
+               .read_text().splitlines() if line.strip()]
     styles = _pool(HERE / "styles.txt")
     patterns = _pool(Path(patterns_path or HERE / "patterns.txt"))
     scopes = _pool(HERE / "scopes.txt")
@@ -558,7 +561,7 @@ def sample_seeds(readme_s, construct_s, style_s, pattern_s, scope_s,
 
 def plan_attempts(n, *, cmd, grade, model, constructs_path, scales_path,
                   even_seeds, traits_path=None, seed=None, patterns_path=None,
-                  exemplars_path=None):
+                  exemplars_path=None, readmes_path=None):
     """Draw every attempt's seeds and build its question, before any call.
     Returns (exemplars, run_id, [(record, user_msg, scope)]). With `seed`,
     every pool deals from its own random.Random (pool_rng): the same seed
@@ -566,7 +569,7 @@ def plan_attempts(n, *, cmd, grade, model, constructs_path, scales_path,
     themes, whatever the example pool."""
     exemplars, constructs, readmes, styles, patterns, scopes = load_pools(
         constructs_path, even=even_seeds, patterns_path=patterns_path,
-        exemplars_path=exemplars_path)
+        exemplars_path=exemplars_path, readmes_path=readmes_path)
     scale_s = (BalancedSampler(_pool(Path(scales_path)),
                                pool_rng(seed, "scales"))
                if scales_path else None)
@@ -578,6 +581,10 @@ def plan_attempts(n, *, cmd, grade, model, constructs_path, scales_path,
              "traits_file": Path(traits_path or TRAITS_PATH).name,
              "scales_file": Path(scales_path).name if scales_path else None,
              "question_sha": question_sha()}
+    if readmes_path:
+        files["readmes_file"] = Path(readmes_path).name
+    if asking.sha():                # a synthlab run changed the question
+        files["asking"] = asking.sha()
     # One id per invocation: attempts from different runs (one, grade-one,
     # pilot, the 200) all append to the same file and stay separable.
     # e.g. "2026-08-14_15h30m42s" (local wall clock; cmd is its own field).
@@ -1134,7 +1141,11 @@ def design_pipeline(i, record, user_msg, extras, *, mode, repairs, model,
         notes = checker_notes(j["verdict"], j["reason"], j["result"])
         pretty = json.dumps(json.loads(current), indent=2)
         repair_user = REPAIR_TEMPLATE.format(triple=pretty, notes=notes)
-        new, u, stop, call, new_raw = _step(repair_user, model)
+        try:
+            new, u, stop, call, new_raw = _step(repair_user, model)
+        except llm_client.SpendStop:
+            record["repair_skipped"] = "the run's money was spent"
+            break
         _add(usage, u)
         attempt += 1
         with slots:
@@ -1202,7 +1213,7 @@ def run_pipeline(n, *, mode="initiate", repairs=0, workers=8, batch=False,
                  constructs_path=None, scales_path=None, log_path=None,
                  model=None, even_seeds=False, distill_path=None,
                  traits_path=None, seed=None, patterns_path=None,
-                 exemplars_path=None):
+                 exemplars_path=None, readmes_path=None):
     from concurrent.futures import ThreadPoolExecutor
     if mode not in ("initiate", "two-step"):
         raise ValueError(f"mode must be initiate or two-step, not {mode!r}")
@@ -1241,6 +1252,11 @@ def run_pipeline(n, *, mode="initiate", repairs=0, workers=8, batch=False,
                 model=model, grade=grade, log_path=log,
                 distill_path=distill_path, slots=slots, tally=tally, lock=lock,
                 status=status)
+        except llm_client.SpendStop as stop:
+            # nothing was asked, so this is no try and has no log line
+            status.set(i, "done")
+            status.say(f"[{i}] not asked: {stop}")
+            return None
         except Exception as exc:
             # the rounds already done stay in record["history"]
             record["error"] = f"{type(exc).__name__}: {exc}"
@@ -1255,7 +1271,8 @@ def run_pipeline(n, *, mode="initiate", repairs=0, workers=8, batch=False,
         with Spinner(status.label) as spinner:
             status.spinner = spinner
             with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
-                out = list(ex.map(one, list(enumerate(plans))))
+                out = [r for r in ex.map(one, list(enumerate(plans)))
+                       if r is not None]
         status.spinner = None
     if tally:
         print("\nverdict distribution:", dict(sorted(tally.items(),
@@ -1316,6 +1333,9 @@ def main():
                             "patterns.txt; its repeated lines are kept")
     pilot.add_argument("--exemplars", default=None,
                        help="worked example pool instead of exemplars.json")
+    pilot.add_argument("--readmes", default=None,
+                       help="project themes instead of readmes.jsonl (with "
+                            "--repairs or --mode two-step)")
     pilot.add_argument("--model", default=None,
                        help=f"model that writes the designs (default {MODEL})")
     pilot.add_argument("--freeze-check", action="store_true",
@@ -1364,8 +1384,11 @@ def main():
             run_pipeline(args.n, mode=args.mode, repairs=args.repairs,
                          workers=args.workers, batch=args.batch,
                          grade_slots=args.grade_slots,
-                         flush_after=args.flush_after, **common)
+                         flush_after=args.flush_after,
+                         readmes_path=args.readmes, **common)
         else:
+            if args.readmes:
+                p.error("--readmes needs --repairs or --mode two-step")
             run = run_batch if args.batch else run_attempts
             run(args.n, **common)
     elif args.cmd == "collect":

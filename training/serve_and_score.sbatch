@@ -17,7 +17,7 @@
 # the earlier scores used. So these scores compare with the old ones.
 #
 # From ~/graded_oracle:
-#   sbatch --export=ALL,MODEL=/n/netscratch/amin_lab/Lab/$USER/hardware-formal-disco/runs/v2/merged training/serve_and_score.sbatch
+#   sbatch --export=ALL,MODEL=/n/holylabs/amin_lab/Lab/$USER/hardware-formal-disco/runs/<model>/merged training/serve_and_score.sbatch
 #   sbatch --export=ALL,PASSES=1 training/serve_and_score.sbatch     # untrained model, one pass of each set
 #   repair-loop runs check many lemmas at once with EBMC, which needs cores
 #   and memory the one-shot runs do not; ask for them on the sbatch line:
@@ -43,7 +43,9 @@ mkdir -p runs
 # which code this job ran: a git pull during a job changes the scorer
 # between passes (v4b's last pass, 6 Oct 2026)
 echo "code $(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+source training/our_models.sh
 MODEL="${MODEL:-Qwen/Qwen2.5-Coder-32B-Instruct}"
+MODEL="$(kept_copy "$MODEL")"
 PASSES="${PASSES:-5}"
 # the benchmark authors' repair loop (initiator/repair_loop.py); 0 = one answer
 ROUNDS="${ROUNDS:-0}"

@@ -1,7 +1,7 @@
 """The copy measure (14 Dec 2026 plan, task A4).
 
 How alike two designs are, the way the 6 Dec 2026 check measured it:
-comments removed (solver_baseline.strip_comments), the text split into
+comments removed (oracle.inject._mask_comments), the text split into
 tokens, every name made ID and every number or sized constant NUM, while
 Verilog keywords, system names ($onehot), operators and punctuation stay.
 Likeness is the share of 5-token windows the two designs have in common
@@ -34,7 +34,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 from run import Spinner                                          # noqa: E402
-from solver_baseline import strip_comments                       # noqa: E402
+from oracle.inject import _mask_comments                         # noqa: E402
 
 COPY = 0.7
 COPIES_EXAMPLE = 0.4
@@ -84,7 +84,7 @@ _TOKEN = re.compile(r"""
 
 def masked_tokens(verilog):
     out = []
-    for m in _TOKEN.finditer(strip_comments(verilog)):
+    for m in _TOKEN.finditer(_mask_comments(verilog)):
         kind, text = m.lastgroup, m.group()
         if kind == "num":
             out.append("NUM")

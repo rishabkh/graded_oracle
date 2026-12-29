@@ -26,6 +26,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "extender"))
 
 import extend                                                   # noqa: E402
+import step_checks                                             # noqa: E402
 from oracle.types import (GradeResult, NecessityVerdict, Tier,  # noqa: E402
                           TripleResult)
 
@@ -147,9 +148,9 @@ def checker(monkeypatch):
     def triple(payload, **kw):
         seen["graded"] += 1
         return TripleResult(verdict=NecessityVerdict.NECESSARY, reason="ok")
-    monkeypatch.setattr(extend, "state_bits", lambda v, top: len(v))
-    monkeypatch.setattr(extend, "grade_triple_generated", triple)
-    monkeypatch.setattr(extend, "grade",
+    monkeypatch.setattr(step_checks, "state_bits", lambda v, top: len(v))
+    monkeypatch.setattr(step_checks, "grade_triple_generated", triple)
+    monkeypatch.setattr(step_checks, "grade",
                         lambda *a, **k: GradeResult(tier=Tier.NOT_INDUCTIVE,
                                                     reason="alone"))
     return seen

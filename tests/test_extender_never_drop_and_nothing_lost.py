@@ -31,6 +31,7 @@ sys.path.insert(0, str(ROOT / "extender"))
 import batch                                                    # noqa: E402
 import distractor                                               # noqa: E402
 import extend                                                   # noqa: E402
+import step_checks                                             # noqa: E402
 import nothing_lost                                             # noqa: E402
 import promote                                                  # noqa: E402
 import sense_check                                              # noqa: E402
@@ -844,7 +845,7 @@ def checker(monkeypatch):
     def check(*a, **k):
         seen["searched"] += 1
         return False
-    for mod in (extend, distractor):
+    for mod in (step_checks, distractor):
         monkeypatch.setattr(mod, "state_bits", lambda v, top: len(v))
         monkeypatch.setattr(mod, "grade_triple_generated", triple)
     monkeypatch.setattr(nothing_lost, "check", check)

@@ -71,6 +71,14 @@ def test_an_invariant_that_does_more_than_read_the_core_is_refused(bad, says):
     assert says in str(got.value)
 
 
+def test_an_invariant_calling_a_function_that_writes_is_refused():
+    core = TWO_MODULES.replace("endmodule", "function f; input x; begin pc = 0; f = 1; "
+                               "end endfunction\nendmodule", 1)
+    with pytest.raises(ValueError) as got:
+        inject_invariants(core, "nerv", "clock", "reset", ["f(clock)"])
+    assert "'pc'" in str(got.value)
+
+
 def test_an_unknown_module_is_an_error_not_a_silent_no_op():
     with pytest.raises(ValueError):
         inject_invariants(TWO_MODULES, "picorv32", "clk", "resetn",

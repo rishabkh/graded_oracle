@@ -26,7 +26,9 @@ STUBS = {"module": "", "nvidia-smi": "", "nvcc": "", "curl": "",
 
 def run_job(tmp_path, **env):
     home = tmp_path / "home"
-    (home / "graded_oracle").mkdir(parents=True)
+    (home / "graded_oracle" / "training").mkdir(parents=True)
+    (home / "graded_oracle" / "training" / "our_models.sh").write_text(
+        (TRAINING / "our_models.sh").read_text())
     (home / "envs" / "vllm" / "bin").mkdir(parents=True)
     (home / "envs" / "vllm" / "bin" / "activate").write_text("")
     (home / "bin").mkdir()

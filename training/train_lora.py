@@ -21,6 +21,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+from kept_out_designs import leave_out
 from sft_data import IGNORE, load_pairs, mask_labels, split, to_messages
 
 
@@ -134,6 +135,7 @@ def main():
 
     pairs = load_pairs(args.pairs)
     train_pairs, eval_pairs = split(pairs, args.holdout, args.seed)
+    train_pairs, eval_pairs = leave_out(train_pairs), leave_out(eval_pairs)
     train_rows, dropped = build_rows(train_pairs, tok, args.max_len)
     eval_rows, dropped_eval = build_rows(eval_pairs, tok, args.max_len)
     kinds = {}

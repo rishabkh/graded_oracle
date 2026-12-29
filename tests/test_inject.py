@@ -173,3 +173,26 @@ def test_strip_ignores_comments():
 def test_strip_is_identity_when_no_asserts():
     src = "module m (input wire clk);\n    reg r;\nendmodule\n"
     assert strip_assertions(src) == src
+
+
+def test_a_fact_calling_a_function_that_writes_a_signal_is_refused():
+    # 27 Dec 2026: the fact only reads, the function it calls does not
+    src = SIMPLE.replace("endmodule", "function f; input x; begin sb = sa; f = 1; end\n"
+                                      "endfunction\nendmodule")
+    with pytest.raises(InjectionError) as got:
+        inject_invariants(src, "m", ["f(q)"])
+    assert "'sb'" in str(got.value)
+    assert "assert (q);" in inject_invariants(src, "m", ["q"]).text
+
+
+# --- comments are read from left to right, as a tool reads them (28 Dec) ---
+
+def test_a_comment_mark_inside_a_comment_or_a_text_hides_nothing():
+    from oracle.inject import _mask_comments
+    v = ("// one /* two\nassert (a);\n// three */ four\n"
+         "/* five // six */ keep();\n$display(\"http://x /* y\"); after();\n")
+    got = _mask_comments(v)
+    assert "assert (a);" in got and "keep();" in got and "after();" in got
+    assert "one" not in got and "four" not in got and "six" not in got
+    assert len(got) == len(v) and got.count("\n") == v.count("\n")
+    assert "assert" not in strip_assertions(v)
