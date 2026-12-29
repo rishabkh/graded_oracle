@@ -32,9 +32,9 @@ declares), and the checker counts them itself, in a copy of the design:
   reviewer_notes       what the search found, in plain lines for the
                        reviewer (sense_check.py)
 
-extend.py calls declaration_error, frozen_enable_error and check from
+step_checks.py calls declaration_error, frozen_enable_error and check from
 grade_step4 and grade_compose, importing this module inside those
-functions, since this module imports extend. It reads reset_reads.py's
+functions, since this module imports it. It reads reset_reads.py's
 tokens and its tracing of signals as they are: the generator shares that
 file.
 """
@@ -49,7 +49,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 
-import extend                                                   # noqa: E402
+import step_checks                                              # noqa: E402
 import gates                                                    # noqa: E402
 import reset_reads                                              # noqa: E402
 from build_corpus import _mask_comments                         # noqa: E402
@@ -149,7 +149,7 @@ def same_cycle_sources(expr, text):
     sets as made of everything it reads. That reads more than it must,
     which is the safe side for the rules below."""
     pairs, _ = _carriers(text)
-    reached = set(extend.identifiers(expr))
+    reached = set(step_checks.identifiers(expr))
     grown = True
     while grown:
         grown = False
@@ -175,7 +175,7 @@ def ports(verilog, top):
 
 
 def _parameters(text):
-    return {name for name, _, _ in extend.module_parameters(text)}
+    return {name for name, _, _ in step_checks.module_parameters(text)}
 
 
 def _outside(offer, text, inputs, params):
@@ -197,7 +197,7 @@ def _parts(wrapper, child, top):
         out[inst] = {
             "module": mod,
             "outs": {i for p, e in conns if dirs.get(p) == "output"
-                     for i in extend.identifiers(e)},
+                     for i in step_checks.identifiers(e)},
             "ins": [(p, e.strip()) for p, e in conns
                     if dirs.get(p) == "input"]}
     return out
@@ -206,9 +206,9 @@ def _parts(wrapper, child, top):
 def _added_arrays(child, top, parent_verilog):
     """{(module, array): entries} for the arrays of the design built from
     `top` that the parent did not have."""
-    before = extend.parent_sizes(parent_verilog, [top]) \
+    before = step_checks.parent_sizes(parent_verilog, [top]) \
         if parent_verilog else {}
-    return {key: n for key, n in extend.storage_depths(child, top).items()
+    return {key: n for key, n in step_checks.storage_depths(child, top).items()
             if key not in before}
 
 
@@ -326,7 +326,7 @@ def _value_error(name, field, value, child, top, clock):
         return (f"stream '{name}': {field} ({shown}) is not a plain "
                 "same-cycle Verilog expression over the top module's "
                 f"signals: {why}.")
-    ids = extend.identifiers(value)
+    ids = step_checks.identifiers(value)
     if field == "offer" and not ids:
         return f"stream '{name}': offer ({shown}) reads no signal."
     if field in ("delivered", "held") and _subtracts(value):
@@ -337,7 +337,7 @@ def _value_error(name, field, value, child, top, clock):
                 "used = wp - rp;).")
     if clock in ids:
         return f"stream '{name}': {field} reads the clock {clock}."
-    unknown = sorted(extend.out_of_scope([value], child, top))
+    unknown = sorted(step_checks.out_of_scope([value], child, top))
     if unknown:
         return (f"stream '{name}': {field} names {', '.join(unknown)}, which "
                 f"module {top} does not declare. Use the names the design "
@@ -349,7 +349,7 @@ def _value_error(name, field, value, child, top, clock):
 def _touches(names, part):
     """Do `names` reach a part: one of its output wires, or a name in one
     of its input connections?"""
-    in_names = {i for _, e in part["ins"] for i in extend.identifiers(e)}
+    in_names = {i for _, e in part["ins"] for i in step_checks.identifiers(e)}
     return bool(names & (part["outs"] | in_names))
 
 
@@ -375,11 +375,11 @@ def declaration_error(streams, kind, child, top, clock, parent=None,
     t_in.discard(clock)
     params = _parameters(text)
     if wrapper is not None:
-        new_state = extend.wrapper_regs(wrapper)
+        new_state = step_checks.wrapper_regs(wrapper)
         parts = _parts(wrapper, child, top)
         new_inputs = set()
     else:
-        new_state = extend.state_carriers(parent, child) if parent else set()
+        new_state = step_checks.state_carriers(parent, child) if parent else set()
         parts = {}
         new_inputs = t_in - ports(parent["verilog"], top)[0] \
             if parent else set()
@@ -452,8 +452,8 @@ def declaration_error(streams, kind, child, top, clock, parent=None,
         stream_names = set()
         for e in s["inputs"]:
             offer, ready = e["offer"], e["ready"]
-            r_ids = extend.identifiers(ready)
-            stream_names |= extend.identifiers(offer) | r_ids
+            r_ids = step_checks.identifiers(ready)
+            stream_names |= step_checks.identifiers(offer) | r_ids
             if _outside(offer, text, t_in, params):
                 if ready and not (r_ids <= (t_in | t_out | params)
                                   and r_ids & t_out):              # D12
@@ -504,14 +504,14 @@ def declaration_error(streams, kind, child, top, clock, parent=None,
                             "the items, so it cannot make it wait. Name what "
                             "drives its ready, busy, request or valid input, "
                             'or write "" if it cannot wait.')
-        held_in = sorted(extend.identifiers(s["held"]) & t_in)
+        held_in = sorted(step_checks.identifiers(s["held"]) & t_in)
         if held_in:                                                 # D17
             return (f"stream '{name}': held {_short(s['held'])} reads the "
                     f"input port(s) {', '.join(held_in)}; held counts the "
                     "items inside the stream, so it reads only the design's "
                     "own state.")
         for field in ("delivered", "held"):                        # D18
-            loss = sorted(x for x in extend.identifiers(s[field])
+            loss = sorted(x for x in step_checks.identifiers(s[field])
                           if _words(x) & LOSS_WORDS)
             if loss:
                 return (f"stream '{name}': {field} names {loss[0]}, a signal "
@@ -520,7 +520,7 @@ def declaration_error(streams, kind, child, top, clock, parent=None,
                         "and make the sender wait instead of losing it.")
         flush = s["flush"]
         if flush:                                                   # D19
-            bad = sorted(x for x in extend.identifiers(flush)
+            bad = sorted(x for x in step_checks.identifiers(flush)
                          if x not in t_in or ENABLE_NAME.match(x)
                          or is_reset_name(x) or x in stream_names)
             if bad:
@@ -580,7 +580,7 @@ def frozen_enable_error(wrapper, child, top, clock):
     renames = _renames(wrapper)
     for mod, inst, body in gates.instances(wrapper, child, top):
         dirs = gates.port_directions(child, mod)
-        one_bit = {p for p in extend.port_summary(child, mod)[0]
+        one_bit = {p for p in step_checks.port_summary(child, mod)[0]
                    if "[" not in p}
         conns = [(p, " ".join(e.split()))
                  for p, e in gates._CONNECTION.findall(body)
@@ -663,7 +663,7 @@ def reset_condition(child, top, clock):
     it in the first cycle only. Clear, abort and flush inputs and the
     enable stay free. Kept on the record, since a wrong guess gives a
     false "lost"."""
-    inputs = {p for p in extend.port_summary(child, top)[0]
+    inputs = {p for p in step_checks.port_summary(child, top)[0]
               if "[" not in p} - {clock}
     _, toks = reset_reads._tokens(child)
     _, async_resets = reset_reads._clocks_and_resets(toks, clock)
@@ -680,7 +680,7 @@ def search_depth(child, top, parents, wrapper=None):
     For a patch the arrays the parent (parents[0]) did not have; for a
     combination the arrays of the wrapper module itself."""
     if wrapper is not None:
-        new = [n for (mod, _), n in extend.storage_depths(child, top).items()
+        new = [n for (mod, _), n in step_checks.storage_depths(child, top).items()
                if mod == top]
     else:
         rows = [p for p in parents or [] if p and p.get("verilog")]
@@ -760,7 +760,7 @@ def checked_copy(child, top, clock, streams, reset):
     if streams is None:
         raise ValueError("streams are not in the schema's shape")
     src = strip_assertions(child)
-    names = extend.identifiers(src)
+    names = step_checks.identifiers(src)
     p, n = PREFIX, 2
     while any(x.startswith(p) for x in names):
         p, n = f"{PREFIX}{n}", n + 1

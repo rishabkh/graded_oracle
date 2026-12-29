@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT / "extender"))
 
 import distractor                                                # noqa: E402
 import extend                                                    # noqa: E402
+import step_checks                                             # noqa: E402
 import fix                                                       # noqa: E402
 from promote import fixable                                      # noqa: E402
 
@@ -79,10 +80,10 @@ def test_the_second_property_check_keeps_its_whole_result(monkeypatch):
     def fake_grade(f, prop, **kw):
         seen.update(kw)
         return GradeResult(Tier.NOT_INDUCTIVE, "did not close")
-    monkeypatch.setattr(extend, "grade", fake_grade)
-    monkeypatch.setattr(extend, "state_bits",
+    monkeypatch.setattr(step_checks, "grade", fake_grade)
+    monkeypatch.setattr(step_checks, "state_bits",
                         lambda v, top: 2 if "c <=" in v else 1)
-    monkeypatch.setattr(extend, "grade_triple_generated",
+    monkeypatch.setattr(step_checks, "grade_triple_generated",
                         lambda *a, **k: (_ for _ in ()).throw(StopIteration))
     parent = {"verilog": ("module m (input wire clk, input wire b, "
                           "output reg a);\n"

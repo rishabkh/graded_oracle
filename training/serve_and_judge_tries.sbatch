@@ -58,6 +58,8 @@ TOOLS="${OSS_CAD_SUITE:-$HOME/oss-cad-suite}"
 [ -f "$TOOLS/environment" ] || { echo "no tool bundle at $TOOLS - see training/README.md"; exit 1; }
 
 cd "$HOME/graded_oracle"
+source training/our_models.sh
+MODEL="$(kept_copy "$MODEL")"
 mkdir -p runs
 echo "code $(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
 for f in "$CORPUS" "$IDS" "$TIMES"; do

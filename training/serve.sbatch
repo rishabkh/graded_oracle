@@ -38,7 +38,10 @@ export NCCL_DEBUG=WARN
 echo "GPUs visible to this job:"
 nvidia-smi --query-gpu=index,name,memory.total --format=csv,noheader
 
+cd "$HOME/graded_oracle"
+source training/our_models.sh
 MODEL="${MODEL:-Qwen/Qwen2.5-Coder-32B-Instruct}"
+MODEL="$(kept_copy "$MODEL")"
 echo "=================================================="
 echo " serving : $MODEL"
 echo " node    : $(hostname)"

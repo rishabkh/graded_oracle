@@ -34,7 +34,7 @@ from pathlib import Path
 
 from build_corpus import (_counts, _mask_comments, copied_lines,
                           count_dff_bits)
-from extend import _port_list_span, _split_outside_brackets, identifiers
+from step_checks import _port_list_span, _split_outside_brackets, identifiers
 
 VERDICTS = ("SHADOW_REGISTER", "IDLE_GLUE", "XOR_OUTPUTS", "UNUSED_COPIES",
             "TOO_MANY_FACTS", "COPIED_TEXT")

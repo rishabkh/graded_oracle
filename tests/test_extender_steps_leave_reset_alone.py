@@ -29,6 +29,7 @@ sys.path.insert(0, str(ROOT / "initiator"))
 
 import distractor                                               # noqa: E402
 import extend                                                   # noqa: E402
+import step_checks                                             # noqa: E402
 import fix                                                      # noqa: E402
 from build_corpus import extract_asserts                        # noqa: E402
 from oracle.sby import sby_available                            # noqa: E402
@@ -118,10 +119,10 @@ def checker(monkeypatch):
     def triple(payload, **kw):
         seen["graded"] += 1
         return TripleResult(verdict=NecessityVerdict.NECESSARY, reason="ok")
-    for mod in (extend, distractor):
+    for mod in (step_checks, distractor):
         monkeypatch.setattr(mod, "state_bits", lambda v, top: len(v))
         monkeypatch.setattr(mod, "grade_triple_generated", triple)
-    monkeypatch.setattr(extend, "grade",
+    monkeypatch.setattr(step_checks, "grade",
                         lambda *a, **k: GradeResult(tier=Tier.NOT_INDUCTIVE,
                                                     reason="alone"))
     return seen

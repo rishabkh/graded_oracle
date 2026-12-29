@@ -27,6 +27,7 @@ sys.path.insert(0, str(ROOT / "extender"))
 
 import batch                                                    # noqa: E402
 import extend                                                   # noqa: E402
+import step_checks                                             # noqa: E402
 import gates                                                    # noqa: E402
 import promote                                                  # noqa: E402
 import sense_check                                              # noqa: E402
@@ -162,14 +163,14 @@ ARRAY_PATCH = """\
 @pytest.fixture
 def checker(monkeypatch):
     seen = {}
-    monkeypatch.setattr(extend, "state_bits", lambda v, top: len(v))
+    monkeypatch.setattr(step_checks, "state_bits", lambda v, top: len(v))
 
     def triple(payload, **kw):
         import json
         seen["facts"] = json.loads(payload)["invariants"]
         return TripleResult(verdict=NecessityVerdict.NECESSARY, reason="ok")
-    monkeypatch.setattr(extend, "grade_triple_generated", triple)
-    monkeypatch.setattr(extend, "grade",
+    monkeypatch.setattr(step_checks, "grade_triple_generated", triple)
+    monkeypatch.setattr(step_checks, "grade",
                         lambda *a, **k: GradeResult(tier=Tier.NOT_INDUCTIVE,
                                                     reason="alone"))
     return seen

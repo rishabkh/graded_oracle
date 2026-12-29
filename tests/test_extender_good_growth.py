@@ -39,6 +39,7 @@ sys.path.insert(0, str(ROOT / "extender"))
 
 import batch                                                    # noqa: E402
 import extend                                                   # noqa: E402
+import step_checks                                             # noqa: E402
 import promote                                                  # noqa: E402
 import sense_check as S                                         # noqa: E402
 from oracle.types import (GradeResult, NecessityVerdict, Tier,  # noqa: E402
@@ -136,7 +137,7 @@ def checker(monkeypatch):
     """A checker that says NECESSARY, and that the new assertion alone
     needs facts (or proves alone, when `alone` is set to PROVEN)."""
     seen = {"alone": Tier.NOT_INDUCTIVE, "graded": 0}
-    monkeypatch.setattr(extend, "state_bits", lambda v, top: len(v))
+    monkeypatch.setattr(step_checks, "state_bits", lambda v, top: len(v))
 
     def grade(path, prop, **kw):
         return GradeResult(tier=seen["alone"], reason="alone")
@@ -144,8 +145,8 @@ def checker(monkeypatch):
     def triple(payload, **kw):
         seen["graded"] += 1
         return TripleResult(verdict=NecessityVerdict.NECESSARY, reason="ok")
-    monkeypatch.setattr(extend, "grade", grade)
-    monkeypatch.setattr(extend, "grade_triple_generated", triple)
+    monkeypatch.setattr(step_checks, "grade", grade)
+    monkeypatch.setattr(step_checks, "grade_triple_generated", triple)
     return seen
 
 

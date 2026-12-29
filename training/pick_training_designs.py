@@ -39,9 +39,12 @@ import argparse
 import json
 import random
 import re
+import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from kept_out_designs import leave_out                           # noqa: E402
 EXT = HERE.parent / "extender"
 DESIGNS = EXT / "all_unique_designs_2026-10-27.jsonl"
 LABELS = EXT / "labels_good_weak_wrong_partial_2026-10-27.jsonl"
@@ -118,7 +121,7 @@ def rows(groups=("good", "mild", "os")):
                         "top_module": d["top_module"], "clock": d.get("clock") or "clk",
                         "property": d.get("property"), "invariants": d["invariants"],
                         "appears_in": d["sources"]})
-    return out
+    return leave_out(out)
 
 
 def main():

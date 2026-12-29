@@ -78,7 +78,7 @@ def inject_invariants(source, module, clock, reset, invariants):
             f"always @(posedge {clock}) if ({guard}) begin\n"]
     for inv in invariants:
         expr = inv.strip().rstrip(";").strip()
-        why = problem(expr)       # the shared fact rule (23 Dec 2026)
+        why = problem(expr, source)   # the shared fact rule (23 Dec 2026)
         if why:
             raise ValueError(f"invariant {inv!r} {why}")
         body.append(f"    assert ({expr});\n")

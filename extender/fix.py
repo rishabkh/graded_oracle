@@ -49,7 +49,7 @@ sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 
 from build_corpus import extract_asserts                 # noqa: E402
-from extend import out_of_scope, property_copy           # noqa: E402
+from step_checks import out_of_scope, property_copy           # noqa: E402
 from distractor import MODEL, EFFORT, GRADE_KWARGS, Spinner  # noqa: E402
 from promote import child_top, promote                   # noqa: E402
 

@@ -95,6 +95,16 @@ def test_a_fact_is_one_expression_in_a_known_module(f, why):
         assert got and why in got
 
 
+def test_a_fact_calling_a_function_that_writes_is_refused_in_any_part():
+    # 27 Dec 2026: the function may sit in any of the block's files
+    files = {"top.v": "module top; endmodule\n",
+             "lib.v": "module lib; reg [3:0] o_count;\nfunction f; input x; begin "
+                      "o_count = 0; f = 1; end endfunction\nendmodule\n"}
+    for f in (fact("f(1'b1)"), fact("o_count == 0", guard="f(1'b1)")):
+        assert sr.fact_problem(f, {"top": "top.v"}) is None
+        assert "'o_count'" in sr.fact_problem(f, {"top": "top.v"}, files)
+
+
 def test_the_model_is_told_the_shared_fact_rule_without_names_inside_instances():
     # 23 Dec 2026: the shared rule's own words say "a.b for a signal inside
     # an instance" (the benchmark's tool reads those); sby cannot, and every
@@ -642,6 +652,15 @@ def _row(tmp_path, extra=""):
                    "[files]\n../../rtl/top.v\n")
     return sp.study_block("top", sby, "prf", tmp_path / "work", timeout=120,
                           pdr_timeout=60)
+
+
+@real_tools
+def test_the_answer_check_reads_what_a_fact_calls(tmp_path, monkeypatch):
+    monkeypatch.setattr(sr, "_run", lambda *a, **k: pytest.fail("the tool ran"))
+    row = _row(tmp_path, extra="\tfunction f; input x; begin o_count = 0; f = 1; "
+                               "end endfunction\n")
+    got = sr.check_answer(row, [fact("f(1'b1)")], tmp_path / "work")
+    assert got["tier"] == "BAD_FACT" and "'o_count'" in got["detail"]
 
 
 @real_tools

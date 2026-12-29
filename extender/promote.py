@@ -40,7 +40,7 @@ from build_corpus import (engine_alone, extract_asserts,             # noqa: E40
                           without_main_s)
 from coi import coi_ratio                                            # noqa: E402
 import gates                                                         # noqa: E402
-from extend import BIG_MOVES                                         # noqa: E402
+from step_checks import BIG_MOVES                                         # noqa: E402
 
 CORPUS = HERE / "corpus.jsonl"
 EXT_LOG = HERE / "logs" / "extensions.jsonl"

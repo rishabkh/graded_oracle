@@ -102,6 +102,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from oracle.fact_rule import problem                           # noqa: E402
 from oracle.inject import inject_invariants                    # noqa: E402
+from oracle.same_design import CouldNotCheck, design_problem   # noqa: E402
 from oracle.trace import summarize_vcd                         # noqa: E402
 
 CORPUS = HERE.parent / "extender" / "corpus.jsonl"
@@ -164,13 +165,28 @@ def _text(x):
     return x.decode(errors="replace") if isinstance(x, bytes) else x
 
 
-def _refused(invariants):
+def _refused(invariants, verilog):
     """(fact, why) for the first fact that does more than read the design
-    (oracle/fact_rule.py, 23 Dec 2026), or None."""
+    (oracle/fact_rule.py, 23 Dec 2026), itself or through a function or
+    named constant of the design (27 Dec 2026), or None."""
     for f in invariants:
-        why = problem(f)
+        why = problem(f, verilog)
         if why:
             return f, f"fact {f!r} {why}"
+    return None
+
+
+def _not_the_same(text, top):
+    """(tier, detail) when the text with the facts is not the design as
+    written, or yosys cannot say (oracle/same_design.py, 28 Dec 2026), or
+    None. A fault of the design itself is no verdict on the facts."""
+    try:
+        why = design_problem(text, top, timeout_s=TIMEOUT_S)
+    except CouldNotCheck as exc:
+        return "ERROR", f"same-design check gave no answer: {exc}"
+    if why:
+        return ("ERROR" if why.startswith("the design itself")
+                else "BAD_FACT"), why
     return None
 
 
@@ -196,7 +212,7 @@ def prove(row, invariants, work, depth=1, name=None, clock_edge_fix=True):
     prove_true calls FALSE. It is safe where it is used: on answers
     already proven true and their subsets, and on TIMING_PROBE."""
     td = _folder(work, name)
-    bad = _refused(invariants)
+    bad = _refused(invariants, row["verilog"])
     if bad:
         return {"tier": "ERROR", "trace": None, "broke": None, "secs": 0.0,
                 "proof_dir": td.name, "detail": bad[1]}
@@ -218,6 +234,12 @@ def prove(row, invariants, work, depth=1, name=None, clock_edge_fix=True):
         "TIMEOUT" if "timeout" in log.lower() else "ERROR")
     tier = {"PASS": "INDUCTIVE", "FAIL": "NOT_INDUCTIVE",
             "TIMEOUT": "TIMEOUT"}.get(status, "ERROR")
+    if tier in ("INDUCTIVE", "NOT_INDUCTIVE"):
+        wrong = _not_the_same(src, row["top_module"])
+        if wrong:
+            return {"tier": "ERROR", "trace": None, "broke": None,
+                    "secs": round(time.monotonic() - t0, 1),
+                    "proof_dir": td.name, "detail": wrong[1]}
     trace = None
     vcds = sorted((td / "job").rglob("trace_induct.vcd"))
     if tier == "NOT_INDUCTIVE" and vcds:
@@ -253,7 +275,7 @@ def prove_true(row, invariants, work, depth=1, name=None,
     with `trace`, the proof tool's run, for FALSE and NOT_INDUCTIVE. The
     proof folder is kept under `work`; its name is in "proof_dir"."""
     td = _folder(work, name)
-    bad = _refused(invariants)
+    bad = _refused(invariants, row["verilog"])
     if bad:
         return {"tier": "BAD_FACT", "fact": bad[0], "detail": bad[1],
                 "trace": None, "proof_dir": td.name, "secs": 0.0}
@@ -286,6 +308,10 @@ def prove_true(row, invariants, work, depth=1, name=None,
               for m in [re.search(rf"returned (\w+) for {k}", log)] if m}
     failed = _FAILED_AT.search(log)
     fact = facts.get(int(failed.group(1))) if failed else None
+    if "FAIL" in status.values() or "DONE (PASS" in log:
+        wrong = _not_the_same(inj.text, row["top_module"])
+        if wrong:
+            return dict(out, tier=wrong[0], detail=wrong[1])
     if status.get("basecase") == "FAIL":
         tier, vcd = "FALSE", "trace.vcd"
     elif status.get("induction") == "FAIL":

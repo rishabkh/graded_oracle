@@ -60,7 +60,7 @@ for _p in (ROOT, HERE, ROOT / "training", ROOT / "initiator"):
     sys.path.insert(0, str(_p))
 from all_designs import key_of                                   # noqa: E402
 from build_generator_set import kind_name, kind_names, load_labels  # noqa: E402
-from extend import identifiers, wrapper_regs                     # noqa: E402
+from step_checks import identifiers, wrapper_regs                     # noqa: E402
 from model_tries import model_class                              # noqa: E402
 from solver_baseline import strip_comments                       # noqa: E402
 

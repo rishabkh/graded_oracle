@@ -29,6 +29,7 @@ sys.path.insert(0, str(ROOT / "extender"))
 import batch                                                    # noqa: E402
 import distractor                                               # noqa: E402
 import extend                                                   # noqa: E402
+import step_checks                                             # noqa: E402
 from build_corpus import extract_asserts                        # noqa: E402
 from oracle import grade_triple_generated                       # noqa: E402
 from oracle.grading import INDUCTION_FAIL_NOTE                  # noqa: E402
@@ -364,15 +365,15 @@ def checker(monkeypatch):
     """No yosys and no proofs: sizes are text lengths (so new logic is
     live), the new-property-alone check does not close, and the necessity
     check is the Checker the test puts in `install`."""
-    for module in (extend, distractor):
+    for module in (step_checks, distractor):
         monkeypatch.setattr(module, "state_bits", lambda v, top: len(v))
-    monkeypatch.setattr(extend, "grade",
+    monkeypatch.setattr(step_checks, "grade",
                         lambda *a, **k: GradeResult(Tier.NOT_INDUCTIVE,
                                                     "alone"))
 
     def install(*answers):
         check = Checker(*answers)
-        for module in (extend, distractor):
+        for module in (step_checks, distractor):
             monkeypatch.setattr(module, "grade_triple_generated", check)
         return check
     return install
@@ -428,7 +429,7 @@ def test_the_second_check_counts_against_the_grading_slots(checker,
         with lock:
             live[0] -= 1
         return proved() if kw["timeout_s"] > 300 else without_proof_ran_out()
-    monkeypatch.setattr(extend, "grade_triple_generated", slow_check)
+    monkeypatch.setattr(step_checks, "grade_triple_generated", slow_check)
     monkeypatch.setattr(batch, "call_model",
                         lambda p, s: (structural_answer(),
                                       {"input": 1, "output": 1}, "ok"))

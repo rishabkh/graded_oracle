@@ -143,6 +143,41 @@ def test_the_step_check_refuses_such_a_fact_without_crashing(tmp_path):
     assert r["tier"] == "ERROR" and "$initstate" in r["detail"]
 
 
+# 27 Dec 2026: the fact only reads, but the design's function it calls sets
+# b to a, so both checks passed a property that is false (b slips behind a
+# at a == 5, and the property fails at a == 7)
+CALLS_A_WRITER = {"top_module": "toy", "clock": "clk",
+                  "verilog": """module toy (input wire clk, input wire i_ce);
+    reg [2:0] a = 3'd0;
+    reg [2:0] b = 3'd0;
+    function f; input x; begin b = a; f = 1'b1; end endfunction
+    function same; input [2:0] x; same = (x == b); endfunction
+    always @(posedge clk) if (i_ce) begin
+        a <= a + 3'd1;
+        b <= (a == 3'd5) ? b : b + 3'd1;
+    end
+    always @(posedge clk) assert (!(a == 3'd7) || (b == 3'd7));
+endmodule
+"""}
+
+
+def test_a_fact_calling_a_function_that_writes_is_a_bad_fact(tmp_path):
+    fact = "f(i_ce) && a == b"
+    r = one_step.prove_true(CALLS_A_WRITER, [fact], tmp_path)
+    assert r["tier"] == "BAD_FACT" and r["fact"] == fact and "'b'" in r["detail"]
+    r = one_step.prove(CALLS_A_WRITER, [fact], tmp_path)
+    assert r["tier"] == "ERROR" and "'b'" in r["detail"]
+
+
+@needs_sby
+def test_a_fact_calling_a_function_that_only_reads_is_still_checked(tmp_path):
+    good = dict(CALLS_A_WRITER, verilog=CALLS_A_WRITER["verilog"].replace(
+        "(a == 3'd5) ? b : ", ""))
+    assert one_step.prove_true(good, ["same(a)"], tmp_path)["tier"] == "PROVEN"
+    assert one_step.prove_true(CALLS_A_WRITER, ["same(a)"],
+                               tmp_path)["tier"] == "NOT_INDUCTIVE"
+
+
 # --- keep everything (8 Oct 2026): proof folders were deleted after every
 # check, so 5,255 rows of 1-step results had no proof behind them ---
 

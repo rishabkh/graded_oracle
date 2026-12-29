@@ -34,6 +34,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+from kept_out_designs import leave_out                       # noqa: E402
 from sft_data import IGNORE                                  # noqa: E402
 from train_lora import build_rows                            # noqa: E402
 
@@ -53,9 +54,10 @@ def load_pairs(path):
 
 def split_pairs(pairs):
     """v2's own held-back rows (each pair carries the mark) are never
-    trained on, as in runs 3 and 4a."""
-    return ([p for p in pairs if not p.get("holdout")],
-            [p for p in pairs if p.get("holdout")])
+    trained on, as in runs 3 and 4a. Designs kept out of training
+    (kept_out_designs.jsonl) go from both sides."""
+    return (leave_out([p for p in pairs if not p.get("holdout")]),
+            leave_out([p for p in pairs if p.get("holdout")]))
 
 
 def encode(pair, tok, max_len):

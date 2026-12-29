@@ -33,6 +33,7 @@ import batch                                                    # noqa: E402
 import distill_log                                              # noqa: E402
 import distractor                                               # noqa: E402
 import extend                                                   # noqa: E402
+import step_checks                                             # noqa: E402
 import llm_client                                               # noqa: E402
 from oracle.types import (GradeResult, NecessityVerdict,        # noqa: E402
                           RunEvidence, Tier, TripleResult)
@@ -369,10 +370,10 @@ def test_the_verdict_saved_is_the_one_after_the_second_check(saved,
                                 "replaced_by": [], "reason": ""}],
               "new_state": "the last count", "coupling": "c",
               "induction_gap": "g", "why_parent_insufficient": "w"}
-    for module in (extend, distractor):
+    for module in (step_checks, distractor):
         monkeypatch.setattr(module, "state_bits", lambda v, top: len(v))
     answers = [RAN_OUT, PROVED]
-    monkeypatch.setattr(extend, "grade_triple_generated",
+    monkeypatch.setattr(step_checks, "grade_triple_generated",
                         lambda payload, **kw: answers.pop(0))
     answering(monkeypatch, Model(answer))
     rec = batch._real_executor(task("structural", parent_id="c0_7",
