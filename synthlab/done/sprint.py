@@ -52,13 +52,15 @@ GONE_AFTER = timedelta(hours=7)     # its machine is surely gone by then
 HARD_UP, KEPT_DOWN, VARIETY_DOWN = 0.05, 0.05, 0.05
 BASELINES = 2
 FEWEST_TRIES = 60               # a smaller batch says too little to judge by
+# a batch is half starts and half steps, which come out HARD three times as
+# often; one that broke off with less of either is not compared (30 Dec 2026)
+LEAST_OF_EACH = 0.4
 FIRST_TRIES_ON_LAST_DAY = 4     # later ones have no time for a second batch
 APPROVED = "synthlab/done/approved_changes.txt"
 # Rishab, 30 Dec: nothing committed says which tool made it. Every commit has
 # this name, no signature and one line; saved words name no tool.
 NAME, EMAIL = "synthlab run", "synthlab@localhost"
-TOOLS = re.compile(r"\b(?:claude(?:[ -]code)?(?: (?:opus|sonnet|haiku|fable))?|"
-                   r"opus|sonnet|haiku|anthropic)\b(?: \d+(?:\.\d+)*)?", re.I)
+TOOLS = spend_guard.TOOLS
 WAITS_FOR_OK = "waits for Rishab's OK: it lifts or rewords the assume ban"
 
 
@@ -70,6 +72,17 @@ def _write(path, data):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, indent=1) + "\n")
+
+
+def even(scores):
+    """Does the batch hold enough of both, starts and steps?"""
+    return "starts" not in scores or \
+        min(scores["starts"], scores["steps"]) >= \
+        LEAST_OF_EACH * scores["tries"]
+
+
+def can_be_judged(scores):
+    return scores["tries"] >= FEWEST_TRIES and even(scores)
 
 
 # --- what the branch says --------------------------------------------------
@@ -96,8 +109,10 @@ class State:
         return [n for _, n in sorted(kept)]
 
     def finished(self, version):
-        """Runs that scored a batch of exactly these changes."""
+        """Runs that scored a batch of exactly these changes, half starts and
+        half steps."""
         return [c["run"] for c in self.claims if c["run"] in self.scores
+                and even(self.scores[c["run"]])
                 and sorted(c["version"]) == sorted(version)]
 
     def unchecked(self, run):
@@ -190,7 +205,7 @@ def next_job(state, now):
     live = [c for c in state.claims if state.running(c, now)]
     of_best = [c for c in state.claims
                if sorted(c["version"]) == sorted(best)
-               and (c["run"] in state.scores or c in live)]
+               and (c in live or c["run"] in state.finished(best))]
     if day == 1 and not best and len(of_best) < BASELINES:
         return _job("baseline", [], "day 1 starts with two batches of the "
                                     "starting setup")
@@ -210,7 +225,7 @@ def next_job(state, now):
         unjudged = [c for c in state.claims if c["change"] == n
                     and c["run"] in state.scores and c["run"] not in
                     {b["run"] for b in (r or {"batches": []})["batches"]}
-                    and state.scores[c["run"]]["tries"] >= FEWEST_TRIES]
+                    and can_be_judged(state.scores[c["run"]])]
         return None if unjudged else len(r["batches"]) if r else 0
     names = sorted(state.changes, key=lambda n: (
         state.changes[n].get("order", 10), n))
@@ -266,7 +281,7 @@ def judge(state, now):
             run = c["run"]
             if c["change"] != name or run in done or run not in state.scores:
                 continue
-            if state.scores[run]["tries"] < FEWEST_TRIES or r["kept"] is False:
+            if not can_be_judged(state.scores[run]) or r["kept"] is False:
                 continue
             base = pool(state, [n for n in c["version"] if n != name])
             start = pool(state, [])
@@ -675,7 +690,9 @@ def status(state, now):
         s = state.scores.get(c["run"])
         out.append(f"  {c['run']}: {c['job']} {c['change'] or ''} - " + (
             f"kept {s['kept']}/{s['tries']}, hard {s['hard']}, "
-            f"${state.spent(c):.2f}" if s else "running" if
+            f"${state.spent(c):.2f}" + ("" if even(s) else
+                f"; {s['starts']} starts and {s['steps']} steps: not compared")
+            if s else "running" if
             state.running(c, now) else "ended with no scores"))
     for n in sorted(state.changes):
         r = state.results.get(n)

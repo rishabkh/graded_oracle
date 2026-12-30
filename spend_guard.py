@@ -12,8 +12,9 @@ Before a call, the most it could cost is held in the log; once it is
 answered, the hold is replaced by what its tokens cost at list price. A
 call whose most could pass the limit waits for running calls to finish,
 and if there is still no room, SpendStop ends the asking. So the limit is
-never passed, even with many calls at once or after a crash: a hold with no
-answer stays counted.
+never passed, even with many calls at once or after a crash: a hold stays
+counted at its most until OpenAI has said what the call cost, also when it
+gave no answer (30 Dec 2026). The log says why a call failed.
 
 With SYNTH_LAB=1 and no claimed money there are no paid calls at all.
 Outside the synthlab this file does nothing.
@@ -22,6 +23,8 @@ import contextlib
 import fcntl
 import json
 import os
+import re
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -35,6 +38,11 @@ WAITS = (5, 20, 60)             # before asking a busy service again
 LOOK_AGAIN_S = 2
 _MONTHLY = ("insufficient_quota", "billing_hard_limit_reached",
             "exceeded your current quota", "billing hard limit")
+# the log goes to GitHub, so an error in it holds no part of a key, and none
+# of these names (sprint.py keeps to the same list)
+_KEY = re.compile(r"\bsk-[\w*.-]+")
+TOOLS = re.compile(r"\b(?:claude(?:[ -]code)?(?: (?:opus|sonnet|haiku|fable))?|"
+                   r"opus|sonnet|haiku|anthropic)\b(?: \d+(?:\.\d+)*)?", re.I)
 
 
 class SpendStop(BaseException):
@@ -91,15 +99,57 @@ def _tally(rows):
             [r for r in calls.values() if r["kind"] == "hold"])
 
 
+def rows(path):
+    """Everything a log says so far."""
+    if not Path(path).exists():
+        return []
+    with _open(path) as fh:
+        return _rows(fh)
+
+
 def spent(path):
     """Dollars of a run's log, a call with no answer at its most."""
-    if not Path(path).exists():
-        return 0.0
-    with _open(path) as fh:
-        return _tally(_rows(fh))[0]
+    return _tally(rows(path))[0]
 
 
 _mine = set()           # this program's own calls still being answered
+_now = threading.local()    # .call: (the log, the hold, the model) of this
+                            # thread's call
+
+
+def asked(response):
+    """OpenAI's own number for the call this thread is making, so that its
+    cost can be looked up even if this program dies."""
+    if getattr(_now, "call", None):
+        path, held, label = _now.call
+        with _open(path) as fh:
+            _write(fh, "asked", id=held, response=response, model=label)
+
+
+def _reason(exc):
+    """Why a call failed, as the log may say it."""
+    status = getattr(exc, "status_code", None)
+    text = f"{type(exc).__name__}{f' {status}' if status else ''}: {exc}"
+    text = TOOLS.sub("the run", _KEY.sub("(key)", text))
+    return " ".join(text.split())[:300]
+
+
+def look_up(path, used, price):
+    """Settle the calls of programs that died: `used(response)` gives the
+    tokens OpenAI says a call used, or None. How many it could settle."""
+    log = rows(path)
+    calls, n = {r["id"]: r for r in log if r["kind"] == "asked"}, 0
+    for hold in _tally(log)[1]:
+        call = calls.get(hold["id"])
+        got = used(call["response"]) if call and not _running(hold) else None
+        if got is None:
+            continue
+        with _open(path) as fh:
+            _write(fh, "paid", id=hold["id"], model=call["model"], **got,
+                   dollars=round(price(call["model"], got["input"],
+                                       got["output"]), 6))
+        n += 1
+    return n
 
 
 def _hold(path, limit, most):
@@ -139,7 +189,8 @@ def call(label, body, send, price):
     for wait in (*WAITS, None):
         if time.time() > float(os.environ.get(UNTIL) or "inf"):
             raise SpendStop("the run's time for making designs is over")
-        held = _hold(path, limit, most)
+        held, began = _hold(path, limit, most), time.monotonic()
+        _now.call = path, held, label
 
         def settle(dollars, **more):
             with _open(path) as fh:
@@ -150,16 +201,22 @@ def call(label, body, send, price):
         except Exception as exc:
             status = getattr(exc, "status_code", None)
             said = f"{getattr(exc, 'code', '')} {exc}".lower()
+            with _open(path) as fh:
+                _write(fh, "failed", id=held, error=_reason(exc),
+                       seconds=round(time.monotonic() - began, 1))
             if any(m in said for m in _MONTHLY):
-                settle(0, error=said[:200])
+                settle(0)
                 why = ("OpenAI refused a call for the key's monthly limit: "
                        "no more calls in this run")
                 with _open(path) as fh:
                     _write(fh, "stop", why=why)
                 raise SpendStop(why) from exc
             refused = isinstance(status, int) and 400 <= status < 500
+            used = getattr(exc, "usage", None)
             if refused:                 # an answer that says no is not billed
-                settle(0, error=said[:200])
+                settle(0)
+            elif used:                  # OpenAI said what it used even so
+                settle(price(label, used["input"], used["output"]), **used)
             # anything else may have been written and billed: the hold stays
             if wait is None or refused and status not in (408, 409, 429):
                 raise
@@ -173,3 +230,4 @@ def call(label, body, send, price):
             return got
         finally:                        # only once its cost is written down
             _mine.discard(held)
+            _now.call = None

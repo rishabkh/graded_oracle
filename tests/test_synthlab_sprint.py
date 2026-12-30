@@ -29,7 +29,7 @@ class Lab:
         self.n = 0
 
     def claim(self, when, job="best", change=None, version=(), scores=None,
-              money=10.0, spent=None):
+              money=10.0, spent=None, mix=None):
         date = str(when.astimezone(sprint.INDIA).date())
         self.n += 1
         c = {"run": f"{date}_run{self.n}", "date": date, "job": job,
@@ -46,7 +46,8 @@ class Lab:
             sprint._write(
                 self.root / f"synthlab/batches/{c['run']}/scores.json",
                 {"tries": tries, "kept": kept, "hard": hard,
-                 "variety": variety})
+                 "variety": variety, **(dict(zip(("starts", "steps"), mix))
+                                        if mix else {})})
         return c["run"]
 
     def change(self, name, **more):
@@ -103,6 +104,33 @@ def test_on_day_1_every_change_gets_its_first_batch_before_any_second(lab):
     lab.change("three", order=0)
     lab.claim(at(2), "best", scores=BASE)
     assert lab.job(at(2, 4)) == ("second try", "one", ["one"])
+
+
+def test_a_lopsided_batch_is_compared_with_nothing(lab):
+    """30 Dec 2026: steps come out HARD three times as often as starts, and
+    the first run had 42 starts and 25 steps. A batch is half and half as
+    long as nothing breaks; one that is not says nothing about a change."""
+    lab.change("one", order=1)
+    lab.claim(at(), "baseline", scores=(67, 56, 6, 1), mix=(42, 25))
+    lab.claim(at(hour=4), "baseline", scores=BASE, mix=(50, 50))
+    assert lab.job(at(hour=8)) == ("baseline", None, [])
+    lab.claim(at(hour=8), "baseline", scores=BASE, mix=(52, 48))
+    assert sprint.pool(lab.state, [])["tries"] == 200
+    lab.claim(at(hour=12), "first try", "one", ["one"],
+              scores=(80, 60, 20, 1), mix=(60, 20))
+    assert sprint.judge(lab.state, at(hour=16)) == {}
+    assert lab.job(at(hour=16)) == ("first try", "one", ["one"])
+    lab.claim(at(hour=16), "first try", "one", ["one"],
+              scores=(80, 60, 20, 1), mix=(41, 39))
+    assert len(sprint.judge(lab.state, at(hour=20))["one"]["batches"]) == 1
+
+
+def test_the_status_says_which_batches_do_not_count(lab):
+    lab.claim(at(), "baseline", scores=(67, 56, 6, 1), mix=(42, 25))
+    lab.claim(at(hour=4), "baseline", scores=(38, 26, 0, 1), mix=(19, 19))
+    text = sprint.status(lab.state, at(hour=8))
+    assert "42 starts and 25 steps: not compared" in text
+    assert text.count("not compared") == 1
 
 
 def test_what_learns_from_earlier_batches_waits_for_one(lab):

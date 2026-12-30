@@ -169,6 +169,37 @@ def test_a_lost_answer_may_have_been_paid_for_so_it_stays_counted(
     assert spend_guard.spent(money) > 0.4
 
 
+def test_the_reason_a_call_failed_is_written_down(money, monkeypatch):
+    left = [Refused(502, None, "upstream request failed"), Refused(429)]
+
+    def call(body, limit_s=None, retries=None):
+        if left:
+            raise left.pop()
+        return answer()(body)
+    monkeypatch.setattr(llm_client, "_call_openai", call)
+    ask()
+    busy, cut = [r for r in lines(money) if r["kind"] == "failed"]
+    assert "429" in busy["error"]
+    assert cut["error"] == "Refused 502: upstream request failed"
+    assert cut["seconds"] >= 0 and cut["at"]
+    holds = [r["id"] for r in lines(money) if r["kind"] == "hold"]
+    assert [busy["id"], cut["id"]] == holds[:2]
+
+
+def test_the_reason_holds_no_key_and_names_no_tool(money, monkeypatch):
+    """The spend log goes to GitHub, where everyone can read it."""
+    def call(body, limit_s=None, retries=None):
+        raise Refused(401, "invalid_api_key", "Incorrect API key provided: "
+                      "sk-proj-ab12***********wxYZ. Sent by Anthropic.")
+    monkeypatch.setattr(llm_client, "_call_openai", call)
+    with pytest.raises(Refused):
+        ask()
+    text = money.read_text()
+    assert "Incorrect API key" in text
+    for word in ("sk-proj", "ab12", "wxYZ", "nthropic"):
+        assert word not in text
+
+
 def test_a_mistake_of_ours_is_not_asked_again(money, monkeypatch):
     tries = []
 

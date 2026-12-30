@@ -196,6 +196,38 @@ def test_a_slow_output_beside_an_array_read_past_its_end(tmp_path):
         assert got.ok is True, got.why
 
 
+def out_of_time(monkeypatch, *goals):
+    """The solver runs out of time on these questions."""
+    real = checks._cover
+
+    def cover(row, netlist, work, goal, *limit):
+        rc, *rest = real(row, netlist, work, goal, *limit)
+        return (checks.OUT_OF_TIME if goal in goals else rc, *rest)
+    monkeypatch.setattr(checks, "_cover", cover)
+
+
+@needs_tools
+def test_when_one_run_for_all_takes_too_long_the_easier_questions_are_asked(
+        tmp_path, monkeypatch):
+    """30 Dec 2026: two designs of the sprint's first run got "no answer".
+    One run that changes the registers and every output at once is hard to
+    search for; the rule lets each output change in a run of its own."""
+    out_of_time(monkeypatch, checks.ALL_AT_ONCE)
+    got = checks.busy(row(slow(40)), tmp_path)
+    assert got.ok is True, got.why
+    assert got.numbers["outputs_in_a_run_of_their_own"]["late_o"] >= 40
+    still = checks.busy(row(PLAIN.replace("go && a[0]", "go && !go")),
+                        tmp_path)
+    assert still.ok is False and "`busy`" in still.why
+
+
+@needs_tools
+def test_no_time_for_the_registers_either_is_no_answer(tmp_path, monkeypatch):
+    out_of_time(monkeypatch, checks.ALL_AT_ONCE, checks.REGISTERS)
+    got = checks.busy(row(PLAIN), tmp_path)
+    assert got.ok is None and "ran out of time" in got.why
+
+
 @needs_tools
 def test_an_output_later_than_300_cycles_is_not_busy(tmp_path):
     got = checks.busy(row(slow(310)), tmp_path)

@@ -52,6 +52,7 @@ PDR_SEEDS = (1, 2, 3)   # pdr is asked again with each of these...
 PDR_AGAIN = 3           # ...for a third of the main try's time
 STEADY_S = 100
 NAMES_S = 60            # only to say which registers never change
+OUT_OF_TIME = 8         # what sby ends with when its time is up
 
 
 @dataclass
@@ -696,8 +697,10 @@ def busy(row, work):
         return Result(False, f"{len(fixed)} of its {first} outputs are set "
                       "to a plain number: " + ", ".join(
                           f"`{p}`" for p in fixed[:8]), numbers, logs)
-    if rc == 2:
-        # the registers without the outputs, which may take longer
+    if rc in (2, OUT_OF_TIME):
+        # the registers without the outputs, which may take longer. Also when
+        # one run for all of it took too long to look for (30 Dec 2026: two
+        # designs got no answer that way, and this answers in half a second)
         rc, said, logs["busy_registers"], td, *_ = _cover(
             row, netlist, work, REGISTERS)
         if rc == 2:
@@ -712,8 +715,9 @@ def busy(row, work):
                           + (f"; these never change: {names}"
                              if names else ""), numbers, logs)
     if rc != 0:
-        return Result(None, f"the 30-cycle run gave no answer (sby ended "
-                            f"with {rc})", numbers, logs)
+        return Result(None, "the 30-cycle run gave no answer ("
+                      + ("it ran out of time" if rc == OUT_OF_TIME else
+                         f"sby ended with {rc}") + ")", numbers, logs)
     moved = _last_moved(td, len(items))
     if moved is None:
         return Result(None, "the run sby found could not be read", numbers,
