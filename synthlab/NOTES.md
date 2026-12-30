@@ -30,3 +30,14 @@ batches.
 - Next: two batches of the starting setup, then the first tries of
   `tell-common-reasons`, `show-hard-designs`, `ask-for-bigger-designs` and
   `add-a-memory-more-often`: six batches, which is day 1.
+
+## 2026-12-30_run1
+- Changed: nothing. This is the first of the two batches of the starting setup.
+- Before: no batch of the sprint to compare with. The mid-November tries, as a guide only: hard 8.7%, kept 76%, variety 93%.
+- After: hard 9.0% (6 of 67 tries), kept 83.6% (56 of 67), variety 100%. The starts gave 2 HARD of 42 tried (5%), the extender's steps 4 of 25 (16%): adding a sub-unit 2 of 10, adding a memory 2 of 11, adding a second lane none of 4. These shares are close to November's.
+- Kept: nothing to judge, a baseline changes nothing.
+- Memory designs: 28 tried, 20 kept, 3 hard.
+- Why designs failed: (1) Fewer than 3 facts needed: 25 of the 50 kept designs that are not HARD, all of them starts (14 need one fact, 11 need two). No kept step by the extender failed this way. Opened `d0_004`, `d0_010` and `d0_022`: in each the property compares two records of the same event (a duplicate state machine, a shadow of the decoded word, a timer beside its valid bit), so one fact saying that the two records agree is enough. `d0_004` gives 10 facts and needs one. The wide data words do not touch the property. (2) pdr solves it: 13 (8 starts, 5 steps). Opened `d0_007`, `d0_016` and `d0_029`: the property rests on a little control state (a deadline of at most 3 steps, a sweep of 32 steps, 8-bit masks), whatever the width of the data beside it. Also: 7 failed "busy". Four of them come from `d0_003` or its children, which failed "busy" itself, so steps on such a parent mostly inherit the failure. The other 3 are `d0_003` and two steps whose 30-cycle run gave no answer (`d1_003`, `d1_014`: sby ended with 8). 5 were labeled "wrong".
+- Size: none of the 13 kept designs with 1000 or more bits of state was HARD, none of the 13 under 100 bits, but 6 of the 30 in between. Few designs, but bits in data that the property never reads do not seem to help.
+- Spent: $9.81, or $0.15 per try. The money ran out after 25 of the 42 steps, so this batch has more starts than steps, and starts come out HARD less often. Compare batches with that in mind.
+- Next: the second baseline batch, then `tell-common-reasons`, because it is aimed at the biggest reason (fewer than 3 facts needed). No new change was written: 5 are waiting already.
