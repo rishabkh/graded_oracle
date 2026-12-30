@@ -1,0 +1,461 @@
+{
+ "row": {
+  "id": "2026-12-30_run4_d1_011",
+  "generation": 1,
+  "parent": "2026-12-30_run4_d0_023",
+  "parent2": null,
+  "source_extension_id": "2026-12-30_19h25m46s_t004",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "added": "Add a seven-entry interrupt_request_queue submodule containing WORD_WIDTH-bit entries, read and write pointers, and an occupancy count. Its req_valid gates the moderator's IDLE acceptance, which writes state, arm_seen, deferred_pending, and vector_reg; req_head supplies vector_reg.",
+  "content_hash": "877dab523cc3e0d50c3a22aa7fc3f4505839b91bcace3c100c33e458145c5572",
+  "top_module": "interrupt_chain_moderator",
+  "clock": "clk",
+  "antecedents": [
+   "scope_open"
+  ],
+  "sanity_covers": [
+   "scope_open && start_event && arm_seen",
+   "scope_open && finish_event && arm_seen && start_seen",
+   "scope_open && state == DEFERRED && deferred_pending && cooldown != COUNT_ZERO"
+  ],
+  "verilog": "module interrupt_request_queue #(\n    parameter integer WORD_WIDTH = 64,\n    parameter integer DEPTH = 7\n) (\n    input wire clk,\n    input wire i_enable,\n    input wire i_valid,\n    output wire o_ready,\n    input wire [WORD_WIDTH-1:0] i_vector,\n    input wire i_retire,\n    output wire o_valid,\n    output wire [WORD_WIDTH-1:0] o_vector,\n    output reg [$clog2(DEPTH)-1:0] o_read,\n    output reg [$clog2(DEPTH)-1:0] o_write,\n    output reg [$clog2(DEPTH+1)-1:0] o_count\n);\n    localparam integer PTR_WIDTH = $clog2(DEPTH);\n    localparam integer LEVEL_WIDTH = $clog2(DEPTH+1);\n    reg [WORD_WIDTH-1:0] entries [0:DEPTH-1];\n    wire push, pop;\n    integer k;\n\n    assign o_ready = i_enable && (o_count < DEPTH);\n    assign o_valid = (o_count != 0);\n    assign o_vector = entries[o_read];\n    assign push = i_valid && o_ready;\n    assign pop = i_enable && i_retire && o_valid;\n\n    initial begin\n        o_read = {PTR_WIDTH{1'b0}};\n        o_write = {PTR_WIDTH{1'b0}};\n        o_count = {LEVEL_WIDTH{1'b0}};\n        for (k = 0; k < DEPTH; k = k + 1)\n            entries[k] = {WORD_WIDTH{1'b0}};\n    end\n\n    always @(posedge clk) begin\n        if (i_enable) begin\n            if (push) begin\n                entries[o_write] <= i_vector;\n                if (o_write == DEPTH-1)\n                    o_write <= {PTR_WIDTH{1'b0}};\n                else\n                    o_write <= o_write + 1'b1;\n            end\n            if (pop) begin\n                if (o_read == DEPTH-1)\n                    o_read <= {PTR_WIDTH{1'b0}};\n                else\n                    o_read <= o_read + 1'b1;\n            end\n            case ({push, pop})\n                2'b10: o_count <= o_count + 1'b1;\n                2'b01: o_count <= o_count - 1'b1;\n                default: o_count <= o_count;\n            endcase\n        end\n    end\nendmodule\n\nmodule interrupt_chain_moderator #(\n    parameter integer WORD_WIDTH = 64,\n    parameter integer COUNT_WIDTH = 64,\n    parameter [COUNT_WIDTH-1:0] MIN_INTERVAL = 64'd4,\n    parameter integer REQ_DEPTH = 7\n) (\n    input  wire                  clk,\n    input  wire                  i_enable,\n    input  wire                  i_req_valid,\n    output wire                  o_req_ready,\n    input  wire [WORD_WIDTH-1:0]  i_req_vector,\n    input  wire                  i_scope_begin,\n    input  wire                  i_scope_end,\n    output wire                  o_irq,\n    output wire [WORD_WIDTH-1:0]  o_irq_vector,\n    output wire                  o_deferred,\n    output wire [$clog2(REQ_DEPTH+1)-1:0] o_queued\n);\n\n    localparam [COUNT_WIDTH-1:0] COUNT_ZERO = {COUNT_WIDTH{1'b0}};\n    localparam [COUNT_WIDTH-1:0] COUNT_ONE = {{(COUNT_WIDTH-1){1'b0}}, 1'b1};\n\n    typedef enum logic [1:0] {\n        IDLE     = 2'b00,\n        DEFERRED = 2'b01,\n        STARTED  = 2'b10\n    } state_t;\n\n    state_t state;\n    reg [COUNT_WIDTH-1:0] cooldown;\n    reg [WORD_WIDTH-1:0] vector_reg;\n    reg deferred_pending;\n    reg arm_seen;\n    reg start_seen;\n    reg start_event;\n    reg finish_event;\n    reg scope_open;\n\n    localparam integer REQ_PTR_WIDTH = $clog2(REQ_DEPTH);\n    localparam integer REQ_LEVEL_WIDTH = $clog2(REQ_DEPTH+1);\n    wire [WORD_WIDTH-1:0] req_head;\n    wire [REQ_LEVEL_WIDTH-1:0] req_count;\n    wire [REQ_PTR_WIDTH-1:0] req_read, req_write;\n    wire req_valid, req_retire;\n\n    initial begin\n        state = IDLE;\n        cooldown = COUNT_ZERO;\n        vector_reg = {WORD_WIDTH{1'b0}};\n        deferred_pending = 1'b0;\n        arm_seen = 1'b0;\n        start_seen = 1'b0;\n        start_event = 1'b0;\n        finish_event = 1'b0;\n        scope_open = 1'b0;\n    end\n\n    assign req_retire = i_enable && (state == STARTED);\n    assign o_queued = req_count;\n    interrupt_request_queue #(\n        .WORD_WIDTH(WORD_WIDTH), .DEPTH(REQ_DEPTH)\n    ) pending_requests (\n        .clk(clk), .i_enable(i_enable),\n        .i_valid(i_req_valid), .o_ready(o_req_ready), .i_vector(i_req_vector),\n        .i_retire(req_retire), .o_valid(req_valid), .o_vector(req_head),\n        .o_read(req_read), .o_write(req_write), .o_count(req_count)\n    );\n\n    // Keep each queued descriptor reserved until interrupt completion.\n    assign o_deferred = deferred_pending;\n    assign o_irq = finish_event;\n    assign o_irq_vector = vector_reg;\n\n    // Interrupt delivery is autonomous after acceptance. The processor-facing\n    // interrupt is a level, stretched whenever the common enable is low.\n    always @(posedge clk) begin\n        if (i_enable) begin\n            if (i_scope_end)\n                scope_open <= 1'b0;\n            else if (i_scope_begin)\n                scope_open <= 1'b1;\n\n            start_event <= 1'b0;\n            finish_event <= 1'b0;\n\n            if (cooldown != COUNT_ZERO)\n                cooldown <= cooldown - COUNT_ONE;\n\n            case (state)\n                IDLE: begin\n                    // Retire the previous descriptor's ordering evidence.\n                    arm_seen <= 1'b0;\n                    start_seen <= 1'b0;\n                    deferred_pending <= 1'b0;\n\n                    if (req_valid) begin\n                        vector_reg <= req_head;\n                        arm_seen <= 1'b1;\n                        deferred_pending <= 1'b1;\n                        state <= DEFERRED;\n                    end\n                end\n\n                DEFERRED: begin\n                    // Arming precedes starting; cooldown needs no new request.\n                    if (cooldown == COUNT_ZERO) begin\n                        deferred_pending <= 1'b0;\n                        start_seen <= 1'b1;\n                        start_event <= 1'b1;\n                        state <= STARTED;\n                    end\n                end\n\n                STARTED: begin\n                    // Finish presents the interrupt and restarts moderation.\n                    // Keep the descriptor's evidence through this event.\n                    finish_event <= 1'b1;\n                    cooldown <= MIN_INTERVAL;\n                    state <= IDLE;\n                end\n\n                default: begin\n                    state <= IDLE;\n                    deferred_pending <= 1'b0;\n                    arm_seen <= 1'b0;\n                    start_seen <= 1'b0;\n                end\n            endcase\n        end\n    end\n\n    always @(posedge clk) begin\n        if (start_event) begin\n            assert ((req_count != 0) && (vector_reg == req_head));\n        end\n    end\n\n    // Scoped chain precedence: arm before start, then start before finish.\n    always @(posedge clk) begin\n        if (scope_open) begin\n            assert (!(start_event || finish_event) || arm_seen);\n            assert (!finish_event || start_seen);\n        end\n    end\n\nendmodule",
+  "property": [
+   "(req_count != 0) && (vector_reg == req_head)",
+   "!(start_event || finish_event) || arm_seen",
+   "!finish_event || start_seen"
+  ],
+  "invariants": [
+   "(state == IDLE) || (state == DEFERRED) || (state == STARTED)",
+   "deferred_pending == (state == DEFERRED)",
+   "arm_seen == (deferred_pending || (state == STARTED) || finish_event)",
+   "start_seen == ((state == STARTED) || finish_event)",
+   "!start_event || (state == STARTED)",
+   "!finish_event || (state == IDLE)",
+   "cooldown <= MIN_INTERVAL",
+   "(state != STARTED) || (cooldown == COUNT_ZERO)",
+   "!finish_event || (cooldown == MIN_INTERVAL)",
+   "req_read < REQ_DEPTH",
+   "req_write < REQ_DEPTH",
+   "({1'b0, req_read} + {1'b0, req_count}) == ({1'b0, req_write} + (((req_write < req_read) || (req_count == REQ_DEPTH)) ? REQ_DEPTH : 0))",
+   "(state == IDLE) || ((req_count != 0) && (vector_reg == req_head))"
+  ],
+  "metrics": {
+   "state_bits": 593,
+   "coi_ratio": 0.146,
+   "pdr_wall_s": 72.09411599099985,
+   "engine_alone": "proved",
+   "without_main_s": 141.0980048220008,
+   "clause_count": 13,
+   "invariant_templates": [
+    "( id == id ) || ( id == id ) || ( id == id )",
+    "id == ( id == id )",
+    "id == ( id || ( id == id ) || id )",
+    "id == ( ( id == id ) || id )",
+    "! id || ( id == id )",
+    "! id || ( id == id )",
+    "id <= id",
+    "( id != id ) || ( id == id )",
+    "! id || ( id == id )",
+    "id < id",
+    "id < id",
+    "( id + id ) == ( id + ( ( ( id < id ) || ( id == id ) ) ? id : N ) )",
+    "( id == id ) || ( ( id != N ) && ( id == id ) )"
+   ]
+  }
+ },
+ "record": {
+  "extension_id": "2026-12-30_19h25m46s_t004",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "k": 1,
+  "parent_id": "2026-12-30_run4_d0_023",
+  "parent2_id": null,
+  "batch_task": 4,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "42afabd74e0c",
+  "usage": {
+   "input": 6034,
+   "output": 13827
+  },
+  "new_state": "Add a seven-entry interrupt_request_queue submodule containing WORD_WIDTH-bit entries, read and write pointers, and an occupancy count. Its req_valid gates the moderator's IDLE acceptance, which writes state, arm_seen, deferred_pending, and vector_reg; req_head supplies vector_reg. The unit reads the existing state through req_retire and retains the active descriptor until STARTED completes. Occupancy is exposed as o_queued. One new top-level assertion checks that a start event still refers to the resident queue-front descriptor.",
+  "coupling": "While the moderator is DEFERRED or STARTED, the request queue must retain a nonempty front entry whose vector equals vector_reg.",
+  "induction_gap": "Take state=DEFERRED, deferred_pending=1, arm_seen=1, start_seen=0, start_event=0, finish_event=0, cooldown=COUNT_ZERO, vector_reg=0, scope_open=1, req_count=0, req_read=req_write=0, and all queue entries zero. Every parent invariant and both old assertions hold; the new assertion is initially inactive. With i_enable=0, this state persists indefinitely, including twenty induction steps. Then set i_enable=1 with i_req_valid=0 and both scope inputs low. One enabled transition produces STARTED and start_event=1 while req_count remains zero, violating the new assertion. The state is unreachable because entering DEFERRED requires a resident entry that cannot retire until STARTED completes.",
+  "why_parent_insufficient": "All nine parent clauses hold in the described state: they constrain moderator sequencing and cooldown but never connect an active descriptor to queue occupancy or queue data. They therefore permit DEFERRED with an empty queue, and continue to hold when that state produces start_event. The new assertion requires the missing ownership and data coupling.",
+  "patch": "+ module interrupt_request_queue #(\n+     parameter integer WORD_WIDTH = 64,\n+     parameter integer DEPTH = 7\n+ ) (\n+     input wire clk,\n+     input wire i_enable,\n+     input wire i_valid,\n+     output wire o_ready,\n+     input wire [WORD_WIDTH-1:0] i_vector,\n+     input wire i_retire,\n+     output wire o_valid,\n+     output wire [WORD_WIDTH-1:0] o_vector,\n+     output reg [$clog2(DEPTH)-1:0] o_read,\n+     output reg [$clog2(DEPTH)-1:0] o_write,\n+     output reg [$clog2(DEPTH+1)-1:0] o_count\n+ );\n+     localparam integer PTR_WIDTH = $clog2(DEPTH);\n+     localparam integer LEVEL_WIDTH = $clog2(DEPTH+1);\n+     reg [WORD_WIDTH-1:0] entries [0:DEPTH-1];\n+     wire push, pop;\n+     integer k;\n+\n+     assign o_ready = i_enable && (o_count < DEPTH);\n+     assign o_valid = (o_count != 0);\n+     assign o_vector = entries[o_read];\n+     assign push = i_valid && o_ready;\n+     assign pop = i_enable && i_retire && o_valid;\n+\n+     initial begin\n+         o_read = {PTR_WIDTH{1'b0}};\n+         o_write = {PTR_WIDTH{1'b0}};\n+         o_count = {LEVEL_WIDTH{1'b0}};\n+         for (k = 0; k < DEPTH; k = k + 1)\n+             entries[k] = {WORD_WIDTH{1'b0}};\n+     end\n+\n+     always @(posedge clk) begin\n+         if (i_enable) begin\n+             if (push) begin\n+                 entries[o_write] <= i_vector;\n+                 if (o_write == DEPTH-1)\n+                     o_write <= {PTR_WIDTH{1'b0}};\n+                 else\n+                     o_write <= o_write + 1'b1;\n+             end\n+             if (pop) begin\n+                 if (o_read == DEPTH-1)\n+                     o_read <= {PTR_WIDTH{1'b0}};\n+                 else\n+                     o_read <= o_read + 1'b1;\n+             end\n+             case ({push, pop})\n+                 2'b10: o_count <= o_count + 1'b1;\n+                 2'b01: o_count <= o_count - 1'b1;\n+                 default: o_count <= o_count;\n+             endcase\n+         end\n+     end\n+ endmodule\n+\n@@ module interrupt_chain_moderator #( @@\n@@     parameter integer WORD_WIDTH = 64, @@\n@@     parameter integer COUNT_WIDTH = 64, @@\n-     parameter [COUNT_WIDTH-1:0] MIN_INTERVAL = 64'd4\n+     parameter [COUNT_WIDTH-1:0] MIN_INTERVAL = 64'd4,\n+     parameter integer REQ_DEPTH = 7\n@@     output wire [WORD_WIDTH-1:0]  o_irq_vector, @@\n-     output wire                  o_deferred\n+     output wire                  o_deferred,\n+     output wire [$clog2(REQ_DEPTH+1)-1:0] o_queued\n@@     reg scope_open; @@\n+\n+     localparam integer REQ_PTR_WIDTH = $clog2(REQ_DEPTH);\n+     localparam integer REQ_LEVEL_WIDTH = $clog2(REQ_DEPTH+1);\n+     wire [WORD_WIDTH-1:0] req_head;\n+     wire [REQ_LEVEL_WIDTH-1:0] req_count;\n+     wire [REQ_PTR_WIDTH-1:0] req_read, req_write;\n+     wire req_valid, req_retire;\n@@         scope_open = 1'b0; @@\n@@     end @@\n+\n+     assign req_retire = i_enable && (state == STARTED);\n+     assign o_queued = req_count;\n+     interrupt_request_queue #(\n+         .WORD_WIDTH(WORD_WIDTH), .DEPTH(REQ_DEPTH)\n+     ) pending_requests (\n+         .clk(clk), .i_enable(i_enable),\n+         .i_valid(i_req_valid), .o_ready(o_req_ready), .i_vector(i_req_vector),\n+         .i_retire(req_retire), .o_valid(req_valid), .o_vector(req_head),\n+         .o_read(req_read), .o_write(req_write), .o_count(req_count)\n+     );\n-     // One outstanding interrupt descriptor; refusal is explicit.\n-     assign o_req_ready = i_enable && (state == IDLE);\n+     // Keep each queued descriptor reserved until interrupt completion.\n@@                 IDLE: begin @@\n=                     deferred_pending <= 1'b0;\n-                     if (i_req_valid && o_req_ready) begin\n+                     if (req_valid) begin\n-                         vector_reg <= i_req_vector;\n+                         vector_reg <= req_head;\n@@             endcase @@\n@@         end @@\n@@     end @@\n+\n+     always @(posedge clk) begin\n+         if (start_event) begin\n+             assert ((req_count != 0) && (vector_reg == req_head));\n+         end\n+     end",
+  "dispositions": [
+   {
+    "reason": "The queue does not change the moderator's state encoding.",
+    "status": "kept",
+    "clause": "(state == IDLE) || (state == DEFERRED) || (state == STARTED)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Deferred status still follows the moderator state.",
+    "status": "kept",
+    "clause": "deferred_pending == (state == DEFERRED)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Dequeuing changes acceptance timing, not the lifetime of arming evidence.",
+    "status": "kept",
+    "clause": "arm_seen == (deferred_pending || (state == STARTED) || finish_event)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Starting and finishing retain their original sequencing.",
+    "status": "kept",
+    "clause": "start_seen == ((state == STARTED) || finish_event)",
+    "replaced_by": []
+   },
+   {
+    "reason": "The start event is still generated only on entry to STARTED.",
+    "status": "kept",
+    "clause": "!start_event || (state == STARTED)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Completion still returns the moderator to IDLE.",
+    "status": "kept",
+    "clause": "!finish_event || (state == IDLE)",
+    "replaced_by": []
+   },
+   {
+    "reason": "The queue does not change cooldown arithmetic.",
+    "status": "kept",
+    "clause": "cooldown <= MIN_INTERVAL",
+    "replaced_by": []
+   },
+   {
+    "reason": "A queued descriptor still starts only after cooldown expires.",
+    "status": "kept",
+    "clause": "(state != STARTED) || (cooldown == COUNT_ZERO)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Completion still reloads the same moderation interval.",
+    "status": "kept",
+    "clause": "!finish_event || (cooldown == MIN_INTERVAL)",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "i_enable && o_irq",
+    "held": "{1'b0, req_count} + finish_event",
+    "inputs": [
+     {
+      "offer": "i_enable && i_req_valid",
+      "ready": "o_req_ready"
+     }
+    ],
+    "flush": "",
+    "name": "buffered requests through interrupt delivery"
+   }
+  ],
+  "invariants": [
+   "(state == IDLE) || (state == DEFERRED) || (state == STARTED)",
+   "deferred_pending == (state == DEFERRED)",
+   "arm_seen == (deferred_pending || (state == STARTED) || finish_event)",
+   "start_seen == ((state == STARTED) || finish_event)",
+   "!start_event || (state == STARTED)",
+   "!finish_event || (state == IDLE)",
+   "cooldown <= MIN_INTERVAL",
+   "(state != STARTED) || (cooldown == COUNT_ZERO)",
+   "!finish_event || (cooldown == MIN_INTERVAL)",
+   "req_read < REQ_DEPTH",
+   "req_write < REQ_DEPTH",
+   "({1'b0, req_read} + {1'b0, req_count}) == ({1'b0, req_write} + (((req_write < req_read) || (req_count == REQ_DEPTH)) ? REQ_DEPTH : 0))",
+   "(state == IDLE) || ((req_count != 0) && (vector_reg == req_head))"
+  ],
+  "child_verilog": "module interrupt_request_queue #(\n    parameter integer WORD_WIDTH = 64,\n    parameter integer DEPTH = 7\n) (\n    input wire clk,\n    input wire i_enable,\n    input wire i_valid,\n    output wire o_ready,\n    input wire [WORD_WIDTH-1:0] i_vector,\n    input wire i_retire,\n    output wire o_valid,\n    output wire [WORD_WIDTH-1:0] o_vector,\n    output reg [$clog2(DEPTH)-1:0] o_read,\n    output reg [$clog2(DEPTH)-1:0] o_write,\n    output reg [$clog2(DEPTH+1)-1:0] o_count\n);\n    localparam integer PTR_WIDTH = $clog2(DEPTH);\n    localparam integer LEVEL_WIDTH = $clog2(DEPTH+1);\n    reg [WORD_WIDTH-1:0] entries [0:DEPTH-1];\n    wire push, pop;\n    integer k;\n\n    assign o_ready = i_enable && (o_count < DEPTH);\n    assign o_valid = (o_count != 0);\n    assign o_vector = entries[o_read];\n    assign push = i_valid && o_ready;\n    assign pop = i_enable && i_retire && o_valid;\n\n    initial begin\n        o_read = {PTR_WIDTH{1'b0}};\n        o_write = {PTR_WIDTH{1'b0}};\n        o_count = {LEVEL_WIDTH{1'b0}};\n        for (k = 0; k < DEPTH; k = k + 1)\n            entries[k] = {WORD_WIDTH{1'b0}};\n    end\n\n    always @(posedge clk) begin\n        if (i_enable) begin\n            if (push) begin\n                entries[o_write] <= i_vector;\n                if (o_write == DEPTH-1)\n                    o_write <= {PTR_WIDTH{1'b0}};\n                else\n                    o_write <= o_write + 1'b1;\n            end\n            if (pop) begin\n                if (o_read == DEPTH-1)\n                    o_read <= {PTR_WIDTH{1'b0}};\n                else\n                    o_read <= o_read + 1'b1;\n            end\n            case ({push, pop})\n                2'b10: o_count <= o_count + 1'b1;\n                2'b01: o_count <= o_count - 1'b1;\n                default: o_count <= o_count;\n            endcase\n        end\n    end\nendmodule\n\nmodule interrupt_chain_moderator #(\n    parameter integer WORD_WIDTH = 64,\n    parameter integer COUNT_WIDTH = 64,\n    parameter [COUNT_WIDTH-1:0] MIN_INTERVAL = 64'd4,\n    parameter integer REQ_DEPTH = 7\n) (\n    input  wire                  clk,\n    input  wire                  i_enable,\n    input  wire                  i_req_valid,\n    output wire                  o_req_ready,\n    input  wire [WORD_WIDTH-1:0]  i_req_vector,\n    input  wire                  i_scope_begin,\n    input  wire                  i_scope_end,\n    output wire                  o_irq,\n    output wire [WORD_WIDTH-1:0]  o_irq_vector,\n    output wire                  o_deferred,\n    output wire [$clog2(REQ_DEPTH+1)-1:0] o_queued\n);\n\n    localparam [COUNT_WIDTH-1:0] COUNT_ZERO = {COUNT_WIDTH{1'b0}};\n    localparam [COUNT_WIDTH-1:0] COUNT_ONE = {{(COUNT_WIDTH-1){1'b0}}, 1'b1};\n\n    typedef enum logic [1:0] {\n        IDLE     = 2'b00,\n        DEFERRED = 2'b01,\n        STARTED  = 2'b10\n    } state_t;\n\n    state_t state;\n    reg [COUNT_WIDTH-1:0] cooldown;\n    reg [WORD_WIDTH-1:0] vector_reg;\n    reg deferred_pending;\n    reg arm_seen;\n    reg start_seen;\n    reg start_event;\n    reg finish_event;\n    reg scope_open;\n\n    localparam integer REQ_PTR_WIDTH = $clog2(REQ_DEPTH);\n    localparam integer REQ_LEVEL_WIDTH = $clog2(REQ_DEPTH+1);\n    wire [WORD_WIDTH-1:0] req_head;\n    wire [REQ_LEVEL_WIDTH-1:0] req_count;\n    wire [REQ_PTR_WIDTH-1:0] req_read, req_write;\n    wire req_valid, req_retire;\n\n    initial begin\n        state = IDLE;\n        cooldown = COUNT_ZERO;\n        vector_reg = {WORD_WIDTH{1'b0}};\n        deferred_pending = 1'b0;\n        arm_seen = 1'b0;\n        start_seen = 1'b0;\n        start_event = 1'b0;\n        finish_event = 1'b0;\n        scope_open = 1'b0;\n    end\n\n    assign req_retire = i_enable && (state == STARTED);\n    assign o_queued = req_count;\n    interrupt_request_queue #(\n        .WORD_WIDTH(WORD_WIDTH), .DEPTH(REQ_DEPTH)\n    ) pending_requests (\n        .clk(clk), .i_enable(i_enable),\n        .i_valid(i_req_valid), .o_ready(o_req_ready), .i_vector(i_req_vector),\n        .i_retire(req_retire), .o_valid(req_valid), .o_vector(req_head),\n        .o_read(req_read), .o_write(req_write), .o_count(req_count)\n    );\n\n    // Keep each queued descriptor reserved until interrupt completion.\n    assign o_deferred = deferred_pending;\n    assign o_irq = finish_event;\n    assign o_irq_vector = vector_reg;\n\n    // Interrupt delivery is autonomous after acceptance. The processor-facing\n    // interrupt is a level, stretched whenever the common enable is low.\n    always @(posedge clk) begin\n        if (i_enable) begin\n            if (i_scope_end)\n                scope_open <= 1'b0;\n            else if (i_scope_begin)\n                scope_open <= 1'b1;\n\n            start_event <= 1'b0;\n            finish_event <= 1'b0;\n\n            if (cooldown != COUNT_ZERO)\n                cooldown <= cooldown - COUNT_ONE;\n\n            case (state)\n                IDLE: begin\n                    // Retire the previous descriptor's ordering evidence.\n                    arm_seen <= 1'b0;\n                    start_seen <= 1'b0;\n                    deferred_pending <= 1'b0;\n\n                    if (req_valid) begin\n                        vector_reg <= req_head;\n                        arm_seen <= 1'b1;\n                        deferred_pending <= 1'b1;\n                        state <= DEFERRED;\n                    end\n                end\n\n                DEFERRED: begin\n                    // Arming precedes starting; cooldown needs no new request.\n                    if (cooldown == COUNT_ZERO) begin\n                        deferred_pending <= 1'b0;\n                        start_seen <= 1'b1;\n                        start_event <= 1'b1;\n                        state <= STARTED;\n                    end\n                end\n\n                STARTED: begin\n                    // Finish presents the interrupt and restarts moderation.\n                    // Keep the descriptor's evidence through this event.\n                    finish_event <= 1'b1;\n                    cooldown <= MIN_INTERVAL;\n                    state <= IDLE;\n                end\n\n                default: begin\n                    state <= IDLE;\n                    deferred_pending <= 1'b0;\n                    arm_seen <= 1'b0;\n                    start_seen <= 1'b0;\n                end\n            endcase\n        end\n    end\n\n    always @(posedge clk) begin\n        if (start_event) begin\n            assert ((req_count != 0) && (vector_reg == req_head));\n        end\n    end\n\n    // Scoped chain precedence: arm before start, then start before finish.\n    always @(posedge clk) begin\n        if (scope_open) begin\n            assert (!(start_event || finish_event) || arm_seen);\n            assert (!finish_event || start_seen);\n        end\n    end\n\nendmodule",
+  "new_inputs": [],
+  "own_property": "(req_count != 0) && (vector_reg == req_head)",
+  "p2_new_ids": [
+   "req_count",
+   "req_head",
+   "vector_reg"
+  ],
+  "parent_state_bits": 136,
+  "child_state_bits": 593,
+  "state_grew": true,
+  "new_identifiers": [
+   "DEPTH",
+   "LEVEL_WIDTH",
+   "PTR_WIDTH",
+   "REQ_DEPTH",
+   "REQ_LEVEL_WIDTH",
+   "REQ_PTR_WIDTH",
+   "clog2",
+   "entries",
+   "for",
+   "i_retire",
+   "i_valid",
+   "i_vector",
+   "interrupt_request_queue",
+   "k",
+   "o_count",
+   "o_queued",
+   "o_read",
+   "o_ready",
+   "o_valid",
+   "o_vector",
+   "o_write",
+   "pending_requests",
+   "pop",
+   "push",
+   "req_count",
+   "req_head",
+   "req_read",
+   "req_retire",
+   "req_valid",
+   "req_write"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2026-12-30_19h25m46s_t004_d0_023_ba2e8f",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 1.5,
+   "reset": null,
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_19h25m46s_t004_d0_023_ba2e8f/nothing_lost/nothing_lost_bmc_3207ea13/job"
+  },
+  "freeze_check": {
+   "result": "moves",
+   "moved": 171,
+   "still": 7,
+   "last_move": 1992,
+   "channels": [
+    {
+     "name": "i_req",
+     "valid": "i_req_valid",
+     "ready": "o_req_ready",
+     "side": "in"
+    }
+   ]
+  },
+  "p2_unaided_tier": "NOT_INDUCTIVE",
+  "p2_unaided_result": {
+   "tier": 4,
+   "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+   "runs": [
+    {
+     "mode": "prove",
+     "rc": 4,
+     "depth": 20,
+     "engine": "smtbmc yices",
+     "duration_s": 120.09692911899947,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_19h25m46s_t004_d0_023_ba2e8f/p2_alone/interrupt_chain_moderator_prove_02b5b1bb/job",
+     "log_excerpt": "SBY 19:31:20 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 19:31:20 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY 19:31:20 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY 19:31:20 [job] engine_0.induction: finished (returncode=1)\nSBY 19:31:20 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 19:31:20 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY 19:31:20 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY 19:31:20 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY 19:31:20 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY 19:31:20 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 9..\nSBY 19:31:21 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 10..\nSBY 19:31:21 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 10..\nSBY 19:31:21 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 11..\nSBY 19:31:21 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 11..\nSBY 19:31:23 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 12..\nSBY 19:31:23 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 12..\nSBY 19:31:25 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 13..\nSBY 19:31:25 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 13..\nSBY 19:31:30 [job] engine_0.basecase: ##   0:00:10  Checking assumptions in step 14..\nSBY 19:31:30 [job] engine_0.basecase: ##   0:00:10  Checking assertions in step 14..\nSBY 19:31:38 [job] engine_0.basecase: ##   0:00:17  Checking assumptions in step 15..\nSBY 19:31:38 [job] engine_0.basecase: ##   0:00:17  Checking assertions in step 15..\nSBY 19:31:47 [job] engine_0.basecase: ##   0:00:26  Checking assumptions in step 16..\nSBY 19:31:47 [job] engine_0.basecase: ##   0:00:26  Checking assertions in step 16..\nSBY 19:31:58 [job] engine_0.basecase: ##   0:00:38  Checking assumptions in step 17..\nSBY 19:31:58 [job] engine_0.basecase: ##   0:00:38  Checking assertions in step 17..\nSBY 19:32:19 [job] engine_0.basecase: ##   0:00:59  Checking assumptions in step 18..\nSBY 19:32:19 [job] engine_0.basecase: ##   0:00:59  Checking assertions in step 18..\nSBY 19:32:44 [job] engine_0.basecase: ##   0:01:24  Checking assumptions in step 19..\nSBY 19:32:44 [job] engine_0.basecase: ##   0:01:24  Checking assertions in step 19..\nSBY 19:33:20 [job] engine_0.basecase: ##   0:01:59  Status: passed\nSBY 19:33:20 [job] engine_0.basecase: finished (returncode=0)\nSBY 19:33:20 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 19:33:20 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:01:59 (119)\nSBY 19:33:20 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:01:59 (119)\nSBY 19:33:20 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 19:33:20 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 19:33:20 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 19:33:20 [job] summary:   failed assertion interrupt_chain_moderator._witness_.check_assert_interrupt_chain_moderator_sv_194_9 at interrupt_chain_moderator.sv:194.13-194.66\nSBY 19:33:20 [job] DONE (UNKNOWN, rc=4)",
+     "trace_paths": [
+      "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_19h25m46s_t004_d0_023_ba2e8f/p2_alone/interrupt_chain_moderator_prove_02b5b1bb/job/engine_0/trace_induct.vcd"
+     ],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": null,
+     "notes": [
+      "vacuity_check: not_applicable (no antecedent)"
+     ],
+     "failed_assert_lines": [
+      194
+     ],
+     "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    clk = 1\n    cooldown = 64'h0000000000000000\n    deferred_pending = 0\n    finish_event = 0\n    i_enable = 0\n    i_req_valid = 0\n    i_req_vector = 64'h0000000000000000\n    i_scope_begin = 0\n    i_scope_end = 0\n    o_deferred = 0\n    o_irq = 0\n    o_irq_vector = 64'h8000000000000000\n    o_queued = 3'h4\n    o_req_ready = 0\n    clk = 1\n    entries<0> = 64'h0000000000000000\n    entries<4> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    i_enable = 0\n    i_retire = 0\n    i_valid = 0\n    i_vector = 64'h0000000000000000\n    k = 32'h00000007\n    o_count = 3'h4\n    o_read = 3'h0\n    o_ready = 0\n    o_valid = 1\n    o_vector = 64'h0000000000000000\n    o_write = 3'h4\n    pop = 0\n    push = 0\n    req_count = 3'h4\n    req_head = 64'h0000000000000000\n    req_read = 3'h0\n    req_retire = 0\n    req_valid = 1\n    req_write = 3'h4\n    start_event = 0\n    state = 2'h1\n    vector_reg = 64'h8000000000000000\n  At failure (step 21):\n    clk = 1\n    cooldown = 64'h0000000000000000\n    deferred_pending = 0\n    finish_event = 0\n    i_enable = 0\n    i_req_valid = 0\n    i_req_vector = 64'h0000000000000000\n    i_scope_begin = 0\n    i_scope_end = 0\n    o_deferred = 0\n    o_irq = 0\n    o_irq_vector = 64'h8000000000000000\n    o_queued = 3'h4\n    o_req_ready = 0\n    clk = 1\n    entries<0> = 64'h0000000000000000\n    entries<4> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    i_enable = 0\n    i_retire = 0\n    i_valid = 0\n    i_vector = 64'h0000000000000000\n    k = 32'h00000007\n    o_count = 3'h4\n    o_read = 3'h0\n    o_ready = 0\n    o_valid = 1\n    o_vector = 64'h0000000000000000\n    o_write = 3'h4\n    pop = 0\n    push = 0\n    req_count = 3'h4\n    req_head = 64'h0000000000000000\n    req_read = 3'h0\n    req_retire = 0\n    req_valid = 1\n    req_write = 3'h4\n    start_event = 1\n    state = 2'h2\n    vector_reg = 64'h8000000000000000",
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_19h25m46s_t004_d0_023_ba2e8f/p2_alone/interrupt_chain_moderator_prove_02b5b1bb/job/logfile.txt"
+    },
+    {
+     "mode": "prove",
+     "rc": 8,
+     "depth": 20,
+     "engine": "abc pdr",
+     "duration_s": 121.38275007799894,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_19h25m46s_t004_d0_023_ba2e8f/p2_alone/interrupt_chain_moderator_pdr2nd_prove_a765d72a/job",
+     "log_excerpt": "SBY 19:34:58 [job] engine_0: 41 : ... 300 101 480 383 158 85 105 155 402 521 1852 1689 2423 ~15        5   529     51.15 sec  T/O =  0  PRV =  0\nSBY 19:34:58 [job] engine_0: 41 : ... 300 101 480 383 158 85 105 155 402 521 1852 1721 2451 ~15        8   529     51.29 sec  T/O =  0  PRV =  0\nSBY 19:34:58 [job] engine_0: 41 : ... 300 101 480 383 158 85 105 155 402 521 1852 1748 2485 ~15        9   529     51.53 sec  T/O =  0  PRV =  0\nSBY 19:34:58 [job] engine_0: 41 : ... 300 101 480 383 158 85 105 155 402 521 1852 1776 2517 ~15        6   529     51.73 sec  T/O =  0  PRV =  0\nSBY 19:34:59 [job] engine_0: 41 : ... 300 101 480 383 158 85 105 155 402 521 1852 1807 2547 ~15       10   529     51.92 sec  T/O =  0  PRV =  0\nSBY 19:34:59 [job] engine_0: 41 : ... 300 101 480 383 158 85 105 155 402 521 1852 1834 2585 ~15        7   529     52.07 sec  T/O =  0  PRV =  0\nSBY 19:34:59 [job] engine_0: 41 : ... 300 101 480 383 158 85 105 155 402 521 1852 1865 2615 ~15        6   529     52.24 sec  T/O =  0  PRV =  0\nSBY 19:34:59 [job] engine_0: 41 : ... 300 101 480 383 158 85 105 155 402 521 1852 1894 2644 ~15        9   529     52.46 sec  T/O =  0  PRV =  0\nSBY 19:34:59 [job] engine_0: 41 : ... 300 101 480 383 158 85 105 155 402 521 1852 1922 2676 ~15       10   529     52.61 sec  T/O =  0  PRV =  0\nSBY 19:34:59 [job] engine_0: 41 : ... 300 101 480 383 158 85 105 155 402 521 1852 1953 2708 ~15        8   529     52.80 sec  T/O =  0  PRV =  0\nSBY 19:35:00 [job] engine_0: 41 : ... 300 101 480 383 158 85 105 155 402 521 1852 1980 2742 ~15        7   529     52.96 sec  T/O =  0  PRV =  0\nSBY 19:35:00 [job] engine_0: 41 : ... 300 101 480 383 158 85 105 155 402 521 1852 2010 2776 ~15        6   529     53.18 sec  T/O =  0  PRV =  0\nSBY 19:35:00 [job] engine_0: 41 : ... 300 101 480 383 158 85 105 155 402 521 1852 2035 2812 ~15        6   529     53.33 sec  T/O =  0  PRV =  0\nSBY 19:35:00 [job] engine_0: 41 : ... 300 101 480 383 158 85 105 155 402 521 1852 2061 2846 ~15        7   529     53.47 sec  T/O =  0  PRV =  0\nSBY 19:35:00 [job] engine_0: 41 : ... 300 101 480 383 158 85 105 155 402 521 1852 2087 2879 ~15       10   529     53.64 sec  T/O =  0  PRV =  0\nSBY 19:35:00 [job] engine_0: 41 : ... 300 101 480 383 158 85 105 155 402 521 1852 2107 2902 ~15        6   529     53.78 sec  T/O =  0  PRV =  0\nSBY 19:35:00 [job] engine_0: Timing out on output 0 in frame 41 (retrying in next anytime pass).\nSBY 19:35:00 [job] engine_0: 41 : ... 300 101 480 383 158 85 105 155 402 521 1852 2107 2902 ~15        0   529     53.78 sec  T/O =  1  PRV =  0\nSBY 19:35:04 [job] engine_0: 42 : ... 300 101 480 382 152 79 98 84 197 396 275 527 1778 3997 ~15       0   529     57.00 sec  T/O =  1  PRV =  0\nSBY 19:35:16 [job] engine_0: All outputs solved or timed out in frame 42.\nSBY 19:35:16 [job] engine_0: Starting new anytime pass, reusing clauses.\nSBY 19:35:16 [job] engine_0: Frame Clauses                                                     Max Queue Flops Time\nSBY 19:35:16 [job] engine_0: 1 : 0 11980 ~15                                                          0     0     11.05 sec  T/O =  0  PRV =  0\nSBY 19:35:16 [job] engine_0: 2 : 0 5 11975 ~15                                                        0     0     11.58 sec  T/O =  0  PRV =  0\nSBY 19:35:17 [job] engine_0: 3 : 0 5 6 11969 ~15                                                      0     0     12.11 sec  T/O =  0  PRV =  0\nSBY 19:35:17 [job] engine_0: 4 : 0 5 6 19 11950 ~15                                                   0     0     12.59 sec  T/O =  0  PRV =  0\nSBY 19:35:18 [job] engine_0: 5 : 0 5 6 19 135 11815 ~15                                               0     0     13.04 sec  T/O =  0  PRV =  0\nSBY 19:35:18 [job] engine_0: 6 : 0 5 6 19 135 9 11806 ~15                                             0     0     13.58 sec  T/O =  0  PRV =  0\nSBY 19:35:19 [job] engine_0: 7 : 0 5 6 19 135 9 16 11790 ~15                                          0     0     14.14 sec  T/O =  0  PRV =  0\nSBY 19:35:19 [job] engine_0: 8 : 0 5 6 19 135 9 16 9 11781 ~15                                        0     0     14.66 sec  T/O =  0  PRV =  0\nSBY 19:35:20 [job] engine_0: 9 : 0 5 6 19 135 9 16 9 135 11646 ~15                                    0     0     15.21 sec  T/O =  0  PRV =  0\nSBY 19:35:20 [job] engine_0: 10 : 0 5 6 19 135 9 16 9 135 22 11624 ~15                                 0     0     15.74 sec  T/O =  0  PRV =  0\nSBY 19:35:21 [job] engine_0: 11 : 0 5 6 19 135 9 16 9 135 22 156 11468 ~15                             0     0     16.41 sec  T/O =  0  PRV =  0\nSBY 19:35:21 [job] Reached TIMEOUT (120 seconds). Terminating all subprocesses.\nSBY 19:35:21 [job] engine_0: terminating process\nSBY 19:35:21 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:02:01 (121)\nSBY 19:35:21 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 19:35:21 [job] summary: engine_0 (abc pdr) did not return a status\nSBY 19:35:21 [job] summary: engine_0 did not produce any traces\nSBY 19:35:21 [job] DONE (TIMEOUT, rc=8)",
+     "trace_paths": [],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": null,
+     "notes": [
+      "pdr_second_opinion: inconclusive (rc=8) - NOT_INDUCTIVE retained; safe error direction is yield, not contamination"
+     ],
+     "failed_assert_lines": [],
+     "trace_text": null,
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_19h25m46s_t004_d0_023_ba2e8f/p2_alone/interrupt_chain_moderator_pdr2nd_prove_a765d72a/job/logfile.txt"
+    }
+   ]
+  },
+  "grade_wall_s": 218.5,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 4.232212044000335,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_19h25m46s_t004_d0_023_ba2e8f/with/interrupt_chain_moderator_prove_7b4cc681/job",
+      "log_excerpt": "SBY 19:35:22 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 5..\nSBY 19:35:22 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 5..\nSBY 19:35:22 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 6..\nSBY 19:35:22 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 6..\nSBY 19:35:22 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY 19:35:22 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY 19:35:22 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY 19:35:22 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY 19:35:22 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY 19:35:22 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 9..\nSBY 19:35:22 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 10..\nSBY 19:35:23 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 10..\nSBY 19:35:23 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 11..\nSBY 19:35:23 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 11..\nSBY 19:35:23 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 12..\nSBY 19:35:23 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 12..\nSBY 19:35:23 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 13..\nSBY 19:35:23 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 13..\nSBY 19:35:23 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 14..\nSBY 19:35:23 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 14..\nSBY 19:35:24 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 15..\nSBY 19:35:24 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 15..\nSBY 19:35:24 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 16..\nSBY 19:35:24 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 16..\nSBY 19:35:25 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 17..\nSBY 19:35:25 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 17..\nSBY 19:35:25 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 18..\nSBY 19:35:25 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 18..\nSBY 19:35:25 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 19..\nSBY 19:35:25 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 19..\nSBY 19:35:25 [job] engine_0.basecase: ##   0:00:03  Status: passed\nSBY 19:35:25 [job] engine_0.basecase: finished (returncode=0)\nSBY 19:35:25 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 19:35:25 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:04 (4)\nSBY 19:35:25 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:03 (3)\nSBY 19:35:25 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 19:35:25 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 19:35:25 [job] summary: engine_0 did not produce any traces\nSBY 19:35:25 [job] summary: successful proof by k-induction.\nSBY 19:35:25 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_19h25m46s_t004_d0_023_ba2e8f/with/interrupt_chain_moderator_prove_7b4cc681/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.9859295969999948,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_19h25m46s_t004_d0_023_ba2e8f/with/interrupt_chain_moderator_cover_709579bf/job",
+      "log_excerpt": "SBY 19:35:26 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace0_tb.v\nSBY 19:35:26 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace0.smtc\nSBY 19:35:26 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace0.yw\nSBY 19:35:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 19:35:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY 19:35:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY 19:35:26 [job] engine_0: ##   0:00:00  Reached cover statement in step 4 at interrupt_chain_moderator: interrupt_chain_moderator.sv:225.5-225.50 (_witness_.check_cover_interrupt_chain_moderator_sv_225_78)\nSBY 19:35:26 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY 19:35:26 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY 19:35:26 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY 19:35:26 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY 19:35:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY 19:35:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY 19:35:26 [job] engine_0: ##   0:00:00  Reached cover statement in step 5 at interrupt_chain_moderator: interrupt_chain_moderator.sv:226.5-226.65 (_witness_.check_cover_interrupt_chain_moderator_sv_226_81)\nSBY 19:35:26 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY 19:35:26 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY 19:35:26 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY 19:35:26 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY 19:35:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY 19:35:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY 19:35:26 [job] engine_0: ##   0:00:00  Reached cover statement in step 6 at interrupt_chain_moderator: interrupt_chain_moderator.sv:227.5-227.90 (_witness_.check_cover_interrupt_chain_moderator_sv_227_85)\nSBY 19:35:26 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace3.vcd\nSBY 19:35:26 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace3_tb.v\nSBY 19:35:26 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace3.smtc\nSBY 19:35:26 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace3.yw\nSBY 19:35:26 [job] engine_0: ##   0:00:00  Status: passed\nSBY 19:35:26 [job] engine_0: finished (returncode=0)\nSBY 19:35:26 [job] engine_0: Status returned by engine: pass\nSBY 19:35:26 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 19:35:26 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 19:35:26 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY 19:35:26 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 19:35:26 [job] summary:   reached cover statement interrupt_chain_moderator._witness_.check_cover_interrupt_chain_moderator_sv_224_77 at interrupt_chain_moderator.sv:224.5-224.23 step 2\nSBY 19:35:26 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 19:35:26 [job] summary:   reached cover statement interrupt_chain_moderator._witness_.check_cover_interrupt_chain_moderator_sv_225_78 at interrupt_chain_moderator.sv:225.5-225.50 step 4\nSBY 19:35:26 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY 19:35:26 [job] summary:   reached cover statement interrupt_chain_moderator._witness_.check_cover_interrupt_chain_moderator_sv_226_81 at interrupt_chain_moderator.sv:226.5-226.65 step 5\nSBY 19:35:26 [job] summary: cover trace: job/engine_0/trace3.vcd\nSBY 19:35:26 [job] summary:   reached cover statement interrupt_chain_moderator._witness_.check_cover_interrupt_chain_moderator_sv_227_85 at interrupt_chain_moderator.sv:227.5-227.90 step 6\nSBY 19:35:26 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_19h25m46s_t004_d0_023_ba2e8f/with/interrupt_chain_moderator_cover_709579bf/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_19h25m46s_t004_d0_023_ba2e8f/with/interrupt_chain_moderator_cover_709579bf/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_19h25m46s_t004_d0_023_ba2e8f/with/interrupt_chain_moderator_cover_709579bf/job/engine_0/trace2.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_19h25m46s_t004_d0_023_ba2e8f/with/interrupt_chain_moderator_cover_709579bf/job/engine_0/trace3.vcd"
+      ],
+      "reached_covers": [
+       "scope_open",
+       "scope_open && start_event && arm_seen",
+       "scope_open && finish_event && arm_seen && start_seen",
+       "scope_open && state == DEFERRED && deferred_pending && cooldown != COUNT_ZERO"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    arm_seen = 0\n    clk = 1\n    cooldown = 64'h0000000000000000\n    deferred_pending = 0\n    finish_event = 0\n    i_enable = 1\n    i_req_valid = 0\n    i_req_vector = 64'h0000000000000000\n    i_scope_begin = 1\n    i_scope_end = 0\n    o_deferred = 0\n    o_irq = 0\n    o_irq_vector = 64'h0000000000000000\n    o_queued = 3'h0\n    o_req_ready = 1\n    clk = 1\n    entries<0> = 64'h0000000000000000\n    i_enable = 1\n    i_retire = 0\n    i_valid = 0\n    i_vector = 64'h0000000000000000\n    k = 32'h00000007\n    o_count = 3'h0\n    o_read = 3'h0\n    o_ready = 1\n    o_valid = 0\n    o_vector = 64'h0000000000000000\n    o_write = 3'h0\n    pop = 0\n    push = 0\n    req_count = 3'h0\n    req_head = 64'h0000000000000000\n    req_read = 3'h0\n    req_retire = 0\n    req_valid = 0\n    req_write = 3'h0\n    scope_open = 0\n    start_event = 0\n    start_seen = 0\n    state = 2'h0\n    vector_reg = 64'h0000000000000000\n  At cover reached (step 3):\n    arm_seen = 0\n    clk = 1\n    cooldown = 64'h0000000000000000\n    deferred_pending = 0\n    finish_event = 0\n    i_enable = 0\n    i_req_valid = 0\n    i_req_vector = 64'h0000000000000000\n    i_scope_begin = 0\n    i_scope_end = 0\n    o_deferred = 0\n    o_irq = 0\n    o_irq_vector = 64'h0000000000000000\n    o_queued = 3'h0\n    o_req_ready = 0\n    clk = 1\n    entries<0> = 64'h0000000000000000\n    i_enable = 0\n    i_retire = 0\n    i_valid = 0\n    i_vector = 64'h0000000000000000\n    k = 32'h00000007\n    o_count = 3'h0\n    o_read = 3'h0\n    o_ready = 0\n    o_valid = 0\n    o_vector = 64'h0000000000000000\n    o_write = 3'h0\n    pop = 0\n    push = 0\n    req_count = 3'h0\n    req_head = 64'h0000000000000000\n    req_read = 3'h0\n    req_retire = 0\n    req_valid = 0\n    req_write = 3'h0\n    scope_open = 1\n    start_event = 0\n    start_seen = 0\n    state = 2'h0\n    vector_reg = 64'h0000000000000000",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_19h25m46s_t004_d0_023_ba2e8f/with/interrupt_chain_moderator_cover_709579bf/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 4,
+    "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 4,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 141.0980048220008,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_19h25m46s_t004_d0_023_ba2e8f/without/interrupt_chain_moderator_prove_567afefa/job",
+      "log_excerpt": "SBY 19:35:27 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 19:35:27 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY 19:35:27 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY 19:35:27 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY 19:35:27 [job] engine_0.induction: finished (returncode=1)\nSBY 19:35:27 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 19:35:27 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY 19:35:27 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY 19:35:27 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY 19:35:27 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 9..\nSBY 19:35:28 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 10..\nSBY 19:35:28 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 10..\nSBY 19:35:28 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 11..\nSBY 19:35:28 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 11..\nSBY 19:35:29 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 12..\nSBY 19:35:29 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 12..\nSBY 19:35:32 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 13..\nSBY 19:35:32 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 13..\nSBY 19:35:39 [job] engine_0.basecase: ##   0:00:11  Checking assumptions in step 14..\nSBY 19:35:39 [job] engine_0.basecase: ##   0:00:11  Checking assertions in step 14..\nSBY 19:35:55 [job] engine_0.basecase: ##   0:00:28  Checking assumptions in step 15..\nSBY 19:35:55 [job] engine_0.basecase: ##   0:00:28  Checking assertions in step 15..\nSBY 19:36:08 [job] engine_0.basecase: ##   0:00:40  Checking assumptions in step 16..\nSBY 19:36:08 [job] engine_0.basecase: ##   0:00:40  Checking assertions in step 16..\nSBY 19:36:22 [job] engine_0.basecase: ##   0:00:54  Checking assumptions in step 17..\nSBY 19:36:22 [job] engine_0.basecase: ##   0:00:54  Checking assertions in step 17..\nSBY 19:36:42 [job] engine_0.basecase: ##   0:01:14  Checking assumptions in step 18..\nSBY 19:36:42 [job] engine_0.basecase: ##   0:01:14  Checking assertions in step 18..\nSBY 19:37:09 [job] engine_0.basecase: ##   0:01:42  Checking assumptions in step 19..\nSBY 19:37:10 [job] engine_0.basecase: ##   0:01:42  Checking assertions in step 19..\nSBY 19:37:48 [job] engine_0.basecase: ##   0:02:20  Status: passed\nSBY 19:37:48 [job] engine_0.basecase: finished (returncode=0)\nSBY 19:37:48 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 19:37:48 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:02:20 (140)\nSBY 19:37:48 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:02:12 (132)\nSBY 19:37:48 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 19:37:48 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 19:37:48 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 19:37:48 [job] summary:   failed assertion interrupt_chain_moderator._witness_.check_assert_interrupt_chain_moderator_sv_202_18 at interrupt_chain_moderator.sv:202.13-202.49\nSBY 19:37:48 [job] DONE (UNKNOWN, rc=4)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_19h25m46s_t004_d0_023_ba2e8f/without/interrupt_chain_moderator_prove_567afefa/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "vacuity_check: not_applicable (no antecedent)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       202
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    arm_seen = 1\n    clk = 1\n    cooldown = 64'h0000000000000004\n    deferred_pending = 0\n    finish_event = 1\n    i_enable = 0\n    i_req_valid = 0\n    i_req_vector = 64'h0000000000000000\n    i_scope_begin = 0\n    i_scope_end = 0\n    o_deferred = 0\n    o_irq = 1\n    o_irq_vector = 64'h8000000000000000\n    o_queued = 3'h5\n    o_req_ready = 0\n    clk = 1\n    entries<0> = 64'h0000000000000000\n    entries<7> = 64'h0000000000000000\n    i_enable = 0\n    i_retire = 0\n    i_valid = 0\n    i_vector = 64'h0000000000000000\n    k = 32'h00000007\n    o_count = 3'h5\n    o_read = 3'h7\n    o_ready = 0\n    o_valid = 1\n    o_vector = 64'h0000000000000000\n    o_write = 3'h4\n    pop = 0\n    push = 0\n    req_count = 3'h5\n    req_head = 64'h0000000000000000\n    req_read = 3'h7\n    req_retire = 0\n    req_valid = 1\n    req_write = 3'h4\n    scope_open = 0\n    start_event = 0\n    start_seen = 0\n    state = 2'h2\n    vector_reg = 64'h8000000000000000\n  At failure (step 21):\n    arm_seen = 1\n    clk = 1\n    cooldown = 64'h0000000000000004\n    deferred_pending = 0\n    finish_event = 1\n    i_enable = 0\n    i_req_valid = 0\n    i_req_vector = 64'h0000000000000000\n    i_scope_begin = 0\n    i_scope_end = 0\n    o_deferred = 0\n    o_irq = 1\n    o_irq_vector = 64'h8000000000000000\n    o_queued = 3'h4\n    o_req_ready = 0\n    clk = 1\n    entries<0> = 64'h0000000000000000\n    entries<7> = 64'h0000000000000000\n    i_enable = 0\n    i_retire = 0\n    i_valid = 0\n    i_vector = 64'h0000000000000000\n    k = 32'h00000007\n    o_count = 3'h4\n    o_read = 3'h0\n    o_ready = 0\n    o_valid = 1\n    o_vector = 64'h0000000000000000\n    o_write = 3'h4\n    pop = 0\n    push = 0\n    req_count = 3'h4\n    req_head = 64'h0000000000000000\n    req_read = 3'h0\n    req_retire = 0\n    req_valid = 1\n    req_write = 3'h4\n    scope_open = 1\n    start_event = 0\n    start_seen = 0\n    state = 2'h0\n    vector_reg = 64'h8000000000000000",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_19h25m46s_t004_d0_023_ba2e8f/without/interrupt_chain_moderator_prove_567afefa/job/logfile.txt"
+     },
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "abc pdr",
+      "duration_s": 72.09411599099985,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_19h25m46s_t004_d0_023_ba2e8f/without/interrupt_chain_moderator_pdr2nd_prove_6e151529/job",
+      "log_excerpt": "SBY 19:38:56 [job] engine_0: 41 : ... 6 5 5 304 43 387 22 425 50 12 32 416 631 1739 1800 476 ~20      35   311     21.81 sec  T/O =  0  PRV =  2\nSBY 19:38:56 [job] engine_0: 41 : ... 6 5 5 304 43 387 22 425 50 12 32 416 633 1747 1826 500 ~20      32   311     21.88 sec  T/O =  0  PRV =  2\nSBY 19:38:56 [job] engine_0: 41 : ... 6 5 5 304 43 387 22 425 50 12 32 416 633 1747 1841 541 ~20      16   313     21.96 sec  T/O =  0  PRV =  2\nSBY 19:38:56 [job] engine_0: 41 : ... 6 5 5 304 43 387 22 425 50 12 32 416 633 1757 1869 565 ~20      12   316     22.10 sec  T/O =  0  PRV =  2\nSBY 19:38:56 [job] engine_0: 41 : ... 6 5 5 304 43 387 22 425 50 12 32 416 633 1764 1890 601 ~20      11   319     22.24 sec  T/O =  0  PRV =  2\nSBY 19:38:57 [job] engine_0: 41 : ... 6 5 5 304 43 387 22 425 50 12 32 416 633 1770 1918 631 ~20      12   320     22.38 sec  T/O =  0  PRV =  2\nSBY 19:38:57 [job] engine_0: 41 : ... 6 5 5 304 43 387 22 425 50 12 32 416 633 1782 1943 661 ~20       9   322     22.54 sec  T/O =  0  PRV =  2\nSBY 19:38:57 [job] engine_0: 41 : ... 6 5 5 304 43 387 22 425 50 12 32 416 633 1789 1965 693 ~20      13   325     22.68 sec  T/O =  0  PRV =  2\nSBY 19:38:57 [job] engine_0: 41 : ... 6 5 5 304 43 387 22 425 50 12 32 416 637 1794 1984 731 ~20      18   326     22.82 sec  T/O =  0  PRV =  2\nSBY 19:38:57 [job] engine_0: 41 : ... 6 5 5 304 43 387 22 425 50 12 32 416 637 1796 1991 775 ~20       8   341     22.92 sec  T/O =  0  PRV =  2\nSBY 19:38:57 [job] engine_0: 41 : ... 6 5 5 304 43 387 22 425 50 12 32 416 637 1796 1991 825 ~20       3   355     23.00 sec  T/O =  0  PRV =  2\nSBY 19:38:57 [job] engine_0: 41 : ... 6 5 5 304 43 387 22 425 50 12 32 416 637 1805 2013 858 ~20       8   359     23.15 sec  T/O =  0  PRV =  2\nSBY 19:38:57 [job] engine_0: 41 : ... 6 5 5 304 43 387 22 425 50 12 32 416 637 1812 2036 894 ~20      10   359     23.31 sec  T/O =  0  PRV =  2\nSBY 19:38:58 [job] engine_0: 41 : ... 6 5 5 304 43 387 22 425 50 12 32 416 637 1818 2063 928 ~20      11   359     23.47 sec  T/O =  0  PRV =  2\nSBY 19:38:58 [job] engine_0: 41 : ... 6 5 5 304 43 387 22 425 50 12 32 416 637 1819 2063 977 ~20       3   362     23.56 sec  T/O =  0  PRV =  2\nSBY 19:38:58 [job] engine_0: 41 : ... 6 5 5 304 43 387 22 425 50 12 32 416 637 1826 2086 1008 ~20     13   362     23.72 sec  T/O =  0  PRV =  2\nSBY 19:38:58 [job] engine_0: 41 : ... 6 5 5 304 43 387 22 425 50 12 32 416 637 1838 2103 1042 ~20      8   362     23.86 sec  T/O =  0  PRV =  2\nSBY 19:38:58 [job] engine_0: 41 : ... 6 5 5 304 43 387 22 425 50 12 32 416 637 1840 2113 1071 ~20      8   362     23.95 sec  T/O =  0  PRV =  2\nSBY 19:39:00 [job] engine_0: 42 : ... 38 369 5 5 5 301 37 365 20 421 48 8 3 0 0 0 0 0 4910 ~20         0   362     25.41 sec  T/O =  0  PRV =  2\nSBY 19:39:00 [job] engine_0: Proved output 0 in frame 3 (converged).\nSBY 19:39:00 [job] engine_0: Block =   42  Oblig = 39680  Clause = 21183  Call =672840 (sat=54.8%)  Cex =   0  Start =2164\nSBY 19:39:00 [job] engine_0: SAT solving =    43.32 sec ( 60.50 %)\nSBY 19:39:00 [job] engine_0: unsat     =     6.64 sec (  9.28 %)\nSBY 19:39:00 [job] engine_0: sat       =    36.67 sec ( 51.22 %)\nSBY 19:39:00 [job] engine_0: Generalize  =    26.16 sec ( 36.53 %)\nSBY 19:39:00 [job] engine_0: Push clause =    25.98 sec ( 36.28 %)\nSBY 19:39:00 [job] engine_0: Ternary sim =     2.15 sec (  3.00 %)\nSBY 19:39:00 [job] engine_0: Containment =     1.17 sec (  1.63 %)\nSBY 19:39:00 [job] engine_0: CNF compute =     2.60 sec (  3.63 %)\nSBY 19:39:00 [job] engine_0: Refinement  =     0.00 sec (  0.00 %)\nSBY 19:39:00 [job] engine_0: TOTAL       =    71.60 sec (100.00 %)\nSBY 19:39:00 [job] engine_0: Property proved.  Time =    71.62 sec\nSBY 19:39:00 [job] engine_0: Counter-example is not available.\nSBY 19:39:00 [job] engine_0: finished (returncode=0)\nSBY 19:39:00 [job] engine_0: Status returned by engine: PASS\nSBY 19:39:00 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:01:11 (71)\nSBY 19:39:00 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:01:11 (71)\nSBY 19:39:00 [job] summary: engine_0 (abc pdr) returned PASS\nSBY 19:39:00 [job] summary: engine_0 did not produce any traces\nSBY 19:39:00 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "pdr_second_opinion: property proven true (unbounded) by abc pdr \u2014 induction failure is a strengthening gap, not falsity"
+      ],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_19h25m46s_t004_d0_023_ba2e8f/without/interrupt_chain_moderator_pdr2nd_prove_6e151529/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "new_shapes": [
+   "( id + id ) == ( id + ( ( ( id < id ) || ( id == id ) ) ? id : N ) )",
+   "( id == id ) || ( ( id != N ) && ( id == id ) )",
+   "id < id"
+  ],
+  "grew_by": 3.36,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2026-12-30_run4_d1_011",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 5162,
+   "output": 130
+  },
+  "stop": "ok",
+  "parent_key": "2026-12-30_run4_d0_023",
+  "parent_label": "good",
+  "reason": "The queue sensibly adds burst handling while preserving request order and telling the sender to wait when full.",
+  "concern": "Simultaneous enqueue and retirement preserve the count, and the active request stays reserved until completion without blocking progress.",
+  "stored_data_facts": true,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "Interrupt rate moderator: Enforces a minimum interval between successive interrupt assertions to a processor, keeping an inter-interrupt countdown and a deferred-pending flag."
+ ],
+ "parents": [
+  {
+   "id": "2026-12-30_run4_d0_023",
+   "invariants": [
+    "(state == IDLE) || (state == DEFERRED) || (state == STARTED)",
+    "deferred_pending == (state == DEFERRED)",
+    "arm_seen == (deferred_pending || (state == STARTED) || finish_event)",
+    "start_seen == ((state == STARTED) || finish_event)",
+    "!start_event || (state == STARTED)",
+    "!finish_event || (state == IDLE)",
+    "cooldown <= MIN_INTERVAL",
+    "(state != STARTED) || (cooldown == COUNT_ZERO)",
+    "!finish_event || (cooldown == MIN_INTERVAL)"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2026-12-30_run4_d0_023",
+  "verilog": "module interrupt_chain_moderator #(\n    parameter integer WORD_WIDTH = 64,\n    parameter integer COUNT_WIDTH = 64,\n    parameter [COUNT_WIDTH-1:0] MIN_INTERVAL = 64'd4\n) (\n    input  wire                  clk,\n    input  wire                  i_enable,\n    input  wire                  i_req_valid,\n    output wire                  o_req_ready,\n    input  wire [WORD_WIDTH-1:0]  i_req_vector,\n    input  wire                  i_scope_begin,\n    input  wire                  i_scope_end,\n    output wire                  o_irq,\n    output wire [WORD_WIDTH-1:0]  o_irq_vector,\n    output wire                  o_deferred\n);\n\n    localparam [COUNT_WIDTH-1:0] COUNT_ZERO = {COUNT_WIDTH{1'b0}};\n    localparam [COUNT_WIDTH-1:0] COUNT_ONE = {{(COUNT_WIDTH-1){1'b0}}, 1'b1};\n\n    typedef enum logic [1:0] {\n        IDLE     = 2'b00,\n        DEFERRED = 2'b01,\n        STARTED  = 2'b10\n    } state_t;\n\n    state_t state;\n    reg [COUNT_WIDTH-1:0] cooldown;\n    reg [WORD_WIDTH-1:0] vector_reg;\n    reg deferred_pending;\n    reg arm_seen;\n    reg start_seen;\n    reg start_event;\n    reg finish_event;\n    reg scope_open;\n\n    initial begin\n        state = IDLE;\n        cooldown = COUNT_ZERO;\n        vector_reg = {WORD_WIDTH{1'b0}};\n        deferred_pending = 1'b0;\n        arm_seen = 1'b0;\n        start_seen = 1'b0;\n        start_event = 1'b0;\n        finish_event = 1'b0;\n        scope_open = 1'b0;\n    end\n\n    // One outstanding interrupt descriptor; refusal is explicit.\n    assign o_req_ready = i_enable && (state == IDLE);\n    assign o_deferred = deferred_pending;\n    assign o_irq = finish_event;\n    assign o_irq_vector = vector_reg;\n\n    // Interrupt delivery is autonomous after acceptance. The processor-facing\n    // interrupt is a level, stretched whenever the common enable is low.\n    always @(posedge clk) begin\n        if (i_enable) begin\n            if (i_scope_end)\n                scope_open <= 1'b0;\n            else if (i_scope_begin)\n                scope_open <= 1'b1;\n\n            start_event <= 1'b0;\n            finish_event <= 1'b0;\n\n            if (cooldown != COUNT_ZERO)\n                cooldown <= cooldown - COUNT_ONE;\n\n            case (state)\n                IDLE: begin\n                    // Retire the previous descriptor's ordering evidence.\n                    arm_seen <= 1'b0;\n                    start_seen <= 1'b0;\n                    deferred_pending <= 1'b0;\n\n                    if (i_req_valid && o_req_ready) begin\n                        vector_reg <= i_req_vector;\n                        arm_seen <= 1'b1;\n                        deferred_pending <= 1'b1;\n                        state <= DEFERRED;\n                    end\n                end\n\n                DEFERRED: begin\n                    // Arming precedes starting; cooldown needs no new request.\n                    if (cooldown == COUNT_ZERO) begin\n                        deferred_pending <= 1'b0;\n                        start_seen <= 1'b1;\n                        start_event <= 1'b1;\n                        state <= STARTED;\n                    end\n                end\n\n                STARTED: begin\n                    // Finish presents the interrupt and restarts moderation.\n                    // Keep the descriptor's evidence through this event.\n                    finish_event <= 1'b1;\n                    cooldown <= MIN_INTERVAL;\n                    state <= IDLE;\n                end\n\n                default: begin\n                    state <= IDLE;\n                    deferred_pending <= 1'b0;\n                    arm_seen <= 1'b0;\n                    start_seen <= 1'b0;\n                end\n            endcase\n        end\n    end\n\n    // Scoped chain precedence: arm before start, then start before finish.\n    always @(posedge clk) begin\n        if (scope_open) begin\n            assert (!(start_event || finish_event) || arm_seen);\n            assert (!finish_event || start_seen);\n        end\n    end\n\nendmodule"
+ },
+ "closest_logic": [
+  {
+   "id": "2026-12-30_run4_d0_023",
+   "verilog": "module interrupt_chain_moderator #(\n    parameter integer WORD_WIDTH = 64,\n    parameter integer COUNT_WIDTH = 64,\n    parameter [COUNT_WIDTH-1:0] MIN_INTERVAL = 64'd4\n) (\n    input  wire                  clk,\n    input  wire                  i_enable,\n    input  wire                  i_req_valid,\n    output wire                  o_req_ready,\n    input  wire [WORD_WIDTH-1:0]  i_req_vector,\n    input  wire                  i_scope_begin,\n    input  wire                  i_scope_end,\n    output wire                  o_irq,\n    output wire [WORD_WIDTH-1:0]  o_irq_vector,\n    output wire                  o_deferred\n);\n\n    localparam [COUNT_WIDTH-1:0] COUNT_ZERO = {COUNT_WIDTH{1'b0}};\n    localparam [COUNT_WIDTH-1:0] COUNT_ONE = {{(COUNT_WIDTH-1){1'b0}}, 1'b1};\n\n    typedef enum logic [1:0] {\n        IDLE     = 2'b00,\n        DEFERRED = 2'b01,\n        STARTED  = 2'b10\n    } state_t;\n\n    state_t state;\n    reg [COUNT_WIDTH-1:0] cooldown;\n    reg [WORD_WIDTH-1:0] vector_reg;\n    reg deferred_pending;\n    reg arm_seen;\n    reg start_seen;\n    reg start_event;\n    reg finish_event;\n    reg scope_open;\n\n    initial begin\n        state = IDLE;\n        cooldown = COUNT_ZERO;\n        vector_reg = {WORD_WIDTH{1'b0}};\n        deferred_pending = 1'b0;\n        arm_seen = 1'b0;\n        start_seen = 1'b0;\n        start_event = 1'b0;\n        finish_event = 1'b0;\n        scope_open = 1'b0;\n    end\n\n    // One outstanding interrupt descriptor; refusal is explicit.\n    assign o_req_ready = i_enable && (state == IDLE);\n    assign o_deferred = deferred_pending;\n    assign o_irq = finish_event;\n    assign o_irq_vector = vector_reg;\n\n    // Interrupt delivery is autonomous after acceptance. The processor-facing\n    // interrupt is a level, stretched whenever the common enable is low.\n    always @(posedge clk) begin\n        if (i_enable) begin\n            if (i_scope_end)\n                scope_open <= 1'b0;\n            else if (i_scope_begin)\n                scope_open <= 1'b1;\n\n            start_event <= 1'b0;\n            finish_event <= 1'b0;\n\n            if (cooldown != COUNT_ZERO)\n                cooldown <= cooldown - COUNT_ONE;\n\n            case (state)\n                IDLE: begin\n                    // Retire the previous descriptor's ordering evidence.\n                    arm_seen <= 1'b0;\n                    start_seen <= 1'b0;\n                    deferred_pending <= 1'b0;\n\n                    if (i_req_valid && o_req_ready) begin\n                        vector_reg <= i_req_vector;\n                        arm_seen <= 1'b1;\n                        deferred_pending <= 1'b1;\n                        state <= DEFERRED;\n                    end\n                end\n\n                DEFERRED: begin\n                    // Arming precedes starting; cooldown needs no new request.\n                    if (cooldown == COUNT_ZERO) begin\n                        deferred_pending <= 1'b0;\n                        start_seen <= 1'b1;\n                        start_event <= 1'b1;\n                        state <= STARTED;\n                    end\n                end\n\n                STARTED: begin\n                    // Finish presents the interrupt and restarts moderation.\n                    // Keep the descriptor's evidence through this event.\n                    finish_event <= 1'b1;\n                    cooldown <= MIN_INTERVAL;\n                    state <= IDLE;\n                end\n\n                default: begin\n                    state <= IDLE;\n                    deferred_pending <= 1'b0;\n                    arm_seen <= 1'b0;\n                    start_seen <= 1'b0;\n                end\n            endcase\n        end\n    end\n\n    // Scoped chain precedence: arm before start, then start before finish.\n    always @(posedge clk) begin\n        if (scope_open) begin\n            assert (!(start_event || finish_event) || arm_seen);\n            assert (!finish_event || start_seen);\n        end\n    end\n\nendmodule",
+   "top_module": "interrupt_chain_moderator"
+  }
+ ]
+}

@@ -1,0 +1,377 @@
+{
+ "row": {
+  "id": "2026-12-30_run4_d1_002",
+  "generation": 1,
+  "parent": "2026-12-30_run4_d0_001",
+  "parent2": null,
+  "source_extension_id": "2026-12-30_17h35m30s_t002",
+  "ext_type": "structural",
+  "move": "STORAGE",
+  "added": "Add a four-entry deferred write-readback FIFO: trace_data stores expected ADD sums, trace_addr stores their RAM addresses, trace_wptr and trace_rptr manage admission and retirement, and trace_phase schedules one verification opportunity every four enabled cycles.",
+  "content_hash": "bda32f258776f9118e24b17d27dba2435e2aecc11cbbbec7b012764f61334d0e",
+  "top_module": "flash_clear_add_store",
+  "clock": "clk",
+  "antecedents": [
+   "window",
+   "outstanding"
+  ],
+  "sanity_covers": [
+   "window && !outstanding && valid_bits == {DEPTH{1'b0}}",
+   "window && outstanding && countdown == 32'd2",
+   "window && o_done && valid_bits != {DEPTH{1'b0}}",
+   "!window && o_done"
+  ],
+  "verilog": "module flash_clear_add_store #(\n    parameter integer DEPTH = 32'd32,\n    parameter integer DATA_W = 32'd32,\n    parameter integer ADDR_W = (DEPTH <= 32'd1) ? 32'd1 : $clog2(DEPTH)\n) (\n    input  wire                    clk,\n    input  wire                    i_ce,\n    input  wire                    i_valid,\n    output wire                    o_ready,\n    input  wire [1:0]              i_cmd,\n    input  wire [ADDR_W-32'd1:0]   i_addr,\n    input  wire [DATA_W-32'd1:0]   i_a,\n    input  wire [DATA_W-32'd1:0]   i_b,\n    output reg                     o_done,\n    output reg  [DATA_W-32'd1:0]   o_result,\n    output wire                    o_trace_valid,\n    output wire [ADDR_W-32'd1:0]    o_trace_addr,\n    output wire [DATA_W-32'd1:0]    o_trace_data,\n    output wire                    o_trace_error\n);\n    localparam [1:0] CMD_ADD        = 2'b00;\n    localparam [1:0] CMD_CLEAR_OPEN = 2'b01;\n    localparam [1:0] CMD_CLOSE      = 2'b10;\n    localparam [1:0] CMD_READ       = 2'b11;\n\n    reg [DATA_W-32'd1:0] data_ram [0:DEPTH-32'd1];\n    reg [DEPTH-32'd1:0] valid_bits;\n    reg [ADDR_W-32'd1:0] pending_addr;\n    reg outstanding;\n    reg window;\n    reg [31:0] countdown;\n\n    wire address_needed;\n    wire address_legal;\n    wire [DATA_W-32'd1:0] read_word;\n    localparam integer TRACE_DEPTH = 32'd4;\n    localparam integer TRACE_AW = $clog2(TRACE_DEPTH);\n    localparam integer TRACE_PERIOD = 32'd4;\n    localparam integer TRACE_TW = $clog2(TRACE_PERIOD);\n    reg [DATA_W-32'd1:0] trace_data [0:TRACE_DEPTH-32'd1];\n    reg [ADDR_W-32'd1:0] trace_addr [0:TRACE_DEPTH-32'd1];\n    reg [TRACE_AW:0] trace_wptr;\n    reg [TRACE_AW:0] trace_rptr;\n    reg [TRACE_TW-32'd1:0] trace_phase;\n    reg [TRACE_DEPTH-32'd1:0] trace_live;\n    reg trace_conflict;\n    wire trace_empty;\n    wire trace_full;\n    wire trace_push;\n    wire trace_pop;\n    wire [TRACE_AW:0] trace_used;\n    integer trace_index;\n\n    assign trace_empty = (trace_wptr == trace_rptr);\n    assign trace_full = (trace_wptr[TRACE_AW] != trace_rptr[TRACE_AW]) &&\n                        (trace_wptr[TRACE_AW-32'd1:0] ==\n                         trace_rptr[TRACE_AW-32'd1:0]);\n    assign trace_used = trace_wptr - trace_rptr;\n    assign trace_push = i_valid && o_ready && (i_cmd == CMD_ADD);\n    assign trace_pop = i_ce && (trace_phase == TRACE_PERIOD-32'd1) &&\n                       !trace_empty;\n    assign o_trace_valid = trace_pop;\n    assign o_trace_addr = trace_addr[trace_rptr[TRACE_AW-32'd1:0]];\n    assign o_trace_data = data_ram[o_trace_addr];\n    assign o_trace_error = !valid_bits[o_trace_addr] ||\n                          (trace_data[trace_rptr[TRACE_AW-32'd1:0]] != o_trace_data);\n\n    always @(*) begin\n        trace_live = {TRACE_DEPTH{1'b0}};\n        trace_conflict = 1'b0;\n        for (trace_index = 32'd0; trace_index < TRACE_DEPTH;\n             trace_index = trace_index + 32'd1) begin\n            if (trace_full)\n                trace_live[trace_index] = 1'b1;\n            else if (trace_wptr[TRACE_AW-32'd1:0] >= trace_rptr[TRACE_AW-32'd1:0])\n                trace_live[trace_index] =\n                    (trace_index >= trace_rptr[TRACE_AW-32'd1:0]) &&\n                    (trace_index < trace_wptr[TRACE_AW-32'd1:0]);\n            else\n                trace_live[trace_index] =\n                    (trace_index >= trace_rptr[TRACE_AW-32'd1:0]) ||\n                    (trace_index < trace_wptr[TRACE_AW-32'd1:0]);\n            if (trace_live[trace_index] && (trace_addr[trace_index] == i_addr))\n                trace_conflict = 1'b1;\n        end\n    end\n\n\n    assign address_needed = (i_cmd == CMD_ADD) || (i_cmd == CMD_READ);\n    assign address_legal = (i_addr < DEPTH);\n    assign o_ready = i_ce && !outstanding &&\n                     (!address_needed || address_legal) &&\n                     ((i_cmd != CMD_ADD) || (!trace_full && !trace_conflict)) &&\n                     ((i_cmd != CMD_CLEAR_OPEN) || trace_empty);\n\n    // Invalid entries read as zero, without clearing the data array.\n    assign read_word = address_legal ?\n                       (valid_bits[i_addr] ? data_ram[i_addr] :\n                        {DATA_W{1'b0}}) : {DATA_W{1'b0}};\n\n    integer init_index;\n    initial begin\n        valid_bits = {DEPTH{1'b0}};\n        pending_addr = {ADDR_W{1'b0}};\n        outstanding = 1'b0;\n        window = 1'b0;\n        countdown = 32'd0;\n        o_done = 1'b0;\n        o_result = {DATA_W{1'b0}};\n        for (init_index = 32'd0; init_index < DEPTH;\n             init_index = init_index + 32'd1)\n            data_ram[init_index] = {DATA_W{1'b0}};\n        trace_wptr = {(TRACE_AW+32'd1){1'b0}};\n        trace_rptr = {(TRACE_AW+32'd1){1'b0}};\n        trace_phase = {TRACE_TW{1'b0}};\n        for (init_index = 32'd0; init_index < TRACE_DEPTH;\n             init_index = init_index + 32'd1) begin\n            trace_data[init_index] = {DATA_W{1'b0}};\n            trace_addr[init_index] = {ADDR_W{1'b0}};\n        end\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            if (trace_phase == TRACE_PERIOD-32'd1)\n                trace_phase <= {TRACE_TW{1'b0}};\n            else\n                trace_phase <= trace_phase + 1'b1;\n            if (trace_push) begin\n                trace_data[trace_wptr[TRACE_AW-32'd1:0]] <= i_a + i_b;\n                trace_addr[trace_wptr[TRACE_AW-32'd1:0]] <= i_addr;\n                trace_wptr <= trace_wptr + 1'b1;\n            end\n            if (trace_pop)\n                trace_rptr <= trace_rptr + 1'b1;\n        end\n    end\n\n\n    // The result interface is always accepting: o_done marks completion.\n    // i_ce is a global clock enable; the deadline counts enabled cycles.\n    always @(posedge clk) begin\n        if (i_ce) begin\n            o_done <= 1'b0;\n\n            if (outstanding) begin\n                if (countdown != 32'd0)\n                    countdown <= countdown - 32'd1;\n\n                // Return the result when its stored entry is available.\n                if (valid_bits[pending_addr]) begin\n                    o_result <= data_ram[pending_addr];\n                    o_done <= 1'b1;\n                    outstanding <= 1'b0;\n                    countdown <= 32'd0;\n                end\n            end else if (i_valid && o_ready) begin\n                case (i_cmd)\n                    CMD_ADD: begin\n                        data_ram[i_addr] <= i_a + i_b;\n                        valid_bits[i_addr] <= 1'b1;\n                        pending_addr <= i_addr;\n                        outstanding <= 1'b1;\n                        countdown <= 32'd2;\n                    end\n                    CMD_CLEAR_OPEN: begin\n                        valid_bits <= {DEPTH{1'b0}};\n                        window <= 1'b1;\n                        o_result <= {DATA_W{1'b0}};\n                        o_done <= 1'b1;\n                    end\n                    CMD_CLOSE: begin\n                        window <= 1'b0;\n                        o_result <= {DATA_W{1'b0}};\n                        o_done <= 1'b1;\n                    end\n                    CMD_READ: begin\n                        o_result <= read_word;\n                        o_done <= 1'b1;\n                    end\n                endcase\n            end\n        end\n    end\n\n    always @(posedge clk)\n        assert (!window || !outstanding || (countdown != 32'd0));\n\n    always @(posedge clk)\n        assert (!trace_pop ||\n                (valid_bits[o_trace_addr] &&\n                 (trace_data[trace_rptr[TRACE_AW-32'd1:0]] == o_trace_data)));\nendmodule\n",
+  "property": [
+   "!window || !outstanding || (countdown != 32'd0)",
+   "!trace_pop ||\n                (valid_bits[o_trace_addr] &&\n                 (trace_data[trace_rptr[TRACE_AW-32'd1:0]] == o_trace_data))"
+  ],
+  "invariants": [
+   "!outstanding || valid_bits[pending_addr]",
+   "countdown <= 32'd2",
+   "pending_addr < DEPTH",
+   "trace_used <= TRACE_DEPTH",
+   "!trace_live[0] || (valid_bits[trace_addr[0]] && (trace_data[0] == data_ram[trace_addr[0]]))",
+   "!trace_live[1] || (valid_bits[trace_addr[1]] && (trace_data[1] == data_ram[trace_addr[1]]))",
+   "!trace_live[2] || (valid_bits[trace_addr[2]] && (trace_data[2] == data_ram[trace_addr[2]]))",
+   "!trace_live[3] || (valid_bits[trace_addr[3]] && (trace_data[3] == data_ram[trace_addr[3]]))"
+  ],
+  "metrics": {
+   "state_bits": 1284,
+   "coi_ratio": 0.233,
+   "pdr_wall_s": null,
+   "engine_alone": "not_tried",
+   "without_main_s": 301.1675505490002,
+   "clause_count": 8,
+   "invariant_templates": [
+    "! id || id [ id ]",
+    "id <= N",
+    "id < id",
+    "id <= id",
+    "! id [ N ] || ( id [ id [ N ] ] && ( id [ N ] == id [ id [ N ] ] ) )",
+    "! id [ N ] || ( id [ id [ N ] ] && ( id [ N ] == id [ id [ N ] ] ) )",
+    "! id [ N ] || ( id [ id [ N ] ] && ( id [ N ] == id [ id [ N ] ] ) )",
+    "! id [ N ] || ( id [ id [ N ] ] && ( id [ N ] == id [ id [ N ] ] ) )"
+   ]
+  },
+  "invariants_compact": [
+   "!outstanding || valid_bits[pending_addr]",
+   "countdown <= 32'd2",
+   "pending_addr < DEPTH",
+   "trace_used <= TRACE_DEPTH",
+   "forall k in 0..3: !trace_live[k] || (valid_bits[trace_addr[k]] && (trace_data[k] == data_ram[trace_addr[k]]))"
+  ]
+ },
+ "record": {
+  "extension_id": "2026-12-30_17h35m30s_t002",
+  "ext_type": "structural",
+  "move": "STORAGE",
+  "k": 1,
+  "parent_id": "2026-12-30_run4_d0_001",
+  "parent2_id": null,
+  "batch_task": 2,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "42afabd74e0c",
+  "usage": {
+   "input": 6003,
+   "output": 10952
+  },
+  "new_state": "Add a four-entry deferred write-readback FIFO: trace_data stores expected ADD sums, trace_addr stores their RAM addresses, trace_wptr and trace_rptr manage admission and retirement, and trace_phase schedules one verification opportunity every four enabled cycles. The queue gates o_ready for ADD requests when full or addressing a live entry, thereby gating writes to data_ram and valid_bits; it also delays CMD_CLEAR_OPEN until empty. Readback address, actual RAM data, validity, and mismatch status are outputs. The new assertion checks that each delivered readback still names a valid RAM entry and matches its queued expected value.",
+  "coupling": "Every live readback-queue entry must retain a legal, still-valid RAM location whose contents equal the entry's expected ADD result; conflicting writes and clears wait until verification retires the entry.",
+  "induction_gap": "At the default parameters, take window=1, outstanding=0, countdown=0, pending_addr=0, valid_bits=32'd1, and data_ram[0]=32'd7. Set trace_rptr=3'd0, trace_wptr=3'd1, trace_phase=2'd3, trace_addr[0]=0, and trace_data[0]=32'd9; other queue words may be zero. With i_valid=0 and i_ce=0, this state persists indefinitely and both assertions hold, including throughout twenty induction-prefix cycles. Raising i_ce makes trace_pop true, and the new assertion immediately fails because the expected value 9 differs from RAM value 7. Such a live-entry mismatch is unreachable.",
+  "why_parent_insufficient": "All three parent clauses hold in the counterexample state: outstanding is clear, countdown is zero, and pending_addr is legal. None constrains FIFO occupancy or connects a queued expected result to valid_bits and data_ram. The occupancy bound also prevents illegal pointer relationships from exposing previously non-live slots after a pop, which is necessary to make the entry-value coupling inductive.",
+  "patch": "@@     output reg                     o_done, @@\n-     output reg  [DATA_W-32'd1:0]   o_result\n+     output reg  [DATA_W-32'd1:0]   o_result,\n+     output wire                    o_trace_valid,\n+     output wire [ADDR_W-32'd1:0]    o_trace_addr,\n+     output wire [DATA_W-32'd1:0]    o_trace_data,\n+     output wire                    o_trace_error\n@@     wire [DATA_W-32'd1:0] read_word; @@\n+     localparam integer TRACE_DEPTH = 32'd4;\n+     localparam integer TRACE_AW = $clog2(TRACE_DEPTH);\n+     localparam integer TRACE_PERIOD = 32'd4;\n+     localparam integer TRACE_TW = $clog2(TRACE_PERIOD);\n+     reg [DATA_W-32'd1:0] trace_data [0:TRACE_DEPTH-32'd1];\n+     reg [ADDR_W-32'd1:0] trace_addr [0:TRACE_DEPTH-32'd1];\n+     reg [TRACE_AW:0] trace_wptr;\n+     reg [TRACE_AW:0] trace_rptr;\n+     reg [TRACE_TW-32'd1:0] trace_phase;\n+     reg [TRACE_DEPTH-32'd1:0] trace_live;\n+     reg trace_conflict;\n+     wire trace_empty;\n+     wire trace_full;\n+     wire trace_push;\n+     wire trace_pop;\n+     wire [TRACE_AW:0] trace_used;\n+     integer trace_index;\n+\n+     assign trace_empty = (trace_wptr == trace_rptr);\n+     assign trace_full = (trace_wptr[TRACE_AW] != trace_rptr[TRACE_AW]) &&\n+                         (trace_wptr[TRACE_AW-32'd1:0] ==\n+                          trace_rptr[TRACE_AW-32'd1:0]);\n+     assign trace_used = trace_wptr - trace_rptr;\n+     assign trace_push = i_valid && o_ready && (i_cmd == CMD_ADD);\n+     assign trace_pop = i_ce && (trace_phase == TRACE_PERIOD-32'd1) &&\n+                        !trace_empty;\n+     assign o_trace_valid = trace_pop;\n+     assign o_trace_addr = trace_addr[trace_rptr[TRACE_AW-32'd1:0]];\n+     assign o_trace_data = data_ram[o_trace_addr];\n+     assign o_trace_error = !valid_bits[o_trace_addr] ||\n+                           (trace_data[trace_rptr[TRACE_AW-32'd1:0]] != o_trace_data);\n+\n+     always @(*) begin\n+         trace_live = {TRACE_DEPTH{1'b0}};\n+         trace_conflict = 1'b0;\n+         for (trace_index = 32'd0; trace_index < TRACE_DEPTH;\n+              trace_index = trace_index + 32'd1) begin\n+             if (trace_full)\n+                 trace_live[trace_index] = 1'b1;\n+             else if (trace_wptr[TRACE_AW-32'd1:0] >= trace_rptr[TRACE_AW-32'd1:0])\n+                 trace_live[trace_index] =\n+                     (trace_index >= trace_rptr[TRACE_AW-32'd1:0]) &&\n+                     (trace_index < trace_wptr[TRACE_AW-32'd1:0]);\n+             else\n+                 trace_live[trace_index] =\n+                     (trace_index >= trace_rptr[TRACE_AW-32'd1:0]) ||\n+                     (trace_index < trace_wptr[TRACE_AW-32'd1:0]);\n+             if (trace_live[trace_index] && (trace_addr[trace_index] == i_addr))\n+                 trace_conflict = 1'b1;\n+         end\n+     end\n+\n@@     assign o_ready = i_ce && !outstanding && @@\n-                      (!address_needed || address_legal);\n+                      (!address_needed || address_legal) &&\n+                      ((i_cmd != CMD_ADD) || (!trace_full && !trace_conflict)) &&\n+                      ((i_cmd != CMD_CLEAR_OPEN) || trace_empty);\n@@             data_ram[init_index] = {DATA_W{1'b0}}; @@\n+         trace_wptr = {(TRACE_AW+32'd1){1'b0}};\n+         trace_rptr = {(TRACE_AW+32'd1){1'b0}};\n+         trace_phase = {TRACE_TW{1'b0}};\n+         for (init_index = 32'd0; init_index < TRACE_DEPTH;\n+              init_index = init_index + 32'd1) begin\n+             trace_data[init_index] = {DATA_W{1'b0}};\n+             trace_addr[init_index] = {ADDR_W{1'b0}};\n+         end\n=     end\n+\n+     always @(posedge clk) begin\n+         if (i_ce) begin\n+             if (trace_phase == TRACE_PERIOD-32'd1)\n+                 trace_phase <= {TRACE_TW{1'b0}};\n+             else\n+                 trace_phase <= trace_phase + 1'b1;\n+             if (trace_push) begin\n+                 trace_data[trace_wptr[TRACE_AW-32'd1:0]] <= i_a + i_b;\n+                 trace_addr[trace_wptr[TRACE_AW-32'd1:0]] <= i_addr;\n+                 trace_wptr <= trace_wptr + 1'b1;\n+             end\n+             if (trace_pop)\n+                 trace_rptr <= trace_rptr + 1'b1;\n+         end\n+     end\n+\n@@         assert (!window || !outstanding || (countdown != 32'd0)); @@\n+\n+     always @(posedge clk)\n+         assert (!trace_pop ||\n+                 (valid_bits[o_trace_addr] &&\n+                  (trace_data[trace_rptr[TRACE_AW-32'd1:0]] == o_trace_data)));",
+  "dispositions": [
+   {
+    "reason": "The existing execution path still makes an ADD result valid before setting outstanding.",
+    "status": "kept",
+    "clause": "!outstanding || valid_bits[pending_addr]",
+    "replaced_by": []
+   },
+   {
+    "reason": "The deadline initialization and decrement logic are unchanged.",
+    "status": "kept",
+    "clause": "countdown <= 32'd2",
+    "replaced_by": []
+   },
+   {
+    "reason": "The existing address-legality check remains on command acceptance.",
+    "status": "kept",
+    "clause": "pending_addr < DEPTH",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "trace_pop",
+    "held": "trace_used",
+    "inputs": [
+     {
+      "offer": "i_ce && i_valid && (i_cmd == 2'b00)",
+      "ready": "o_ready"
+     }
+    ],
+    "flush": "",
+    "name": "ADD readback verification records"
+   }
+  ],
+  "invariants": [
+   "!outstanding || valid_bits[pending_addr]",
+   "countdown <= 32'd2",
+   "pending_addr < DEPTH",
+   "trace_used <= TRACE_DEPTH",
+   "!trace_live[0] || (valid_bits[trace_addr[0]] && (trace_data[0] == data_ram[trace_addr[0]]))",
+   "!trace_live[1] || (valid_bits[trace_addr[1]] && (trace_data[1] == data_ram[trace_addr[1]]))",
+   "!trace_live[2] || (valid_bits[trace_addr[2]] && (trace_data[2] == data_ram[trace_addr[2]]))",
+   "!trace_live[3] || (valid_bits[trace_addr[3]] && (trace_data[3] == data_ram[trace_addr[3]]))"
+  ],
+  "invariants_compact": [
+   "!outstanding || valid_bits[pending_addr]",
+   "countdown <= 32'd2",
+   "pending_addr < DEPTH",
+   "trace_used <= TRACE_DEPTH",
+   "forall k in 0..3: !trace_live[k] || (valid_bits[trace_addr[k]] && (trace_data[k] == data_ram[trace_addr[k]]))"
+  ],
+  "child_verilog": "module flash_clear_add_store #(\n    parameter integer DEPTH = 32'd32,\n    parameter integer DATA_W = 32'd32,\n    parameter integer ADDR_W = (DEPTH <= 32'd1) ? 32'd1 : $clog2(DEPTH)\n) (\n    input  wire                    clk,\n    input  wire                    i_ce,\n    input  wire                    i_valid,\n    output wire                    o_ready,\n    input  wire [1:0]              i_cmd,\n    input  wire [ADDR_W-32'd1:0]   i_addr,\n    input  wire [DATA_W-32'd1:0]   i_a,\n    input  wire [DATA_W-32'd1:0]   i_b,\n    output reg                     o_done,\n    output reg  [DATA_W-32'd1:0]   o_result,\n    output wire                    o_trace_valid,\n    output wire [ADDR_W-32'd1:0]    o_trace_addr,\n    output wire [DATA_W-32'd1:0]    o_trace_data,\n    output wire                    o_trace_error\n);\n    localparam [1:0] CMD_ADD        = 2'b00;\n    localparam [1:0] CMD_CLEAR_OPEN = 2'b01;\n    localparam [1:0] CMD_CLOSE      = 2'b10;\n    localparam [1:0] CMD_READ       = 2'b11;\n\n    reg [DATA_W-32'd1:0] data_ram [0:DEPTH-32'd1];\n    reg [DEPTH-32'd1:0] valid_bits;\n    reg [ADDR_W-32'd1:0] pending_addr;\n    reg outstanding;\n    reg window;\n    reg [31:0] countdown;\n\n    wire address_needed;\n    wire address_legal;\n    wire [DATA_W-32'd1:0] read_word;\n    localparam integer TRACE_DEPTH = 32'd4;\n    localparam integer TRACE_AW = $clog2(TRACE_DEPTH);\n    localparam integer TRACE_PERIOD = 32'd4;\n    localparam integer TRACE_TW = $clog2(TRACE_PERIOD);\n    reg [DATA_W-32'd1:0] trace_data [0:TRACE_DEPTH-32'd1];\n    reg [ADDR_W-32'd1:0] trace_addr [0:TRACE_DEPTH-32'd1];\n    reg [TRACE_AW:0] trace_wptr;\n    reg [TRACE_AW:0] trace_rptr;\n    reg [TRACE_TW-32'd1:0] trace_phase;\n    reg [TRACE_DEPTH-32'd1:0] trace_live;\n    reg trace_conflict;\n    wire trace_empty;\n    wire trace_full;\n    wire trace_push;\n    wire trace_pop;\n    wire [TRACE_AW:0] trace_used;\n    integer trace_index;\n\n    assign trace_empty = (trace_wptr == trace_rptr);\n    assign trace_full = (trace_wptr[TRACE_AW] != trace_rptr[TRACE_AW]) &&\n                        (trace_wptr[TRACE_AW-32'd1:0] ==\n                         trace_rptr[TRACE_AW-32'd1:0]);\n    assign trace_used = trace_wptr - trace_rptr;\n    assign trace_push = i_valid && o_ready && (i_cmd == CMD_ADD);\n    assign trace_pop = i_ce && (trace_phase == TRACE_PERIOD-32'd1) &&\n                       !trace_empty;\n    assign o_trace_valid = trace_pop;\n    assign o_trace_addr = trace_addr[trace_rptr[TRACE_AW-32'd1:0]];\n    assign o_trace_data = data_ram[o_trace_addr];\n    assign o_trace_error = !valid_bits[o_trace_addr] ||\n                          (trace_data[trace_rptr[TRACE_AW-32'd1:0]] != o_trace_data);\n\n    always @(*) begin\n        trace_live = {TRACE_DEPTH{1'b0}};\n        trace_conflict = 1'b0;\n        for (trace_index = 32'd0; trace_index < TRACE_DEPTH;\n             trace_index = trace_index + 32'd1) begin\n            if (trace_full)\n                trace_live[trace_index] = 1'b1;\n            else if (trace_wptr[TRACE_AW-32'd1:0] >= trace_rptr[TRACE_AW-32'd1:0])\n                trace_live[trace_index] =\n                    (trace_index >= trace_rptr[TRACE_AW-32'd1:0]) &&\n                    (trace_index < trace_wptr[TRACE_AW-32'd1:0]);\n            else\n                trace_live[trace_index] =\n                    (trace_index >= trace_rptr[TRACE_AW-32'd1:0]) ||\n                    (trace_index < trace_wptr[TRACE_AW-32'd1:0]);\n            if (trace_live[trace_index] && (trace_addr[trace_index] == i_addr))\n                trace_conflict = 1'b1;\n        end\n    end\n\n\n    assign address_needed = (i_cmd == CMD_ADD) || (i_cmd == CMD_READ);\n    assign address_legal = (i_addr < DEPTH);\n    assign o_ready = i_ce && !outstanding &&\n                     (!address_needed || address_legal) &&\n                     ((i_cmd != CMD_ADD) || (!trace_full && !trace_conflict)) &&\n                     ((i_cmd != CMD_CLEAR_OPEN) || trace_empty);\n\n    // Invalid entries read as zero, without clearing the data array.\n    assign read_word = address_legal ?\n                       (valid_bits[i_addr] ? data_ram[i_addr] :\n                        {DATA_W{1'b0}}) : {DATA_W{1'b0}};\n\n    integer init_index;\n    initial begin\n        valid_bits = {DEPTH{1'b0}};\n        pending_addr = {ADDR_W{1'b0}};\n        outstanding = 1'b0;\n        window = 1'b0;\n        countdown = 32'd0;\n        o_done = 1'b0;\n        o_result = {DATA_W{1'b0}};\n        for (init_index = 32'd0; init_index < DEPTH;\n             init_index = init_index + 32'd1)\n            data_ram[init_index] = {DATA_W{1'b0}};\n        trace_wptr = {(TRACE_AW+32'd1){1'b0}};\n        trace_rptr = {(TRACE_AW+32'd1){1'b0}};\n        trace_phase = {TRACE_TW{1'b0}};\n        for (init_index = 32'd0; init_index < TRACE_DEPTH;\n             init_index = init_index + 32'd1) begin\n            trace_data[init_index] = {DATA_W{1'b0}};\n            trace_addr[init_index] = {ADDR_W{1'b0}};\n        end\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            if (trace_phase == TRACE_PERIOD-32'd1)\n                trace_phase <= {TRACE_TW{1'b0}};\n            else\n                trace_phase <= trace_phase + 1'b1;\n            if (trace_push) begin\n                trace_data[trace_wptr[TRACE_AW-32'd1:0]] <= i_a + i_b;\n                trace_addr[trace_wptr[TRACE_AW-32'd1:0]] <= i_addr;\n                trace_wptr <= trace_wptr + 1'b1;\n            end\n            if (trace_pop)\n                trace_rptr <= trace_rptr + 1'b1;\n        end\n    end\n\n\n    // The result interface is always accepting: o_done marks completion.\n    // i_ce is a global clock enable; the deadline counts enabled cycles.\n    always @(posedge clk) begin\n        if (i_ce) begin\n            o_done <= 1'b0;\n\n            if (outstanding) begin\n                if (countdown != 32'd0)\n                    countdown <= countdown - 32'd1;\n\n                // Return the result when its stored entry is available.\n                if (valid_bits[pending_addr]) begin\n                    o_result <= data_ram[pending_addr];\n                    o_done <= 1'b1;\n                    outstanding <= 1'b0;\n                    countdown <= 32'd0;\n                end\n            end else if (i_valid && o_ready) begin\n                case (i_cmd)\n                    CMD_ADD: begin\n                        data_ram[i_addr] <= i_a + i_b;\n                        valid_bits[i_addr] <= 1'b1;\n                        pending_addr <= i_addr;\n                        outstanding <= 1'b1;\n                        countdown <= 32'd2;\n                    end\n                    CMD_CLEAR_OPEN: begin\n                        valid_bits <= {DEPTH{1'b0}};\n                        window <= 1'b1;\n                        o_result <= {DATA_W{1'b0}};\n                        o_done <= 1'b1;\n                    end\n                    CMD_CLOSE: begin\n                        window <= 1'b0;\n                        o_result <= {DATA_W{1'b0}};\n                        o_done <= 1'b1;\n                    end\n                    CMD_READ: begin\n                        o_result <= read_word;\n                        o_done <= 1'b1;\n                    end\n                endcase\n            end\n        end\n    end\n\n    always @(posedge clk)\n        assert (!window || !outstanding || (countdown != 32'd0));\n\n    always @(posedge clk)\n        assert (!trace_pop ||\n                (valid_bits[o_trace_addr] &&\n                 (trace_data[trace_rptr[TRACE_AW-32'd1:0]] == o_trace_data)));\nendmodule\n",
+  "new_inputs": [],
+  "own_property": "!trace_pop ||\n                (valid_bits[o_trace_addr] &&\n                 (trace_data[trace_rptr[TRACE_AW-32'd1:0]] == o_trace_data))",
+  "p2_new_ids": [
+   "o_trace_addr",
+   "o_trace_data",
+   "trace_data",
+   "trace_pop",
+   "trace_rptr",
+   "valid_bits"
+  ],
+  "parent_state_bits": 1128,
+  "child_state_bits": 1284,
+  "state_grew": true,
+  "new_identifiers": [
+   "TRACE_AW",
+   "TRACE_DEPTH",
+   "TRACE_PERIOD",
+   "TRACE_TW",
+   "o_trace_addr",
+   "o_trace_data",
+   "o_trace_error",
+   "o_trace_valid",
+   "trace_addr",
+   "trace_conflict",
+   "trace_data",
+   "trace_empty",
+   "trace_full",
+   "trace_index",
+   "trace_live",
+   "trace_phase",
+   "trace_pop",
+   "trace_push",
+   "trace_rptr",
+   "trace_used",
+   "trace_wptr"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2026-12-30_17h35m30s_t002_d0_001_43ae73",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 1.9,
+   "reset": null,
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_17h35m30s_t002_d0_001_43ae73/nothing_lost/nothing_lost_bmc_737a6448/job"
+  },
+  "freeze_check": {
+   "result": "moves",
+   "moved": 535,
+   "still": 5,
+   "last_move": 1994,
+   "channels": [
+    {
+     "name": "i",
+     "valid": "i_valid",
+     "ready": "o_ready",
+     "side": "in"
+    }
+   ]
+  },
+  "p2_unaided_tier": "TIMEOUT",
+  "p2_unaided_result": {
+   "tier": 1,
+   "reason": "prove run hit sby timeout (300s)",
+   "runs": [
+    {
+     "mode": "prove",
+     "rc": 8,
+     "depth": 20,
+     "engine": "smtbmc yices",
+     "duration_s": 301.508569306,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_17h35m30s_t002_d0_001_43ae73/p2_alone/flash_clear_add_store_prove_9d075196/job",
+     "log_excerpt": "SBY 17:40:34 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 17:40:34 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 17:40:34 [job] engine_0.induction: ##   0:00:00  Assert failed in flash_clear_add_store: flash_clear_add_store.sv:190.9-192.78 (_witness_.check_assert_flash_clear_add_store_sv_190_196)\nSBY 17:40:34 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 17:40:34 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 17:40:34 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY 17:40:34 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 17:40:34 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 17:40:34 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY 17:40:34 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY 17:40:34 [job] engine_0.induction: finished (returncode=1)\nSBY 17:40:34 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 17:40:35 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 8..\nSBY 17:40:35 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 8..\nSBY 17:40:36 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 9..\nSBY 17:40:37 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 9..\nSBY 17:40:40 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 10..\nSBY 17:40:40 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 10..\nSBY 17:40:45 [job] engine_0.basecase: ##   0:00:11  Checking assumptions in step 11..\nSBY 17:40:45 [job] engine_0.basecase: ##   0:00:11  Checking assertions in step 11..\nSBY 17:40:51 [job] engine_0.basecase: ##   0:00:17  Checking assumptions in step 12..\nSBY 17:40:51 [job] engine_0.basecase: ##   0:00:17  Checking assertions in step 12..\nSBY 17:41:12 [job] engine_0.basecase: ##   0:00:37  Checking assumptions in step 13..\nSBY 17:41:12 [job] engine_0.basecase: ##   0:00:38  Checking assertions in step 13..\nSBY 17:41:34 [job] engine_0.basecase: ##   0:01:00  Checking assumptions in step 14..\nSBY 17:41:35 [job] engine_0.basecase: ##   0:01:00  Checking assertions in step 14..\nSBY 17:42:29 [job] engine_0.basecase: ##   0:01:55  Checking assumptions in step 15..\nSBY 17:42:29 [job] engine_0.basecase: ##   0:01:55  Checking assertions in step 15..\nSBY 17:43:29 [job] engine_0.basecase: ##   0:02:55  waiting for solver (1 minute)\nSBY 17:43:48 [job] engine_0.basecase: ##   0:03:13  Checking assumptions in step 16..\nSBY 17:43:48 [job] engine_0.basecase: ##   0:03:14  Checking assertions in step 16..\nSBY 17:44:48 [job] engine_0.basecase: ##   0:04:14  waiting for solver (1 minute)\nSBY 17:45:35 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY 17:45:35 [job] engine_0.basecase: terminating process\nSBY 17:45:35 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY 17:45:35 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 17:45:35 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 17:45:35 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 17:45:35 [job] summary:   failed assertion flash_clear_add_store._witness_.check_assert_flash_clear_add_store_sv_190_196 at flash_clear_add_store.sv:190.9-192.78\nSBY 17:45:35 [job] DONE (TIMEOUT, rc=8)",
+     "trace_paths": [
+      "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_17h35m30s_t002_d0_001_43ae73/p2_alone/flash_clear_add_store_prove_9d075196/job/engine_0/trace_induct.vcd"
+     ],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": "sby",
+     "notes": [
+      "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)"
+     ],
+     "failed_assert_lines": [
+      190
+     ],
+     "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    address_legal = 1\n    address_needed = 1\n    clk = 1\n    data_ram<00> = 32'h80000000\n    data_ram<08> = 32'h00000000\n    data_ram<10> = 32'h00000000\n    i_a = 32'h00000000\n    i_addr = 5'h10\n    i_b = 32'h00000000\n    i_ce = 0\n    i_cmd = 2'h0\n    i_valid = 0\n    init_index = 32'h00000004\n    o_done = 0\n    o_ready = 0\n    o_result = 32'h00000000\n    o_trace_addr = 5'h00\n    o_trace_data = 32'h80000000\n    o_trace_error = 1\n    o_trace_valid = 0\n    outstanding = 0\n    pending_addr = 5'h00\n    read_word = 32'h00000000\n    trace_addr<0> = 5'h00\n    trace_addr<1> = 5'h08\n    trace_addr<2> = 5'h18\n    trace_addr<3> = 5'h00\n    trace_conflict = 0\n    trace_data<0> = 32'h00000000\n    trace_data<1> = 32'h00000000\n    trace_data<2> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    trace_empty = 0\n    trace_full = 1\n    trace_index = 32'h00000004\n    trace_live = 4'hf\n    trace_phase = 2'h3\n    trace_pop = 0\n    trace_push = 0\n    trace_rptr = 3'h4\n    trace_wptr = 3'h0\n    valid_bits = 32'h00000000\n  At failure (step 21):\n    address_legal = 1\n    address_needed = 1\n    clk = 1\n    data_ram<00> = 32'h80000000\n    data_ram<08> = 32'h00000000\n    data_ram<10> = 32'h00000000\n    i_a = 32'h00000000\n    i_addr = 5'h00\n    i_b = 32'h00000000\n    i_ce = 0\n    i_cmd = 2'h0\n    i_valid = 0\n    init_index = 32'h00000004\n    o_done = 0\n    o_ready = 0\n    o_result = 32'h00000000\n    o_trace_addr = 5'h08\n    o_trace_data = 32'h00000000\n    o_trace_error = 1\n    o_trace_valid = 0\n    outstanding = 0\n    pending_addr = 5'h00\n    read_word = 32'h00000000\n    trace_addr<0> = 5'h00\n    trace_addr<1> = 5'h08\n    trace_addr<2> = 5'h18\n    trace_addr<3> = 5'h00\n    trace_conflict = 1\n    trace_data<0> = 32'h00000000\n    trace_data<1> = 32'h00000000\n    trace_data<2> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    trace_empty = 0\n    trace_full = 0\n    trace_index = 32'h00000004\n    trace_live = 4'he\n    trace_phase = 2'h0\n    trace_pop = 0\n    trace_push = 0\n    trace_rptr = 3'h5\n    trace_wptr = 3'h0\n    valid_bits = 32'h00000000",
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_17h35m30s_t002_d0_001_43ae73/p2_alone/flash_clear_add_store_prove_9d075196/job/logfile.txt"
+    }
+   ]
+  },
+  "grade_wall_s": 364.66,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 62.65636264099976,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_17h35m30s_t002_d0_001_43ae73/with/flash_clear_add_store_prove_9bb9c542/job",
+      "log_excerpt": "SBY 17:45:36 [job] engine_0.induction: finished (returncode=0)\nSBY 17:45:36 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY 17:45:36 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 6..\nSBY 17:45:36 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 6..\nSBY 17:45:37 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 7..\nSBY 17:45:37 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 7..\nSBY 17:45:38 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 8..\nSBY 17:45:38 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 8..\nSBY 17:45:40 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 9..\nSBY 17:45:40 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 9..\nSBY 17:45:43 [job] engine_0.basecase: ##   0:00:07  Checking assumptions in step 10..\nSBY 17:45:43 [job] engine_0.basecase: ##   0:00:07  Checking assertions in step 10..\nSBY 17:45:45 [job] engine_0.basecase: ##   0:00:09  Checking assumptions in step 11..\nSBY 17:45:45 [job] engine_0.basecase: ##   0:00:10  Checking assertions in step 11..\nSBY 17:45:48 [job] engine_0.basecase: ##   0:00:12  Checking assumptions in step 12..\nSBY 17:45:48 [job] engine_0.basecase: ##   0:00:13  Checking assertions in step 12..\nSBY 17:45:52 [job] engine_0.basecase: ##   0:00:16  Checking assumptions in step 13..\nSBY 17:45:53 [job] engine_0.basecase: ##   0:00:17  Checking assertions in step 13..\nSBY 17:45:56 [job] engine_0.basecase: ##   0:00:21  Checking assumptions in step 14..\nSBY 17:45:57 [job] engine_0.basecase: ##   0:00:21  Checking assertions in step 14..\nSBY 17:46:00 [job] engine_0.basecase: ##   0:00:25  Checking assumptions in step 15..\nSBY 17:46:01 [job] engine_0.basecase: ##   0:00:26  Checking assertions in step 15..\nSBY 17:46:07 [job] engine_0.basecase: ##   0:00:31  Checking assumptions in step 16..\nSBY 17:46:07 [job] engine_0.basecase: ##   0:00:32  Checking assertions in step 16..\nSBY 17:46:16 [job] engine_0.basecase: ##   0:00:40  Checking assumptions in step 17..\nSBY 17:46:17 [job] engine_0.basecase: ##   0:00:41  Checking assertions in step 17..\nSBY 17:46:21 [job] engine_0.basecase: ##   0:00:45  Checking assumptions in step 18..\nSBY 17:46:22 [job] engine_0.basecase: ##   0:00:46  Checking assertions in step 18..\nSBY 17:46:29 [job] engine_0.basecase: ##   0:00:53  Checking assumptions in step 19..\nSBY 17:46:29 [job] engine_0.basecase: ##   0:00:54  Checking assertions in step 19..\nSBY 17:46:38 [job] engine_0.basecase: ##   0:01:02  Status: passed\nSBY 17:46:38 [job] engine_0.basecase: finished (returncode=0)\nSBY 17:46:38 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 17:46:38 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:01:02 (62)\nSBY 17:46:38 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:01:02 (62)\nSBY 17:46:38 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 17:46:38 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 17:46:38 [job] summary: engine_0 did not produce any traces\nSBY 17:46:38 [job] summary: successful proof by k-induction.\nSBY 17:46:38 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_17h35m30s_t002_d0_001_43ae73/with/flash_clear_add_store_prove_9bb9c542/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.6020561029999953,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_17h35m30s_t002_d0_001_43ae73/with/flash_clear_add_store_cover_9c40f02c/job",
+      "log_excerpt": "SBY 17:46:38 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY 17:46:38 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 17:46:38 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at flash_clear_add_store: flash_clear_add_store.sv:206.5-206.19 (_witness_.check_cover_flash_clear_add_store_sv_206_261)\nSBY 17:46:38 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at flash_clear_add_store: flash_clear_add_store.sv:208.5-208.66 (_witness_.check_cover_flash_clear_add_store_sv_208_263)\nSBY 17:46:38 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY 17:46:38 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY 17:46:38 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY 17:46:38 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY 17:46:38 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 17:46:38 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY 17:46:38 [job] engine_0: ##   0:00:00  Reached cover statement in step 3 at flash_clear_add_store: flash_clear_add_store.sv:209.5-209.56 (_witness_.check_cover_flash_clear_add_store_sv_209_268)\nSBY 17:46:38 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace3.vcd\nSBY 17:46:38 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace3_tb.v\nSBY 17:46:38 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace3.smtc\nSBY 17:46:38 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace3.yw\nSBY 17:46:38 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY 17:46:38 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY 17:46:38 [job] engine_0: ##   0:00:00  Reached cover statement in step 4 at flash_clear_add_store: flash_clear_add_store.sv:210.5-210.60 (_witness_.check_cover_flash_clear_add_store_sv_210_272)\nSBY 17:46:38 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace4.vcd\nSBY 17:46:38 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace4_tb.v\nSBY 17:46:38 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace4.smtc\nSBY 17:46:38 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace4.yw\nSBY 17:46:38 [job] engine_0: ##   0:00:00  Status: passed\nSBY 17:46:38 [job] engine_0: finished (returncode=0)\nSBY 17:46:38 [job] engine_0: Status returned by engine: pass\nSBY 17:46:38 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 17:46:38 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 17:46:38 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY 17:46:38 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 17:46:38 [job] summary:   reached cover statement flash_clear_add_store._witness_.check_cover_flash_clear_add_store_sv_207_262 at flash_clear_add_store.sv:207.5-207.24 step 2\nSBY 17:46:38 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 17:46:38 [job] summary:   reached cover statement flash_clear_add_store._witness_.check_cover_flash_clear_add_store_sv_211_276 at flash_clear_add_store.sv:211.5-211.30 step 2\nSBY 17:46:38 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY 17:46:38 [job] summary:   reached cover statement flash_clear_add_store._witness_.check_cover_flash_clear_add_store_sv_206_261 at flash_clear_add_store.sv:206.5-206.19 step 2\nSBY 17:46:38 [job] summary:   reached cover statement flash_clear_add_store._witness_.check_cover_flash_clear_add_store_sv_208_263 at flash_clear_add_store.sv:208.5-208.66 step 2\nSBY 17:46:38 [job] summary: cover trace: job/engine_0/trace3.vcd\nSBY 17:46:38 [job] summary:   reached cover statement flash_clear_add_store._witness_.check_cover_flash_clear_add_store_sv_209_268 at flash_clear_add_store.sv:209.5-209.56 step 3\nSBY 17:46:38 [job] summary: cover trace: job/engine_0/trace4.vcd\nSBY 17:46:38 [job] summary:   reached cover statement flash_clear_add_store._witness_.check_cover_flash_clear_add_store_sv_210_272 at flash_clear_add_store.sv:210.5-210.60 step 4\nSBY 17:46:38 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_17h35m30s_t002_d0_001_43ae73/with/flash_clear_add_store_cover_9c40f02c/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_17h35m30s_t002_d0_001_43ae73/with/flash_clear_add_store_cover_9c40f02c/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_17h35m30s_t002_d0_001_43ae73/with/flash_clear_add_store_cover_9c40f02c/job/engine_0/trace2.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_17h35m30s_t002_d0_001_43ae73/with/flash_clear_add_store_cover_9c40f02c/job/engine_0/trace3.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_17h35m30s_t002_d0_001_43ae73/with/flash_clear_add_store_cover_9c40f02c/job/engine_0/trace4.vcd"
+      ],
+      "reached_covers": [
+       "window",
+       "outstanding",
+       "window && !outstanding && valid_bits == {DEPTH{1'b0}}",
+       "window && outstanding && countdown == 32'd2",
+       "window && o_done && valid_bits != {DEPTH{1'b0}}",
+       "!window && o_done"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    address_legal = 1\n    address_needed = 1\n    clk = 1\n    countdown = 32'h00000000\n    data_ram<00> = 32'h00000000\n    i_a = 32'h00000000\n    i_addr = 5'h00\n    i_b = 32'h00000000\n    i_ce = 1\n    i_cmd = 2'h0\n    i_valid = 1\n    init_index = 32'h00000004\n    o_done = 0\n    o_ready = 1\n    o_result = 32'h00000000\n    o_trace_addr = 5'h00\n    o_trace_data = 32'h00000000\n    o_trace_error = 1\n    o_trace_valid = 0\n    outstanding = 0\n    pending_addr = 5'h00\n    read_word = 32'h00000000\n    trace_addr<0> = 5'h00\n    trace_addr<1> = 5'h00\n    trace_addr<2> = 5'h00\n    trace_addr<3> = 5'h00\n    trace_conflict = 0\n    trace_data<0> = 32'h00000000\n    trace_data<1> = 32'h00000000\n    trace_data<2> = 32'h00000000\n    trace_data<3> = 32'h00000000\n    trace_empty = 1\n    trace_full = 0\n    trace_index = 32'h00000004\n    trace_live = 4'h0\n    trace_phase = 2'h0\n    trace_pop = 0\n    trace_push = 1\n    trace_rptr = 3'h0\n    trace_wptr = 3'h0\n    valid_bits = 32'h00000000\n    window = 0\n  At cover reached (step 3):\n    address_legal = 1\n    address_needed = 1\n    clk = 1\n    countdown = 32'h00000002\n    data_ram<00> = 32'h00000000\n    i_a = 32'h00000000\n    i_addr = 5'h00\n    i_b = 32'h00000000\n    i_ce = 0\n    i_cmd = 2'h0\n    i_valid = 0\n    init_index = 32'h00000004\n    o_done = 0\n    o_ready = 0\n    o_result = 32'h00000000\n    o_trace_addr = 5'h00\n    o_trace_data = 32'h00000000\n    o_trace_error = 0\n    o_trace_valid = 0\n    outstanding = 1\n    pending_addr = 5'h00\n    read_word = 32'h00000000\n    trace_addr<0> = 5'h00\n    trace_addr<1> = 5'h00\n    trace_addr<2> = 5'h00\n    trace_addr<3> = 5'h00\n    trace_conflict = 1\n    trace_data<0> = 32'h00000000\n    trace_data<1> = 32'h00000000\n    trace_data<2> = 32'h00000000\n    trace_data<3> = 32'h00000000\n    trace_empty = 0\n    trace_full = 0\n    trace_index = 32'h00000004\n    trace_live = 4'h1\n    trace_phase = 2'h1\n    trace_pop = 0\n    trace_push = 0\n    trace_rptr = 3'h0\n    trace_wptr = 3'h1\n    valid_bits = 32'h00000001\n    window = 0",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_17h35m30s_t002_d0_001_43ae73/with/flash_clear_add_store_cover_9c40f02c/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 1,
+    "reason": "prove run hit sby timeout (300s)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 301.1675505490002,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_17h35m30s_t002_d0_001_43ae73/without/flash_clear_add_store_prove_6820db4a/job",
+      "log_excerpt": "SBY 17:46:39 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 6..\nSBY 17:46:39 [job] engine_0.induction: ##   0:00:00  Assert failed in flash_clear_add_store: flash_clear_add_store.sv:190.9-192.78 (_witness_.check_assert_flash_clear_add_store_sv_190_202)\nSBY 17:46:39 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 17:46:39 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 6..\nSBY 17:46:39 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 17:46:39 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 17:46:39 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 17:46:39 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY 17:46:39 [job] engine_0.induction: finished (returncode=1)\nSBY 17:46:39 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 17:46:40 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 7..\nSBY 17:46:40 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 7..\nSBY 17:46:41 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 8..\nSBY 17:46:41 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 8..\nSBY 17:46:43 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 9..\nSBY 17:46:43 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 9..\nSBY 17:46:47 [job] engine_0.basecase: ##   0:00:08  Checking assumptions in step 10..\nSBY 17:46:47 [job] engine_0.basecase: ##   0:00:08  Checking assertions in step 10..\nSBY 17:46:55 [job] engine_0.basecase: ##   0:00:15  Checking assumptions in step 11..\nSBY 17:46:55 [job] engine_0.basecase: ##   0:00:15  Checking assertions in step 11..\nSBY 17:47:03 [job] engine_0.basecase: ##   0:00:24  Checking assumptions in step 12..\nSBY 17:47:03 [job] engine_0.basecase: ##   0:00:24  Checking assertions in step 12..\nSBY 17:47:19 [job] engine_0.basecase: ##   0:00:39  Checking assumptions in step 13..\nSBY 17:47:19 [job] engine_0.basecase: ##   0:00:39  Checking assertions in step 13..\nSBY 17:47:45 [job] engine_0.basecase: ##   0:01:05  Checking assumptions in step 14..\nSBY 17:47:45 [job] engine_0.basecase: ##   0:01:06  Checking assertions in step 14..\nSBY 17:48:26 [job] engine_0.basecase: ##   0:01:47  Checking assumptions in step 15..\nSBY 17:48:26 [job] engine_0.basecase: ##   0:01:47  Checking assertions in step 15..\nSBY 17:49:26 [job] engine_0.basecase: ##   0:02:47  waiting for solver (1 minute)\nSBY 17:49:35 [job] engine_0.basecase: ##   0:02:55  Checking assumptions in step 16..\nSBY 17:49:35 [job] engine_0.basecase: ##   0:02:56  Checking assertions in step 16..\nSBY 17:50:35 [job] engine_0.basecase: ##   0:03:56  waiting for solver (1 minute)\nSBY 17:51:40 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY 17:51:40 [job] engine_0.basecase: terminating process\nSBY 17:51:40 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY 17:51:40 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 17:51:40 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 17:51:40 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 17:51:40 [job] summary:   failed assertion flash_clear_add_store._witness_.check_assert_flash_clear_add_store_sv_190_202 at flash_clear_add_store.sv:190.9-192.78\nSBY 17:51:40 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_17h35m30s_t002_d0_001_43ae73/without/flash_clear_add_store_prove_6820db4a/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": "sby",
+      "notes": [
+       "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       190
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    address_legal = 1\n    address_needed = 1\n    clk = 1\n    countdown = 32'h80000000\n    data_ram<00> = 32'h80000000\n    data_ram<08> = 32'h00000000\n    data_ram<10> = 32'h00000000\n    i_a = 32'h00000000\n    i_addr = 5'h10\n    i_b = 32'h00000000\n    i_ce = 0\n    i_cmd = 2'h0\n    i_valid = 0\n    init_index = 32'h00000004\n    o_done = 0\n    o_ready = 0\n    o_result = 32'h00000000\n    o_trace_addr = 5'h00\n    o_trace_data = 32'h80000000\n    o_trace_error = 1\n    o_trace_valid = 0\n    outstanding = 0\n    pending_addr = 5'h00\n    read_word = 32'h00000000\n    trace_addr<0> = 5'h00\n    trace_addr<1> = 5'h08\n    trace_addr<2> = 5'h18\n    trace_addr<3> = 5'h00\n    trace_conflict = 0\n    trace_data<0> = 32'h00000000\n    trace_data<1> = 32'h00000000\n    trace_data<2> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    trace_empty = 0\n    trace_full = 1\n    trace_index = 32'h00000004\n    trace_live = 4'hf\n    trace_phase = 2'h3\n    trace_pop = 0\n    trace_push = 0\n    trace_rptr = 3'h4\n    trace_wptr = 3'h0\n    valid_bits = 32'h00000000\n    window = 0\n  At failure (step 21):\n    address_legal = 1\n    address_needed = 1\n    clk = 1\n    countdown = 32'h80000000\n    data_ram<00> = 32'h80000000\n    data_ram<08> = 32'h00000000\n    data_ram<10> = 32'h00000000\n    i_a = 32'h00000000\n    i_addr = 5'h00\n    i_b = 32'h00000000\n    i_ce = 0\n    i_cmd = 2'h0\n    i_valid = 0\n    init_index = 32'h00000004\n    o_done = 0\n    o_ready = 0\n    o_result = 32'h00000000\n    o_trace_addr = 5'h08\n    o_trace_data = 32'h00000000\n    o_trace_error = 1\n    o_trace_valid = 0\n    outstanding = 0\n    pending_addr = 5'h00\n    read_word = 32'h00000000\n    trace_addr<0> = 5'h00\n    trace_addr<1> = 5'h08\n    trace_addr<2> = 5'h18\n    trace_addr<3> = 5'h00\n    trace_conflict = 1\n    trace_data<0> = 32'h00000000\n    trace_data<1> = 32'h00000000\n    trace_data<2> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    trace_empty = 0\n    trace_full = 0\n    trace_index = 32'h00000004\n    trace_live = 4'he\n    trace_phase = 2'h0\n    trace_pop = 0\n    trace_push = 0\n    trace_rptr = 3'h5\n    trace_wptr = 3'h0\n    valid_bits = 32'h00000000\n    window = 0",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_17h35m30s_t002_d0_001_43ae73/without/flash_clear_add_store_prove_6820db4a/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "new_shapes": [
+   "! id [ N ] || ( id [ id [ N ] ] && ( id [ N ] == id [ id [ N ] ] ) )",
+   "id <= id"
+  ],
+  "grew_by": 0.987,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2026-12-30_run4_d1_002",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 5462,
+   "output": 151
+  },
+  "stop": "ok",
+  "parent_key": "2026-12-30_run4_d0_001",
+  "parent_label": "weak",
+  "reason": "The deferred readback queue is a useful memory-checking feature, with facts linking queued expected values to actual stored data.",
+  "concern": "Full queues and pending-address conflicts block new writes, clears wait for the queue to empty, and retirement proceeds independently of incoming commands.",
+  "stored_data_facts": true,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "Flash-clear valid-bit RAM: A RAM paired with a flip-flop array of per-entry valid bits that can all be cleared in one cycle, making reads of uncleared entries return a default; it keeps the data array and the valid-bit vector."
+ ],
+ "parents": [
+  {
+   "id": "2026-12-30_run4_d0_001",
+   "invariants": [
+    "!outstanding || valid_bits[pending_addr]",
+    "countdown <= 32'd2",
+    "pending_addr < DEPTH"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2026-12-30_run4_d0_001",
+  "verilog": "module flash_clear_add_store #(\n    parameter integer DEPTH = 32'd32,\n    parameter integer DATA_W = 32'd32,\n    parameter integer ADDR_W = (DEPTH <= 32'd1) ? 32'd1 : $clog2(DEPTH)\n) (\n    input  wire                    clk,\n    input  wire                    i_ce,\n    input  wire                    i_valid,\n    output wire                    o_ready,\n    input  wire [1:0]              i_cmd,\n    input  wire [ADDR_W-32'd1:0]   i_addr,\n    input  wire [DATA_W-32'd1:0]   i_a,\n    input  wire [DATA_W-32'd1:0]   i_b,\n    output reg                     o_done,\n    output reg  [DATA_W-32'd1:0]   o_result\n);\n    localparam [1:0] CMD_ADD        = 2'b00;\n    localparam [1:0] CMD_CLEAR_OPEN = 2'b01;\n    localparam [1:0] CMD_CLOSE      = 2'b10;\n    localparam [1:0] CMD_READ       = 2'b11;\n\n    reg [DATA_W-32'd1:0] data_ram [0:DEPTH-32'd1];\n    reg [DEPTH-32'd1:0] valid_bits;\n    reg [ADDR_W-32'd1:0] pending_addr;\n    reg outstanding;\n    reg window;\n    reg [31:0] countdown;\n\n    wire address_needed;\n    wire address_legal;\n    wire [DATA_W-32'd1:0] read_word;\n\n    assign address_needed = (i_cmd == CMD_ADD) || (i_cmd == CMD_READ);\n    assign address_legal = (i_addr < DEPTH);\n    assign o_ready = i_ce && !outstanding &&\n                     (!address_needed || address_legal);\n\n    // Invalid entries read as zero, without clearing the data array.\n    assign read_word = address_legal ?\n                       (valid_bits[i_addr] ? data_ram[i_addr] :\n                        {DATA_W{1'b0}}) : {DATA_W{1'b0}};\n\n    integer init_index;\n    initial begin\n        valid_bits = {DEPTH{1'b0}};\n        pending_addr = {ADDR_W{1'b0}};\n        outstanding = 1'b0;\n        window = 1'b0;\n        countdown = 32'd0;\n        o_done = 1'b0;\n        o_result = {DATA_W{1'b0}};\n        for (init_index = 32'd0; init_index < DEPTH;\n             init_index = init_index + 32'd1)\n            data_ram[init_index] = {DATA_W{1'b0}};\n    end\n\n    // The result interface is always accepting: o_done marks completion.\n    // i_ce is a global clock enable; the deadline counts enabled cycles.\n    always @(posedge clk) begin\n        if (i_ce) begin\n            o_done <= 1'b0;\n\n            if (outstanding) begin\n                if (countdown != 32'd0)\n                    countdown <= countdown - 32'd1;\n\n                // Return the result when its stored entry is available.\n                if (valid_bits[pending_addr]) begin\n                    o_result <= data_ram[pending_addr];\n                    o_done <= 1'b1;\n                    outstanding <= 1'b0;\n                    countdown <= 32'd0;\n                end\n            end else if (i_valid && o_ready) begin\n                case (i_cmd)\n                    CMD_ADD: begin\n                        data_ram[i_addr] <= i_a + i_b;\n                        valid_bits[i_addr] <= 1'b1;\n                        pending_addr <= i_addr;\n                        outstanding <= 1'b1;\n                        countdown <= 32'd2;\n                    end\n                    CMD_CLEAR_OPEN: begin\n                        valid_bits <= {DEPTH{1'b0}};\n                        window <= 1'b1;\n                        o_result <= {DATA_W{1'b0}};\n                        o_done <= 1'b1;\n                    end\n                    CMD_CLOSE: begin\n                        window <= 1'b0;\n                        o_result <= {DATA_W{1'b0}};\n                        o_done <= 1'b1;\n                    end\n                    CMD_READ: begin\n                        o_result <= read_word;\n                        o_done <= 1'b1;\n                    end\n                endcase\n            end\n        end\n    end\n\n    always @(posedge clk)\n        assert (!window || !outstanding || (countdown != 32'd0));\nendmodule\n"
+ },
+ "closest_logic": [
+  {
+   "id": "2026-12-30_run4_d0_001",
+   "verilog": "module flash_clear_add_store #(\n    parameter integer DEPTH = 32'd32,\n    parameter integer DATA_W = 32'd32,\n    parameter integer ADDR_W = (DEPTH <= 32'd1) ? 32'd1 : $clog2(DEPTH)\n) (\n    input  wire                    clk,\n    input  wire                    i_ce,\n    input  wire                    i_valid,\n    output wire                    o_ready,\n    input  wire [1:0]              i_cmd,\n    input  wire [ADDR_W-32'd1:0]   i_addr,\n    input  wire [DATA_W-32'd1:0]   i_a,\n    input  wire [DATA_W-32'd1:0]   i_b,\n    output reg                     o_done,\n    output reg  [DATA_W-32'd1:0]   o_result\n);\n    localparam [1:0] CMD_ADD        = 2'b00;\n    localparam [1:0] CMD_CLEAR_OPEN = 2'b01;\n    localparam [1:0] CMD_CLOSE      = 2'b10;\n    localparam [1:0] CMD_READ       = 2'b11;\n\n    reg [DATA_W-32'd1:0] data_ram [0:DEPTH-32'd1];\n    reg [DEPTH-32'd1:0] valid_bits;\n    reg [ADDR_W-32'd1:0] pending_addr;\n    reg outstanding;\n    reg window;\n    reg [31:0] countdown;\n\n    wire address_needed;\n    wire address_legal;\n    wire [DATA_W-32'd1:0] read_word;\n\n    assign address_needed = (i_cmd == CMD_ADD) || (i_cmd == CMD_READ);\n    assign address_legal = (i_addr < DEPTH);\n    assign o_ready = i_ce && !outstanding &&\n                     (!address_needed || address_legal);\n\n    // Invalid entries read as zero, without clearing the data array.\n    assign read_word = address_legal ?\n                       (valid_bits[i_addr] ? data_ram[i_addr] :\n                        {DATA_W{1'b0}}) : {DATA_W{1'b0}};\n\n    integer init_index;\n    initial begin\n        valid_bits = {DEPTH{1'b0}};\n        pending_addr = {ADDR_W{1'b0}};\n        outstanding = 1'b0;\n        window = 1'b0;\n        countdown = 32'd0;\n        o_done = 1'b0;\n        o_result = {DATA_W{1'b0}};\n        for (init_index = 32'd0; init_index < DEPTH;\n             init_index = init_index + 32'd1)\n            data_ram[init_index] = {DATA_W{1'b0}};\n    end\n\n    // The result interface is always accepting: o_done marks completion.\n    // i_ce is a global clock enable; the deadline counts enabled cycles.\n    always @(posedge clk) begin\n        if (i_ce) begin\n            o_done <= 1'b0;\n\n            if (outstanding) begin\n                if (countdown != 32'd0)\n                    countdown <= countdown - 32'd1;\n\n                // Return the result when its stored entry is available.\n                if (valid_bits[pending_addr]) begin\n                    o_result <= data_ram[pending_addr];\n                    o_done <= 1'b1;\n                    outstanding <= 1'b0;\n                    countdown <= 32'd0;\n                end\n            end else if (i_valid && o_ready) begin\n                case (i_cmd)\n                    CMD_ADD: begin\n                        data_ram[i_addr] <= i_a + i_b;\n                        valid_bits[i_addr] <= 1'b1;\n                        pending_addr <= i_addr;\n                        outstanding <= 1'b1;\n                        countdown <= 32'd2;\n                    end\n                    CMD_CLEAR_OPEN: begin\n                        valid_bits <= {DEPTH{1'b0}};\n                        window <= 1'b1;\n                        o_result <= {DATA_W{1'b0}};\n                        o_done <= 1'b1;\n                    end\n                    CMD_CLOSE: begin\n                        window <= 1'b0;\n                        o_result <= {DATA_W{1'b0}};\n                        o_done <= 1'b1;\n                    end\n                    CMD_READ: begin\n                        o_result <= read_word;\n                        o_done <= 1'b1;\n                    end\n                endcase\n            end\n        end\n    end\n\n    always @(posedge clk)\n        assert (!window || !outstanding || (countdown != 32'd0));\nendmodule\n",
+   "top_module": "flash_clear_add_store"
+  }
+ ]
+}

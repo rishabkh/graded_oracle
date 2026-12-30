@@ -1,0 +1,469 @@
+{
+ "row": {
+  "id": "2026-12-30_run4_d1_014",
+  "generation": 1,
+  "parent": "2026-12-30_run4_d0_028",
+  "parent2": null,
+  "source_extension_id": "2026-12-30_19h30m49s_t009",
+  "ext_type": "structural",
+  "move": "STORAGE",
+  "added": "Add a seven-entry issue_mem FIFO, phase-bearing issue_rd_ptr and issue_wr_ptr, and an issue_stage_valid/issue_stage_data dispatch register. FIFO dequeue fills the dispatch stage; dispatch replaces the original direct input writes to out_data, pending, and countdown.",
+  "content_hash": "092126abfcaaf801a2b42b302ff8bdf672079435b66c208286839020ef8bee0d",
+  "top_module": "inhibit_issue_deadline",
+  "clock": "clk",
+  "antecedents": [
+   "before_debug",
+   "pending"
+  ],
+  "sanity_covers": [
+   "before_debug && pending && (countdown == DEADLINE)",
+   "before_debug && out_valid"
+  ],
+  "verilog": "module inhibit_issue_deadline #(\n    parameter integer WORD_W = 16,\n    parameter [WORD_W-1:0] SERVICE_CYCLES = 16'd8,\n    parameter integer ISSUE_DEPTH = 7\n) (\n    input  wire                  clk,\n    input  wire                  rst_n,\n\n    input  wire                  cfg_valid,\n    output wire                  cfg_ready,\n    input  wire [WORD_W-1:0]     cfg_requested_mask,\n    input  wire [WORD_W-1:0]     cfg_inhibit_mask,\n    input  wire                  cfg_debug_entry,\n\n    input  wire                  in_valid,\n    output wire                  in_ready,\n    input  wire [WORD_W-1:0]     in_data,\n\n    output reg                   out_valid,\n    input  wire                  out_ready,\n    output reg  [WORD_W-1:0]     out_data,\n    output wire [$clog2(ISSUE_DEPTH):0] queued_count\n);\n    localparam [WORD_W-1:0] ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] ONE = {{(WORD_W-1){1'b0}}, 1'b1};\n    localparam [WORD_W-1:0] DEADLINE =\n        (SERVICE_CYCLES == ZERO) ? ONE : SERVICE_CYCLES;\n    localparam integer ISSUE_AW = $clog2(ISSUE_DEPTH);\n\n    reg [WORD_W-1:0] requested_mask;\n    reg [WORD_W-1:0] inhibit_mask;\n    reg [WORD_W-1:0] allowed_mask;\n    reg [WORD_W-1:0] countdown;\n    reg pending;\n    reg before_debug;\n    reg [WORD_W-1:0] issue_mem [0:ISSUE_DEPTH-1];\n    reg [ISSUE_AW:0] issue_rd_ptr;\n    reg [ISSUE_AW:0] issue_wr_ptr;\n    reg issue_stage_valid;\n    reg [WORD_W-1:0] issue_stage_data;\n    reg cfg_yield;\n    integer issue_i;\n\n    // Inhibit gates: each veto bit suppresses its requested issue lane.\n    wire [WORD_W-1:0] cfg_allowed =\n        cfg_requested_mask & ~cfg_inhibit_mask;\n    wire [WORD_W-1:0] live_allowed =\n        requested_mask & ~inhibit_mask;\n\n    wire [ISSUE_AW-1:0] issue_rd_index =\n        issue_rd_ptr[ISSUE_AW-1:0];\n    wire [ISSUE_AW-1:0] issue_wr_index =\n        issue_wr_ptr[ISSUE_AW-1:0];\n    wire issue_empty = (issue_rd_ptr == issue_wr_ptr);\n    wire issue_full = (issue_rd_index == issue_wr_index) &&\n                      (issue_rd_ptr[ISSUE_AW] != issue_wr_ptr[ISSUE_AW]);\n    wire issue_idle = !pending && !out_valid;\n    wire issue_drained = issue_empty && !issue_stage_valid && issue_idle;\n    wire cfg_turn = !cfg_yield || !in_valid ||\n                    (live_allowed == ZERO);\n    assign queued_count =\n        (issue_rd_ptr[ISSUE_AW] == issue_wr_ptr[ISSUE_AW]) ?\n        ({1'b0, issue_wr_index} - {1'b0, issue_rd_index}) :\n        (ISSUE_DEPTH + {1'b0, issue_wr_index} -\n                       {1'b0, issue_rd_index});\n\n    // Drain the current mask epoch before committing another configuration.\n    assign cfg_ready = issue_drained && cfg_turn;\n    assign in_ready = !issue_full && (live_allowed != ZERO) &&\n                      (!cfg_valid || (issue_drained && !cfg_turn));\n\n    wire cfg_take = cfg_valid && cfg_ready;\n    wire in_take = in_valid && in_ready;\n    wire issue_take = issue_idle && issue_stage_valid;\n    wire issue_fetch = !issue_empty &&\n                       (!issue_stage_valid || issue_take);\n\n    initial begin\n        issue_rd_ptr = {(ISSUE_AW+1){1'b0}};\n        issue_wr_ptr = {(ISSUE_AW+1){1'b0}};\n        issue_stage_valid = 1'b0;\n        issue_stage_data = ZERO;\n        cfg_yield = 1'b0;\n        for (issue_i = 0; issue_i < ISSUE_DEPTH; issue_i = issue_i + 1)\n            issue_mem[issue_i] = ZERO;\n    end\n\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            issue_rd_ptr <= {(ISSUE_AW+1){1'b0}};\n            issue_wr_ptr <= {(ISSUE_AW+1){1'b0}};\n            issue_stage_valid <= 1'b0;\n            issue_stage_data <= ZERO;\n            cfg_yield <= 1'b0;\n            for (issue_i = 0; issue_i < ISSUE_DEPTH; issue_i = issue_i + 1)\n                issue_mem[issue_i] <= ZERO;\n        end else begin\n            if (cfg_take)\n                cfg_yield <= 1'b1;\n            else if (in_take)\n                cfg_yield <= 1'b0;\n            if (issue_take)\n                issue_stage_valid <= 1'b0;\n            if (in_take) begin\n                issue_mem[issue_wr_index] <= in_data & allowed_mask;\n                if (issue_wr_index == ISSUE_DEPTH-1) begin\n                    issue_wr_ptr <= {~issue_wr_ptr[ISSUE_AW], {ISSUE_AW{1'b0}}};\n                end else begin\n                    issue_wr_ptr <= issue_wr_ptr + 1'b1;\n                end\n            end\n            if (issue_fetch) begin\n                issue_stage_data <= issue_mem[issue_rd_index];\n                issue_stage_valid <= 1'b1;\n                if (issue_rd_index == ISSUE_DEPTH-1) begin\n                    issue_rd_ptr <= {~issue_rd_ptr[ISSUE_AW], {ISSUE_AW{1'b0}}};\n                end else begin\n                    issue_rd_ptr <= issue_rd_ptr + 1'b1;\n                end\n            end\n        end\n    end\n\n    initial begin\n        requested_mask = ONE;\n        inhibit_mask = ZERO;\n        allowed_mask = ONE;\n        countdown = ZERO;\n        pending = 1'b0;\n        out_valid = 1'b0;\n        out_data = ZERO;\n        before_debug = 1'b1;\n    end\n\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            requested_mask <= ONE;\n            inhibit_mask <= ZERO;\n            allowed_mask <= ONE;\n            countdown <= ZERO;\n            pending <= 1'b0;\n            out_valid <= 1'b0;\n            out_data <= ZERO;\n            before_debug <= 1'b1;\n        end else begin\n            if (cfg_take) begin\n                requested_mask <= cfg_requested_mask;\n                inhibit_mask <= cfg_inhibit_mask;\n                allowed_mask <= cfg_allowed;\n                // The first accepted debug-entry configuration ends scope.\n                if (cfg_debug_entry)\n                    before_debug <= 1'b0;\n            end\n\n            if (out_valid && out_ready)\n                out_valid <= 1'b0;\n\n            if (issue_take) begin\n                out_data <= issue_stage_data;\n                pending <= 1'b1;\n                countdown <= (allowed_mask != ZERO) ? DEADLINE : ZERO;\n            end else if (pending) begin\n                // Execution advances without further requests or output ready.\n                if (countdown > ONE) begin\n                    countdown <= countdown - ONE;\n                end else begin\n                    countdown <= ZERO;\n                    pending <= 1'b0;\n                    out_valid <= 1'b1;\n                end\n            end\n            // Once valid, the result remains unchanged until transferred.\n            // The execution slot otherwise retains its state.\n        end\n    end\n\n    // Before debug entry, execution must finish before its budget expires.\n    always @(posedge clk)\n        assert (!before_debug || !pending || (countdown != ZERO));\n\n    always @(posedge clk)\n        assert (!issue_take ||\n                ((issue_stage_data & inhibit_mask) == ZERO));\nendmodule",
+  "property": [
+   "!before_debug || !pending || (countdown != ZERO)",
+   "!issue_take ||\n                ((issue_stage_data & inhibit_mask) == ZERO)"
+  ],
+  "invariants": [
+   "allowed_mask == (requested_mask & ~inhibit_mask)",
+   "countdown <= DEADLINE",
+   "!(pending && out_valid)",
+   "issue_rd_ptr[ISSUE_AW-1:0] < ISSUE_DEPTH",
+   "issue_wr_ptr[ISSUE_AW-1:0] < ISSUE_DEPTH",
+   "queued_count <= ISSUE_DEPTH",
+   "(issue_empty && !issue_stage_valid) || (allowed_mask != ZERO)",
+   "!(((issue_rd_ptr[ISSUE_AW] == issue_wr_ptr[ISSUE_AW]) && (issue_rd_index <= 0) && (0 < issue_wr_index)) || ((issue_rd_ptr[ISSUE_AW] != issue_wr_ptr[ISSUE_AW]) && ((issue_rd_index <= 0) || (0 < issue_wr_index)))) || ((issue_mem[0] & ~allowed_mask) == ZERO)",
+   "!(((issue_rd_ptr[ISSUE_AW] == issue_wr_ptr[ISSUE_AW]) && (issue_rd_index <= 1) && (1 < issue_wr_index)) || ((issue_rd_ptr[ISSUE_AW] != issue_wr_ptr[ISSUE_AW]) && ((issue_rd_index <= 1) || (1 < issue_wr_index)))) || ((issue_mem[1] & ~allowed_mask) == ZERO)",
+   "!(((issue_rd_ptr[ISSUE_AW] == issue_wr_ptr[ISSUE_AW]) && (issue_rd_index <= 2) && (2 < issue_wr_index)) || ((issue_rd_ptr[ISSUE_AW] != issue_wr_ptr[ISSUE_AW]) && ((issue_rd_index <= 2) || (2 < issue_wr_index)))) || ((issue_mem[2] & ~allowed_mask) == ZERO)",
+   "!(((issue_rd_ptr[ISSUE_AW] == issue_wr_ptr[ISSUE_AW]) && (issue_rd_index <= 3) && (3 < issue_wr_index)) || ((issue_rd_ptr[ISSUE_AW] != issue_wr_ptr[ISSUE_AW]) && ((issue_rd_index <= 3) || (3 < issue_wr_index)))) || ((issue_mem[3] & ~allowed_mask) == ZERO)",
+   "!(((issue_rd_ptr[ISSUE_AW] == issue_wr_ptr[ISSUE_AW]) && (issue_rd_index <= 4) && (4 < issue_wr_index)) || ((issue_rd_ptr[ISSUE_AW] != issue_wr_ptr[ISSUE_AW]) && ((issue_rd_index <= 4) || (4 < issue_wr_index)))) || ((issue_mem[4] & ~allowed_mask) == ZERO)",
+   "!(((issue_rd_ptr[ISSUE_AW] == issue_wr_ptr[ISSUE_AW]) && (issue_rd_index <= 5) && (5 < issue_wr_index)) || ((issue_rd_ptr[ISSUE_AW] != issue_wr_ptr[ISSUE_AW]) && ((issue_rd_index <= 5) || (5 < issue_wr_index)))) || ((issue_mem[5] & ~allowed_mask) == ZERO)",
+   "!(((issue_rd_ptr[ISSUE_AW] == issue_wr_ptr[ISSUE_AW]) && (issue_rd_index <= 6) && (6 < issue_wr_index)) || ((issue_rd_ptr[ISSUE_AW] != issue_wr_ptr[ISSUE_AW]) && ((issue_rd_index <= 6) || (6 < issue_wr_index)))) || ((issue_mem[6] & ~allowed_mask) == ZERO)",
+   "!issue_stage_valid || ((issue_stage_data & ~allowed_mask) == ZERO)"
+  ],
+  "metrics": {
+   "state_bits": 221,
+   "coi_ratio": 0.234,
+   "pdr_wall_s": 121.15000895599951,
+   "engine_alone": "timed_out",
+   "without_main_s": 4.791505501998472,
+   "clause_count": 15,
+   "invariant_templates": [
+    "id == ( id & ~ id )",
+    "id <= id",
+    "! ( id && id )",
+    "id [ id - N : N ] < id",
+    "id [ id - N : N ] < id",
+    "id <= id",
+    "( id && ! id ) || ( id != id )",
+    "! ( ( ( id [ id ] == id [ id ] ) && ( id <= N ) && ( N < id ) ) || ( ( id [ id ] != id [ id ] ) && ( ( id <= N ) || ( N < id ) ) ) ) || ( ( id [ N ] & ~ id ) == id )",
+    "! ( ( ( id [ id ] == id [ id ] ) && ( id <= N ) && ( N < id ) ) || ( ( id [ id ] != id [ id ] ) && ( ( id <= N ) || ( N < id ) ) ) ) || ( ( id [ N ] & ~ id ) == id )",
+    "! ( ( ( id [ id ] == id [ id ] ) && ( id <= N ) && ( N < id ) ) || ( ( id [ id ] != id [ id ] ) && ( ( id <= N ) || ( N < id ) ) ) ) || ( ( id [ N ] & ~ id ) == id )",
+    "! ( ( ( id [ id ] == id [ id ] ) && ( id <= N ) && ( N < id ) ) || ( ( id [ id ] != id [ id ] ) && ( ( id <= N ) || ( N < id ) ) ) ) || ( ( id [ N ] & ~ id ) == id )",
+    "! ( ( ( id [ id ] == id [ id ] ) && ( id <= N ) && ( N < id ) ) || ( ( id [ id ] != id [ id ] ) && ( ( id <= N ) || ( N < id ) ) ) ) || ( ( id [ N ] & ~ id ) == id )",
+    "! ( ( ( id [ id ] == id [ id ] ) && ( id <= N ) && ( N < id ) ) || ( ( id [ id ] != id [ id ] ) && ( ( id <= N ) || ( N < id ) ) ) ) || ( ( id [ N ] & ~ id ) == id )",
+    "! ( ( ( id [ id ] == id [ id ] ) && ( id <= N ) && ( N < id ) ) || ( ( id [ id ] != id [ id ] ) && ( ( id <= N ) || ( N < id ) ) ) ) || ( ( id [ N ] & ~ id ) == id )",
+    "! id || ( ( id & ~ id ) == id )"
+   ]
+  },
+  "invariants_compact": [
+   "allowed_mask == (requested_mask & ~inhibit_mask)",
+   "countdown <= DEADLINE",
+   "!(pending && out_valid)",
+   "issue_rd_ptr[ISSUE_AW-1:0] < ISSUE_DEPTH",
+   "issue_wr_ptr[ISSUE_AW-1:0] < ISSUE_DEPTH",
+   "queued_count <= ISSUE_DEPTH",
+   "(issue_empty && !issue_stage_valid) || (allowed_mask != ZERO)",
+   "forall k in 0..6: !(((issue_rd_ptr[ISSUE_AW] == issue_wr_ptr[ISSUE_AW]) && (issue_rd_index <= k) && (k < issue_wr_index)) || ((issue_rd_ptr[ISSUE_AW] != issue_wr_ptr[ISSUE_AW]) && ((issue_rd_index <= k) || (k < issue_wr_index)))) || ((issue_mem[k] & ~allowed_mask) == ZERO)",
+   "!issue_stage_valid || ((issue_stage_data & ~allowed_mask) == ZERO)"
+  ]
+ },
+ "record": {
+  "extension_id": "2026-12-30_19h30m49s_t009",
+  "ext_type": "structural",
+  "move": "STORAGE",
+  "k": 1,
+  "parent_id": "2026-12-30_run4_d0_028",
+  "parent2_id": null,
+  "batch_task": 9,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "42afabd74e0c",
+  "usage": {
+   "input": 5801,
+   "output": 18018
+  },
+  "new_state": "Add a seven-entry issue_mem FIFO, phase-bearing issue_rd_ptr and issue_wr_ptr, and an issue_stage_valid/issue_stage_data dispatch register. FIFO dequeue fills the dispatch stage; dispatch replaces the original direct input writes to out_data, pending, and countdown. FIFO and stage occupancy gate cfg_take, preventing requested_mask, inhibit_mask, allowed_mask, and before_debug from changing until accepted work drains. cfg_yield alternates configuration and data admission at drained boundaries. queued_count exposes FIFO occupancy. The new assertion reads the dispatch word and existing inhibit_mask, checking that a word entering execution contains no inhibited bits.",
+  "coupling": "While the FIFO or its dispatch stage holds work, allowed_mask must remain nonzero, and every occupied FIFO entry and valid dispatch word must contain only bits permitted by that same allowed_mask.",
+  "induction_gap": "At the default parameters, take issue_rd_ptr=4'd0, issue_wr_ptr=4'd1, issue_mem[0]=16'h0001, issue_stage_valid=1, issue_stage_data=16'h0001, requested_mask=16'h0001, inhibit_mask=16'h0001, allowed_mask=0, countdown=0, pending=0, before_debug=1, out_valid=1, out_data=0, and cfg_yield=0. Set other FIFO words to zero. With cfg_valid=0, in_valid=0, and out_ready=0, every register holds indefinitely, including across a twenty-step induction window, and both assertions currently hold. Raising out_ready for one transition clears out_valid, making issue_take true while the dispatch word intersects inhibit_mask; the new assertion is then false. Executing that dispatch also loads zero countdown with pending set, breaking the original property on the following transition. This state is unreachable because configuration cannot disable a mask while queued or staged work remains.",
+  "why_parent_insufficient": "The gap satisfies all three parent clauses: allowed_mask equals requested_mask & ~inhibit_mask, zero countdown is within DEADLINE, and pending is clear while out_valid is set. None constrains queued or staged work relative to allowed_mask, or excludes inhibited bits from stored words. The extension therefore needs both the nonzero-mask occupancy relation and stored-value relations.",
+  "patch": "@@     parameter integer WORD_W = 16, @@\n-     parameter [WORD_W-1:0] SERVICE_CYCLES = 16'd8\n+     parameter [WORD_W-1:0] SERVICE_CYCLES = 16'd8,\n+     parameter integer ISSUE_DEPTH = 7\n@@     input  wire                  out_ready, @@\n-     output reg  [WORD_W-1:0]     out_data\n+     output reg  [WORD_W-1:0]     out_data,\n+     output wire [$clog2(ISSUE_DEPTH):0] queued_count\n@@         (SERVICE_CYCLES == ZERO) ? ONE : SERVICE_CYCLES; @@\n+     localparam integer ISSUE_AW = $clog2(ISSUE_DEPTH);\n@@     reg before_debug; @@\n+     reg [WORD_W-1:0] issue_mem [0:ISSUE_DEPTH-1];\n+     reg [ISSUE_AW:0] issue_rd_ptr;\n+     reg [ISSUE_AW:0] issue_wr_ptr;\n+     reg issue_stage_valid;\n+     reg [WORD_W-1:0] issue_stage_data;\n+     reg cfg_yield;\n+     integer issue_i;\n@@         requested_mask & ~inhibit_mask; @@\n+\n+     wire [ISSUE_AW-1:0] issue_rd_index =\n+         issue_rd_ptr[ISSUE_AW-1:0];\n+     wire [ISSUE_AW-1:0] issue_wr_index =\n+         issue_wr_ptr[ISSUE_AW-1:0];\n+     wire issue_empty = (issue_rd_ptr == issue_wr_ptr);\n+     wire issue_full = (issue_rd_index == issue_wr_index) &&\n+                       (issue_rd_ptr[ISSUE_AW] != issue_wr_ptr[ISSUE_AW]);\n+     wire issue_idle = !pending && !out_valid;\n+     wire issue_drained = issue_empty && !issue_stage_valid && issue_idle;\n+     wire cfg_turn = !cfg_yield || !in_valid ||\n+                     (live_allowed == ZERO);\n+     assign queued_count =\n+         (issue_rd_ptr[ISSUE_AW] == issue_wr_ptr[ISSUE_AW]) ?\n+         ({1'b0, issue_wr_index} - {1'b0, issue_rd_index}) :\n+         (ISSUE_DEPTH + {1'b0, issue_wr_index} -\n+                        {1'b0, issue_rd_index});\n-     // Configuration has priority when the single execution slot is empty.\n+     // Drain the current mask epoch before committing another configuration.\n-     assign cfg_ready = !pending && !out_valid;\n-     assign in_ready = !pending && !out_valid && !cfg_valid &&\n-                       (live_allowed != ZERO);\n+     assign cfg_ready = issue_drained && cfg_turn;\n+     assign in_ready = !issue_full && (live_allowed != ZERO) &&\n+                       (!cfg_valid || (issue_drained && !cfg_turn));\n@@     wire in_take = in_valid && in_ready; @@\n+     wire issue_take = issue_idle && issue_stage_valid;\n+     wire issue_fetch = !issue_empty &&\n+                        (!issue_stage_valid || issue_take);\n+\n+     initial begin\n+         issue_rd_ptr = {(ISSUE_AW+1){1'b0}};\n+         issue_wr_ptr = {(ISSUE_AW+1){1'b0}};\n+         issue_stage_valid = 1'b0;\n+         issue_stage_data = ZERO;\n+         cfg_yield = 1'b0;\n+         for (issue_i = 0; issue_i < ISSUE_DEPTH; issue_i = issue_i + 1)\n+             issue_mem[issue_i] = ZERO;\n+     end\n+\n+     always @(posedge clk or negedge rst_n) begin\n+         if (!rst_n) begin\n+             issue_rd_ptr <= {(ISSUE_AW+1){1'b0}};\n+             issue_wr_ptr <= {(ISSUE_AW+1){1'b0}};\n+             issue_stage_valid <= 1'b0;\n+             issue_stage_data <= ZERO;\n+             cfg_yield <= 1'b0;\n+             for (issue_i = 0; issue_i < ISSUE_DEPTH; issue_i = issue_i + 1)\n+                 issue_mem[issue_i] <= ZERO;\n+         end else begin\n+             if (cfg_take)\n+                 cfg_yield <= 1'b1;\n+             else if (in_take)\n+                 cfg_yield <= 1'b0;\n+             if (issue_take)\n+                 issue_stage_valid <= 1'b0;\n+             if (in_take) begin\n+                 issue_mem[issue_wr_index] <= in_data & allowed_mask;\n+                 if (issue_wr_index == ISSUE_DEPTH-1) begin\n+                     issue_wr_ptr <= {~issue_wr_ptr[ISSUE_AW], {ISSUE_AW{1'b0}}};\n+                 end else begin\n+                     issue_wr_ptr <= issue_wr_ptr + 1'b1;\n+                 end\n+             end\n+             if (issue_fetch) begin\n+                 issue_stage_data <= issue_mem[issue_rd_index];\n+                 issue_stage_valid <= 1'b1;\n+                 if (issue_rd_index == ISSUE_DEPTH-1) begin\n+                     issue_rd_ptr <= {~issue_rd_ptr[ISSUE_AW], {ISSUE_AW{1'b0}}};\n+                 end else begin\n+                     issue_rd_ptr <= issue_rd_ptr + 1'b1;\n+                 end\n+             end\n+         end\n+     end\n@@             if (out_valid && out_ready) @@\n=                 out_valid <= 1'b0;\n-             if (in_take) begin\n-                 out_data <= in_data & allowed_mask;\n+             if (issue_take) begin\n+                 out_data <= issue_stage_data;\n@@             // Once valid, the result remains unchanged until transferred. @@\n-             // With no pending execution and no handshakes, all state holds.\n+             // The execution slot otherwise retains its state.\n@@         assert (!before_debug || !pending || (countdown != ZERO)); @@\n+\n+     always @(posedge clk)\n+         assert (!issue_take ||\n+                 ((issue_stage_data & inhibit_mask) == ZERO));",
+  "dispositions": [
+   {
+    "reason": "Configuration still updates all three mask registers together.",
+    "status": "kept",
+    "clause": "allowed_mask == (requested_mask & ~inhibit_mask)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Dispatch retains the original deadline load and countdown behavior.",
+    "status": "kept",
+    "clause": "countdown <= DEADLINE",
+    "replaced_by": []
+   },
+   {
+    "reason": "The dispatch stage starts execution only when both pending and out_valid are clear.",
+    "status": "kept",
+    "clause": "!(pending && out_valid)",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "out_valid && out_ready",
+    "held": "queued_count + (issue_stage_valid ? 4'd1 : 4'd0) + (pending ? 4'd1 : 4'd0) + (out_valid ? 4'd1 : 4'd0)",
+    "inputs": [
+     {
+      "offer": "in_valid",
+      "ready": "in_ready"
+     }
+    ],
+    "flush": "",
+    "name": "queued execution requests"
+   },
+   {
+    "delivered": "cfg_take",
+    "held": "0",
+    "inputs": [
+     {
+      "offer": "cfg_valid",
+      "ready": "cfg_ready"
+     }
+    ],
+    "flush": "",
+    "name": "configuration commits"
+   }
+  ],
+  "invariants": [
+   "allowed_mask == (requested_mask & ~inhibit_mask)",
+   "countdown <= DEADLINE",
+   "!(pending && out_valid)",
+   "issue_rd_ptr[ISSUE_AW-1:0] < ISSUE_DEPTH",
+   "issue_wr_ptr[ISSUE_AW-1:0] < ISSUE_DEPTH",
+   "queued_count <= ISSUE_DEPTH",
+   "(issue_empty && !issue_stage_valid) || (allowed_mask != ZERO)",
+   "!(((issue_rd_ptr[ISSUE_AW] == issue_wr_ptr[ISSUE_AW]) && (issue_rd_index <= 0) && (0 < issue_wr_index)) || ((issue_rd_ptr[ISSUE_AW] != issue_wr_ptr[ISSUE_AW]) && ((issue_rd_index <= 0) || (0 < issue_wr_index)))) || ((issue_mem[0] & ~allowed_mask) == ZERO)",
+   "!(((issue_rd_ptr[ISSUE_AW] == issue_wr_ptr[ISSUE_AW]) && (issue_rd_index <= 1) && (1 < issue_wr_index)) || ((issue_rd_ptr[ISSUE_AW] != issue_wr_ptr[ISSUE_AW]) && ((issue_rd_index <= 1) || (1 < issue_wr_index)))) || ((issue_mem[1] & ~allowed_mask) == ZERO)",
+   "!(((issue_rd_ptr[ISSUE_AW] == issue_wr_ptr[ISSUE_AW]) && (issue_rd_index <= 2) && (2 < issue_wr_index)) || ((issue_rd_ptr[ISSUE_AW] != issue_wr_ptr[ISSUE_AW]) && ((issue_rd_index <= 2) || (2 < issue_wr_index)))) || ((issue_mem[2] & ~allowed_mask) == ZERO)",
+   "!(((issue_rd_ptr[ISSUE_AW] == issue_wr_ptr[ISSUE_AW]) && (issue_rd_index <= 3) && (3 < issue_wr_index)) || ((issue_rd_ptr[ISSUE_AW] != issue_wr_ptr[ISSUE_AW]) && ((issue_rd_index <= 3) || (3 < issue_wr_index)))) || ((issue_mem[3] & ~allowed_mask) == ZERO)",
+   "!(((issue_rd_ptr[ISSUE_AW] == issue_wr_ptr[ISSUE_AW]) && (issue_rd_index <= 4) && (4 < issue_wr_index)) || ((issue_rd_ptr[ISSUE_AW] != issue_wr_ptr[ISSUE_AW]) && ((issue_rd_index <= 4) || (4 < issue_wr_index)))) || ((issue_mem[4] & ~allowed_mask) == ZERO)",
+   "!(((issue_rd_ptr[ISSUE_AW] == issue_wr_ptr[ISSUE_AW]) && (issue_rd_index <= 5) && (5 < issue_wr_index)) || ((issue_rd_ptr[ISSUE_AW] != issue_wr_ptr[ISSUE_AW]) && ((issue_rd_index <= 5) || (5 < issue_wr_index)))) || ((issue_mem[5] & ~allowed_mask) == ZERO)",
+   "!(((issue_rd_ptr[ISSUE_AW] == issue_wr_ptr[ISSUE_AW]) && (issue_rd_index <= 6) && (6 < issue_wr_index)) || ((issue_rd_ptr[ISSUE_AW] != issue_wr_ptr[ISSUE_AW]) && ((issue_rd_index <= 6) || (6 < issue_wr_index)))) || ((issue_mem[6] & ~allowed_mask) == ZERO)",
+   "!issue_stage_valid || ((issue_stage_data & ~allowed_mask) == ZERO)"
+  ],
+  "invariants_compact": [
+   "allowed_mask == (requested_mask & ~inhibit_mask)",
+   "countdown <= DEADLINE",
+   "!(pending && out_valid)",
+   "issue_rd_ptr[ISSUE_AW-1:0] < ISSUE_DEPTH",
+   "issue_wr_ptr[ISSUE_AW-1:0] < ISSUE_DEPTH",
+   "queued_count <= ISSUE_DEPTH",
+   "(issue_empty && !issue_stage_valid) || (allowed_mask != ZERO)",
+   "forall k in 0..6: !(((issue_rd_ptr[ISSUE_AW] == issue_wr_ptr[ISSUE_AW]) && (issue_rd_index <= k) && (k < issue_wr_index)) || ((issue_rd_ptr[ISSUE_AW] != issue_wr_ptr[ISSUE_AW]) && ((issue_rd_index <= k) || (k < issue_wr_index)))) || ((issue_mem[k] & ~allowed_mask) == ZERO)",
+   "!issue_stage_valid || ((issue_stage_data & ~allowed_mask) == ZERO)"
+  ],
+  "child_verilog": "module inhibit_issue_deadline #(\n    parameter integer WORD_W = 16,\n    parameter [WORD_W-1:0] SERVICE_CYCLES = 16'd8,\n    parameter integer ISSUE_DEPTH = 7\n) (\n    input  wire                  clk,\n    input  wire                  rst_n,\n\n    input  wire                  cfg_valid,\n    output wire                  cfg_ready,\n    input  wire [WORD_W-1:0]     cfg_requested_mask,\n    input  wire [WORD_W-1:0]     cfg_inhibit_mask,\n    input  wire                  cfg_debug_entry,\n\n    input  wire                  in_valid,\n    output wire                  in_ready,\n    input  wire [WORD_W-1:0]     in_data,\n\n    output reg                   out_valid,\n    input  wire                  out_ready,\n    output reg  [WORD_W-1:0]     out_data,\n    output wire [$clog2(ISSUE_DEPTH):0] queued_count\n);\n    localparam [WORD_W-1:0] ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] ONE = {{(WORD_W-1){1'b0}}, 1'b1};\n    localparam [WORD_W-1:0] DEADLINE =\n        (SERVICE_CYCLES == ZERO) ? ONE : SERVICE_CYCLES;\n    localparam integer ISSUE_AW = $clog2(ISSUE_DEPTH);\n\n    reg [WORD_W-1:0] requested_mask;\n    reg [WORD_W-1:0] inhibit_mask;\n    reg [WORD_W-1:0] allowed_mask;\n    reg [WORD_W-1:0] countdown;\n    reg pending;\n    reg before_debug;\n    reg [WORD_W-1:0] issue_mem [0:ISSUE_DEPTH-1];\n    reg [ISSUE_AW:0] issue_rd_ptr;\n    reg [ISSUE_AW:0] issue_wr_ptr;\n    reg issue_stage_valid;\n    reg [WORD_W-1:0] issue_stage_data;\n    reg cfg_yield;\n    integer issue_i;\n\n    // Inhibit gates: each veto bit suppresses its requested issue lane.\n    wire [WORD_W-1:0] cfg_allowed =\n        cfg_requested_mask & ~cfg_inhibit_mask;\n    wire [WORD_W-1:0] live_allowed =\n        requested_mask & ~inhibit_mask;\n\n    wire [ISSUE_AW-1:0] issue_rd_index =\n        issue_rd_ptr[ISSUE_AW-1:0];\n    wire [ISSUE_AW-1:0] issue_wr_index =\n        issue_wr_ptr[ISSUE_AW-1:0];\n    wire issue_empty = (issue_rd_ptr == issue_wr_ptr);\n    wire issue_full = (issue_rd_index == issue_wr_index) &&\n                      (issue_rd_ptr[ISSUE_AW] != issue_wr_ptr[ISSUE_AW]);\n    wire issue_idle = !pending && !out_valid;\n    wire issue_drained = issue_empty && !issue_stage_valid && issue_idle;\n    wire cfg_turn = !cfg_yield || !in_valid ||\n                    (live_allowed == ZERO);\n    assign queued_count =\n        (issue_rd_ptr[ISSUE_AW] == issue_wr_ptr[ISSUE_AW]) ?\n        ({1'b0, issue_wr_index} - {1'b0, issue_rd_index}) :\n        (ISSUE_DEPTH + {1'b0, issue_wr_index} -\n                       {1'b0, issue_rd_index});\n\n    // Drain the current mask epoch before committing another configuration.\n    assign cfg_ready = issue_drained && cfg_turn;\n    assign in_ready = !issue_full && (live_allowed != ZERO) &&\n                      (!cfg_valid || (issue_drained && !cfg_turn));\n\n    wire cfg_take = cfg_valid && cfg_ready;\n    wire in_take = in_valid && in_ready;\n    wire issue_take = issue_idle && issue_stage_valid;\n    wire issue_fetch = !issue_empty &&\n                       (!issue_stage_valid || issue_take);\n\n    initial begin\n        issue_rd_ptr = {(ISSUE_AW+1){1'b0}};\n        issue_wr_ptr = {(ISSUE_AW+1){1'b0}};\n        issue_stage_valid = 1'b0;\n        issue_stage_data = ZERO;\n        cfg_yield = 1'b0;\n        for (issue_i = 0; issue_i < ISSUE_DEPTH; issue_i = issue_i + 1)\n            issue_mem[issue_i] = ZERO;\n    end\n\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            issue_rd_ptr <= {(ISSUE_AW+1){1'b0}};\n            issue_wr_ptr <= {(ISSUE_AW+1){1'b0}};\n            issue_stage_valid <= 1'b0;\n            issue_stage_data <= ZERO;\n            cfg_yield <= 1'b0;\n            for (issue_i = 0; issue_i < ISSUE_DEPTH; issue_i = issue_i + 1)\n                issue_mem[issue_i] <= ZERO;\n        end else begin\n            if (cfg_take)\n                cfg_yield <= 1'b1;\n            else if (in_take)\n                cfg_yield <= 1'b0;\n            if (issue_take)\n                issue_stage_valid <= 1'b0;\n            if (in_take) begin\n                issue_mem[issue_wr_index] <= in_data & allowed_mask;\n                if (issue_wr_index == ISSUE_DEPTH-1) begin\n                    issue_wr_ptr <= {~issue_wr_ptr[ISSUE_AW], {ISSUE_AW{1'b0}}};\n                end else begin\n                    issue_wr_ptr <= issue_wr_ptr + 1'b1;\n                end\n            end\n            if (issue_fetch) begin\n                issue_stage_data <= issue_mem[issue_rd_index];\n                issue_stage_valid <= 1'b1;\n                if (issue_rd_index == ISSUE_DEPTH-1) begin\n                    issue_rd_ptr <= {~issue_rd_ptr[ISSUE_AW], {ISSUE_AW{1'b0}}};\n                end else begin\n                    issue_rd_ptr <= issue_rd_ptr + 1'b1;\n                end\n            end\n        end\n    end\n\n    initial begin\n        requested_mask = ONE;\n        inhibit_mask = ZERO;\n        allowed_mask = ONE;\n        countdown = ZERO;\n        pending = 1'b0;\n        out_valid = 1'b0;\n        out_data = ZERO;\n        before_debug = 1'b1;\n    end\n\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            requested_mask <= ONE;\n            inhibit_mask <= ZERO;\n            allowed_mask <= ONE;\n            countdown <= ZERO;\n            pending <= 1'b0;\n            out_valid <= 1'b0;\n            out_data <= ZERO;\n            before_debug <= 1'b1;\n        end else begin\n            if (cfg_take) begin\n                requested_mask <= cfg_requested_mask;\n                inhibit_mask <= cfg_inhibit_mask;\n                allowed_mask <= cfg_allowed;\n                // The first accepted debug-entry configuration ends scope.\n                if (cfg_debug_entry)\n                    before_debug <= 1'b0;\n            end\n\n            if (out_valid && out_ready)\n                out_valid <= 1'b0;\n\n            if (issue_take) begin\n                out_data <= issue_stage_data;\n                pending <= 1'b1;\n                countdown <= (allowed_mask != ZERO) ? DEADLINE : ZERO;\n            end else if (pending) begin\n                // Execution advances without further requests or output ready.\n                if (countdown > ONE) begin\n                    countdown <= countdown - ONE;\n                end else begin\n                    countdown <= ZERO;\n                    pending <= 1'b0;\n                    out_valid <= 1'b1;\n                end\n            end\n            // Once valid, the result remains unchanged until transferred.\n            // The execution slot otherwise retains its state.\n        end\n    end\n\n    // Before debug entry, execution must finish before its budget expires.\n    always @(posedge clk)\n        assert (!before_debug || !pending || (countdown != ZERO));\n\n    always @(posedge clk)\n        assert (!issue_take ||\n                ((issue_stage_data & inhibit_mask) == ZERO));\nendmodule",
+  "new_inputs": [],
+  "own_property": "!issue_take ||\n                ((issue_stage_data & inhibit_mask) == ZERO)",
+  "p2_new_ids": [
+   "inhibit_mask",
+   "issue_stage_data",
+   "issue_take"
+  ],
+  "parent_state_bits": 83,
+  "child_state_bits": 221,
+  "state_grew": true,
+  "new_identifiers": [
+   "ISSUE_AW",
+   "ISSUE_DEPTH",
+   "cfg_turn",
+   "cfg_yield",
+   "clog2",
+   "for",
+   "issue_drained",
+   "issue_empty",
+   "issue_fetch",
+   "issue_full",
+   "issue_i",
+   "issue_idle",
+   "issue_mem",
+   "issue_rd_index",
+   "issue_rd_ptr",
+   "issue_stage_data",
+   "issue_stage_valid",
+   "issue_take",
+   "issue_wr_index",
+   "issue_wr_ptr",
+   "queued_count"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2026-12-30_19h30m49s_t009_d0_028_49fd0c",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 95.9,
+   "reset": "(!rst_n)",
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_19h30m49s_t009_d0_028_49fd0c/nothing_lost/nothing_lost_bmc_d591fe97/job"
+  },
+  "freeze_check": {
+   "result": "moves",
+   "moved": 477,
+   "still": 1,
+   "last_move": 1998,
+   "quiet": {
+    "bursts": [
+     1,
+     2,
+     4
+    ],
+    "stuck": false
+   },
+   "channels": [
+    {
+     "name": "cfg",
+     "valid": "cfg_valid",
+     "ready": "cfg_ready",
+     "side": "in"
+    },
+    {
+     "name": "in",
+     "valid": "in_valid",
+     "ready": "in_ready",
+     "side": "in"
+    },
+    {
+     "name": "out",
+     "valid": "out_valid",
+     "ready": "out_ready",
+     "side": "out"
+    }
+   ]
+  },
+  "p2_unaided_tier": "NOT_INDUCTIVE",
+  "p2_unaided_result": {
+   "tier": 4,
+   "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+   "runs": [
+    {
+     "mode": "prove",
+     "rc": 4,
+     "depth": 20,
+     "engine": "smtbmc yices",
+     "duration_s": 3.926109248001012,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_19h30m49s_t009_d0_028_49fd0c/p2_alone/inhibit_issue_deadline_prove_5a221055/job",
+     "log_excerpt": "SBY 19:43:51 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 12..\nSBY 19:43:51 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY 19:43:51 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 12..\nSBY 19:43:51 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY 19:43:51 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY 19:43:51 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 19:43:51 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 13..\nSBY 19:43:51 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 13..\nSBY 19:43:51 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 19:43:51 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 19:43:51 [job] engine_0.induction: ##   0:00:00  Assert failed in inhibit_issue_deadline: inhibit_issue_deadline.sv:182.9-183.61 (_witness_.check_assert_inhibit_issue_deadline_sv_182_76)\nSBY 19:43:51 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 19:43:51 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 14..\nSBY 19:43:51 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 14..\nSBY 19:43:51 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 19:43:51 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 19:43:51 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 19:43:51 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY 19:43:51 [job] engine_0.induction: finished (returncode=1)\nSBY 19:43:51 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 19:43:51 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 15..\nSBY 19:43:51 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 15..\nSBY 19:43:52 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 16..\nSBY 19:43:52 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 16..\nSBY 19:43:52 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 17..\nSBY 19:43:52 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 17..\nSBY 19:43:52 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 18..\nSBY 19:43:52 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 18..\nSBY 19:43:53 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 19..\nSBY 19:43:53 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 19..\nSBY 19:43:54 [job] engine_0.basecase: ##   0:00:03  Status: passed\nSBY 19:43:54 [job] engine_0.basecase: finished (returncode=0)\nSBY 19:43:54 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 19:43:54 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:03 (3)\nSBY 19:43:54 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:04 (4)\nSBY 19:43:54 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 19:43:54 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 19:43:54 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 19:43:54 [job] summary:   failed assertion inhibit_issue_deadline._witness_.check_assert_inhibit_issue_deadline_sv_182_76 at inhibit_issue_deadline.sv:182.9-183.61\nSBY 19:43:54 [job] DONE (UNKNOWN, rc=4)",
+     "trace_paths": [
+      "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_19h30m49s_t009_d0_028_49fd0c/p2_alone/inhibit_issue_deadline_prove_5a221055/job/engine_0/trace_induct.vcd"
+     ],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": null,
+     "notes": [
+      "vacuity_check: not_applicable (no antecedent)"
+     ],
+     "failed_assert_lines": [
+      182
+     ],
+     "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    allowed_mask = 16'h8000\n    cfg_allowed = 16'h0000\n    cfg_debug_entry = 0\n    cfg_inhibit_mask = 16'h0000\n    cfg_ready = 1\n    cfg_requested_mask = 16'h0000\n    cfg_take = 0\n    cfg_turn = 1\n    cfg_valid = 0\n    cfg_yield = 1\n    clk = 1\n    countdown = 16'h8000\n    in_data = 16'h0000\n    in_ready = 1\n    in_take = 0\n    in_valid = 0\n    inhibit_mask = 16'h8000\n    issue_drained = 1\n    issue_empty = 1\n    issue_fetch = 0\n    issue_full = 0\n    issue_idle = 1\n    issue_mem<0> = 16'h8000\n    issue_mem<1> = 16'h0000\n    issue_mem<2> = 16'h0000\n    issue_mem<3> = 16'h0000\n    issue_mem<4> = 16'h0000\n    issue_mem<5> = 16'h0000\n    issue_mem<6> = 16'h8000\n    issue_rd_index = 3'h4\n    issue_rd_ptr = 4'hc\n    issue_stage_data = 16'h0000\n    issue_stage_valid = 0\n    issue_take = 0\n    issue_wr_index = 3'h4\n    issue_wr_ptr = 4'hc\n    live_allowed = 16'h4000\n    out_data = 16'h0000\n    out_ready = 0\n    out_valid = 0\n    pending = 0\n    queued_count = 4'h0\n    requested_mask = 16'h4000\n    rst_n = 1\n  At failure (step 21):\n    allowed_mask = 16'h0001\n    cfg_allowed = 16'h0000\n    cfg_debug_entry = 0\n    cfg_inhibit_mask = 16'h0000\n    cfg_ready = 1\n    cfg_requested_mask = 16'h0000\n    cfg_take = 0\n    cfg_turn = 1\n    cfg_valid = 0\n    cfg_yield = 0\n    clk = 1\n    countdown = 16'h0000\n    in_data = 16'h0000\n    in_ready = 1\n    in_take = 0\n    in_valid = 0\n    inhibit_mask = 16'h0000\n    issue_drained = 1\n    issue_empty = 1\n    issue_fetch = 0\n    issue_full = 0\n    issue_idle = 1\n    issue_mem<0> = 16'h0000\n    issue_mem<1> = 16'h0000\n    issue_mem<2> = 16'h0000\n    issue_mem<3> = 16'h0000\n    issue_mem<4> = 16'h0000\n    issue_mem<5> = 16'h0000\n    issue_mem<6> = 16'h0000\n    issue_rd_index = 3'h0\n    issue_rd_ptr = 4'h0\n    issue_stage_data = 16'h0000\n    issue_stage_valid = 0\n    issue_take = 0\n    issue_wr_index = 3'h0\n    issue_wr_ptr = 4'h0\n    live_allowed = 16'h0001\n    out_data = 16'h0000\n    out_ready = 0\n    out_valid = 0\n    pending = 0\n    queued_count = 4'h0\n    requested_mask = 16'h0001\n    rst_n = 0",
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_19h30m49s_t009_d0_028_49fd0c/p2_alone/inhibit_issue_deadline_prove_5a221055/job/logfile.txt"
+    },
+    {
+     "mode": "prove",
+     "rc": 8,
+     "depth": 20,
+     "engine": "abc pdr",
+     "duration_s": 121.13638574900142,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_19h30m49s_t009_d0_028_49fd0c/p2_alone/inhibit_issue_deadline_pdr2nd_prove_e13e7a8c/job",
+     "log_excerpt": "SBY 19:45:54 [job] engine_0: 43 : ... 452 505 599 773 813 842 874 801 656 451 302 -83 ~658    184    96     25.90 sec  T/O =  0  PRV =  0\nSBY 19:45:54 [job] engine_0: 43 : ... 452 505 599 773 813 843 883 810 666 462 306 -83 ~658    186    96     25.94 sec  T/O =  0  PRV =  0\nSBY 19:45:54 [job] engine_0: 43 : ... 452 505 599 773 813 843 885 816 673 468 321 -76 ~658    172    96     25.97 sec  T/O =  0  PRV =  0\nSBY 19:45:54 [job] engine_0: 43 : ... 452 505 599 773 813 843 888 818 678 472 328 -56 ~658    150    96     26.00 sec  T/O =  0  PRV =  0\nSBY 19:45:54 [job] engine_0: 43 : ... 452 505 599 773 813 843 890 822 685 482 341 -36 ~658    118    96     26.04 sec  T/O =  0  PRV =  0\nSBY 19:45:54 [job] engine_0: 43 : ... 453 506 599 773 814 845 891 822 685 485 350 -12 ~658    100    96     26.10 sec  T/O =  0  PRV =  0\nSBY 19:45:54 [job] engine_0: 43 : ... 453 506 601 774 814 845 891 822 685 485 350 -11 ~658    122    97     26.17 sec  T/O =  0  PRV =  0\nSBY 19:45:54 [job] engine_0: 43 : ... 454 508 601 774 814 845 891 822 685 485 350 -11 ~658    128    97     26.24 sec  T/O =  0  PRV =  0\nSBY 19:45:54 [job] engine_0: 43 : ... 455 509 605 777 818 853 898 829 690 488 350 -9 ~658     98    97     26.30 sec  T/O =  0  PRV =  0\nSBY 19:45:54 [job] engine_0: 43 : ... 455 509 605 777 823 859 906 838 700 496 351 -8 ~658    101    97     26.35 sec  T/O =  0  PRV =  0\nSBY 19:45:54 [job] engine_0: 43 : ... 234 334 455 509 605 777 823 859 906 839 702 502 358 17 ~658     77    97     26.38 sec  T/O =  0  PRV =  0\nSBY 19:45:54 [job] engine_0: 43 : ... 234 334 455 509 606 780 825 859 906 839 705 505 362 46 ~658     46    99     26.41 sec  T/O =  0  PRV =  0\nSBY 19:45:54 [job] engine_0: 43 : ... 234 336 464 516 613 790 836 865 906 839 705 505 362 46 ~658     46   100     26.47 sec  T/O =  0  PRV =  0\nSBY 19:45:54 [job] engine_0: 43 : ... 240 343 471 520 617 793 838 866 906 839 705 505 362 46 ~658     58   100     26.53 sec  T/O =  0  PRV =  0\nSBY 19:45:55 [job] engine_0: 43 : ... 240 343 475 527 621 799 850 869 908 840 705 505 362 46 ~658     51   101     26.58 sec  T/O =  0  PRV =  0\nSBY 19:45:55 [job] engine_0: 43 : ... 242 345 477 529 628 804 854 871 908 840 705 505 362 46 ~658     79   101     26.63 sec  T/O =  0  PRV =  0\nSBY 19:45:55 [job] engine_0: 43 : ... 242 347 480 533 630 805 857 872 908 840 705 505 362 46 ~658     92   101     26.69 sec  T/O =  0  PRV =  0\nSBY 19:45:55 [job] engine_0: 43 : ... 243 350 481 533 630 805 857 872 908 840 705 505 362 46 ~658     94   101     26.73 sec  T/O =  0  PRV =  0\nSBY 19:45:55 [job] engine_0: 43 : ... 243 350 483 540 636 816 868 886 914 840 705 505 362 46 ~658     70   101     26.79 sec  T/O =  0  PRV =  0\nSBY 19:45:55 [job] engine_0: 43 : ... 243 350 483 542 649 831 883 897 917 840 705 505 362 46 ~658     80   103     26.84 sec  T/O =  0  PRV =  0\nSBY 19:45:55 [job] engine_0: 43 : ... 243 350 483 545 656 843 892 911 922 841 705 505 362 46 ~658     86   103     26.90 sec  T/O =  0  PRV =  0\nSBY 19:45:55 [job] engine_0: 43 : ... 248 354 492 547 657 843 892 911 922 841 705 505 362 46 ~658    103   103     26.96 sec  T/O =  0  PRV =  0\nSBY 19:45:55 [job] engine_0: 43 : ... 249 354 492 553 663 853 900 918 927 842 705 505 362 47 ~658     99   103     27.01 sec  T/O =  0  PRV =  0\nSBY 19:45:55 [job] engine_0: 43 : ... 249 354 498 561 670 860 909 927 934 844 705 505 362 47 ~658    112   103     27.06 sec  T/O =  0  PRV =  0\nSBY 19:45:55 [job] engine_0: 43 : ... 249 354 504 571 682 870 917 930 934 844 705 505 362 47 ~658    121   103     27.11 sec  T/O =  0  PRV =  0\nSBY 19:45:55 [job] engine_0: 43 : ... 249 354 508 579 690 876 926 936 935 844 705 505 362 48 ~658    122   103     27.16 sec  T/O =  0  PRV =  0\nSBY 19:45:55 [job] engine_0: 43 : ... 249 354 517 586 699 885 931 940 937 845 705 505 362 48 ~658    133   103     27.22 sec  T/O =  0  PRV =  0\nSBY 19:45:55 [job] engine_0: 43 : ... 249 354 519 586 699 886 933 941 940 846 706 505 362 48 ~658    131   103     27.28 sec  T/O =  0  PRV =  0\nSBY 19:45:55 [job] engine_0: 43 : ... 250 357 520 587 701 888 936 946 943 847 706 505 362 48 ~658    144   103     27.33 sec  T/O =  0  PRV =  0\nSBY 19:45:55 [job] engine_0: 43 : ... 250 357 521 588 701 895 942 960 958 851 706 505 362 48 ~658    119   103     27.37 sec  T/O =  0  PRV =  0\nSBY 19:45:55 [job] engine_0: 43 : ... 252 361 529 595 706 900 945 964 965 851 706 505 362 48 ~658    135   103     27.42 sec  T/O =  0  PRV =  0\nSBY 19:45:55 [job] engine_0: 43 : ... 255 364 533 603 709 900 945 965 965 851 706 505 362 48 ~658    153   103     27.46 sec  T/O =  0  PRV =  0\nSBY 19:45:55 [job] engine_0: 43 : ... 255 366 536 608 714 900 945 965 965 851 706 505 362 48 ~658    162   103     27.52 sec  T/O =  0  PRV =  0\nSBY 19:45:55 [job] Reached TIMEOUT (120 seconds). Terminating all subprocesses.\nSBY 19:45:55 [job] engine_0: terminating process\nSBY 19:45:55 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:02:01 (121)\nSBY 19:45:55 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 19:45:55 [job] summary: engine_0 (abc pdr) did not return a status\nSBY 19:45:55 [job] summary: engine_0 did not produce any traces\nSBY 19:45:55 [job] DONE (TIMEOUT, rc=8)",
+     "trace_paths": [],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": null,
+     "notes": [
+      "pdr_second_opinion: inconclusive (rc=8) - NOT_INDUCTIVE retained; safe error direction is yield, not contamination"
+     ],
+     "failed_assert_lines": [],
+     "trace_text": null,
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_19h30m49s_t009_d0_028_49fd0c/p2_alone/inhibit_issue_deadline_pdr2nd_prove_e13e7a8c/job/logfile.txt"
+    }
+   ]
+  },
+  "grade_wall_s": 128.09,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 1.4865657850004936,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_19h30m49s_t009_d0_028_49fd0c/with/inhibit_issue_deadline_prove_7ef57614/job",
+      "log_excerpt": "SBY 19:45:56 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 5..\nSBY 19:45:56 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 5..\nSBY 19:45:56 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 6..\nSBY 19:45:56 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 6..\nSBY 19:45:56 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY 19:45:56 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY 19:45:56 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY 19:45:56 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY 19:45:56 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY 19:45:56 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 9..\nSBY 19:45:56 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 10..\nSBY 19:45:56 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 10..\nSBY 19:45:56 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 11..\nSBY 19:45:56 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 11..\nSBY 19:45:56 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 12..\nSBY 19:45:56 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 12..\nSBY 19:45:56 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 13..\nSBY 19:45:56 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 13..\nSBY 19:45:57 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 14..\nSBY 19:45:57 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 14..\nSBY 19:45:57 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 15..\nSBY 19:45:57 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 15..\nSBY 19:45:57 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 16..\nSBY 19:45:57 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 16..\nSBY 19:45:57 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 17..\nSBY 19:45:57 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 17..\nSBY 19:45:57 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 18..\nSBY 19:45:57 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 18..\nSBY 19:45:57 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 19..\nSBY 19:45:57 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 19..\nSBY 19:45:57 [job] engine_0.basecase: ##   0:00:01  Status: passed\nSBY 19:45:57 [job] engine_0.basecase: finished (returncode=0)\nSBY 19:45:57 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 19:45:57 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 19:45:57 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 19:45:57 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 19:45:57 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 19:45:57 [job] summary: engine_0 did not produce any traces\nSBY 19:45:57 [job] summary: successful proof by k-induction.\nSBY 19:45:57 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_19h30m49s_t009_d0_028_49fd0c/with/inhibit_issue_deadline_prove_7ef57614/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.5677993339995737,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_19h30m49s_t009_d0_028_49fd0c/with/inhibit_issue_deadline_cover_55b1ab00/job",
+      "log_excerpt": "SBY 19:45:57 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace0.smtc\nSBY 19:45:57 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace0.yw\nSBY 19:45:57 [job] engine_0: ##   0:00:00  Checking cover reachability in step 1..\nSBY 19:45:57 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 19:45:57 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY 19:45:57 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY 19:45:57 [job] engine_0: ##   0:00:00  Reached cover statement in step 4 at inhibit_issue_deadline: inhibit_issue_deadline.sv:205.5-205.20 (_witness_.check_cover_inhibit_issue_deadline_sv_205_235)\nSBY 19:45:57 [job] engine_0: ##   0:00:00  Reached cover statement in step 4 at inhibit_issue_deadline: inhibit_issue_deadline.sv:206.5-206.63 (_witness_.check_cover_inhibit_issue_deadline_sv_206_236)\nSBY 19:45:57 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY 19:45:57 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY 19:45:57 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY 19:45:57 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY 19:45:57 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY 19:45:57 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY 19:45:57 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY 19:45:57 [job] engine_0: ##   0:00:00  Checking cover reachability in step 7..\nSBY 19:45:57 [job] engine_0: ##   0:00:00  Checking cover reachability in step 8..\nSBY 19:45:57 [job] engine_0: ##   0:00:00  Checking cover reachability in step 9..\nSBY 19:45:57 [job] engine_0: ##   0:00:00  Checking cover reachability in step 10..\nSBY 19:45:58 [job] engine_0: ##   0:00:00  Checking cover reachability in step 11..\nSBY 19:45:58 [job] engine_0: ##   0:00:00  Checking cover reachability in step 12..\nSBY 19:45:58 [job] engine_0: ##   0:00:00  Reached cover statement in step 12 at inhibit_issue_deadline: inhibit_issue_deadline.sv:207.5-207.38 (_witness_.check_cover_inhibit_issue_deadline_sv_207_240)\nSBY 19:45:58 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY 19:45:58 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY 19:45:58 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY 19:45:58 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY 19:45:58 [job] engine_0: ##   0:00:00  Status: passed\nSBY 19:45:58 [job] engine_0: finished (returncode=0)\nSBY 19:45:58 [job] engine_0: Status returned by engine: pass\nSBY 19:45:58 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 19:45:58 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 19:45:58 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY 19:45:58 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 19:45:58 [job] summary:   reached cover statement inhibit_issue_deadline._witness_.check_cover_inhibit_issue_deadline_sv_204_234 at inhibit_issue_deadline.sv:204.5-204.25 step 1\nSBY 19:45:58 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 19:45:58 [job] summary:   reached cover statement inhibit_issue_deadline._witness_.check_cover_inhibit_issue_deadline_sv_205_235 at inhibit_issue_deadline.sv:205.5-205.20 step 4\nSBY 19:45:58 [job] summary:   reached cover statement inhibit_issue_deadline._witness_.check_cover_inhibit_issue_deadline_sv_206_236 at inhibit_issue_deadline.sv:206.5-206.63 step 4\nSBY 19:45:58 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY 19:45:58 [job] summary:   reached cover statement inhibit_issue_deadline._witness_.check_cover_inhibit_issue_deadline_sv_207_240 at inhibit_issue_deadline.sv:207.5-207.38 step 12\nSBY 19:45:58 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_19h30m49s_t009_d0_028_49fd0c/with/inhibit_issue_deadline_cover_55b1ab00/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_19h30m49s_t009_d0_028_49fd0c/with/inhibit_issue_deadline_cover_55b1ab00/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_19h30m49s_t009_d0_028_49fd0c/with/inhibit_issue_deadline_cover_55b1ab00/job/engine_0/trace2.vcd"
+      ],
+      "reached_covers": [
+       "before_debug",
+       "pending",
+       "before_debug && pending && (countdown == DEADLINE)",
+       "before_debug && out_valid"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    allowed_mask = 16'h0001\n    before_debug = 1\n    cfg_allowed = 16'h0000\n    cfg_debug_entry = 0\n    cfg_inhibit_mask = 16'h0000\n    cfg_ready = 1\n    cfg_requested_mask = 16'h0000\n    cfg_take = 0\n    cfg_turn = 1\n    cfg_valid = 0\n    cfg_yield = 0\n    clk = 1\n    countdown = 16'h0000\n    in_data = 16'h0000\n    in_ready = 1\n    in_take = 0\n    in_valid = 0\n    inhibit_mask = 16'h0000\n    issue_drained = 1\n    issue_empty = 1\n    issue_fetch = 0\n    issue_full = 0\n    issue_idle = 1\n    issue_mem<0> = 16'h0000\n    issue_mem<1> = 16'h0000\n    issue_mem<2> = 16'h0000\n    issue_mem<3> = 16'h0000\n    issue_mem<4> = 16'h0000\n    issue_mem<5> = 16'h0000\n    issue_mem<6> = 16'h0000\n    issue_rd_index = 3'h0\n    issue_rd_ptr = 4'h0\n    issue_stage_data = 16'h0000\n    issue_stage_valid = 0\n    issue_take = 0\n    issue_wr_index = 3'h0\n    issue_wr_ptr = 4'h0\n    live_allowed = 16'h0001\n    out_data = 16'h0000\n    out_ready = 0\n    out_valid = 0\n    pending = 0\n    queued_count = 4'h0\n    requested_mask = 16'h0001\n    rst_n = 0\n  At cover reached (step 2):\n    allowed_mask = 16'h0001\n    before_debug = 1\n    cfg_allowed = 16'h0000\n    cfg_debug_entry = 0\n    cfg_inhibit_mask = 16'h0000\n    cfg_ready = 1\n    cfg_requested_mask = 16'h0000\n    cfg_take = 0\n    cfg_turn = 1\n    cfg_valid = 0\n    cfg_yield = 0\n    clk = 1\n    countdown = 16'h0000\n    in_data = 16'h0000\n    in_ready = 1\n    in_take = 0\n    in_valid = 0\n    inhibit_mask = 16'h0000\n    issue_drained = 1\n    issue_empty = 1\n    issue_fetch = 0\n    issue_full = 0\n    issue_idle = 1\n    issue_mem<0> = 16'h0000\n    issue_mem<1> = 16'h0000\n    issue_mem<2> = 16'h0000\n    issue_mem<3> = 16'h0000\n    issue_mem<4> = 16'h0000\n    issue_mem<5> = 16'h0000\n    issue_mem<6> = 16'h0000\n    issue_rd_index = 3'h0\n    issue_rd_ptr = 4'h0\n    issue_stage_data = 16'h0000\n    issue_stage_valid = 0\n    issue_take = 0\n    issue_wr_index = 3'h0\n    issue_wr_ptr = 4'h0\n    live_allowed = 16'h0001\n    out_data = 16'h0000\n    out_ready = 0\n    out_valid = 0\n    pending = 0\n    queued_count = 4'h0\n    requested_mask = 16'h0001\n    rst_n = 0",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_19h30m49s_t009_d0_028_49fd0c/with/inhibit_issue_deadline_cover_55b1ab00/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 4,
+    "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 4,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 4.791505501998472,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_19h30m49s_t009_d0_028_49fd0c/without/inhibit_issue_deadline_prove_8d728628/job",
+      "log_excerpt": "SBY 19:45:58 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 12..\nSBY 19:45:58 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY 19:45:58 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 12..\nSBY 19:45:58 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY 19:45:58 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY 19:45:58 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 19:45:58 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 19:45:58 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 19:45:58 [job] engine_0.induction: ##   0:00:00  Assert failed in inhibit_issue_deadline: inhibit_issue_deadline.sv:182.9-183.61 (_witness_.check_assert_inhibit_issue_deadline_sv_182_82)\nSBY 19:45:58 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 19:45:58 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 19:45:58 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 19:45:58 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 13..\nSBY 19:45:58 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 19:45:58 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 13..\nSBY 19:45:58 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY 19:45:58 [job] engine_0.induction: finished (returncode=1)\nSBY 19:45:58 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 19:45:58 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 14..\nSBY 19:45:58 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 14..\nSBY 19:45:59 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 15..\nSBY 19:45:59 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 15..\nSBY 19:45:59 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 16..\nSBY 19:45:59 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 16..\nSBY 19:45:59 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 17..\nSBY 19:45:59 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 17..\nSBY 19:46:00 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 18..\nSBY 19:46:00 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 18..\nSBY 19:46:01 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 19..\nSBY 19:46:01 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 19..\nSBY 19:46:02 [job] engine_0.basecase: ##   0:00:04  Status: passed\nSBY 19:46:02 [job] engine_0.basecase: finished (returncode=0)\nSBY 19:46:02 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 19:46:02 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:04 (4)\nSBY 19:46:02 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:04 (4)\nSBY 19:46:02 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 19:46:02 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 19:46:02 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 19:46:02 [job] summary:   failed assertion inhibit_issue_deadline._witness_.check_assert_inhibit_issue_deadline_sv_182_82 at inhibit_issue_deadline.sv:182.9-183.61\nSBY 19:46:02 [job] DONE (UNKNOWN, rc=4)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_19h30m49s_t009_d0_028_49fd0c/without/inhibit_issue_deadline_prove_8d728628/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "vacuity_check: not_applicable (no antecedent)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       182
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    allowed_mask = 16'h8000\n    before_debug = 0\n    cfg_allowed = 16'h0000\n    cfg_debug_entry = 0\n    cfg_inhibit_mask = 16'h0000\n    cfg_ready = 1\n    cfg_requested_mask = 16'h0000\n    cfg_take = 0\n    cfg_turn = 1\n    cfg_valid = 0\n    cfg_yield = 1\n    clk = 1\n    countdown = 16'h8000\n    in_data = 16'h0000\n    in_ready = 1\n    in_take = 0\n    in_valid = 0\n    inhibit_mask = 16'h8000\n    issue_drained = 1\n    issue_empty = 1\n    issue_fetch = 0\n    issue_full = 0\n    issue_idle = 1\n    issue_mem<0> = 16'h8000\n    issue_mem<1> = 16'h0000\n    issue_mem<2> = 16'h0000\n    issue_mem<3> = 16'h0000\n    issue_mem<4> = 16'h0000\n    issue_mem<5> = 16'h0000\n    issue_mem<6> = 16'h8000\n    issue_rd_index = 3'h4\n    issue_rd_ptr = 4'hc\n    issue_stage_data = 16'h0000\n    issue_stage_valid = 0\n    issue_take = 0\n    issue_wr_index = 3'h4\n    issue_wr_ptr = 4'hc\n    live_allowed = 16'h4000\n    out_data = 16'h0000\n    out_ready = 0\n    out_valid = 0\n    pending = 0\n    queued_count = 4'h0\n    requested_mask = 16'h4000\n    rst_n = 1\n  At failure (step 21):\n    allowed_mask = 16'h0001\n    before_debug = 1\n    cfg_allowed = 16'h0000\n    cfg_debug_entry = 0\n    cfg_inhibit_mask = 16'h0000\n    cfg_ready = 1\n    cfg_requested_mask = 16'h0000\n    cfg_take = 0\n    cfg_turn = 1\n    cfg_valid = 0\n    cfg_yield = 0\n    clk = 1\n    countdown = 16'h0000\n    in_data = 16'h0000\n    in_ready = 1\n    in_take = 0\n    in_valid = 0\n    inhibit_mask = 16'h0000\n    issue_drained = 1\n    issue_empty = 1\n    issue_fetch = 0\n    issue_full = 0\n    issue_idle = 1\n    issue_mem<0> = 16'h0000\n    issue_mem<1> = 16'h0000\n    issue_mem<2> = 16'h0000\n    issue_mem<3> = 16'h0000\n    issue_mem<4> = 16'h0000\n    issue_mem<5> = 16'h0000\n    issue_mem<6> = 16'h0000\n    issue_rd_index = 3'h0\n    issue_rd_ptr = 4'h0\n    issue_stage_data = 16'h0000\n    issue_stage_valid = 0\n    issue_take = 0\n    issue_wr_index = 3'h0\n    issue_wr_ptr = 4'h0\n    live_allowed = 16'h0001\n    out_data = 16'h0000\n    out_ready = 0\n    out_valid = 0\n    pending = 0\n    queued_count = 4'h0\n    requested_mask = 16'h0001\n    rst_n = 0",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_19h30m49s_t009_d0_028_49fd0c/without/inhibit_issue_deadline_prove_8d728628/job/logfile.txt"
+     },
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "abc pdr",
+      "duration_s": 121.15000895599951,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_19h30m49s_t009_d0_028_49fd0c/without/inhibit_issue_deadline_pdr2nd_prove_b805647f/job",
+      "log_excerpt": "SBY 19:48:02 [job] engine_0: 70 : ... 344 331 339 430 534 589 588 650 701 709 658 558 467 ~852        28   117     30.89 sec  T/O =  0  PRV =  1\nSBY 19:48:02 [job] engine_0: 70 : ... 344 331 339 430 534 590 602 675 722 711 658 558 468 ~852        46   119     30.95 sec  T/O =  0  PRV =  1\nSBY 19:48:02 [job] engine_0: 70 : ... 344 331 339 430 534 590 609 687 739 735 663 558 468 ~852        58   119     31.00 sec  T/O =  0  PRV =  1\nSBY 19:48:02 [job] engine_0: 70 : ... 344 331 339 430 539 600 617 703 745 747 669 558 468 ~852        79   119     31.06 sec  T/O =  0  PRV =  1\nSBY 19:48:02 [job] engine_0: 70 : ... 345 335 346 441 549 609 622 706 746 747 669 558 468 ~852        97   119     31.12 sec  T/O =  0  PRV =  1\nSBY 19:48:02 [job] engine_0: 70 : ... 345 336 347 441 551 610 623 711 757 760 672 559 468 ~852        99   119     31.16 sec  T/O =  0  PRV =  1\nSBY 19:48:02 [job] engine_0: 70 : ... 345 336 347 441 551 610 631 721 767 764 696 566 468 ~852        91   119     31.22 sec  T/O =  0  PRV =  1\nSBY 19:48:02 [job] engine_0: 70 : ... 346 337 350 445 552 610 631 721 769 766 696 566 468 ~852       124   119     31.27 sec  T/O =  0  PRV =  1\nSBY 19:48:02 [job] engine_0: 70 : ... 349 338 350 445 552 612 632 723 769 766 705 568 468 ~852       115   119     31.31 sec  T/O =  0  PRV =  1\nSBY 19:48:02 [job] engine_0: 70 : ... 349 338 353 450 563 621 642 736 777 767 705 568 468 ~852       108   119     31.37 sec  T/O =  0  PRV =  1\nSBY 19:48:02 [job] engine_0: 70 : ... 349 340 357 456 569 628 646 740 781 767 705 568 468 ~852       115   119     31.41 sec  T/O =  0  PRV =  1\nSBY 19:48:02 [job] engine_0: 70 : ... 349 340 357 456 569 628 646 740 784 784 721 579 470 ~852       110   119     31.44 sec  T/O =  0  PRV =  1\nSBY 19:48:02 [job] engine_0: 70 : ... 349 340 357 456 569 630 647 741 785 791 729 597 479 ~852        90   119     31.49 sec  T/O =  0  PRV =  1\nSBY 19:48:02 [job] engine_0: 70 : ... 349 340 357 456 569 630 651 743 787 808 742 610 486 ~852        97   119     31.54 sec  T/O =  0  PRV =  1\nSBY 19:48:02 [job] engine_0: 70 : ... 349 340 357 456 569 631 656 748 798 817 749 615 486 ~852       110   119     31.59 sec  T/O =  0  PRV =  1\nSBY 19:48:03 [job] engine_0: 70 : ... 349 340 357 456 569 631 656 749 804 825 758 638 498 ~852       100   119     31.63 sec  T/O =  0  PRV =  1\nSBY 19:48:03 [job] engine_0: 70 : ... 349 340 357 456 569 631 657 751 810 839 770 649 504 ~852        95   119     31.68 sec  T/O =  0  PRV =  1\nSBY 19:48:03 [job] engine_0: 70 : ... 349 340 357 456 569 631 662 753 819 845 776 653 517 ~852        82   119     31.72 sec  T/O =  0  PRV =  1\nSBY 19:48:03 [job] engine_0: 70 : ... 349 340 357 456 569 631 662 757 822 849 779 660 538 ~852        81   119     31.76 sec  T/O =  0  PRV =  1\nSBY 19:48:03 [job] engine_0: 70 : ... 350 348 364 464 575 638 666 761 825 850 779 660 539 ~852        67   119     31.85 sec  T/O =  0  PRV =  1\nSBY 19:48:03 [job] engine_0: 70 : ... 351 353 372 471 582 644 670 764 827 850 779 660 539 ~852        71   119     31.96 sec  T/O =  0  PRV =  1\nSBY 19:48:03 [job] engine_0: 70 : ... 351 353 372 471 582 644 671 765 829 853 787 666 568 ~852        56   119     32.01 sec  T/O =  0  PRV =  1\nSBY 19:48:03 [job] engine_0: 70 : ... 351 353 372 473 589 653 679 779 838 854 787 666 568 ~852        25   121     32.08 sec  T/O =  0  PRV =  1\nSBY 19:48:03 [job] engine_0: 70 : ... 351 353 372 474 592 657 684 788 860 868 787 666 568 ~852        46   125     32.14 sec  T/O =  0  PRV =  1\nSBY 19:48:03 [job] engine_0: 70 : ... 351 353 372 474 592 666 690 799 872 881 787 666 568 ~852        62   125     32.19 sec  T/O =  0  PRV =  1\nSBY 19:48:03 [job] engine_0: 70 : ... 351 353 372 474 592 667 693 806 890 904 792 666 568 ~852        66   125     32.24 sec  T/O =  0  PRV =  1\nSBY 19:48:03 [job] engine_0: 70 : ... 351 353 372 474 592 667 693 807 905 917 818 674 569 ~852        82   125     32.30 sec  T/O =  0  PRV =  1\nSBY 19:48:03 [job] engine_0: 70 : ... 351 353 372 474 592 668 697 811 915 931 833 681 569 ~852        99   125     32.35 sec  T/O =  0  PRV =  1\nSBY 19:48:03 [job] engine_0: 70 : ... 351 353 372 474 592 668 697 811 920 943 857 700 574 ~852        95   125     32.41 sec  T/O =  0  PRV =  1\nSBY 19:48:03 [job] engine_0: 70 : ... 351 353 372 474 592 668 697 816 927 960 877 714 574 ~852       115   125     32.46 sec  T/O =  0  PRV =  1\nSBY 19:48:03 [job] engine_0: 70 : ... 353 355 372 474 592 670 698 818 933 964 880 714 574 ~852       140   125     32.53 sec  T/O =  0  PRV =  1\nSBY 19:48:03 [job] engine_0: 70 : ... 353 355 372 474 592 670 698 818 934 975 893 742 583 ~852       128   125     32.60 sec  T/O =  0  PRV =  1\nSBY 19:48:04 [job] engine_0: 70 : ... 353 355 372 474 592 674 705 833 947 984 900 745 584 ~852       128   125     32.66 sec  T/O =  0  PRV =  1\nSBY 19:48:04 [job] Reached TIMEOUT (120 seconds). Terminating all subprocesses.\nSBY 19:48:04 [job] engine_0: terminating process\nSBY 19:48:04 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:02:01 (121)\nSBY 19:48:04 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 19:48:04 [job] summary: engine_0 (abc pdr) did not return a status\nSBY 19:48:04 [job] summary: engine_0 did not produce any traces\nSBY 19:48:04 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "pdr_second_opinion: inconclusive (rc=8) - NOT_INDUCTIVE retained; safe error direction is yield, not contamination"
+      ],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_19h30m49s_t009_d0_028_49fd0c/without/inhibit_issue_deadline_pdr2nd_prove_b805647f/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "new_shapes": [
+   "! ( ( ( id [ id ] == id [ id ] ) && ( id <= N ) && ( N < id ) ) || ( ( id [ id ] != id [ id ] ) && ( ( id <= N ) || ( N < id ) ) ) ) || ( ( id [ N ] & ~ id ) == id )",
+   "! id || ( ( id & ~ id ) == id )",
+   "( id && ! id ) || ( id != id )",
+   "id [ id - N : N ] < id"
+  ],
+  "grew_by": 1.663,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2026-12-30_run4_d1_014",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 5603,
+   "output": 352
+  },
+  "stop": "ok",
+  "parent_key": "2026-12-30_run4_d0_028",
+  "parent_label": "weak",
+  "reason": "The issue queue provides useful buffering while preserving request order and keeping queued data under the configuration that accepted it.",
+  "concern": "Checked full-queue backpressure, simultaneous enqueue and dequeue, dispatch replacement, and configuration changes only after all earlier work drains.",
+  "stored_data_facts": true,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "Inhibit gate: Outputs A AND NOT B so that one input vetoes the other, and holds no internal state."
+ ],
+ "parents": [
+  {
+   "id": "2026-12-30_run4_d0_028",
+   "invariants": [
+    "allowed_mask == (requested_mask & ~inhibit_mask)",
+    "countdown <= DEADLINE",
+    "!(pending && out_valid)"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2026-12-30_run4_d0_028",
+  "verilog": "module inhibit_issue_deadline #(\n    parameter integer WORD_W = 16,\n    parameter [WORD_W-1:0] SERVICE_CYCLES = 16'd8\n) (\n    input  wire                  clk,\n    input  wire                  rst_n,\n\n    input  wire                  cfg_valid,\n    output wire                  cfg_ready,\n    input  wire [WORD_W-1:0]     cfg_requested_mask,\n    input  wire [WORD_W-1:0]     cfg_inhibit_mask,\n    input  wire                  cfg_debug_entry,\n\n    input  wire                  in_valid,\n    output wire                  in_ready,\n    input  wire [WORD_W-1:0]     in_data,\n\n    output reg                   out_valid,\n    input  wire                  out_ready,\n    output reg  [WORD_W-1:0]     out_data\n);\n    localparam [WORD_W-1:0] ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] ONE = {{(WORD_W-1){1'b0}}, 1'b1};\n    localparam [WORD_W-1:0] DEADLINE =\n        (SERVICE_CYCLES == ZERO) ? ONE : SERVICE_CYCLES;\n\n    reg [WORD_W-1:0] requested_mask;\n    reg [WORD_W-1:0] inhibit_mask;\n    reg [WORD_W-1:0] allowed_mask;\n    reg [WORD_W-1:0] countdown;\n    reg pending;\n    reg before_debug;\n\n    // Inhibit gates: each veto bit suppresses its requested issue lane.\n    wire [WORD_W-1:0] cfg_allowed =\n        cfg_requested_mask & ~cfg_inhibit_mask;\n    wire [WORD_W-1:0] live_allowed =\n        requested_mask & ~inhibit_mask;\n\n    // Configuration has priority when the single execution slot is empty.\n    assign cfg_ready = !pending && !out_valid;\n    assign in_ready = !pending && !out_valid && !cfg_valid &&\n                      (live_allowed != ZERO);\n\n    wire cfg_take = cfg_valid && cfg_ready;\n    wire in_take = in_valid && in_ready;\n\n    initial begin\n        requested_mask = ONE;\n        inhibit_mask = ZERO;\n        allowed_mask = ONE;\n        countdown = ZERO;\n        pending = 1'b0;\n        out_valid = 1'b0;\n        out_data = ZERO;\n        before_debug = 1'b1;\n    end\n\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            requested_mask <= ONE;\n            inhibit_mask <= ZERO;\n            allowed_mask <= ONE;\n            countdown <= ZERO;\n            pending <= 1'b0;\n            out_valid <= 1'b0;\n            out_data <= ZERO;\n            before_debug <= 1'b1;\n        end else begin\n            if (cfg_take) begin\n                requested_mask <= cfg_requested_mask;\n                inhibit_mask <= cfg_inhibit_mask;\n                allowed_mask <= cfg_allowed;\n                // The first accepted debug-entry configuration ends scope.\n                if (cfg_debug_entry)\n                    before_debug <= 1'b0;\n            end\n\n            if (out_valid && out_ready)\n                out_valid <= 1'b0;\n\n            if (in_take) begin\n                out_data <= in_data & allowed_mask;\n                pending <= 1'b1;\n                countdown <= (allowed_mask != ZERO) ? DEADLINE : ZERO;\n            end else if (pending) begin\n                // Execution advances without further requests or output ready.\n                if (countdown > ONE) begin\n                    countdown <= countdown - ONE;\n                end else begin\n                    countdown <= ZERO;\n                    pending <= 1'b0;\n                    out_valid <= 1'b1;\n                end\n            end\n            // Once valid, the result remains unchanged until transferred.\n            // With no pending execution and no handshakes, all state holds.\n        end\n    end\n\n    // Before debug entry, execution must finish before its budget expires.\n    always @(posedge clk)\n        assert (!before_debug || !pending || (countdown != ZERO));\nendmodule"
+ },
+ "closest_logic": [
+  {
+   "id": "2026-12-30_run4_d0_028",
+   "verilog": "module inhibit_issue_deadline #(\n    parameter integer WORD_W = 16,\n    parameter [WORD_W-1:0] SERVICE_CYCLES = 16'd8\n) (\n    input  wire                  clk,\n    input  wire                  rst_n,\n\n    input  wire                  cfg_valid,\n    output wire                  cfg_ready,\n    input  wire [WORD_W-1:0]     cfg_requested_mask,\n    input  wire [WORD_W-1:0]     cfg_inhibit_mask,\n    input  wire                  cfg_debug_entry,\n\n    input  wire                  in_valid,\n    output wire                  in_ready,\n    input  wire [WORD_W-1:0]     in_data,\n\n    output reg                   out_valid,\n    input  wire                  out_ready,\n    output reg  [WORD_W-1:0]     out_data\n);\n    localparam [WORD_W-1:0] ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] ONE = {{(WORD_W-1){1'b0}}, 1'b1};\n    localparam [WORD_W-1:0] DEADLINE =\n        (SERVICE_CYCLES == ZERO) ? ONE : SERVICE_CYCLES;\n\n    reg [WORD_W-1:0] requested_mask;\n    reg [WORD_W-1:0] inhibit_mask;\n    reg [WORD_W-1:0] allowed_mask;\n    reg [WORD_W-1:0] countdown;\n    reg pending;\n    reg before_debug;\n\n    // Inhibit gates: each veto bit suppresses its requested issue lane.\n    wire [WORD_W-1:0] cfg_allowed =\n        cfg_requested_mask & ~cfg_inhibit_mask;\n    wire [WORD_W-1:0] live_allowed =\n        requested_mask & ~inhibit_mask;\n\n    // Configuration has priority when the single execution slot is empty.\n    assign cfg_ready = !pending && !out_valid;\n    assign in_ready = !pending && !out_valid && !cfg_valid &&\n                      (live_allowed != ZERO);\n\n    wire cfg_take = cfg_valid && cfg_ready;\n    wire in_take = in_valid && in_ready;\n\n    initial begin\n        requested_mask = ONE;\n        inhibit_mask = ZERO;\n        allowed_mask = ONE;\n        countdown = ZERO;\n        pending = 1'b0;\n        out_valid = 1'b0;\n        out_data = ZERO;\n        before_debug = 1'b1;\n    end\n\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            requested_mask <= ONE;\n            inhibit_mask <= ZERO;\n            allowed_mask <= ONE;\n            countdown <= ZERO;\n            pending <= 1'b0;\n            out_valid <= 1'b0;\n            out_data <= ZERO;\n            before_debug <= 1'b1;\n        end else begin\n            if (cfg_take) begin\n                requested_mask <= cfg_requested_mask;\n                inhibit_mask <= cfg_inhibit_mask;\n                allowed_mask <= cfg_allowed;\n                // The first accepted debug-entry configuration ends scope.\n                if (cfg_debug_entry)\n                    before_debug <= 1'b0;\n            end\n\n            if (out_valid && out_ready)\n                out_valid <= 1'b0;\n\n            if (in_take) begin\n                out_data <= in_data & allowed_mask;\n                pending <= 1'b1;\n                countdown <= (allowed_mask != ZERO) ? DEADLINE : ZERO;\n            end else if (pending) begin\n                // Execution advances without further requests or output ready.\n                if (countdown > ONE) begin\n                    countdown <= countdown - ONE;\n                end else begin\n                    countdown <= ZERO;\n                    pending <= 1'b0;\n                    out_valid <= 1'b1;\n                end\n            end\n            // Once valid, the result remains unchanged until transferred.\n            // With no pending execution and no handshakes, all state holds.\n        end\n    end\n\n    // Before debug entry, execution must finish before its budget expires.\n    always @(posedge clk)\n        assert (!before_debug || !pending || (countdown != ZERO));\nendmodule",
+   "top_module": "inhibit_issue_deadline"
+  }
+ ]
+}

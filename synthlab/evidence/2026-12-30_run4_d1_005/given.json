@@ -1,0 +1,374 @@
+{
+ "row": {
+  "id": "2026-12-30_run4_d1_005",
+  "generation": 1,
+  "parent": "2026-12-30_run4_d0_009",
+  "parent2": null,
+  "source_extension_id": "2026-12-30_17h44m15s_t009",
+  "ext_type": "structural",
+  "move": "STORAGE",
+  "added": "Add an eight-entry command FIFO containing pending_command, pending_source and pending_mask, addressed by wrapping cfg_rd_ptr and cfg_wr_ptr. Its read side feeds a registered execution stage: apply_command, apply_source, apply_mask, apply_changes_cpu0 and apply_valid.",
+  "content_hash": "2928873c81a4d3ba8a94ddec22d62e4ec0130ffd2e17771fa0314989787c7d76",
+  "top_module": "interrupt_affinity_table",
+  "clock": "clk",
+  "antecedents": [
+   "window_open"
+  ],
+  "sanity_covers": [
+   "window_open && cpu0_count == 64'd0",
+   "window_open && cpu0_count == 64'd6",
+   "!window_open && cpu0_count == 64'd6"
+  ],
+  "verilog": "module interrupt_affinity_table #(\n    parameter integer DATA_W = 64,\n   parameter integer CFG_DEPTH = 8,\n    parameter integer SOURCES = 6\n) (\n    input  wire                   clk,\n    input  wire                   i_ce,\n    input  wire                   cfg_valid,\n    output wire                   cfg_ready,\n    input  wire [1:0]             cfg_command,\n    input  wire [DATA_W-1:0]      cfg_source,\n    input  wire [DATA_W-1:0]      cfg_mask,\n    input  wire [SOURCES-1:0]     irq_level,\n    output wire [DATA_W-1:0]      cpu_irq,\n   output wire [$clog2(CFG_DEPTH):0] cfg_pending,\n    output wire [DATA_W-1:0]      cpu0_source_count\n);\n    localparam [1:0] CMD_WRITE = 2'd0;\n    localparam [1:0] CMD_OPEN  = 2'd1;\n    localparam [1:0] CMD_CLOSE = 2'd2;\n    localparam [DATA_W-1:0] ZERO = {DATA_W{1'b0}};\n    localparam [DATA_W-1:0] ONE = {{(DATA_W-1){1'b0}}, 1'b1};\n    localparam [DATA_W-1:0] SOURCE_LIMIT = SOURCES;\n   localparam integer CFG_AW = $clog2(CFG_DEPTH);\n\n    // Each source may interrupt any subset of the processors.\n    reg [DATA_W-1:0] affinity [0:SOURCES-1];\n    reg [DATA_W-1:0] cpu0_count;\n    reg window_open;\n   reg [1:0] pending_command [0:CFG_DEPTH-1];\n   reg [DATA_W-1:0] pending_source [0:CFG_DEPTH-1];\n   reg [DATA_W-1:0] pending_mask [0:CFG_DEPTH-1];\n   reg [CFG_AW:0] cfg_rd_ptr, cfg_wr_ptr;\n   reg [1:0] apply_command;\n   reg [DATA_W-1:0] apply_source, apply_mask;\n   reg apply_changes_cpu0, apply_valid;\n   wire [CFG_AW-1:0] cfg_rd_addr, cfg_wr_addr;\n   wire [CFG_AW:0] cfg_queued;\n   wire cfg_empty, cfg_full, cfg_load;\n   integer q;\n\n    wire [DATA_W-1:0] fanin_prefix [0:SOURCES];\n    wire [DATA_W-1:0] route_prefix [0:SOURCES];\n    wire [DATA_W-1:0] cpu0_fanin;\n\n    initial begin\n        cpu0_count = ZERO;\n        window_open = 1'b0;\n       cfg_rd_ptr = 0;\n       cfg_wr_ptr = 0;\n       apply_command = CMD_WRITE;\n       apply_source = ZERO;\n       apply_mask = ZERO;\n       apply_changes_cpu0 = 1'b0;\n       apply_valid = 1'b0;\n       for (q = 0; q < CFG_DEPTH; q = q + 1) begin\n           pending_command[q] = CMD_WRITE;\n           pending_source[q] = ZERO;\n           pending_mask[q] = ZERO;\n       end\n    end\n\n    assign fanin_prefix[0] = ZERO;\n    assign route_prefix[0] = ZERO;\n\n    genvar g;\n    generate\n        for (g = 0; g < SOURCES; g = g + 1) begin : source_entry\n            initial affinity[g] = ZERO;\n\n            assign fanin_prefix[g+1] = fanin_prefix[g]\n                + {{(DATA_W-1){1'b0}}, affinity[g][0]};\n            assign route_prefix[g+1] = route_prefix[g]\n                | (affinity[g] & {DATA_W{irq_level[g]}});\n        end\n    endgenerate\n\n    assign cpu0_fanin = fanin_prefix[SOURCES];\n    assign cpu_irq = route_prefix[SOURCES];\n    assign cpu0_source_count = cpu0_count;\n   assign cfg_rd_addr = cfg_rd_ptr[CFG_AW-1:0];\n   assign cfg_wr_addr = cfg_wr_ptr[CFG_AW-1:0];\n   assign cfg_queued = cfg_wr_ptr - cfg_rd_ptr;\n   assign cfg_empty = (cfg_wr_ptr == cfg_rd_ptr);\n   assign cfg_full = (cfg_wr_ptr == {~cfg_rd_ptr[CFG_AW],\n                                   cfg_rd_ptr[CFG_AW-1:0]});\n   assign cfg_load = i_ce && !apply_valid && !cfg_empty;\n   assign cfg_pending = cfg_queued + apply_valid;\n\n    // A command is accepted only on valid && ready. Disabling the\n    // table applies back-pressure and freezes every state register.\n   assign cfg_ready = i_ce && !cfg_full && (\n        ((cfg_command == CMD_WRITE) && (cfg_source < SOURCE_LIMIT))\n        || (cfg_command == CMD_OPEN)\n        || (cfg_command == CMD_CLOSE)\n    );\n   always @(posedge clk) begin\n       if (i_ce) begin\n           if (cfg_valid && cfg_ready) begin\n               pending_command[cfg_wr_addr] <= cfg_command;\n               pending_source[cfg_wr_addr] <= cfg_source;\n               pending_mask[cfg_wr_addr] <= cfg_mask;\n               cfg_wr_ptr <= cfg_wr_ptr + 1'b1;\n           end\n           if (cfg_load) begin\n               apply_command <= pending_command[cfg_rd_addr];\n               apply_source <= pending_source[cfg_rd_addr];\n               apply_mask <= pending_mask[cfg_rd_addr];\n               apply_changes_cpu0 <= (pending_source[cfg_rd_addr] < SOURCE_LIMIT)\n                   && (pending_mask[cfg_rd_addr][0] != affinity[pending_source[cfg_rd_addr]][0]);\n               apply_valid <= 1'b1;\n               cfg_rd_ptr <= cfg_rd_ptr + 1'b1;\n           end else if (apply_valid) begin\n               apply_valid <= 1'b0;\n           end\n       end\n   end\n\n    always @(posedge clk) begin\n       if (i_ce && apply_valid) begin\n           case (apply_command)\n                CMD_WRITE: begin\n                   affinity[apply_source] <= apply_mask;\n                   if (apply_changes_cpu0) begin\n                       if (apply_mask[0])\n                            cpu0_count <= cpu0_count + ONE;\n                        else\n                            cpu0_count <= cpu0_count - ONE;\n                    end\n                end\n                CMD_OPEN: begin\n                    window_open <= 1'b1;\n                end\n                CMD_CLOSE: begin\n                    window_open <= 1'b0;\n                end\n                default: begin\n                end\n            endcase\n        end\n    end\n\n    // Between accepted OPEN and CLOSE commands, at most SOURCES\n    // interrupt sources may have processor zero in their affinity.\n    assert property (!window_open || (cpu0_count <= SOURCE_LIMIT));\nendmodule\n",
+  "property": [
+   "!window_open || (cpu0_count <= SOURCE_LIMIT)"
+  ],
+  "invariants": [
+   "cpu0_count == cpu0_fanin",
+   "cpu0_count <= SOURCE_LIMIT",
+   "cfg_queued <= CFG_DEPTH",
+   "pending_command[0] <= CMD_CLOSE",
+   "pending_command[1] <= CMD_CLOSE",
+   "pending_command[2] <= CMD_CLOSE",
+   "pending_command[3] <= CMD_CLOSE",
+   "pending_command[4] <= CMD_CLOSE",
+   "pending_command[5] <= CMD_CLOSE",
+   "pending_command[6] <= CMD_CLOSE",
+   "pending_command[7] <= CMD_CLOSE",
+   "(pending_command[0] != CMD_WRITE) || (pending_source[0] < SOURCE_LIMIT)",
+   "(pending_command[1] != CMD_WRITE) || (pending_source[1] < SOURCE_LIMIT)",
+   "(pending_command[2] != CMD_WRITE) || (pending_source[2] < SOURCE_LIMIT)",
+   "(pending_command[3] != CMD_WRITE) || (pending_source[3] < SOURCE_LIMIT)",
+   "(pending_command[4] != CMD_WRITE) || (pending_source[4] < SOURCE_LIMIT)",
+   "(pending_command[5] != CMD_WRITE) || (pending_source[5] < SOURCE_LIMIT)",
+   "(pending_command[6] != CMD_WRITE) || (pending_source[6] < SOURCE_LIMIT)",
+   "(pending_command[7] != CMD_WRITE) || (pending_source[7] < SOURCE_LIMIT)",
+   "apply_command <= CMD_CLOSE",
+   "(apply_command != CMD_WRITE) || (apply_source < SOURCE_LIMIT)",
+   "!apply_valid || (apply_command != CMD_WRITE) || (apply_changes_cpu0 == (apply_mask[0] != affinity[apply_source][0]))"
+  ],
+  "metrics": {
+   "state_bits": 1631,
+   "coi_ratio": 0.199,
+   "pdr_wall_s": null,
+   "engine_alone": "not_tried",
+   "without_main_s": 301.2948002950002,
+   "clause_count": 22,
+   "invariant_templates": [
+    "id == id",
+    "id <= id",
+    "id <= id",
+    "id [ N ] <= id",
+    "id [ N ] <= id",
+    "id [ N ] <= id",
+    "id [ N ] <= id",
+    "id [ N ] <= id",
+    "id [ N ] <= id",
+    "id [ N ] <= id",
+    "id [ N ] <= id",
+    "( id [ N ] != id ) || ( id [ N ] < id )",
+    "( id [ N ] != id ) || ( id [ N ] < id )",
+    "( id [ N ] != id ) || ( id [ N ] < id )",
+    "( id [ N ] != id ) || ( id [ N ] < id )",
+    "( id [ N ] != id ) || ( id [ N ] < id )",
+    "( id [ N ] != id ) || ( id [ N ] < id )",
+    "( id [ N ] != id ) || ( id [ N ] < id )",
+    "( id [ N ] != id ) || ( id [ N ] < id )",
+    "id <= id",
+    "( id != id ) || ( id < id )",
+    "! id || ( id != id ) || ( id == ( id [ N ] != id [ id ] [ N ] ) )"
+   ]
+  },
+  "invariants_compact": [
+   "cpu0_count == cpu0_fanin",
+   "cpu0_count <= SOURCE_LIMIT",
+   "cfg_queued <= CFG_DEPTH",
+   "forall k in 0..7: pending_command[k] <= CMD_CLOSE",
+   "forall k in 0..7: (pending_command[k] != CMD_WRITE) || (pending_source[k] < SOURCE_LIMIT)",
+   "apply_command <= CMD_CLOSE",
+   "(apply_command != CMD_WRITE) || (apply_source < SOURCE_LIMIT)",
+   "!apply_valid || (apply_command != CMD_WRITE) || (apply_changes_cpu0 == (apply_mask[0] != affinity[apply_source][0]))"
+  ]
+ },
+ "record": {
+  "extension_id": "2026-12-30_17h44m15s_t009",
+  "ext_type": "structural",
+  "move": "STORAGE",
+  "k": 1,
+  "parent_id": "2026-12-30_run4_d0_009",
+  "parent2_id": null,
+  "batch_task": 9,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "42afabd74e0c",
+  "usage": {
+   "input": 5762,
+   "output": 15027
+  },
+  "new_state": "Add an eight-entry command FIFO containing pending_command, pending_source and pending_mask, addressed by wrapping cfg_rd_ptr and cfg_wr_ptr. Its read side feeds a registered execution stage: apply_command, apply_source, apply_mask, apply_changes_cpu0 and apply_valid. The stage predecodes whether a WRITE changes processor-zero membership, then commits on the following enabled cycle. It writes affinity and cpu0_count, or window_open for control commands. A pending execution stage prevents another FIFO read but does not prevent enqueueing. cfg_pending exposes all queued and staged work, and cfg_ready backpressures the sender when the FIFO is full.",
+  "coupling": "While a staged WRITE waits to commit, its saved count-change decision must equal the difference between its mask's processor-zero bit and the processor-zero bit currently stored in affinity for its source.",
+  "induction_gap": "Set every affinity entry and cpu0_count to ZERO, window_open to 1, both FIFO pointers to zero, and all FIFO entries to initialized values. Set apply_valid to 1, apply_command to CMD_WRITE, apply_source and apply_mask to ZERO, and apply_changes_cpu0 to 1. This state satisfies both parent invariants but is unreachable because the staged zero mask cannot require a membership change against an all-zero table. With i_ce held low, every register remains unchanged indefinitely, including throughout a twenty-step induction window. On an enabled cycle with cfg_valid low, the staged WRITE leaves affinity zero but decrements cpu0_count from zero to all ones. window_open remains set, so the unchanged property fails.",
+  "why_parent_insufficient": "Both parent clauses hold in the proposed induction state: the committed table has zero processor-zero memberships and cpu0_count is zero. Neither clause constrains apply_changes_cpu0 or relates the staged source and mask to affinity. They therefore permit a stale decrement decision that corrupts the counter on commit.",
+  "patch": "@@     parameter integer DATA_W = 64, @@\n+    parameter integer CFG_DEPTH = 8,\n@@     output wire [DATA_W-1:0]      cpu_irq, @@\n+    output wire [$clog2(CFG_DEPTH):0] cfg_pending,\n@@     localparam [DATA_W-1:0] SOURCE_LIMIT = SOURCES; @@\n+    localparam integer CFG_AW = $clog2(CFG_DEPTH);\n@@     reg window_open; @@\n+    reg [1:0] pending_command [0:CFG_DEPTH-1];\n+    reg [DATA_W-1:0] pending_source [0:CFG_DEPTH-1];\n+    reg [DATA_W-1:0] pending_mask [0:CFG_DEPTH-1];\n+    reg [CFG_AW:0] cfg_rd_ptr, cfg_wr_ptr;\n+    reg [1:0] apply_command;\n+    reg [DATA_W-1:0] apply_source, apply_mask;\n+    reg apply_changes_cpu0, apply_valid;\n+    wire [CFG_AW-1:0] cfg_rd_addr, cfg_wr_addr;\n+    wire [CFG_AW:0] cfg_queued;\n+    wire cfg_empty, cfg_full, cfg_load;\n+    integer q;\n@@         window_open = 1'b0; @@\n+        cfg_rd_ptr = 0;\n+        cfg_wr_ptr = 0;\n+        apply_command = CMD_WRITE;\n+        apply_source = ZERO;\n+        apply_mask = ZERO;\n+        apply_changes_cpu0 = 1'b0;\n+        apply_valid = 1'b0;\n+        for (q = 0; q < CFG_DEPTH; q = q + 1) begin\n+            pending_command[q] = CMD_WRITE;\n+            pending_source[q] = ZERO;\n+            pending_mask[q] = ZERO;\n+        end\n@@     assign cpu0_source_count = cpu0_count; @@\n+    assign cfg_rd_addr = cfg_rd_ptr[CFG_AW-1:0];\n+    assign cfg_wr_addr = cfg_wr_ptr[CFG_AW-1:0];\n+    assign cfg_queued = cfg_wr_ptr - cfg_rd_ptr;\n+    assign cfg_empty = (cfg_wr_ptr == cfg_rd_ptr);\n+    assign cfg_full = (cfg_wr_ptr == {~cfg_rd_ptr[CFG_AW],\n+                                    cfg_rd_ptr[CFG_AW-1:0]});\n+    assign cfg_load = i_ce && !apply_valid && !cfg_empty;\n+    assign cfg_pending = cfg_queued + apply_valid;\n-    assign cfg_ready = i_ce && (\n+    assign cfg_ready = i_ce && !cfg_full && (\n=        ((cfg_command == CMD_WRITE) && (cfg_source < SOURCE_LIMIT))\n=        || (cfg_command == CMD_OPEN)\n=        || (cfg_command == CMD_CLOSE)\n=    );\n+    always @(posedge clk) begin\n+        if (i_ce) begin\n+            if (cfg_valid && cfg_ready) begin\n+                pending_command[cfg_wr_addr] <= cfg_command;\n+                pending_source[cfg_wr_addr] <= cfg_source;\n+                pending_mask[cfg_wr_addr] <= cfg_mask;\n+                cfg_wr_ptr <= cfg_wr_ptr + 1'b1;\n+            end\n+            if (cfg_load) begin\n+                apply_command <= pending_command[cfg_rd_addr];\n+                apply_source <= pending_source[cfg_rd_addr];\n+                apply_mask <= pending_mask[cfg_rd_addr];\n+                apply_changes_cpu0 <= (pending_source[cfg_rd_addr] < SOURCE_LIMIT)\n+                    && (pending_mask[cfg_rd_addr][0] != affinity[pending_source[cfg_rd_addr]][0]);\n+                apply_valid <= 1'b1;\n+                cfg_rd_ptr <= cfg_rd_ptr + 1'b1;\n+            end else if (apply_valid) begin\n+                apply_valid <= 1'b0;\n+            end\n+        end\n+    end\n=    always @(posedge clk) begin\n-        if (cfg_valid && cfg_ready) begin\n+        if (i_ce && apply_valid) begin\n-            case (cfg_command)\n+            case (apply_command)\n=                CMD_WRITE: begin\n-                    affinity[cfg_source] <= cfg_mask;\n+                    affinity[apply_source] <= apply_mask;\n-                    if (cfg_mask[0] != affinity[cfg_source][0]) begin\n+                    if (apply_changes_cpu0) begin\n-                        if (cfg_mask[0])\n+                        if (apply_mask[0])",
+  "dispositions": [
+   {
+    "reason": "The counter still describes committed affinity entries; the execution stage updates both together.",
+    "status": "kept",
+    "clause": "cpu0_count == cpu0_fanin",
+    "replaced_by": []
+   },
+   {
+    "reason": "Queued commands do not change the committed counter until execution.",
+    "status": "kept",
+    "clause": "cpu0_count <= SOURCE_LIMIT",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "i_ce && apply_valid",
+    "held": "cfg_pending",
+    "inputs": [
+     {
+      "offer": "i_ce && cfg_valid",
+      "ready": "cfg_ready"
+     }
+    ],
+    "flush": "",
+    "name": "configuration commands through FIFO and execution stage"
+   }
+  ],
+  "invariants": [
+   "cpu0_count == cpu0_fanin",
+   "cpu0_count <= SOURCE_LIMIT",
+   "cfg_queued <= CFG_DEPTH",
+   "pending_command[0] <= CMD_CLOSE",
+   "pending_command[1] <= CMD_CLOSE",
+   "pending_command[2] <= CMD_CLOSE",
+   "pending_command[3] <= CMD_CLOSE",
+   "pending_command[4] <= CMD_CLOSE",
+   "pending_command[5] <= CMD_CLOSE",
+   "pending_command[6] <= CMD_CLOSE",
+   "pending_command[7] <= CMD_CLOSE",
+   "(pending_command[0] != CMD_WRITE) || (pending_source[0] < SOURCE_LIMIT)",
+   "(pending_command[1] != CMD_WRITE) || (pending_source[1] < SOURCE_LIMIT)",
+   "(pending_command[2] != CMD_WRITE) || (pending_source[2] < SOURCE_LIMIT)",
+   "(pending_command[3] != CMD_WRITE) || (pending_source[3] < SOURCE_LIMIT)",
+   "(pending_command[4] != CMD_WRITE) || (pending_source[4] < SOURCE_LIMIT)",
+   "(pending_command[5] != CMD_WRITE) || (pending_source[5] < SOURCE_LIMIT)",
+   "(pending_command[6] != CMD_WRITE) || (pending_source[6] < SOURCE_LIMIT)",
+   "(pending_command[7] != CMD_WRITE) || (pending_source[7] < SOURCE_LIMIT)",
+   "apply_command <= CMD_CLOSE",
+   "(apply_command != CMD_WRITE) || (apply_source < SOURCE_LIMIT)",
+   "!apply_valid || (apply_command != CMD_WRITE) || (apply_changes_cpu0 == (apply_mask[0] != affinity[apply_source][0]))"
+  ],
+  "invariants_compact": [
+   "cpu0_count == cpu0_fanin",
+   "cpu0_count <= SOURCE_LIMIT",
+   "cfg_queued <= CFG_DEPTH",
+   "forall k in 0..7: pending_command[k] <= CMD_CLOSE",
+   "forall k in 0..7: (pending_command[k] != CMD_WRITE) || (pending_source[k] < SOURCE_LIMIT)",
+   "apply_command <= CMD_CLOSE",
+   "(apply_command != CMD_WRITE) || (apply_source < SOURCE_LIMIT)",
+   "!apply_valid || (apply_command != CMD_WRITE) || (apply_changes_cpu0 == (apply_mask[0] != affinity[apply_source][0]))"
+  ],
+  "child_verilog": "module interrupt_affinity_table #(\n    parameter integer DATA_W = 64,\n   parameter integer CFG_DEPTH = 8,\n    parameter integer SOURCES = 6\n) (\n    input  wire                   clk,\n    input  wire                   i_ce,\n    input  wire                   cfg_valid,\n    output wire                   cfg_ready,\n    input  wire [1:0]             cfg_command,\n    input  wire [DATA_W-1:0]      cfg_source,\n    input  wire [DATA_W-1:0]      cfg_mask,\n    input  wire [SOURCES-1:0]     irq_level,\n    output wire [DATA_W-1:0]      cpu_irq,\n   output wire [$clog2(CFG_DEPTH):0] cfg_pending,\n    output wire [DATA_W-1:0]      cpu0_source_count\n);\n    localparam [1:0] CMD_WRITE = 2'd0;\n    localparam [1:0] CMD_OPEN  = 2'd1;\n    localparam [1:0] CMD_CLOSE = 2'd2;\n    localparam [DATA_W-1:0] ZERO = {DATA_W{1'b0}};\n    localparam [DATA_W-1:0] ONE = {{(DATA_W-1){1'b0}}, 1'b1};\n    localparam [DATA_W-1:0] SOURCE_LIMIT = SOURCES;\n   localparam integer CFG_AW = $clog2(CFG_DEPTH);\n\n    // Each source may interrupt any subset of the processors.\n    reg [DATA_W-1:0] affinity [0:SOURCES-1];\n    reg [DATA_W-1:0] cpu0_count;\n    reg window_open;\n   reg [1:0] pending_command [0:CFG_DEPTH-1];\n   reg [DATA_W-1:0] pending_source [0:CFG_DEPTH-1];\n   reg [DATA_W-1:0] pending_mask [0:CFG_DEPTH-1];\n   reg [CFG_AW:0] cfg_rd_ptr, cfg_wr_ptr;\n   reg [1:0] apply_command;\n   reg [DATA_W-1:0] apply_source, apply_mask;\n   reg apply_changes_cpu0, apply_valid;\n   wire [CFG_AW-1:0] cfg_rd_addr, cfg_wr_addr;\n   wire [CFG_AW:0] cfg_queued;\n   wire cfg_empty, cfg_full, cfg_load;\n   integer q;\n\n    wire [DATA_W-1:0] fanin_prefix [0:SOURCES];\n    wire [DATA_W-1:0] route_prefix [0:SOURCES];\n    wire [DATA_W-1:0] cpu0_fanin;\n\n    initial begin\n        cpu0_count = ZERO;\n        window_open = 1'b0;\n       cfg_rd_ptr = 0;\n       cfg_wr_ptr = 0;\n       apply_command = CMD_WRITE;\n       apply_source = ZERO;\n       apply_mask = ZERO;\n       apply_changes_cpu0 = 1'b0;\n       apply_valid = 1'b0;\n       for (q = 0; q < CFG_DEPTH; q = q + 1) begin\n           pending_command[q] = CMD_WRITE;\n           pending_source[q] = ZERO;\n           pending_mask[q] = ZERO;\n       end\n    end\n\n    assign fanin_prefix[0] = ZERO;\n    assign route_prefix[0] = ZERO;\n\n    genvar g;\n    generate\n        for (g = 0; g < SOURCES; g = g + 1) begin : source_entry\n            initial affinity[g] = ZERO;\n\n            assign fanin_prefix[g+1] = fanin_prefix[g]\n                + {{(DATA_W-1){1'b0}}, affinity[g][0]};\n            assign route_prefix[g+1] = route_prefix[g]\n                | (affinity[g] & {DATA_W{irq_level[g]}});\n        end\n    endgenerate\n\n    assign cpu0_fanin = fanin_prefix[SOURCES];\n    assign cpu_irq = route_prefix[SOURCES];\n    assign cpu0_source_count = cpu0_count;\n   assign cfg_rd_addr = cfg_rd_ptr[CFG_AW-1:0];\n   assign cfg_wr_addr = cfg_wr_ptr[CFG_AW-1:0];\n   assign cfg_queued = cfg_wr_ptr - cfg_rd_ptr;\n   assign cfg_empty = (cfg_wr_ptr == cfg_rd_ptr);\n   assign cfg_full = (cfg_wr_ptr == {~cfg_rd_ptr[CFG_AW],\n                                   cfg_rd_ptr[CFG_AW-1:0]});\n   assign cfg_load = i_ce && !apply_valid && !cfg_empty;\n   assign cfg_pending = cfg_queued + apply_valid;\n\n    // A command is accepted only on valid && ready. Disabling the\n    // table applies back-pressure and freezes every state register.\n   assign cfg_ready = i_ce && !cfg_full && (\n        ((cfg_command == CMD_WRITE) && (cfg_source < SOURCE_LIMIT))\n        || (cfg_command == CMD_OPEN)\n        || (cfg_command == CMD_CLOSE)\n    );\n   always @(posedge clk) begin\n       if (i_ce) begin\n           if (cfg_valid && cfg_ready) begin\n               pending_command[cfg_wr_addr] <= cfg_command;\n               pending_source[cfg_wr_addr] <= cfg_source;\n               pending_mask[cfg_wr_addr] <= cfg_mask;\n               cfg_wr_ptr <= cfg_wr_ptr + 1'b1;\n           end\n           if (cfg_load) begin\n               apply_command <= pending_command[cfg_rd_addr];\n               apply_source <= pending_source[cfg_rd_addr];\n               apply_mask <= pending_mask[cfg_rd_addr];\n               apply_changes_cpu0 <= (pending_source[cfg_rd_addr] < SOURCE_LIMIT)\n                   && (pending_mask[cfg_rd_addr][0] != affinity[pending_source[cfg_rd_addr]][0]);\n               apply_valid <= 1'b1;\n               cfg_rd_ptr <= cfg_rd_ptr + 1'b1;\n           end else if (apply_valid) begin\n               apply_valid <= 1'b0;\n           end\n       end\n   end\n\n    always @(posedge clk) begin\n       if (i_ce && apply_valid) begin\n           case (apply_command)\n                CMD_WRITE: begin\n                   affinity[apply_source] <= apply_mask;\n                   if (apply_changes_cpu0) begin\n                       if (apply_mask[0])\n                            cpu0_count <= cpu0_count + ONE;\n                        else\n                            cpu0_count <= cpu0_count - ONE;\n                    end\n                end\n                CMD_OPEN: begin\n                    window_open <= 1'b1;\n                end\n                CMD_CLOSE: begin\n                    window_open <= 1'b0;\n                end\n                default: begin\n                end\n            endcase\n        end\n    end\n\n    // Between accepted OPEN and CLOSE commands, at most SOURCES\n    // interrupt sources may have processor zero in their affinity.\n    assert property (!window_open || (cpu0_count <= SOURCE_LIMIT));\nendmodule\n",
+  "new_inputs": [],
+  "parent_state_bits": 451,
+  "child_state_bits": 1631,
+  "state_grew": true,
+  "new_identifiers": [
+   "CFG_AW",
+   "CFG_DEPTH",
+   "apply_changes_cpu0",
+   "apply_command",
+   "apply_mask",
+   "apply_source",
+   "apply_valid",
+   "cfg_empty",
+   "cfg_full",
+   "cfg_load",
+   "cfg_pending",
+   "cfg_queued",
+   "cfg_rd_addr",
+   "cfg_rd_ptr",
+   "cfg_wr_addr",
+   "cfg_wr_ptr",
+   "clog2",
+   "pending_command",
+   "pending_mask",
+   "pending_source",
+   "q"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2026-12-30_17h44m15s_t009_d0_009_60b37b",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 18.7,
+   "reset": null,
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_17h44m15s_t009_d0_009_60b37b/nothing_lost/nothing_lost_bmc_cf1c2b28/job"
+  },
+  "freeze_check": {
+   "result": "moves",
+   "moved": 0,
+   "still": 0,
+   "last_move": 10,
+   "channels": [
+    {
+     "name": "cfg",
+     "valid": "cfg_valid",
+     "ready": "cfg_ready",
+     "side": "in"
+    }
+   ]
+  },
+  "grade_wall_s": 390.05,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 85.20371854900031,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_17h44m15s_t009_d0_009_60b37b/with/interrupt_affinity_table_prove_95a9df09/job",
+      "log_excerpt": "SBY 17:52:01 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 5..\nSBY 17:52:01 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 5..\nSBY 17:52:02 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 6..\nSBY 17:52:02 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 6..\nSBY 17:52:02 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 7..\nSBY 17:52:02 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 7..\nSBY 17:52:03 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 8..\nSBY 17:52:03 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 8..\nSBY 17:52:04 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 9..\nSBY 17:52:04 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 9..\nSBY 17:52:05 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 10..\nSBY 17:52:05 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 10..\nSBY 17:52:07 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 11..\nSBY 17:52:07 [job] engine_0.basecase: ##   0:00:06  Checking assertions in step 11..\nSBY 17:52:08 [job] engine_0.basecase: ##   0:00:07  Checking assumptions in step 12..\nSBY 17:52:09 [job] engine_0.basecase: ##   0:00:08  Checking assertions in step 12..\nSBY 17:52:12 [job] engine_0.basecase: ##   0:00:11  Checking assumptions in step 13..\nSBY 17:52:13 [job] engine_0.basecase: ##   0:00:12  Checking assertions in step 13..\nSBY 17:52:17 [job] engine_0.basecase: ##   0:00:16  Checking assumptions in step 14..\nSBY 17:52:17 [job] engine_0.basecase: ##   0:00:16  Checking assertions in step 14..\nSBY 17:52:22 [job] engine_0.basecase: ##   0:00:21  Checking assumptions in step 15..\nSBY 17:52:23 [job] engine_0.basecase: ##   0:00:22  Checking assertions in step 15..\nSBY 17:52:26 [job] engine_0.basecase: ##   0:00:25  Checking assumptions in step 16..\nSBY 17:52:28 [job] engine_0.basecase: ##   0:00:27  Checking assertions in step 16..\nSBY 17:52:33 [job] engine_0.basecase: ##   0:00:32  Checking assumptions in step 17..\nSBY 17:52:34 [job] engine_0.basecase: ##   0:00:33  Checking assertions in step 17..\nSBY 17:52:44 [job] engine_0.basecase: ##   0:00:42  Checking assumptions in step 18..\nSBY 17:52:45 [job] engine_0.basecase: ##   0:00:44  Checking assertions in step 18..\nSBY 17:53:02 [job] engine_0.basecase: ##   0:01:01  Checking assumptions in step 19..\nSBY 17:53:05 [job] engine_0.basecase: ##   0:01:04  Checking assertions in step 19..\nSBY 17:53:25 [job] engine_0.basecase: ##   0:01:24  Status: passed\nSBY 17:53:25 [job] engine_0.basecase: finished (returncode=0)\nSBY 17:53:25 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 17:53:25 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:01:25 (85)\nSBY 17:53:25 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:01:16 (76)\nSBY 17:53:25 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 17:53:25 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 17:53:25 [job] summary: engine_0 did not produce any traces\nSBY 17:53:25 [job] summary: successful proof by k-induction.\nSBY 17:53:25 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_17h44m15s_t009_d0_009_60b37b/with/interrupt_affinity_table_prove_95a9df09/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 3.341657839000163,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_17h44m15s_t009_d0_009_60b37b/with/interrupt_affinity_table_cover_89aca9db/job",
+      "log_excerpt": "SBY 17:53:26 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace0.smtc\nSBY 17:53:26 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace0.yw\nSBY 17:53:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY 17:53:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY 17:53:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY 17:53:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 7..\nSBY 17:53:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 8..\nSBY 17:53:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 9..\nSBY 17:53:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 10..\nSBY 17:53:27 [job] engine_0: ##   0:00:00  Checking cover reachability in step 11..\nSBY 17:53:27 [job] engine_0: ##   0:00:00  Checking cover reachability in step 12..\nSBY 17:53:27 [job] engine_0: ##   0:00:00  Checking cover reachability in step 13..\nSBY 17:53:27 [job] engine_0: ##   0:00:00  Checking cover reachability in step 14..\nSBY 17:53:27 [job] engine_0: ##   0:00:01  Reached cover statement in step 14 at interrupt_affinity_table: interrupt_affinity_table.sv:176.5-176.48 (_witness_.check_cover_interrupt_affinity_table_sv_176_230)\nSBY 17:53:27 [job] engine_0: ##   0:00:01  Writing trace to VCD file: engine_0/trace1.vcd\nSBY 17:53:28 [job] engine_0: ##   0:00:01  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY 17:53:28 [job] engine_0: ##   0:00:01  Writing trace to constraints file: engine_0/trace1.smtc\nSBY 17:53:28 [job] engine_0: ##   0:00:01  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY 17:53:28 [job] engine_0: ##   0:00:01  Checking cover reachability in step 14..\nSBY 17:53:28 [job] engine_0: ##   0:00:01  Checking cover reachability in step 15..\nSBY 17:53:28 [job] engine_0: ##   0:00:01  Checking cover reachability in step 16..\nSBY 17:53:28 [job] engine_0: ##   0:00:02  Reached cover statement in step 16 at interrupt_affinity_table: interrupt_affinity_table.sv:175.5-175.47 (_witness_.check_cover_interrupt_affinity_table_sv_175_227)\nSBY 17:53:28 [job] engine_0: ##   0:00:02  Writing trace to VCD file: engine_0/trace2.vcd\nSBY 17:53:29 [job] engine_0: ##   0:00:02  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY 17:53:29 [job] engine_0: ##   0:00:02  Writing trace to constraints file: engine_0/trace2.smtc\nSBY 17:53:29 [job] engine_0: ##   0:00:02  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY 17:53:29 [job] engine_0: ##   0:00:02  Status: passed\nSBY 17:53:29 [job] engine_0: finished (returncode=0)\nSBY 17:53:29 [job] engine_0: Status returned by engine: pass\nSBY 17:53:29 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:03 (3)\nSBY 17:53:29 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:02 (2)\nSBY 17:53:29 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY 17:53:29 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 17:53:29 [job] summary:   reached cover statement interrupt_affinity_table._witness_.check_cover_interrupt_affinity_table_sv_173_223 at interrupt_affinity_table.sv:173.5-173.24 step 4\nSBY 17:53:29 [job] summary:   reached cover statement interrupt_affinity_table._witness_.check_cover_interrupt_affinity_table_sv_174_224 at interrupt_affinity_table.sv:174.5-174.47 step 4\nSBY 17:53:29 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 17:53:29 [job] summary:   reached cover statement interrupt_affinity_table._witness_.check_cover_interrupt_affinity_table_sv_176_230 at interrupt_affinity_table.sv:176.5-176.48 step 14\nSBY 17:53:29 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY 17:53:29 [job] summary:   reached cover statement interrupt_affinity_table._witness_.check_cover_interrupt_affinity_table_sv_175_227 at interrupt_affinity_table.sv:175.5-175.47 step 16\nSBY 17:53:29 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_17h44m15s_t009_d0_009_60b37b/with/interrupt_affinity_table_cover_89aca9db/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_17h44m15s_t009_d0_009_60b37b/with/interrupt_affinity_table_cover_89aca9db/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_17h44m15s_t009_d0_009_60b37b/with/interrupt_affinity_table_cover_89aca9db/job/engine_0/trace2.vcd"
+      ],
+      "reached_covers": [
+       "window_open",
+       "window_open && cpu0_count == 64'd0",
+       "window_open && cpu0_count == 64'd6",
+       "!window_open && cpu0_count == 64'd6"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    affinity<0> = 64'h0000000000000000\n    affinity<1> = 64'h0000000000000000\n    affinity<2> = 64'h0000000000000000\n    affinity<3> = 64'h0000000000000000\n    affinity<4> = 64'h0000000000000000\n    affinity<5> = 64'h0000000000000000\n    apply_changes_cpu0 = 0\n    apply_command = 2'h0\n    apply_mask = 64'h0000000000000000\n    apply_source = 64'h0000000000000000\n    apply_valid = 0\n    cfg_command = 2'h1\n    cfg_empty = 1\n    cfg_full = 0\n    cfg_load = 0\n    cfg_mask = 64'h0000000000000000\n    cfg_pending = 4'h0\n    cfg_queued = 4'h0\n    cfg_rd_addr = 3'h0\n    cfg_rd_ptr = 4'h0\n    cfg_ready = 1\n    cfg_source = 64'h0000000000000000\n    cfg_valid = 1\n    cfg_wr_addr = 3'h0\n    cfg_wr_ptr = 4'h0\n    clk = 1\n    cpu0_count = 64'h0000000000000000\n    cpu0_source_count = 64'h0000000000000000\n    cpu_irq = 64'h0000000000000000\n    fanin_prefix<0> = 64'h0000000000000000\n    i_ce = 1\n    irq_level = 6'h00\n    pending_command<0> = 2'h0\n    pending_command<1> = 2'h0\n    pending_command<2> = 2'h0\n    pending_command<3> = 2'h0\n    pending_command<4> = 2'h0\n    pending_command<5> = 2'h0\n    pending_command<6> = 2'h0\n    pending_command<7> = 2'h0\n    pending_mask<0> = 64'h0000000000000000\n    pending_mask<1> = 64'h0000000000000000\n    pending_source<0> = 64'h0000000000000000\n    pending_source<1> = 64'h0000000000000000\n    pending_source<2> = 64'h0000000000000000\n    pending_source<3> = 64'h0000000000000000\n    pending_source<4> = 64'h0000000000000000\n    pending_source<5> = 64'h0000000000000000\n    pending_source<6> = 64'h0000000000000000\n    pending_source<7> = 64'h0000000000000000\n    q = 32'h00000008\n    route_prefix<0> = 64'h0000000000000000\n    route_prefix<1> = 64'h0000000000000000\n    route_prefix<2> = 64'h0000000000000000\n    route_prefix<3> = 64'h0000000000000000\n    route_prefix<4> = 64'h0000000000000000\n    route_prefix<5> = 64'h0000000000000000\n    route_prefix<6> = 64'h0000000000000000\n    window_open = 0\n  At cover reached (step 5):\n    affinity<0> = 64'h0000000000000000\n    affinity<1> = 64'h0000000000000000\n    affinity<2> = 64'h0000000000000000\n    affinity<3> = 64'h0000000000000000\n    affinity<4> = 64'h0000000000000000\n    affinity<5> = 64'h0000000000000000\n    apply_changes_cpu0 = 0\n    apply_command = 2'h1\n    apply_mask = 64'h0000000000000000\n    apply_source = 64'h0000000000000000\n    apply_valid = 0\n    cfg_command = 2'h0\n    cfg_empty = 1\n    cfg_full = 0\n    cfg_load = 0\n    cfg_mask = 64'h0000000000000000\n    cfg_pending = 4'h0\n    cfg_queued = 4'h0\n    cfg_rd_addr = 3'h1\n    cfg_rd_ptr = 4'h1\n    cfg_ready = 0\n    cfg_source = 64'h0000000000000000\n    cfg_valid = 0\n    cfg_wr_addr = 3'h1\n    cfg_wr_ptr = 4'h1\n    clk = 1\n    cpu0_count = 64'h0000000000000000\n    cpu0_source_count = 64'h0000000000000000\n    cpu_irq = 64'h0000000000000000\n    fanin_prefix<0> = 64'h0000000000000000\n    i_ce = 0\n    irq_level = 6'h00\n    pending_command<0> = 2'h1\n    pending_command<1> = 2'h0\n    pending_command<2> = 2'h0\n    pending_command<3> = 2'h0\n    pending_command<4> = 2'h0\n    pending_command<5> = 2'h0\n    pending_command<6> = 2'h0\n    pending_command<7> = 2'h0\n    pending_mask<0> = 64'h0000000000000000\n    pending_mask<1> = 64'h0000000000000000\n    pending_source<0> = 64'h0000000000000000\n    pending_source<1> = 64'h0000000000000000\n    pending_source<2> = 64'h0000000000000000\n    pending_source<3> = 64'h0000000000000000\n    pending_source<4> = 64'h0000000000000000\n    pending_source<5> = 64'h0000000000000000\n    pending_source<6> = 64'h0000000000000000\n    pending_source<7> = 64'h0000000000000000\n    q = 32'h00000008\n    route_prefix<0> = 64'h0000000000000000\n    route_prefix<1> = 64'h0000000000000000\n    route_prefix<2> = 64'h0000000000000000\n    route_prefix<3> = 64'h0000000000000000\n    route_prefix<4> = 64'h0000000000000000\n    route_prefix<5> = 64'h0000000000000000\n    route_prefix<6> = 64'h0000000000000000\n    window_open = 1",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_17h44m15s_t009_d0_009_60b37b/with/interrupt_affinity_table_cover_89aca9db/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 1,
+    "reason": "prove run hit sby timeout (300s)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 301.2948002950002,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_17h44m15s_t009_d0_009_60b37b/without/interrupt_affinity_table_prove_fa55dc66/job",
+      "log_excerpt": "SBY 17:53:30 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY 17:53:30 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY 17:53:30 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY 17:53:30 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 17:53:30 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 17:53:30 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 17:53:30 [job] engine_0.induction: ##   0:00:00  Assert failed in interrupt_affinity_table: interrupt_affinity_table.sv:141.8-145.67 (_witness_.check_assert_interrupt_affinity_table_sv_141_123)\nSBY 17:53:30 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 17:53:30 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY 17:53:30 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY 17:53:30 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 17:53:30 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 17:53:30 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 17:53:30 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY 17:53:30 [job] engine_0.induction: finished (returncode=1)\nSBY 17:53:30 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 17:53:31 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 8..\nSBY 17:53:31 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 8..\nSBY 17:53:32 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 9..\nSBY 17:53:32 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 9..\nSBY 17:53:35 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 10..\nSBY 17:53:35 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 10..\nSBY 17:53:42 [job] engine_0.basecase: ##   0:00:12  Checking assumptions in step 11..\nSBY 17:53:42 [job] engine_0.basecase: ##   0:00:12  Checking assertions in step 11..\nSBY 17:54:10 [job] engine_0.basecase: ##   0:00:40  Checking assumptions in step 12..\nSBY 17:54:10 [job] engine_0.basecase: ##   0:00:40  Checking assertions in step 12..\nSBY 17:55:10 [job] engine_0.basecase: ##   0:01:40  waiting for solver (1 minute)\nSBY 17:55:42 [job] engine_0.basecase: ##   0:02:12  Checking assumptions in step 13..\nSBY 17:55:42 [job] engine_0.basecase: ##   0:02:12  Checking assertions in step 13..\nSBY 17:56:42 [job] engine_0.basecase: ##   0:03:12  waiting for solver (1 minute)\nSBY 17:58:30 [job] engine_0.basecase: ##   0:05:00  Checking assumptions in step 14..\nSBY 17:58:30 [job] engine_0.basecase: ##   0:05:00  Checking assertions in step 14..\nSBY 17:58:30 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY 17:58:30 [job] engine_0.basecase: terminating process\nSBY 17:58:30 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY 17:58:30 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 17:58:30 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 17:58:30 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 17:58:30 [job] summary:   failed assertion interrupt_affinity_table._witness_.check_assert_interrupt_affinity_table_sv_141_123 at interrupt_affinity_table.sv:141.8-145.67\nSBY 17:58:30 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_17h44m15s_t009_d0_009_60b37b/without/interrupt_affinity_table_prove_fa55dc66/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": "sby",
+      "notes": [
+       "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       141
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    affinity<0> = 64'h0000000000000000\n    affinity<1> = 64'h0000000000000000\n    affinity<2> = 64'h0000000000000000\n    affinity<3> = 64'h0000000000000000\n    affinity<4> = 64'h0000000000000000\n    affinity<5> = 64'h0000000000000000\n    apply_changes_cpu0 = 1\n    apply_command = 2'h1\n    apply_mask = 64'h0000000000000000\n    apply_source = 64'h0000000000000000\n    apply_valid = 1\n    cfg_command = 2'h0\n    cfg_empty = 0\n    cfg_full = 1\n    cfg_load = 0\n    cfg_mask = 64'h0000000000000000\n    cfg_pending = 4'h9\n    cfg_queued = 4'h8\n    cfg_rd_addr = 3'h0\n    cfg_rd_ptr = 4'h8\n    cfg_ready = 0\n    cfg_source = 64'h0000000000000000\n    cfg_valid = 0\n    cfg_wr_addr = 3'h0\n    cfg_wr_ptr = 4'h0\n    clk = 1\n    cpu0_count = 64'h8000000000000000\n    cpu0_source_count = 64'h8000000000000000\n    cpu_irq = 64'h0000000000000000\n    fanin_prefix<0> = 64'h0000000000000000\n    i_ce = 0\n    irq_level = 6'h00\n    pending_command<0> = 2'h0\n    pending_mask<0> = 64'h0000000000000000\n    pending_source<0> = 64'h0000000000000000\n    q = 32'h00000008\n    route_prefix<0> = 64'h0000000000000000\n    route_prefix<1> = 64'h0000000000000000\n    route_prefix<2> = 64'h0000000000000000\n    route_prefix<3> = 64'h0000000000000000\n    route_prefix<4> = 64'h0000000000000000\n    route_prefix<5> = 64'h0000000000000000\n    route_prefix<6> = 64'h0000000000000000\n    window_open = 0\n  At failure (step 21):\n    affinity<0> = 64'h0000000000000000\n    affinity<1> = 64'h0000000000000000\n    affinity<2> = 64'h0000000000000000\n    affinity<3> = 64'h0000000000000000\n    affinity<4> = 64'h0000000000000000\n    affinity<5> = 64'h0000000000000000\n    apply_changes_cpu0 = 1\n    apply_command = 2'h1\n    apply_mask = 64'h0000000000000000\n    apply_source = 64'h0000000000000000\n    apply_valid = 0\n    cfg_command = 2'h0\n    cfg_empty = 0\n    cfg_full = 1\n    cfg_load = 0\n    cfg_mask = 64'h0000000000000000\n    cfg_pending = 4'h8\n    cfg_queued = 4'h8\n    cfg_rd_addr = 3'h0\n    cfg_rd_ptr = 4'h8\n    cfg_ready = 0\n    cfg_source = 64'h0000000000000000\n    cfg_valid = 0\n    cfg_wr_addr = 3'h0\n    cfg_wr_ptr = 4'h0\n    clk = 1\n    cpu0_count = 64'h8000000000000000\n    cpu0_source_count = 64'h8000000000000000\n    cpu_irq = 64'h0000000000000000\n    fanin_prefix<0> = 64'h0000000000000000\n    i_ce = 0\n    irq_level = 6'h00\n    pending_command<0> = 2'h0\n    pending_mask<0> = 64'h0000000000000000\n    pending_source<0> = 64'h0000000000000000\n    q = 32'h00000008\n    route_prefix<0> = 64'h0000000000000000\n    route_prefix<1> = 64'h0000000000000000\n    route_prefix<2> = 64'h0000000000000000\n    route_prefix<3> = 64'h0000000000000000\n    route_prefix<4> = 64'h0000000000000000\n    route_prefix<5> = 64'h0000000000000000\n    route_prefix<6> = 64'h0000000000000000\n    window_open = 1",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run4/grow/proofs/2026-12-30_17h44m15s_t009_d0_009_60b37b/without/interrupt_affinity_table_prove_fa55dc66/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "new_shapes": [
+   "! id || ( id != id ) || ( id == ( id [ N ] != id [ id ] [ N ] ) )",
+   "( id != id ) || ( id < id )",
+   "( id [ N ] != id ) || ( id [ N ] < id )",
+   "id [ N ] <= id"
+  ],
+  "grew_by": 2.616,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2026-12-30_run4_d1_005",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 4705,
+   "output": 199
+  },
+  "stop": "ok",
+  "parent_key": "2026-12-30_run4_d0_009",
+  "parent_label": "good",
+  "reason": "The command queue is a useful hardware feature that preserves command order, prevents overflow, and ties execution state and the maintained count to stored affinity masks.",
+  "concern": "Consecutive writes to the same source remain correct because loading and executing commands occur on separate cycles, so each change flag uses the updated affinity.",
+  "stored_data_facts": true,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "Interrupt routing table: Steers each interrupt source to one or more target processors, holding a per-source target-select or affinity mask register."
+ ],
+ "parents": [
+  {
+   "id": "2026-12-30_run4_d0_009",
+   "invariants": [
+    "cpu0_count == cpu0_fanin",
+    "cpu0_count <= SOURCE_LIMIT"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2026-12-30_run4_d0_009",
+  "verilog": "module interrupt_affinity_table #(\n    parameter integer DATA_W = 64,\n    parameter integer SOURCES = 6\n) (\n    input  wire                   clk,\n    input  wire                   i_ce,\n    input  wire                   cfg_valid,\n    output wire                   cfg_ready,\n    input  wire [1:0]             cfg_command,\n    input  wire [DATA_W-1:0]      cfg_source,\n    input  wire [DATA_W-1:0]      cfg_mask,\n    input  wire [SOURCES-1:0]     irq_level,\n    output wire [DATA_W-1:0]      cpu_irq,\n    output wire [DATA_W-1:0]      cpu0_source_count\n);\n    localparam [1:0] CMD_WRITE = 2'd0;\n    localparam [1:0] CMD_OPEN  = 2'd1;\n    localparam [1:0] CMD_CLOSE = 2'd2;\n    localparam [DATA_W-1:0] ZERO = {DATA_W{1'b0}};\n    localparam [DATA_W-1:0] ONE = {{(DATA_W-1){1'b0}}, 1'b1};\n    localparam [DATA_W-1:0] SOURCE_LIMIT = SOURCES;\n\n    // Each source may interrupt any subset of the processors.\n    reg [DATA_W-1:0] affinity [0:SOURCES-1];\n    reg [DATA_W-1:0] cpu0_count;\n    reg window_open;\n\n    wire [DATA_W-1:0] fanin_prefix [0:SOURCES];\n    wire [DATA_W-1:0] route_prefix [0:SOURCES];\n    wire [DATA_W-1:0] cpu0_fanin;\n\n    initial begin\n        cpu0_count = ZERO;\n        window_open = 1'b0;\n    end\n\n    assign fanin_prefix[0] = ZERO;\n    assign route_prefix[0] = ZERO;\n\n    genvar g;\n    generate\n        for (g = 0; g < SOURCES; g = g + 1) begin : source_entry\n            initial affinity[g] = ZERO;\n\n            assign fanin_prefix[g+1] = fanin_prefix[g]\n                + {{(DATA_W-1){1'b0}}, affinity[g][0]};\n            assign route_prefix[g+1] = route_prefix[g]\n                | (affinity[g] & {DATA_W{irq_level[g]}});\n        end\n    endgenerate\n\n    assign cpu0_fanin = fanin_prefix[SOURCES];\n    assign cpu_irq = route_prefix[SOURCES];\n    assign cpu0_source_count = cpu0_count;\n\n    // A command is accepted only on valid && ready. Disabling the\n    // table applies back-pressure and freezes every state register.\n    assign cfg_ready = i_ce && (\n        ((cfg_command == CMD_WRITE) && (cfg_source < SOURCE_LIMIT))\n        || (cfg_command == CMD_OPEN)\n        || (cfg_command == CMD_CLOSE)\n    );\n\n    always @(posedge clk) begin\n        if (cfg_valid && cfg_ready) begin\n            case (cfg_command)\n                CMD_WRITE: begin\n                    affinity[cfg_source] <= cfg_mask;\n                    if (cfg_mask[0] != affinity[cfg_source][0]) begin\n                        if (cfg_mask[0])\n                            cpu0_count <= cpu0_count + ONE;\n                        else\n                            cpu0_count <= cpu0_count - ONE;\n                    end\n                end\n                CMD_OPEN: begin\n                    window_open <= 1'b1;\n                end\n                CMD_CLOSE: begin\n                    window_open <= 1'b0;\n                end\n                default: begin\n                end\n            endcase\n        end\n    end\n\n    // Between accepted OPEN and CLOSE commands, at most SOURCES\n    // interrupt sources may have processor zero in their affinity.\n    assert property (!window_open || (cpu0_count <= SOURCE_LIMIT));\nendmodule\n"
+ },
+ "closest_logic": [
+  {
+   "id": "before_2111_p1_046",
+   "verilog": "module elevator_probe #(\n    parameter integer FLOORS = 32'd32,\n    parameter integer WORD_WIDTH = 32'd64\n) (\n    input  wire clk,\n    input  wire i_ce,\n    input  wire [FLOORS-1:0] call_mask,\n    output reg  [WORD_WIDTH-1:0] current_floor,\n    output reg  direction_up,\n    output reg  door_open,\noutput reg  moving,\noutput wire dispatch_ready,\noutput reg  [WORD_WIDTH-1:0] next_stop,\noutput reg  [WORD_WIDTH-1:0] next_distance,\noutput reg  next_direction_up,\noutput reg  next_valid,\noutput reg  [WORD_WIDTH-1:0] planned_floor\n);\n    localparam [WORD_WIDTH-1:0] ZERO = {WORD_WIDTH{1'b0}};\n    localparam [WORD_WIDTH-1:0] ONE = {{(WORD_WIDTH-1){1'b0}}, 1'b1};\n    localparam [WORD_WIDTH-1:0] FLOOR_LIMIT = WORD_WIDTH'(FLOORS);\n    localparam [FLOORS-1:0] FLOOR_ONE = {{(FLOORS-1){1'b0}}, 1'b1};\nlocalparam integer ROUTE_DEPTH = 4;\nlocalparam integer ROUTE_BITS = $clog2(ROUTE_DEPTH);\n\n    reg [WORD_WIDTH-1:0] target_floor;\n    reg [WORD_WIDTH-1:0] steps_left;\n    reg [FLOORS-1:0] pending;\n    reg armed;\nreg [WORD_WIDTH-1:0] route_floor [0:ROUTE_DEPTH-1];\nreg [WORD_WIDTH-1:0] route_steps [0:ROUTE_DEPTH-1];\nreg route_up [0:ROUTE_DEPTH-1];\nreg [ROUTE_BITS:0] route_read;\nreg [ROUTE_BITS:0] route_write;\ninteger q;\n\n    initial begin\n        current_floor = ZERO;\n        target_floor = ZERO;\n        steps_left = ZERO;\n        direction_up = 1'b1;\n        pending = {FLOORS{1'b0}};\n        door_open = 1'b0;\n        moving = 1'b0;\n        armed = 1'b0;\nroute_read = {(ROUTE_BITS+1){1'b0}};\nroute_write = {(ROUTE_BITS+1){1'b0}};\nplanned_floor = ZERO;\nnext_stop = ZERO;\nnext_distance = ZERO;\nnext_direction_up = 1'b1;\nnext_valid = 1'b0;\nfor (q = 0; q < ROUTE_DEPTH; q = q + 1) begin\n    route_floor[q] = ZERO;\n    route_steps[q] = ZERO;\n    route_up[q] = 1'b1;\nend\n    end\n\n// Retain call bits until the route planner schedules their visits.\n    wire [FLOORS-1:0] arrivals = pending | call_mask;\n\n    // Lowest-floor-first dispatch among pending calls.\n    function automatic [WORD_WIDTH-1:0] select_floor;\n        input [FLOORS-1:0] requests;\n        integer f;\n        begin\n            select_floor = ZERO;\n            for (f = FLOORS - 32'd1; f >= 32'sd0; f = f - 32'sd1)\n                if (requests[f])\n                    select_floor = WORD_WIDTH'(f);\n        end\n    endfunction\n\nwire have_request = |pending;\nwire [WORD_WIDTH-1:0] selected_floor = select_floor(pending);\n\nwire [ROUTE_BITS-1:0] route_rindex = route_read[ROUTE_BITS-1:0];\nwire [ROUTE_BITS-1:0] route_windex = route_write[ROUTE_BITS-1:0];\nwire [ROUTE_BITS:0] route_used = route_write - route_read;\nwire route_empty = (route_write == route_read);\nwire route_full = (route_write ==\n    {~route_read[ROUTE_BITS], route_rindex});\nwire route_push = dispatch_ready && have_request;\nwire route_pop = i_ce && !next_valid && !route_empty;\nwire route_launch = i_ce && next_valid &&\n    (steps_left == ZERO) && door_open;\nwire [WORD_WIDTH-1:0] route_distance = (selected_floor > planned_floor)\n    ? selected_floor - planned_floor\n    : planned_floor - selected_floor;\nassign dispatch_ready = i_ce && !route_full;\n\n    always @(posedge clk) begin\n        if (i_ce) begin\npending <= route_push\n    ? (arrivals & ~(FLOOR_ONE << selected_floor)) : arrivals;\n\n            // Q is the first enabled sampling of a nonempty call mask.\n            armed <= armed || (|call_mask);\n\nif (route_push) begin\n    route_floor[route_windex] <= selected_floor;\n    route_steps[route_windex] <= route_distance;\n    route_up[route_windex] <= (selected_floor > planned_floor);\n    planned_floor <= selected_floor;\n    route_write <= route_write + 1'b1;\nend\nif (route_pop) begin\n    next_stop <= route_floor[route_rindex];\n    next_distance <= route_steps[route_rindex];\n    next_direction_up <= route_up[route_rindex];\n    next_valid <= 1'b1;\n    route_read <= route_read + 1'b1;\nend\n\n            // Registered door and motion controls use two trip representations.\n            door_open <= (current_floor == target_floor);\n            moving <= (steps_left != ZERO);\n\n            if (steps_left != ZERO) begin\n                steps_left <= steps_left - ONE;\n                if (direction_up)\n                    current_floor <= current_floor + ONE;\n                else\n                    current_floor <= current_floor - ONE;\nend else if (route_launch) begin\n    target_floor <= next_stop;\n    direction_up <= next_direction_up;\n    steps_left <= next_distance;\n    next_valid <= 1'b0;\n    door_open <= (current_floor == next_stop);\n    moving <= (next_distance != ZERO);\n            end\n        end\n    end\n\n    always @(*) begin\n        if (armed)\n            assert (!(door_open && moving));\n    end\nendmodule",
+   "top_module": "elevator_probe"
+  }
+ ]
+}
