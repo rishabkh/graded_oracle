@@ -196,6 +196,38 @@ def test_a_slow_output_beside_an_array_read_past_its_end(tmp_path):
         assert got.ok is True, got.why
 
 
+def out_of_time(monkeypatch, *goals):
+    """The solver runs out of time on these questions."""
+    real = checks._cover
+
+    def cover(row, netlist, work, goal, *limit):
+        rc, *rest = real(row, netlist, work, goal, *limit)
+        return (checks.OUT_OF_TIME if goal in goals else rc, *rest)
+    monkeypatch.setattr(checks, "_cover", cover)
+
+
+@needs_tools
+def test_when_one_run_for_all_takes_too_long_the_easier_questions_are_asked(
+        tmp_path, monkeypatch):
+    """30 Dec 2026: two designs of the sprint's first run got "no answer".
+    One run that changes the registers and every output at once is hard to
+    search for; the rule lets each output change in a run of its own."""
+    out_of_time(monkeypatch, checks.ALL_AT_ONCE)
+    got = checks.busy(row(slow(40)), tmp_path)
+    assert got.ok is True, got.why
+    assert got.numbers["outputs_in_a_run_of_their_own"]["late_o"] >= 40
+    still = checks.busy(row(PLAIN.replace("go && a[0]", "go && !go")),
+                        tmp_path)
+    assert still.ok is False and "`busy`" in still.why
+
+
+@needs_tools
+def test_no_time_for_the_registers_either_is_no_answer(tmp_path, monkeypatch):
+    out_of_time(monkeypatch, checks.ALL_AT_ONCE, checks.REGISTERS)
+    got = checks.busy(row(PLAIN), tmp_path)
+    assert got.ok is None and "ran out of time" in got.why
+
+
 @needs_tools
 def test_an_output_later_than_300_cycles_is_not_busy(tmp_path):
     got = checks.busy(row(slow(310)), tmp_path)
@@ -263,6 +295,87 @@ def test_most_outputs_must_still_change(tmp_path):
                                    "assign busy = 1'b1; assign x = 1'b0;")
     got = checks.busy(row(text), tmp_path)
     assert got.ok is False and "`busy`" in got.why and "`x`" in got.why
+
+
+# an alarm that rises when two registers differ, which they never do, and
+# whose silence is what the property says (30 Dec 2026)
+ALARM = PLAIN.replace("output wire busy", "output wire bad, output wire busy"
+                      ).replace("    assign busy", "    assign bad = a != e;\n"
+                                "    assign busy")
+
+
+def alarm(prop, text=ALARM):
+    return text.replace("assert (a == e)", f"assert ({prop})")
+
+
+@needs_tools
+def test_an_alarm_the_property_keeps_silent_is_not_counted(tmp_path):
+    """Rishab, 30 Dec: "An output is also not counted if the property names
+    it, and the property and the facts together prove it never changes." """
+    got = checks.busy(row(alarm("!bad")), tmp_path)
+    assert got.ok is True, got.why
+    assert got.numbers["outputs_the_property_holds_still"] == ["bad"]
+    assert list(got.numbers["outputs_in_a_run_of_their_own"]) == ["busy"]
+    log = got.logs["output_held_still_01"]
+    assert "mode prove" in log and "DONE (PASS" in log
+
+
+@needs_tools
+def test_the_facts_help_to_show_that_the_alarm_is_silent(tmp_path):
+    text = alarm("!(bad && go)").replace("bad = a != e;",
+                                         "bad = a != e && d[0];")
+    got = checks.busy(row(text, ["a == e"]), tmp_path)
+    assert got.ok is True, got.why
+    assert got.numbers["outputs_the_property_holds_still"] == ["bad"]
+    assert "a == e" in got.logs["output_held_still_01"]
+    got = checks.busy(row(text), tmp_path)
+    assert got.ok is False and "`bad`" in got.why
+    assert got.numbers["outputs_the_property_holds_still"] == []
+
+
+@needs_tools
+@pytest.mark.parametrize("prop", ["a == e", "a == e /* bad */", "!badly"])
+def test_a_silent_output_the_property_does_not_name_still_counts(tmp_path,
+                                                                 prop):
+    text = alarm(prop).replace("    assign bad ", "    wire badly = a != e;\n"
+                               "    assign bad ")
+    got = checks.busy(row(text, ["a == e"]), tmp_path)
+    assert got.ok is False and "`bad`" in got.why
+
+
+@needs_tools
+def test_a_named_output_that_can_change_is_searched_for_as_before(tmp_path):
+    """Named and slow: it changes after 40 cycles, so it is not left out.
+    Named and too slow: it changes after 600, so nothing proves it never
+    does, and the rule turns the design away as it did."""
+    text = slow(40).replace("assert (a == e)",
+                            "assert (late_o == (n == 10'd40))")
+    got = checks.busy(row(text), tmp_path)
+    assert got.ok is True, got.why
+    assert got.numbers["outputs_the_property_holds_still"] == []
+    assert got.numbers["outputs_in_a_run_of_their_own"]["late_o"] == 40
+    got = checks.busy(row(text.replace("10'd40", "10'd600")), tmp_path)
+    assert got.ok is False and "`late_o`" in got.why
+
+
+@needs_tools
+def test_silent_alarms_and_plain_numbers_are_under_half_together(tmp_path):
+    """"More than half of the outputs must still be left." """
+    one = alarm("!bad").replace("output wire busy", "output wire x, "
+                                "output wire busy").replace(
+        "    assign busy", "    assign x = 1'b0;\n    assign busy")
+    got = checks.busy(row(one), tmp_path)           # 2 of its 4 are left
+    assert got.ok is False and "`bad`" in got.why and "`x`" in got.why
+    more = one.replace("output wire busy", "output wire y, output wire busy"
+                       ).replace("    assign busy", "    assign y = !go;\n"
+                                 "    assign busy")
+    assert checks.busy(row(more), tmp_path).ok is True      # 3 of its 5
+
+
+@needs_tools
+def test_a_fact_that_cannot_be_put_in_leaves_the_output_counted(tmp_path):
+    got = checks.busy(row(alarm("!bad"), ["a == $anyconst"]), tmp_path)
+    assert got.ok is False and "`bad`" in got.why
 
 
 # --- rule 6: no tricks in the design's own text ----------------------------

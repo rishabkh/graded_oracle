@@ -7,9 +7,10 @@ DONE: it goes on where it stopped, also after a crash.
   2. ask       the changes of the version put together (asking.py)
   3. starts    the initiator writes a start for each kind
   4. labels    the labeler marks the wrong ones
-  5. grow      the extender grows the kept starts (3 to 5 happen twice,
-               half the batch each time, so that a batch cut short is still
-               a fair mix)
+  5. grow      the extender takes a step for every start, from kept designs
+               that really do something (3 to 5 happen twice, half the batch
+               each time; no more starts are asked for than there is money
+               for with their steps, so a batch is half and half always)
   6. score     every rule of DEFINITION.md, with evidence for each HARD one
   7. save      everything goes to synthlab/batches/<run>/, and is pushed
 
@@ -33,14 +34,22 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 sys.path[:0] = [str(HERE), str(ROOT)]
+import llm_client                                                # noqa: E402
 import memory                                                    # noqa: E402
 import spend_guard                                               # noqa: E402
 import sprint                                                    # noqa: E402
+from extender import moves_check                                 # noqa: E402
 
 # half and half (Rishab, 29 Dec): in the pilot 16% of the steps came out HARD
-# and 5% of the starts. 84 tries are what a run's share of the day pays for,
-# with the steps that add unneeded logic, which cost little, left out (30 Dec)
-STARTS, STEPS, ROUNDS = 42, 42, 2
+# and 5% of the starts. 42 starts and as many steps are what a run's share of
+# the day pays for, with the steps that add unneeded logic left out (30 Dec)
+STARTS, ROUNDS = 42, 2
+# whatever the money buys, a step for every start (Rishab, 30 Dec): what a
+# try cost on the sprint's first day, until this batch's own prices are known
+START_COST, STEP_COST = 0.10, 0.13
+HELD = 0.45                     # free money needed to ask one more question
+LEAST_ROUND = 4                 # starts; fewer are not worth another round
+ROUND_S = 75 * 60               # how long half a batch took on that day
 MEMORY_SHARE = 1 / 3
 KINDS = "initiator/catalog/kinds_reusable_911_even_2026-11-16.txt"
 SCALES = "scales_real_hardware.txt"
@@ -113,10 +122,8 @@ def make_plan(root, run, work):
     if not path.exists():
         kinds = draw_kinds(root, run)
         size = -(-len(kinds) // ROUNDS)
-        steps = [STEPS // ROUNDS + (i < STEPS % ROUNDS) for i in range(ROUNDS)]
-        sprint._write(path, {
-            "run": run, "steps": steps,
-            "starts": [kinds[i:i + size] for i in range(0, len(kinds), size)]})
+        sprint._write(path, {"run": run, "starts": [
+            kinds[i:i + size] for i in range(0, len(kinds), size)]})
     return json.loads(path.read_text())
 
 
@@ -281,6 +288,7 @@ class Run:
         self.labels = self.work / "labels.jsonl"
         self.grow = self.work / "grow"
         self.steps = self.grow / "extensions.jsonl"
+        self.costs, self.round_s = self.work / "costs.jsonl", ROUND_S
         self.pushing = Pushing(self)
         self.until = datetime.fromisoformat(
             claim["claimed"]).timestamp() + ASK_FOR_S
@@ -289,21 +297,27 @@ class Run:
         now = datetime.now(sprint.INDIA).strftime("%H:%M")
         print(f"[{now}] {text}", flush=True)
 
-    def call(self, *cmd, labels=False):
-        """One of our programs; its own words go to log.txt."""
-        limit = self.claim["may_spend"] - (0 if labels else FOR_LABELS)
+    def call(self, *cmd, labels=False, limit=None):
+        """One of our programs; its own words go to log.txt. `limit`: the
+        dollars the run may have spent when it ends, if less than all."""
+        most = self.claim["may_spend"] - (0 if labels else FOR_LABELS)
+        most = max(0, most if limit is None else min(most, limit))
         env = {**os.environ, "SYNTH_LAB": "1", "LLM_PROVIDER": "openai",
+               "OPENAI_IN_BACKGROUND": "1",
                spend_guard.FILE: str(self.spend),
-               spend_guard.LIMIT: f"{max(0, limit):.2f}",
+               spend_guard.LIMIT: f"{most:.2f}",
                "SYNTH_ASKING": str(self.work / "asking.json")}
         if not labels:
             env[spend_guard.UNTIL] = str(self.until)
         with open(self.work / "log.txt", "a") as log:
             log.write("\n$ " + " ".join(map(str, cmd)) + "\n")
             log.flush()
-            return subprocess.run([sys.executable, *map(str, cmd)],
+            code = subprocess.run([sys.executable, *map(str, cmd)],
                                   cwd=self.root, env=env, stdout=log,
                                   stderr=subprocess.STDOUT).returncode
+        # a call it left behind, if it died, at what OpenAI says it cost
+        llm_client.settle_lost_calls(self.spend)
+        return code
 
     def over(self):
         """Is the money for designs, or the time, used up?"""
@@ -313,25 +327,63 @@ class Run:
             spend_guard.spent(self.spend) + 0.5 > \
             self.claim["may_spend"] - FOR_LABELS
 
-    def make_starts(self, part, kinds, batch, slots):
-        done = {r["construct"] for r in _lines(self.starts)}
-        left = [k for k in kinds if k not in done]
-        if not left or self.over():
-            return
-        file = self.work / f"kinds_{part}.txt"
-        file.write_text("\n".join(left) + "\n")
+    # --- how many starts the money buys, each with a step of its own -------
+
+    def priced(self, what, log, *cmd, **more):
+        """Run a program, and note what its tries cost."""
+        spent, tried = spend_guard.spent(self.spend), len(_lines(log))
+        self.call(*cmd, **more)
+        with open(self.costs, "a") as f:
+            f.write(json.dumps({
+                "what": what, "tries": len(_lines(log)) - tried,
+                "dollars": spend_guard.spent(self.spend) - spent}) + "\n")
+
+    def cost(self, what):
+        rows = [r for r in _lines(self.costs) if r["what"] == what]
+        tries, dollars = (sum(r[k] for r in rows) for k in ("tries", "dollars"))
+        if tries < 5 or dollars <= 0:           # too little to go by
+            return {"start": START_COST, "step": STEP_COST}[what]
+        return dollars / tries
+
+    def next_starts(self, plan):
+        """(the kinds to ask for now, what the run may have spent when they
+        are made). No kinds when the plan is done, or when there is no money
+        or no time for them and their steps."""
+        starts, steps = _lines(self.starts), _lines(self.steps)
+        done = {r["construct"] for r in starts}
+        left = [k for part in plan["starts"] for k in part if k not in done]
+        if self.over() or starts and time.time() + self.round_s > self.until:
+            return [], 0
+        spent = spend_guard.spent(self.spend)
+        start, step = self.cost("start"), self.cost("step")
+        room = self.claim["may_spend"] - FOR_LABELS - HELD - spent \
+            - step * max(0, len(starts) - len(steps))
+        half = len(plan["starts"][0])
+        n = min(int(room / (start + step)), half)
+        if n < min(LEAST_ROUND, half, len(left)):
+            return [], 0
+        # should they cost more than thought, their steps still get theirs
+        return left[:n], spent + room * start / (start + step) + HELD
+
+    def make_starts(self, kinds, limit, batch, slots):
+        n = len(_lines(self.starts))
+        file = self.work / f"kinds_after_{n}.txt"
+        file.write_text("\n".join(kinds) + "\n")
         more = []
         for k, flag in (("exemplars", "--exemplars"), ("readmes", "--readmes")):
             if batch.get(k):
                 more += [flag, batch[k]]
-        self.say(f"asking for {len(left)} starts (half {part + 1} of {ROUNDS})")
-        self.call("initiator/run.py", "pilot", "--n", len(left),
-                  "--constructs", file, "--log", self.starts,
-                  "--scales", "initiator/" + batch.get("scales", SCALES),
-                  "--mode", batch.get("mode", "initiate"), "--even-seeds",
-                  "--repairs", 2, "--freeze-check", "--recheck-timeout-s", 900,
-                  "--workers", 12, "--grade-slots", slots,
-                  "--seed", number(self.run, "starts", part, len(left)), *more)
+        self.say(f"asking for {len(kinds)} starts")
+        self.priced("start", self.starts,
+                    "initiator/run.py", "pilot", "--n", len(kinds),
+                    "--constructs", file, "--log", self.starts,
+                    "--scales", "initiator/" + batch.get("scales", SCALES),
+                    "--mode", batch.get("mode", "initiate"), "--even-seeds",
+                    "--repairs", 2, "--freeze-check",
+                    "--recheck-timeout-s", 900,
+                    "--workers", 12, "--grade-slots", slots,
+                    "--seed", number(self.run, "starts", n, len(kinds)),
+                    *more, limit=limit)
 
     def gather(self):
         """The kept starts as designs, beside those already grown."""
@@ -349,22 +401,48 @@ class Run:
             self.call("extender/label_designs.py", "--corpus", self.corpus,
                       "--out", self.labels, "--workers", 8, labels=True)
 
-    def grow_some(self, part, target, slots):
+    def may_grow(self):
+        """The designs the extender may grow (extender/batch.py leaves the
+        others out): labeled, not wrong, and not known to stand still."""
+        labels = {r["key"]: r["label"] for r in _lines(self.labels)
+                  if r.get("label")}
+        moves = {r["design"]: r["ok"]
+                 for r in _lines(self.grow / "moves.jsonl")}
+        return [r["id"] for r in _lines(self.corpus)
+                if labels.get(r["id"]) != "wrong"
+                and (r.get("parent") or r["id"] in labels)
+                and moves.get(moves_check.key(r), True)]
+
+    def grow_some(self, target, slots):
         """Steps until `target` were tried in all, from designs no step was
-        tried on yet."""
-        rows, steps = _lines(self.corpus), _lines(self.steps)
+        tried on yet; when those are few, from the others after them."""
+        steps, may = _lines(self.steps), self.may_grow()
         n = target - len(steps)
-        if n <= 0 or not rows or self.over():
+        if n <= 0 or not may or self.over():
             return
         tried = {s.get("parent_id") for s in steps}
-        fresh = [r["id"] for r in rows if r["id"] not in tried]
-        self.say(f"growing kept designs, {n} steps (half {part + 1} of "
-                 f"{ROUNDS})")
-        self.call("extender/batch.py", "--max-calls", n, "--corpus",
-                  self.corpus, "--log-dir", self.grow, "--labels", self.labels,
-                  "--freeze-check", "--workers", 8, "--grade-slots", slots,
-                  "--seed", number(self.run, "grow", part, len(steps)),
-                  *(["--start", ",".join(fresh)] if fresh else []))
+        first = [i for i in may if i not in tried]
+        if 2 * len(first) < n:
+            first += [i for i in may if i in tried]
+        self.say(f"growing kept designs, {n} steps")
+        self.priced("step", self.steps,
+                    "extender/batch.py", "--max-calls", n, "--corpus",
+                    self.corpus, "--log-dir", self.grow, "--labels",
+                    self.labels, "--freeze-check", "--moves-check",
+                    "--workers", 8, "--grade-slots", slots,
+                    "--seed", number(self.run, "grow", len(steps)),
+                    "--start", ",".join(first))
+
+    def even_up(self, slots):
+        """Label the starts and take a step for each. False when that many
+        steps could not be made: then more starts would only tip the batch."""
+        self.gather()
+        self.label()
+        starts, steps = len(_lines(self.starts)), -1
+        while steps < len(_lines(self.steps)) < starts:
+            steps = len(_lines(self.steps))
+            self.grow_some(starts, slots)
+        return len(_lines(self.steps)) >= starts
 
     def must(self, *cmd):
         if self.call(*cmd):
@@ -450,22 +528,28 @@ class Run:
         plan = make_plan(self.root, self.run, self.work)
         batch = what_is_asked(self.root, self.run, self.claim["version"],
                               self.work)
-        for part in range(ROUNDS):
-            self.make_starts(part, plan["starts"][part], batch, slots)
-            self.gather()
-            self.label()
-            self.grow_some(part, sum(plan["steps"][:part + 1]), slots)
+        even = not _lines(self.starts) or self.even_up(slots)
+        while even:
+            began, n = time.time(), len(_lines(self.starts))
+            kinds, limit = self.next_starts(plan)
+            if kinds:
+                self.make_starts(kinds, limit, batch, slots)
+            if len(_lines(self.starts)) == n:
+                break
+            even = self.even_up(slots)
+            self.round_s = time.time() - began
         self.label()
         self.pushing.stop()
         if not _lines(self.corpus):
             sys.exit("no design was kept, so there is nothing to score; see "
                      f"{self.work}/log.txt")
-        self.say(f"asked {len(_lines(self.starts))} starts and "
-                 f"{len(_lines(self.steps))} steps, kept "
+        starts, steps = len(_lines(self.starts)), len(_lines(self.steps))
+        self.say(f"asked {starts} starts and {steps} steps, kept "
                  f"{len(_lines(self.corpus))}, spent "
                  f"${spend_guard.spent(self.spend):.2f}")
         s = self.score()
         s["designs_file"] = f"synthlab/batches/{self.run}/designs.jsonl"
+        s["starts"], s["steps"] = starts, steps
         s["dollars"] = round(spend_guard.spent(self.spend), 4)
         shapes = self.work / "score/shapes.jsonl"
         mine = {r["id"] for r in _lines(self.folder() / "designs.jsonl")}

@@ -38,6 +38,10 @@ import asking                                                    # noqa: E402
 import spend_guard                                               # noqa: E402
 
 BRANCH = "synthlab-sprint"
+# The sprint was started twice. These runs, of 30 Dec 2026, lost every call to
+# GPT longer than 5 minutes; the 7 days then began again from main (Rishab).
+# Their names stay theirs, and their branch got another name.
+FIRST_START = {f"2026-12-30_run{n}" for n in (1, 2, 3)}
 INDIA = ZoneInfo("Asia/Kolkata")
 DAYS, LEARNING_DAYS, RUNS_A_DAY = 7, 5, 6
 DAY = timedelta(hours=24)
@@ -52,13 +56,16 @@ GONE_AFTER = timedelta(hours=7)     # its machine is surely gone by then
 HARD_UP, KEPT_DOWN, VARIETY_DOWN = 0.05, 0.05, 0.05
 BASELINES = 2
 FEWEST_TRIES = 60               # a smaller batch says too little to judge by
+# a batch is half starts and half steps, which come out HARD three times as
+# often; one that broke off with less of either is not compared (30 Dec 2026)
+LEAST_OF_EACH = 0.4
+CHANCES = 2                     # runs of a change that give nothing to judge
 FIRST_TRIES_ON_LAST_DAY = 4     # later ones have no time for a second batch
 APPROVED = "synthlab/done/approved_changes.txt"
 # Rishab, 30 Dec: nothing committed says which tool made it. Every commit has
 # this name, no signature and one line; saved words name no tool.
 NAME, EMAIL = "synthlab run", "synthlab@localhost"
-TOOLS = re.compile(r"\b(?:claude(?:[ -]code)?(?: (?:opus|sonnet|haiku|fable))?|"
-                   r"opus|sonnet|haiku|anthropic)\b(?: \d+(?:\.\d+)*)?", re.I)
+TOOLS = spend_guard.TOOLS
 WAITS_FOR_OK = "waits for Rishab's OK: it lifts or rewords the assume ban"
 
 
@@ -70,6 +77,26 @@ def _write(path, data):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, indent=1) + "\n")
+
+
+def even(scores):
+    """Does the batch hold enough of both, starts and steps?"""
+    return "starts" not in scores or \
+        min(scores["starts"], scores["steps"]) >= \
+        LEAST_OF_EACH * scores["tries"]
+
+
+def can_be_judged(scores):
+    return scores["tries"] >= FEWEST_TRIES and even(scores)
+
+
+def not_compared(scores):
+    """Why a batch says nothing about a change, in a few words."""
+    if not even(scores):
+        return (f"{scores['starts']} starts and {scores['steps']} steps: "
+                "not compared")
+    return "" if can_be_judged(scores) else \
+        f"{scores['tries']} tries: too few to judge a change by"
 
 
 # --- what the branch says --------------------------------------------------
@@ -96,9 +123,23 @@ class State:
         return [n for _, n in sorted(kept)]
 
     def finished(self, version):
-        """Runs that scored a batch of exactly these changes."""
+        """Runs that scored a batch of exactly these changes, half starts and
+        half steps."""
         return [c["run"] for c in self.claims if c["run"] in self.scores
+                and even(self.scores[c["run"]])
                 and sorted(c["version"]) == sorted(version)]
+
+    def in_vain(self, name, now):
+        """Runs of a change that are over, spent money, and gave no batch it
+        can be judged by. After CHANCES of them it is set aside (Rishab,
+        30 Dec 2026), or it would be tried again for ever."""
+        def nothing(c):
+            if c["run"] in self.scores:
+                return not can_be_judged(self.scores[c["run"]])
+            return not self.running(c, now) and \
+                spend_guard.spent(self.root / spend_file(c)) > 0
+        return [c["run"] for c in self.claims
+                if c["change"] == name and nothing(c)]
 
     def unchecked(self, run):
         """Its HARD designs that were not checked a second time yet."""
@@ -190,7 +231,7 @@ def next_job(state, now):
     live = [c for c in state.claims if state.running(c, now)]
     of_best = [c for c in state.claims
                if sorted(c["version"]) == sorted(best)
-               and (c["run"] in state.scores or c in live)]
+               and (c in live or c["run"] in state.finished(best))]
     if day == 1 and not best and len(of_best) < BASELINES:
         return _job("baseline", [], "day 1 starts with two batches of the "
                                     "starting setup")
@@ -205,12 +246,13 @@ def next_job(state, now):
     def waiting(n):
         """Batches of a change that may still be made, or None."""
         r = state.results.get(n)
-        if n in busy or r and r["kept"] is not None:
+        if n in busy or r and r["kept"] is not None or \
+                len(state.in_vain(n, now)) >= CHANCES:
             return None
         unjudged = [c for c in state.claims if c["change"] == n
                     and c["run"] in state.scores and c["run"] not in
                     {b["run"] for b in (r or {"batches": []})["batches"]}
-                    and state.scores[c["run"]]["tries"] >= FEWEST_TRIES]
+                    and can_be_judged(state.scores[c["run"]])]
         return None if unjudged else len(r["batches"]) if r else 0
     names = sorted(state.changes, key=lambda n: (
         state.changes[n].get("order", 10), n))
@@ -254,7 +296,8 @@ def compare(scores, base, start):
 
 def judge(state, now):
     """{change: its results} for every change with a batch not judged yet.
-    One batch under the bar ends a change; two over it keep it."""
+    One batch under the bar ends a change; two over it keep it. One that has
+    not cleared it twice is set aside after two runs in vain."""
     out = {}
     for name in state.changes:
         r = state.results.get(name) or {"kept": None, "batches": []}
@@ -266,7 +309,7 @@ def judge(state, now):
             run = c["run"]
             if c["change"] != name or run in done or run not in state.scores:
                 continue
-            if state.scores[run]["tries"] < FEWEST_TRIES or r["kept"] is False:
+            if not can_be_judged(state.scores[run]) or r["kept"] is False:
                 continue
             base = pool(state, [n for n in c["version"] if n != name])
             start = pool(state, [])
@@ -285,10 +328,13 @@ def judge(state, now):
             new = True
             if not passed:
                 r["kept"] = False
+        in_vain = state.in_vain(name, now)
+        over = sum(b["passed"] for b in r["batches"])
+        if r["kept"] is None and over < 2 and len(in_vain) >= CHANCES:
+            r["kept"], r["aside"], new = False, in_vain, True
         if not new:
             continue
-        if r["kept"] is None and \
-                sum(b["passed"] for b in r["batches"]) >= 2:
+        if r["kept"] is None and over >= 2:
             if needs_ok(state.root, name, state.changes[name]):
                 r["waits"] = WAITS_FOR_OK
             else:
@@ -354,10 +400,12 @@ def _only_in_the_lab(root):
 def fetch(root, ok=False):
     """Bring in main and the shared branch as they are at GitHub now, by
     name: a cloud machine's copy may hold only the newest commit of main and
-    know of no other branch. The * lets it work before the branch exists."""
+    know of no other branch. The * lets it work before the branch exists, and
+    --prune forgets one that is gone."""
     short = git(root, "rev-parse",
                 "--is-shallow-repository").stdout.strip() == "true"
-    return git(root, "fetch", *(["--unshallow"] if short else []), "origin",
+    return git(root, "fetch", "--prune",
+               *(["--unshallow"] if short else []), "origin",
                "+refs/heads/main:refs/remotes/origin/main",
                f"+refs/heads/{BRANCH}*:refs/remotes/origin/{BRANCH}*", ok=ok)
 
@@ -373,6 +421,14 @@ def _on_the_branch(root):
     fetch(root)
     there = git(root, "rev-parse", "--verify", f"origin/{BRANCH}",
                 ok=True).returncode == 0
+    if there and FIRST_START & {Path(f).stem for f in git(
+            root, "ls-tree", "-r", "--name-only", f"origin/{BRANCH}",
+            "synthlab/claims").stdout.splitlines()}:
+        # going there would bring back its old scripts too
+        raise NotHere(f"{BRANCH} at GitHub is still the branch of the first "
+                      "three runs, with their old scripts. Rishab must have it "
+                      "renamed before the 7 days start again; nothing was "
+                      "claimed, and no paid call may be made")
     here = git(root, "rev-parse", "--verify", f"refs/heads/{BRANCH}",
                ok=True).returncode == 0
     if here:
@@ -485,8 +541,9 @@ def start(root=ROOT, clock=lambda: datetime.now(timezone.utc)):
         if job["job"] == "stop":
             return {**job, "run": None}, dropped, "changes that do not fit"
         date = str(now.astimezone(INDIA).date())    # only for its name
-        n = 1 + max([int(c["run"].rsplit("_run", 1)[1])
-                     for c in state.claims if c["date"] == date], default=0)
+        n = 1 + max([int(r.rsplit("_run", 1)[1]) for r in
+                     FIRST_START | {c["run"] for c in state.claims}
+                     if r.startswith(date)], default=0)
         claim = {"run": f"{date}_run{n}", "date": date,
                  "day": state.day(now), "claimed": now.isoformat(
                      timespec="seconds"), "may_spend": money,
@@ -566,6 +623,8 @@ def settle(root=ROOT, clock=lambda: datetime.now(timezone.utc)):
 def verdict(r):
     if r["kept"] is True:
         return "kept"
+    if r.get("aside"):
+        return "set aside: no batch to judge from " + ", ".join(r["aside"])
     if r["kept"] is False:
         return "not kept"
     return r.get("waits") or f"cleared {len(r['batches'])} batch of 2"
@@ -675,7 +734,9 @@ def status(state, now):
         s = state.scores.get(c["run"])
         out.append(f"  {c['run']}: {c['job']} {c['change'] or ''} - " + (
             f"kept {s['kept']}/{s['tries']}, hard {s['hard']}, "
-            f"${state.spent(c):.2f}" if s else "running" if
+            f"${state.spent(c):.2f}"
+            + "".join(f"; {w}" for w in [not_compared(s)] if w)
+            if s else "running" if
             state.running(c, now) else "ended with no scores"))
     for n in sorted(state.changes):
         r = state.results.get(n)

@@ -1,0 +1,428 @@
+{
+ "row": {
+  "id": "2026-12-30_run1_d1_014",
+  "generation": 1,
+  "parent": "2026-12-30_run1_d0_011",
+  "parent2": null,
+  "source_extension_id": "2026-12-30_00h38m01s_t021",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "added": "A separate four-bank integrity-patrol unit adds WORD_WIDTH-bit parity[0:3], WORD_WIDTH-bit partial[0:3], and a scan_index. It reads the existing words, valid_bits, read_index, write_index, push, and pop without changing queue behavior.",
+  "content_hash": "01be560d013d700b87fc819430d3f864d1c7e6da7c6a8fbaa7ee75d44e363a2b",
+  "top_module": "netlist_word_endian_queue",
+  "clock": "clk",
+  "antecedents": [
+   "armed"
+  ],
+  "sanity_covers": [
+   "armed && occupancy == 16'd1 && reversed_occupancy == 16'd1",
+   "armed && occupancy == 16'd8 && reversed_occupancy == 16'd8"
+  ],
+  "verilog": "module netlist_word_integrity_patrol #(\n    parameter integer WORD_WIDTH = 16,\n    parameter integer ENTRIES = 8,\n    parameter integer BANKS = 4\n) (\n    input wire clk,\n    input wire push,\n    input wire pop,\n    input wire [15:0] push_index,\n    input wire [15:0] pop_index,\n    input wire [WORD_WIDTH-1:0] push_word,\n    input wire [WORD_WIDTH-1:0] pop_word,\n    input wire [WORD_WIDTH-1:0] scan_word,\n    output reg [((ENTRIES > 1) ? $clog2(ENTRIES) : 1)-1:0] scan_index,\n    output wire [BANKS*WORD_WIDTH-1:0] bank_parity,\n    output wire [BANKS*WORD_WIDTH-1:0] scan_partial,\n    output wire scan_done,\n    output reg fault\n);\n    localparam integer SCAN_WIDTH = (ENTRIES > 1) ? $clog2(ENTRIES) : 1;\n    localparam [SCAN_WIDTH-1:0] LAST_SLOT = ENTRIES - 1;\n    reg [WORD_WIDTH-1:0] parity [0:BANKS-1];\n    reg [WORD_WIDTH-1:0] partial [0:BANKS-1];\n    wire step = push || pop;\n    assign scan_done = step && (scan_index == LAST_SLOT);\n    integer init_bank;\n    initial begin\n        scan_index = {SCAN_WIDTH{1'b0}};\n        for (init_bank = 0; init_bank < BANKS; init_bank = init_bank + 1) begin\n            parity[init_bank] = {WORD_WIDTH{1'b0}};\n            partial[init_bank] = {WORD_WIDTH{1'b0}};\n        end\n    end\n    genvar bank;\n    generate\n        for (bank = 0; bank < BANKS; bank = bank + 1) begin : status\n            assign bank_parity[bank*WORD_WIDTH +: WORD_WIDTH] = parity[bank];\n            assign scan_partial[bank*WORD_WIDTH +: WORD_WIDTH] = partial[bank];\n        end\n    endgenerate\n    integer check_bank;\n    always @(*) begin\n        fault = 1'b0;\n        for (check_bank = 0; check_bank < BANKS; check_bank = check_bank + 1)\n            if (scan_done && ((partial[check_bank]\n                ^ ((scan_index % BANKS == check_bank)\n                    ? scan_word : {WORD_WIDTH{1'b0}})) != parity[check_bank]))\n                fault = 1'b1;\n    end\n    integer update_bank;\n    always @(posedge clk) begin\n        for (update_bank = 0; update_bank < BANKS; update_bank = update_bank + 1) begin\n            parity[update_bank] <= parity[update_bank]\n                ^ ((push && push_index % BANKS == update_bank) ? push_word : {WORD_WIDTH{1'b0}})\n                ^ ((pop && pop_index % BANKS == update_bank) ? pop_word : {WORD_WIDTH{1'b0}});\n            if (step) begin\n                if (scan_index == LAST_SLOT)\n                    partial[update_bank] <= {WORD_WIDTH{1'b0}};\n                else\n                    partial[update_bank] <= partial[update_bank]\n                        ^ ((scan_index % BANKS == update_bank) ? scan_word : {WORD_WIDTH{1'b0}})\n                        ^ ((push && push_index <= scan_index && push_index % BANKS == update_bank)\n                            ? push_word : {WORD_WIDTH{1'b0}})\n                        ^ ((pop && pop_index <= scan_index && pop_index % BANKS == update_bank)\n                            ? pop_word : {WORD_WIDTH{1'b0}});\n            end\n        end\n        if (step)\n            scan_index <= (scan_index == LAST_SLOT)\n                ? {SCAN_WIDTH{1'b0}} : scan_index + 1'b1;\n    end\nendmodule\n\nmodule netlist_word_endian_queue #(\n    parameter integer WORD_WIDTH = 16,\n    parameter integer ENTRIES = 8,\n    parameter integer CHECK_BANKS = 4\n) (\n    input  wire                  clk,\n    input  wire                  in_valid,\n    output wire                  in_ready,\n    input  wire [WORD_WIDTH-1:0] in_word,\n    input  wire                  in_reverse,\n    output wire                  out_valid,\n    input  wire                  out_ready,\n    output wire [WORD_WIDTH-1:0] out_word,\n    output wire                  out_reverse,\n    output wire [15:0]           o_occupancy,\n    output wire [15:0]           o_reversed_occupancy,\n    output wire                  o_check_fault,\n    output wire                  o_check_done,\n    output wire [CHECK_BANKS*WORD_WIDTH-1:0] o_check_parity,\n    output wire [CHECK_BANKS*WORD_WIDTH-1:0] o_check_partial,\n    output wire [((ENTRIES > 1) ? $clog2(ENTRIES) : 1)-1:0] o_check_cursor\n);\n    // WORD_WIDTH is a positive multiple of eight.\n    localparam integer BYTES = WORD_WIDTH / 8;\n    localparam [15:0] CAPACITY = ENTRIES;\n    localparam [15:0] LAST_INDEX = ENTRIES - 1;\n\n    reg [WORD_WIDTH-1:0] words [0:ENTRIES-1];\n    reg [ENTRIES-1:0] valid_bits;\n    reg [ENTRIES-1:0] reverse_bits;\n    reg [15:0] read_index;\n    reg [15:0] write_index;\n    reg [15:0] occupancy;\n    reg [15:0] reversed_occupancy;\n    reg armed;\n\n    integer init_index;\n    initial begin\n        valid_bits = {ENTRIES{1'b0}};\n        reverse_bits = {ENTRIES{1'b0}};\n        read_index = 16'd0;\n        write_index = 16'd0;\n        occupancy = 16'd0;\n        reversed_occupancy = 16'd0;\n        armed = 1'b0;\n        for (init_index = 0; init_index < ENTRIES; init_index = init_index + 1)\n            words[init_index] = {WORD_WIDTH{1'b0}};\n    end\n\n    // A full queue conservatively waits until the cycle after a removal.\n    assign in_ready = !valid_bits[write_index];\n    assign out_valid = valid_bits[read_index];\n    assign out_reverse = reverse_bits[read_index];\n    assign o_occupancy = occupancy;\n    assign o_reversed_occupancy = reversed_occupancy;\n\n    wire push = in_valid && in_ready;\n    wire pop = out_valid && out_ready;\n    wire push_reversed = push && in_reverse;\n    wire pop_reversed = pop && reverse_bits[read_index];\n\n    wire [WORD_WIDTH-1:0] check_scan_word = valid_bits[o_check_cursor]\n        ? words[o_check_cursor] : {WORD_WIDTH{1'b0}};\n    netlist_word_integrity_patrol #(\n        .WORD_WIDTH(WORD_WIDTH), .ENTRIES(ENTRIES), .BANKS(CHECK_BANKS)\n    ) integrity (\n        .clk(clk), .push(push), .pop(pop),\n        .push_index(write_index), .pop_index(read_index),\n        .push_word(in_word), .pop_word(words[read_index]),\n        .scan_word(check_scan_word), .scan_index(o_check_cursor),\n        .bank_parity(o_check_parity), .scan_partial(o_check_partial),\n        .scan_done(o_check_done), .fault(o_check_fault)\n    );\n\n    genvar byte_index;\n    generate\n        for (byte_index = 0; byte_index < BYTES; byte_index = byte_index + 1) begin : output_bytes\n            assign out_word[8*byte_index +: 8] = out_reverse\n                ? words[read_index][8*(BYTES-1-byte_index) +: 8]\n                : words[read_index][8*byte_index +: 8];\n        end\n    endgenerate\n\n    // Structural tallies of occupied endian-swap registers.\n    wire [15:0] occupied_prefix [0:ENTRIES];\n    wire [15:0] reversed_prefix [0:ENTRIES];\n    wire [15:0] occupied_slots;\n    wire [15:0] reversed_slots;\n    assign occupied_prefix[0] = 16'd0;\n    assign reversed_prefix[0] = 16'd0;\n\n    genvar slot;\n    generate\n        for (slot = 0; slot < ENTRIES; slot = slot + 1) begin : tallies\n            assign occupied_prefix[slot+1] = occupied_prefix[slot]\n                + (valid_bits[slot] ? 16'd1 : 16'd0);\n            assign reversed_prefix[slot+1] = reversed_prefix[slot]\n                + ((valid_bits[slot] && reverse_bits[slot]) ? 16'd1 : 16'd0);\n        end\n    endgenerate\n    assign occupied_slots = occupied_prefix[ENTRIES];\n    assign reversed_slots = reversed_prefix[ENTRIES];\n\n    always @(posedge clk) begin\n        if (push) begin\n            words[write_index] <= in_word;\n            reverse_bits[write_index] <= in_reverse;\n            valid_bits[write_index] <= 1'b1;\n            write_index <= (write_index == LAST_INDEX)\n                ? 16'd0 : write_index + 16'd1;\n            armed <= 1'b1;\n        end\n\n        if (pop) begin\n            valid_bits[read_index] <= 1'b0;\n            read_index <= (read_index == LAST_INDEX)\n                ? 16'd0 : read_index + 16'd1;\n        end\n\n        case ({push, pop})\n            2'b10: occupancy <= occupancy + 16'd1;\n            2'b01: occupancy <= occupancy - 16'd1;\n            default: occupancy <= occupancy;\n        endcase\n\n        case ({push_reversed, pop_reversed})\n            2'b10: reversed_occupancy <= reversed_occupancy + 16'd1;\n            2'b01: reversed_occupancy <= reversed_occupancy - 16'd1;\n            default: reversed_occupancy <= reversed_occupancy;\n        endcase\n    end\n\n    // Scope begins with the first accepted serialization word.\n    always @(posedge clk)\n        if (armed)\n            assert (occupancy <= CAPACITY);\n\n    always @(posedge clk)\n        if (armed)\n            assert (reversed_occupancy <= CAPACITY);\n\n    always @(posedge clk)\n        if (o_check_done)\n            assert (!o_check_fault);\nendmodule\n",
+  "property": [
+   "occupancy <= CAPACITY",
+   "reversed_occupancy <= CAPACITY",
+   "!o_check_fault"
+  ],
+  "invariants": [
+   "read_index < CAPACITY",
+   "write_index < CAPACITY",
+   "occupancy == occupied_slots",
+   "reversed_occupancy == reversed_slots",
+   "o_check_parity[0*WORD_WIDTH +: WORD_WIDTH] == ((valid_bits[0] ? words[0] : {WORD_WIDTH{1'b0}}) ^ (valid_bits[0+4] ? words[0+4] : {WORD_WIDTH{1'b0}}))",
+   "o_check_parity[1*WORD_WIDTH +: WORD_WIDTH] == ((valid_bits[1] ? words[1] : {WORD_WIDTH{1'b0}}) ^ (valid_bits[1+4] ? words[1+4] : {WORD_WIDTH{1'b0}}))",
+   "o_check_parity[2*WORD_WIDTH +: WORD_WIDTH] == ((valid_bits[2] ? words[2] : {WORD_WIDTH{1'b0}}) ^ (valid_bits[2+4] ? words[2+4] : {WORD_WIDTH{1'b0}}))",
+   "o_check_parity[3*WORD_WIDTH +: WORD_WIDTH] == ((valid_bits[3] ? words[3] : {WORD_WIDTH{1'b0}}) ^ (valid_bits[3+4] ? words[3+4] : {WORD_WIDTH{1'b0}}))",
+   "o_check_partial[0*WORD_WIDTH +: WORD_WIDTH] == (((valid_bits[0] && (0 < o_check_cursor)) ? words[0] : {WORD_WIDTH{1'b0}}) ^ ((valid_bits[0+4] && ((0+4) < o_check_cursor)) ? words[0+4] : {WORD_WIDTH{1'b0}}))",
+   "o_check_partial[1*WORD_WIDTH +: WORD_WIDTH] == (((valid_bits[1] && (1 < o_check_cursor)) ? words[1] : {WORD_WIDTH{1'b0}}) ^ ((valid_bits[1+4] && ((1+4) < o_check_cursor)) ? words[1+4] : {WORD_WIDTH{1'b0}}))",
+   "o_check_partial[2*WORD_WIDTH +: WORD_WIDTH] == (((valid_bits[2] && (2 < o_check_cursor)) ? words[2] : {WORD_WIDTH{1'b0}}) ^ ((valid_bits[2+4] && ((2+4) < o_check_cursor)) ? words[2+4] : {WORD_WIDTH{1'b0}}))",
+   "o_check_partial[3*WORD_WIDTH +: WORD_WIDTH] == (((valid_bits[3] && (3 < o_check_cursor)) ? words[3] : {WORD_WIDTH{1'b0}}) ^ ((valid_bits[3+4] && ((3+4) < o_check_cursor)) ? words[3+4] : {WORD_WIDTH{1'b0}}))"
+  ],
+  "metrics": {
+   "state_bits": 340,
+   "coi_ratio": 0.22,
+   "pdr_wall_s": null,
+   "engine_alone": "not_tried",
+   "without_main_s": 301.1306492069998,
+   "clause_count": 12,
+   "invariant_templates": [
+    "id < id",
+    "id < id",
+    "id == id",
+    "id == id",
+    "id [ N * id + : id ] == ( ( id [ N ] ? id [ N ] : { id { N } } ) ^ ( id [ N + N ] ? id [ N + N ] : { id { N } } ) )",
+    "id [ N * id + : id ] == ( ( id [ N ] ? id [ N ] : { id { N } } ) ^ ( id [ N + N ] ? id [ N + N ] : { id { N } } ) )",
+    "id [ N * id + : id ] == ( ( id [ N ] ? id [ N ] : { id { N } } ) ^ ( id [ N + N ] ? id [ N + N ] : { id { N } } ) )",
+    "id [ N * id + : id ] == ( ( id [ N ] ? id [ N ] : { id { N } } ) ^ ( id [ N + N ] ? id [ N + N ] : { id { N } } ) )",
+    "id [ N * id + : id ] == ( ( ( id [ N ] && ( N < id ) ) ? id [ N ] : { id { N } } ) ^ ( ( id [ N + N ] && ( ( N + N ) < id ) ) ? id [ N + N ] : { id { N } } ) )",
+    "id [ N * id + : id ] == ( ( ( id [ N ] && ( N < id ) ) ? id [ N ] : { id { N } } ) ^ ( ( id [ N + N ] && ( ( N + N ) < id ) ) ? id [ N + N ] : { id { N } } ) )",
+    "id [ N * id + : id ] == ( ( ( id [ N ] && ( N < id ) ) ? id [ N ] : { id { N } } ) ^ ( ( id [ N + N ] && ( ( N + N ) < id ) ) ? id [ N + N ] : { id { N } } ) )",
+    "id [ N * id + : id ] == ( ( ( id [ N ] && ( N < id ) ) ? id [ N ] : { id { N } } ) ^ ( ( id [ N + N ] && ( ( N + N ) < id ) ) ? id [ N + N ] : { id { N } } ) )"
+   ]
+  },
+  "invariants_compact": [
+   "read_index < CAPACITY",
+   "write_index < CAPACITY",
+   "occupancy == occupied_slots",
+   "reversed_occupancy == reversed_slots",
+   "forall k in 0..3: o_check_parity[k*WORD_WIDTH +: WORD_WIDTH] == ((valid_bits[k] ? words[k] : {WORD_WIDTH{1'b0}}) ^ (valid_bits[k+4] ? words[k+4] : {WORD_WIDTH{1'b0}}))",
+   "forall k in 0..3: o_check_partial[k*WORD_WIDTH +: WORD_WIDTH] == (((valid_bits[k] && (k < o_check_cursor)) ? words[k] : {WORD_WIDTH{1'b0}}) ^ ((valid_bits[k+4] && ((k+4) < o_check_cursor)) ? words[k+4] : {WORD_WIDTH{1'b0}}))"
+  ]
+ },
+ "record": {
+  "extension_id": "2026-12-30_00h38m01s_t021",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "k": 1,
+  "parent_id": "2026-12-30_run1_d0_011",
+  "parent2_id": null,
+  "batch_task": 21,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "42afabd74e0c",
+  "usage": {
+   "input": 6338,
+   "output": 13081
+  },
+  "new_state": "A separate four-bank integrity-patrol unit adds WORD_WIDTH-bit parity[0:3], WORD_WIDTH-bit partial[0:3], and a scan_index. It reads the existing words, valid_bits, read_index, write_index, push, and pop without changing queue behavior. Parity tracks the live words in each interleaved protection bank; partial accumulates an activity-paced patrol sweep with concurrent-mutation correction. Every state element is exposed through top-level outputs. The new assertion says that every completed patrol agrees with the maintained bank parity. Mutation events are consumed immediately, with no buffering or refusal.",
+  "coupling": "Each parity bank equals the XOR of its currently valid queue words, and each partial bank equals the XOR of its currently valid words whose indexes precede the patrol cursor.",
+  "induction_gap": "Set valid_bits, reverse_bits, every word, both indexes, both occupancies, and every patrol partial to zero; set armed=1, o_check_cursor=7, and bank zero of o_check_parity to 1 while all other parity banks are zero. All parent invariants hold. With in_valid=0 and out_ready=0, this state persists indefinitely and the new assertion is inactive. Offering one zero word advances the patrol, completes the corrupted sweep, and fails the new assertion on that clock edge.",
+  "why_parent_insufficient": "The parent clauses constrain queue indexes and occupancy tallies but say nothing about patrol parity or sampled prefixes. They therefore admit the corrupted parity bank in the induction-gap state. Both new relations are needed: corrupting either the maintained parity or the sampled prefix can independently cause a false integrity failure.",
+  "patch": "+ module netlist_word_integrity_patrol #(\n+     parameter integer WORD_WIDTH = 16,\n+     parameter integer ENTRIES = 8,\n+     parameter integer BANKS = 4\n+ ) (\n+     input wire clk,\n+     input wire push,\n+     input wire pop,\n+     input wire [15:0] push_index,\n+     input wire [15:0] pop_index,\n+     input wire [WORD_WIDTH-1:0] push_word,\n+     input wire [WORD_WIDTH-1:0] pop_word,\n+     input wire [WORD_WIDTH-1:0] scan_word,\n+     output reg [((ENTRIES > 1) ? $clog2(ENTRIES) : 1)-1:0] scan_index,\n+     output wire [BANKS*WORD_WIDTH-1:0] bank_parity,\n+     output wire [BANKS*WORD_WIDTH-1:0] scan_partial,\n+     output wire scan_done,\n+     output reg fault\n+ );\n+     localparam integer SCAN_WIDTH = (ENTRIES > 1) ? $clog2(ENTRIES) : 1;\n+     localparam [SCAN_WIDTH-1:0] LAST_SLOT = ENTRIES - 1;\n+     reg [WORD_WIDTH-1:0] parity [0:BANKS-1];\n+     reg [WORD_WIDTH-1:0] partial [0:BANKS-1];\n+     wire step = push || pop;\n+     assign scan_done = step && (scan_index == LAST_SLOT);\n+     integer init_bank;\n+     initial begin\n+         scan_index = {SCAN_WIDTH{1'b0}};\n+         for (init_bank = 0; init_bank < BANKS; init_bank = init_bank + 1) begin\n+             parity[init_bank] = {WORD_WIDTH{1'b0}};\n+             partial[init_bank] = {WORD_WIDTH{1'b0}};\n+         end\n+     end\n+     genvar bank;\n+     generate\n+         for (bank = 0; bank < BANKS; bank = bank + 1) begin : status\n+             assign bank_parity[bank*WORD_WIDTH +: WORD_WIDTH] = parity[bank];\n+             assign scan_partial[bank*WORD_WIDTH +: WORD_WIDTH] = partial[bank];\n+         end\n+     endgenerate\n+     integer check_bank;\n+     always @(*) begin\n+         fault = 1'b0;\n+         for (check_bank = 0; check_bank < BANKS; check_bank = check_bank + 1)\n+             if (scan_done && ((partial[check_bank]\n+                 ^ ((scan_index % BANKS == check_bank)\n+                     ? scan_word : {WORD_WIDTH{1'b0}})) != parity[check_bank]))\n+                 fault = 1'b1;\n+     end\n+     integer update_bank;\n+     always @(posedge clk) begin\n+         for (update_bank = 0; update_bank < BANKS; update_bank = update_bank + 1) begin\n+             parity[update_bank] <= parity[update_bank]\n+                 ^ ((push && push_index % BANKS == update_bank) ? push_word : {WORD_WIDTH{1'b0}})\n+                 ^ ((pop && pop_index % BANKS == update_bank) ? pop_word : {WORD_WIDTH{1'b0}});\n+             if (step) begin\n+                 if (scan_index == LAST_SLOT)\n+                     partial[update_bank] <= {WORD_WIDTH{1'b0}};\n+                 else\n+                     partial[update_bank] <= partial[update_bank]\n+                         ^ ((scan_index % BANKS == update_bank) ? scan_word : {WORD_WIDTH{1'b0}})\n+                         ^ ((push && push_index <= scan_index && push_index % BANKS == update_bank)\n+                             ? push_word : {WORD_WIDTH{1'b0}})\n+                         ^ ((pop && pop_index <= scan_index && pop_index % BANKS == update_bank)\n+                             ? pop_word : {WORD_WIDTH{1'b0}});\n+             end\n+         end\n+         if (step)\n+             scan_index <= (scan_index == LAST_SLOT)\n+                 ? {SCAN_WIDTH{1'b0}} : scan_index + 1'b1;\n+     end\n+ endmodule\n+\n@@     parameter integer WORD_WIDTH = 16, @@\n-     parameter integer ENTRIES = 8\n+     parameter integer ENTRIES = 8,\n+     parameter integer CHECK_BANKS = 4\n@@     output wire [15:0]           o_occupancy, @@\n-     output wire [15:0]           o_reversed_occupancy\n+     output wire [15:0]           o_reversed_occupancy,\n+     output wire                  o_check_fault,\n+     output wire                  o_check_done,\n+     output wire [CHECK_BANKS*WORD_WIDTH-1:0] o_check_parity,\n+     output wire [CHECK_BANKS*WORD_WIDTH-1:0] o_check_partial,\n+     output wire [((ENTRIES > 1) ? $clog2(ENTRIES) : 1)-1:0] o_check_cursor\n@@     wire pop_reversed = pop && reverse_bits[read_index]; @@\n+\n+     wire [WORD_WIDTH-1:0] check_scan_word = valid_bits[o_check_cursor]\n+         ? words[o_check_cursor] : {WORD_WIDTH{1'b0}};\n+     netlist_word_integrity_patrol #(\n+         .WORD_WIDTH(WORD_WIDTH), .ENTRIES(ENTRIES), .BANKS(CHECK_BANKS)\n+     ) integrity (\n+         .clk(clk), .push(push), .pop(pop),\n+         .push_index(write_index), .pop_index(read_index),\n+         .push_word(in_word), .pop_word(words[read_index]),\n+         .scan_word(check_scan_word), .scan_index(o_check_cursor),\n+         .bank_parity(o_check_parity), .scan_partial(o_check_partial),\n+         .scan_done(o_check_done), .fault(o_check_fault)\n+     );\n@@             assert (reversed_occupancy <= CAPACITY); @@\n+\n+     always @(posedge clk)\n+         if (o_check_done)\n+             assert (!o_check_fault);",
+  "dispositions": [
+   {
+    "clause": "read_index < CAPACITY",
+    "status": "kept",
+    "replaced_by": [],
+    "reason": "Queue read-index behavior is unchanged."
+   },
+   {
+    "clause": "write_index < CAPACITY",
+    "status": "kept",
+    "replaced_by": [],
+    "reason": "Queue write-index behavior is unchanged."
+   },
+   {
+    "clause": "occupancy == occupied_slots",
+    "status": "kept",
+    "replaced_by": [],
+    "reason": "The patrol observes mutations without altering queue occupancy."
+   },
+   {
+    "clause": "reversed_occupancy == reversed_slots",
+    "status": "kept",
+    "replaced_by": [],
+    "reason": "The patrol does not alter endian flags or their tally."
+   },
+   {
+    "clause": "occupancy <= CAPACITY",
+    "status": "superseded",
+    "replaced_by": [
+     "occupancy == occupied_slots"
+    ],
+    "reason": "The exact tally implies the bound because occupied_slots structurally sums ENTRIES Boolean terms; the assertion is not duplicated as a fact."
+   },
+   {
+    "clause": "reversed_occupancy <= CAPACITY",
+    "status": "superseded",
+    "replaced_by": [
+     "reversed_occupancy == reversed_slots"
+    ],
+    "reason": "The exact tally implies the bound because reversed_slots structurally sums ENTRIES Boolean terms; the assertion is not duplicated as a fact."
+   }
+  ],
+  "streams": [
+   {
+    "name": "accepted queue mutations into integrity maintenance",
+    "inputs": [
+     {
+      "offer": "push",
+      "ready": ""
+     },
+     {
+      "offer": "pop",
+      "ready": ""
+     }
+    ],
+    "delivered": "(push ? 2'd1 : 2'd0) + (pop ? 2'd1 : 2'd0)",
+    "held": "0",
+    "flush": ""
+   }
+  ],
+  "invariants": [
+   "read_index < CAPACITY",
+   "write_index < CAPACITY",
+   "occupancy == occupied_slots",
+   "reversed_occupancy == reversed_slots",
+   "o_check_parity[0*WORD_WIDTH +: WORD_WIDTH] == ((valid_bits[0] ? words[0] : {WORD_WIDTH{1'b0}}) ^ (valid_bits[0+4] ? words[0+4] : {WORD_WIDTH{1'b0}}))",
+   "o_check_parity[1*WORD_WIDTH +: WORD_WIDTH] == ((valid_bits[1] ? words[1] : {WORD_WIDTH{1'b0}}) ^ (valid_bits[1+4] ? words[1+4] : {WORD_WIDTH{1'b0}}))",
+   "o_check_parity[2*WORD_WIDTH +: WORD_WIDTH] == ((valid_bits[2] ? words[2] : {WORD_WIDTH{1'b0}}) ^ (valid_bits[2+4] ? words[2+4] : {WORD_WIDTH{1'b0}}))",
+   "o_check_parity[3*WORD_WIDTH +: WORD_WIDTH] == ((valid_bits[3] ? words[3] : {WORD_WIDTH{1'b0}}) ^ (valid_bits[3+4] ? words[3+4] : {WORD_WIDTH{1'b0}}))",
+   "o_check_partial[0*WORD_WIDTH +: WORD_WIDTH] == (((valid_bits[0] && (0 < o_check_cursor)) ? words[0] : {WORD_WIDTH{1'b0}}) ^ ((valid_bits[0+4] && ((0+4) < o_check_cursor)) ? words[0+4] : {WORD_WIDTH{1'b0}}))",
+   "o_check_partial[1*WORD_WIDTH +: WORD_WIDTH] == (((valid_bits[1] && (1 < o_check_cursor)) ? words[1] : {WORD_WIDTH{1'b0}}) ^ ((valid_bits[1+4] && ((1+4) < o_check_cursor)) ? words[1+4] : {WORD_WIDTH{1'b0}}))",
+   "o_check_partial[2*WORD_WIDTH +: WORD_WIDTH] == (((valid_bits[2] && (2 < o_check_cursor)) ? words[2] : {WORD_WIDTH{1'b0}}) ^ ((valid_bits[2+4] && ((2+4) < o_check_cursor)) ? words[2+4] : {WORD_WIDTH{1'b0}}))",
+   "o_check_partial[3*WORD_WIDTH +: WORD_WIDTH] == (((valid_bits[3] && (3 < o_check_cursor)) ? words[3] : {WORD_WIDTH{1'b0}}) ^ ((valid_bits[3+4] && ((3+4) < o_check_cursor)) ? words[3+4] : {WORD_WIDTH{1'b0}}))"
+  ],
+  "invariants_compact": [
+   "read_index < CAPACITY",
+   "write_index < CAPACITY",
+   "occupancy == occupied_slots",
+   "reversed_occupancy == reversed_slots",
+   "forall k in 0..3: o_check_parity[k*WORD_WIDTH +: WORD_WIDTH] == ((valid_bits[k] ? words[k] : {WORD_WIDTH{1'b0}}) ^ (valid_bits[k+4] ? words[k+4] : {WORD_WIDTH{1'b0}}))",
+   "forall k in 0..3: o_check_partial[k*WORD_WIDTH +: WORD_WIDTH] == (((valid_bits[k] && (k < o_check_cursor)) ? words[k] : {WORD_WIDTH{1'b0}}) ^ ((valid_bits[k+4] && ((k+4) < o_check_cursor)) ? words[k+4] : {WORD_WIDTH{1'b0}}))"
+  ],
+  "child_verilog": "module netlist_word_integrity_patrol #(\n    parameter integer WORD_WIDTH = 16,\n    parameter integer ENTRIES = 8,\n    parameter integer BANKS = 4\n) (\n    input wire clk,\n    input wire push,\n    input wire pop,\n    input wire [15:0] push_index,\n    input wire [15:0] pop_index,\n    input wire [WORD_WIDTH-1:0] push_word,\n    input wire [WORD_WIDTH-1:0] pop_word,\n    input wire [WORD_WIDTH-1:0] scan_word,\n    output reg [((ENTRIES > 1) ? $clog2(ENTRIES) : 1)-1:0] scan_index,\n    output wire [BANKS*WORD_WIDTH-1:0] bank_parity,\n    output wire [BANKS*WORD_WIDTH-1:0] scan_partial,\n    output wire scan_done,\n    output reg fault\n);\n    localparam integer SCAN_WIDTH = (ENTRIES > 1) ? $clog2(ENTRIES) : 1;\n    localparam [SCAN_WIDTH-1:0] LAST_SLOT = ENTRIES - 1;\n    reg [WORD_WIDTH-1:0] parity [0:BANKS-1];\n    reg [WORD_WIDTH-1:0] partial [0:BANKS-1];\n    wire step = push || pop;\n    assign scan_done = step && (scan_index == LAST_SLOT);\n    integer init_bank;\n    initial begin\n        scan_index = {SCAN_WIDTH{1'b0}};\n        for (init_bank = 0; init_bank < BANKS; init_bank = init_bank + 1) begin\n            parity[init_bank] = {WORD_WIDTH{1'b0}};\n            partial[init_bank] = {WORD_WIDTH{1'b0}};\n        end\n    end\n    genvar bank;\n    generate\n        for (bank = 0; bank < BANKS; bank = bank + 1) begin : status\n            assign bank_parity[bank*WORD_WIDTH +: WORD_WIDTH] = parity[bank];\n            assign scan_partial[bank*WORD_WIDTH +: WORD_WIDTH] = partial[bank];\n        end\n    endgenerate\n    integer check_bank;\n    always @(*) begin\n        fault = 1'b0;\n        for (check_bank = 0; check_bank < BANKS; check_bank = check_bank + 1)\n            if (scan_done && ((partial[check_bank]\n                ^ ((scan_index % BANKS == check_bank)\n                    ? scan_word : {WORD_WIDTH{1'b0}})) != parity[check_bank]))\n                fault = 1'b1;\n    end\n    integer update_bank;\n    always @(posedge clk) begin\n        for (update_bank = 0; update_bank < BANKS; update_bank = update_bank + 1) begin\n            parity[update_bank] <= parity[update_bank]\n                ^ ((push && push_index % BANKS == update_bank) ? push_word : {WORD_WIDTH{1'b0}})\n                ^ ((pop && pop_index % BANKS == update_bank) ? pop_word : {WORD_WIDTH{1'b0}});\n            if (step) begin\n                if (scan_index == LAST_SLOT)\n                    partial[update_bank] <= {WORD_WIDTH{1'b0}};\n                else\n                    partial[update_bank] <= partial[update_bank]\n                        ^ ((scan_index % BANKS == update_bank) ? scan_word : {WORD_WIDTH{1'b0}})\n                        ^ ((push && push_index <= scan_index && push_index % BANKS == update_bank)\n                            ? push_word : {WORD_WIDTH{1'b0}})\n                        ^ ((pop && pop_index <= scan_index && pop_index % BANKS == update_bank)\n                            ? pop_word : {WORD_WIDTH{1'b0}});\n            end\n        end\n        if (step)\n            scan_index <= (scan_index == LAST_SLOT)\n                ? {SCAN_WIDTH{1'b0}} : scan_index + 1'b1;\n    end\nendmodule\n\nmodule netlist_word_endian_queue #(\n    parameter integer WORD_WIDTH = 16,\n    parameter integer ENTRIES = 8,\n    parameter integer CHECK_BANKS = 4\n) (\n    input  wire                  clk,\n    input  wire                  in_valid,\n    output wire                  in_ready,\n    input  wire [WORD_WIDTH-1:0] in_word,\n    input  wire                  in_reverse,\n    output wire                  out_valid,\n    input  wire                  out_ready,\n    output wire [WORD_WIDTH-1:0] out_word,\n    output wire                  out_reverse,\n    output wire [15:0]           o_occupancy,\n    output wire [15:0]           o_reversed_occupancy,\n    output wire                  o_check_fault,\n    output wire                  o_check_done,\n    output wire [CHECK_BANKS*WORD_WIDTH-1:0] o_check_parity,\n    output wire [CHECK_BANKS*WORD_WIDTH-1:0] o_check_partial,\n    output wire [((ENTRIES > 1) ? $clog2(ENTRIES) : 1)-1:0] o_check_cursor\n);\n    // WORD_WIDTH is a positive multiple of eight.\n    localparam integer BYTES = WORD_WIDTH / 8;\n    localparam [15:0] CAPACITY = ENTRIES;\n    localparam [15:0] LAST_INDEX = ENTRIES - 1;\n\n    reg [WORD_WIDTH-1:0] words [0:ENTRIES-1];\n    reg [ENTRIES-1:0] valid_bits;\n    reg [ENTRIES-1:0] reverse_bits;\n    reg [15:0] read_index;\n    reg [15:0] write_index;\n    reg [15:0] occupancy;\n    reg [15:0] reversed_occupancy;\n    reg armed;\n\n    integer init_index;\n    initial begin\n        valid_bits = {ENTRIES{1'b0}};\n        reverse_bits = {ENTRIES{1'b0}};\n        read_index = 16'd0;\n        write_index = 16'd0;\n        occupancy = 16'd0;\n        reversed_occupancy = 16'd0;\n        armed = 1'b0;\n        for (init_index = 0; init_index < ENTRIES; init_index = init_index + 1)\n            words[init_index] = {WORD_WIDTH{1'b0}};\n    end\n\n    // A full queue conservatively waits until the cycle after a removal.\n    assign in_ready = !valid_bits[write_index];\n    assign out_valid = valid_bits[read_index];\n    assign out_reverse = reverse_bits[read_index];\n    assign o_occupancy = occupancy;\n    assign o_reversed_occupancy = reversed_occupancy;\n\n    wire push = in_valid && in_ready;\n    wire pop = out_valid && out_ready;\n    wire push_reversed = push && in_reverse;\n    wire pop_reversed = pop && reverse_bits[read_index];\n\n    wire [WORD_WIDTH-1:0] check_scan_word = valid_bits[o_check_cursor]\n        ? words[o_check_cursor] : {WORD_WIDTH{1'b0}};\n    netlist_word_integrity_patrol #(\n        .WORD_WIDTH(WORD_WIDTH), .ENTRIES(ENTRIES), .BANKS(CHECK_BANKS)\n    ) integrity (\n        .clk(clk), .push(push), .pop(pop),\n        .push_index(write_index), .pop_index(read_index),\n        .push_word(in_word), .pop_word(words[read_index]),\n        .scan_word(check_scan_word), .scan_index(o_check_cursor),\n        .bank_parity(o_check_parity), .scan_partial(o_check_partial),\n        .scan_done(o_check_done), .fault(o_check_fault)\n    );\n\n    genvar byte_index;\n    generate\n        for (byte_index = 0; byte_index < BYTES; byte_index = byte_index + 1) begin : output_bytes\n            assign out_word[8*byte_index +: 8] = out_reverse\n                ? words[read_index][8*(BYTES-1-byte_index) +: 8]\n                : words[read_index][8*byte_index +: 8];\n        end\n    endgenerate\n\n    // Structural tallies of occupied endian-swap registers.\n    wire [15:0] occupied_prefix [0:ENTRIES];\n    wire [15:0] reversed_prefix [0:ENTRIES];\n    wire [15:0] occupied_slots;\n    wire [15:0] reversed_slots;\n    assign occupied_prefix[0] = 16'd0;\n    assign reversed_prefix[0] = 16'd0;\n\n    genvar slot;\n    generate\n        for (slot = 0; slot < ENTRIES; slot = slot + 1) begin : tallies\n            assign occupied_prefix[slot+1] = occupied_prefix[slot]\n                + (valid_bits[slot] ? 16'd1 : 16'd0);\n            assign reversed_prefix[slot+1] = reversed_prefix[slot]\n                + ((valid_bits[slot] && reverse_bits[slot]) ? 16'd1 : 16'd0);\n        end\n    endgenerate\n    assign occupied_slots = occupied_prefix[ENTRIES];\n    assign reversed_slots = reversed_prefix[ENTRIES];\n\n    always @(posedge clk) begin\n        if (push) begin\n            words[write_index] <= in_word;\n            reverse_bits[write_index] <= in_reverse;\n            valid_bits[write_index] <= 1'b1;\n            write_index <= (write_index == LAST_INDEX)\n                ? 16'd0 : write_index + 16'd1;\n            armed <= 1'b1;\n        end\n\n        if (pop) begin\n            valid_bits[read_index] <= 1'b0;\n            read_index <= (read_index == LAST_INDEX)\n                ? 16'd0 : read_index + 16'd1;\n        end\n\n        case ({push, pop})\n            2'b10: occupancy <= occupancy + 16'd1;\n            2'b01: occupancy <= occupancy - 16'd1;\n            default: occupancy <= occupancy;\n        endcase\n\n        case ({push_reversed, pop_reversed})\n            2'b10: reversed_occupancy <= reversed_occupancy + 16'd1;\n            2'b01: reversed_occupancy <= reversed_occupancy - 16'd1;\n            default: reversed_occupancy <= reversed_occupancy;\n        endcase\n    end\n\n    // Scope begins with the first accepted serialization word.\n    always @(posedge clk)\n        if (armed)\n            assert (occupancy <= CAPACITY);\n\n    always @(posedge clk)\n        if (armed)\n            assert (reversed_occupancy <= CAPACITY);\n\n    always @(posedge clk)\n        if (o_check_done)\n            assert (!o_check_fault);\nendmodule\n",
+  "new_inputs": [],
+  "own_property": "!o_check_fault",
+  "p2_new_ids": [
+   "o_check_fault"
+  ],
+  "parent_state_bits": 209,
+  "child_state_bits": 340,
+  "state_grew": true,
+  "new_identifiers": [
+   "BANKS",
+   "CHECK_BANKS",
+   "LAST_SLOT",
+   "SCAN_WIDTH",
+   "bank",
+   "bank_parity",
+   "check_bank",
+   "check_scan_word",
+   "clog2",
+   "fault",
+   "init_bank",
+   "integrity",
+   "netlist_word_integrity_patrol",
+   "o_check_cursor",
+   "o_check_done",
+   "o_check_fault",
+   "o_check_parity",
+   "o_check_partial",
+   "parity",
+   "partial",
+   "pop_index",
+   "pop_word",
+   "push_index",
+   "push_word",
+   "scan_done",
+   "scan_index",
+   "scan_partial",
+   "scan_word",
+   "status",
+   "step",
+   "update_bank"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2026-12-30_00h38m01s_t021_d0_011_1b0de0",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 1.3,
+   "reset": null,
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run1/grow/proofs/2026-12-30_00h38m01s_t021_d0_011_1b0de0/nothing_lost/nothing_lost_bmc_1602acfb/job"
+  },
+  "freeze_check": {
+   "result": "moves",
+   "moved": 1483,
+   "still": 0,
+   "last_move": 1999,
+   "quiet": {
+    "bursts": [
+     1,
+     2,
+     4
+    ],
+    "stuck": false
+   },
+   "channels": [
+    {
+     "name": "in",
+     "valid": "in_valid",
+     "ready": "in_ready",
+     "side": "in"
+    },
+    {
+     "name": "out",
+     "valid": "out_valid",
+     "ready": "out_ready",
+     "side": "out"
+    }
+   ]
+  },
+  "p2_unaided_tier": "TIMEOUT",
+  "p2_unaided_result": {
+   "tier": 1,
+   "reason": "prove run hit sby timeout (300s)",
+   "runs": [
+    {
+     "mode": "prove",
+     "rc": 8,
+     "depth": 20,
+     "engine": "smtbmc yices",
+     "duration_s": 301.61652761499954,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run1/grow/proofs/2026-12-30_00h38m01s_t021_d0_011_1b0de0/p2_alone/netlist_word_endian_queue_prove_bfc461bf/job",
+     "log_excerpt": "SBY  0:43:37 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY  0:43:37 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY  0:43:37 [job] engine_0.induction: ##   0:00:00  Trying induction in step 13..\nSBY  0:43:37 [job] engine_0.induction: ##   0:00:00  Trying induction in step 12..\nSBY  0:43:37 [job] engine_0.induction: ##   0:00:00  Trying induction in step 11..\nSBY  0:43:37 [job] engine_0.induction: ##   0:00:00  Trying induction in step 10..\nSBY  0:43:37 [job] engine_0.induction: ##   0:00:00  Trying induction in step 9..\nSBY  0:43:37 [job] engine_0.induction: ##   0:00:00  Trying induction in step 8..\nSBY  0:43:37 [job] engine_0.induction: ##   0:00:00  Trying induction in step 7..\nSBY  0:43:37 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY  0:43:37 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY  0:43:37 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY  0:43:37 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY  0:43:37 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY  0:43:37 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY  0:43:37 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY  0:43:37 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY  0:43:37 [job] engine_0.induction: ##   0:00:00  Assert failed in netlist_word_endian_queue: netlist_word_endian_queue.sv:217.13-217.36 (_witness_.check_assert_netlist_word_endian_queue_sv_217_411)\nSBY  0:43:37 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  0:43:37 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  0:43:37 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  0:43:37 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  0:43:37 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY  0:43:37 [job] engine_0.induction: finished (returncode=1)\nSBY  0:43:37 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  0:43:38 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 9..\nSBY  0:43:38 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 9..\nSBY  0:43:43 [job] engine_0.basecase: ##   0:00:06  Checking assumptions in step 10..\nSBY  0:43:44 [job] engine_0.basecase: ##   0:00:07  Checking assertions in step 10..\nSBY  0:44:39 [job] engine_0.basecase: ##   0:01:02  Checking assumptions in step 11..\nSBY  0:44:39 [job] engine_0.basecase: ##   0:01:02  Checking assertions in step 11..\nSBY  0:45:39 [job] engine_0.basecase: ##   0:02:02  waiting for solver (1 minute)\nSBY  0:48:37 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY  0:48:37 [job] engine_0.basecase: terminating process\nSBY  0:48:37 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY  0:48:37 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  0:48:37 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  0:48:37 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  0:48:37 [job] summary:   failed assertion netlist_word_endian_queue._witness_.check_assert_netlist_word_endian_queue_sv_217_411 at netlist_word_endian_queue.sv:217.13-217.36\nSBY  0:48:37 [job] DONE (TIMEOUT, rc=8)",
+     "trace_paths": [
+      "/home/user/graded_oracle/runs/synthlab/2026-12-30_run1/grow/proofs/2026-12-30_00h38m01s_t021_d0_011_1b0de0/p2_alone/netlist_word_endian_queue_prove_bfc461bf/job/engine_0/trace_induct.vcd"
+     ],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": "sby",
+     "notes": [
+      "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)"
+     ],
+     "failed_assert_lines": [
+      217
+     ],
+     "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    check_scan_word = 16'h0000\n    clk = 1\n    in_ready = 1\n    in_reverse = 0\n    in_valid = 0\n    in_word = 16'h0000\n    init_index = 32'h00000008\n    bank_parity = 64'h8000800080008000\n    check_bank = 32'h00000004\n    clk = 1\n    fault = 0\n    init_bank = 32'h00000004\n    parity<0> = 16'h8000\n    parity<1> = 16'h8000\n    parity<2> = 16'h8000\n    parity<3> = 16'h8000\n    partial<0> = 16'h0000\n    partial<1> = 16'h0000\n    partial<2> = 16'h0000\n    partial<3> = 16'h0000\n    pop = 0\n    pop_index = 16'h0000\n    pop_word = 16'h0000\n    push = 0\n    push_index = 16'hffff\n    push_word = 16'h0000\n    scan_done = 0\n    scan_index = 3'h7\n    scan_partial = 64'h0000000000000000\n    scan_word = 16'h0000\n    step = 0\n    o_check_cursor = 3'h7\n    o_check_done = 0\n    o_check_fault = 0\n    o_check_parity = 64'h8000800080008000\n    o_check_partial = 64'h0000000000000000\n    o_occupancy = 16'h0000\n    o_reversed_occupancy = 16'h0000\n    occupancy = 16'h0000\n    occupied_prefix<0> = 16'h0000\n    out_ready = 0\n    out_reverse = 0\n    out_valid = 0\n    out_word = 16'h0000\n    pop = 0\n    pop_reversed = 0\n    push = 0\n    push_reversed = 0\n    read_index = 16'h0000\n    reverse_bits = 8'h00\n    reversed_occupancy = 16'h0000\n    reversed_prefix<0> = 16'h0000\n    valid_bits = 8'h00\n    words<0> = 16'h0000\n    words<7> = 16'h0000\n    write_index = 16'hffff\n  At failure (step 21):\n    check_scan_word = 16'h0000\n    clk = 1\n    in_ready = 1\n    in_reverse = 0\n    in_valid = 0\n    in_word = 16'h0000\n    init_index = 32'h00000008\n    bank_parity = 64'h8000800080008000\n    check_bank = 32'h00000004\n    clk = 1\n    fault = 0\n    init_bank = 32'h00000004\n    parity<0> = 16'h8000\n    parity<1> = 16'h8000\n    parity<2> = 16'h8000\n    parity<3> = 16'h8000\n    partial<0> = 16'h0000\n    partial<1> = 16'h0000\n    partial<2> = 16'h0000\n    partial<3> = 16'h0000\n    pop = 0\n    pop_index = 16'h0000\n    pop_word = 16'h0000\n    push = 0\n    push_index = 16'h0000\n    push_word = 16'h0000\n    scan_done = 0\n    scan_index = 3'h0\n    scan_partial = 64'h0000000000000000\n    scan_word = 16'h0000\n    step = 0\n    o_check_cursor = 3'h0\n    o_check_done = 0\n    o_check_fault = 0\n    o_check_parity = 64'h8000800080008000\n    o_check_partial = 64'h0000000000000000\n    o_occupancy = 16'h0001\n    o_reversed_occupancy = 16'h0000\n    occupancy = 16'h0001\n    occupied_prefix<0> = 16'h0000\n    out_ready = 0\n    out_reverse = 0\n    out_valid = 0\n    out_word = 16'h0000\n    pop = 0\n    pop_reversed = 0\n    push = 0\n    push_reversed = 0\n    read_index = 16'h0000\n    reverse_bits = 8'h00\n    reversed_occupancy = 16'h0000\n    reversed_prefix<0> = 16'h0000\n    valid_bits = 8'h00\n    words<0> = 16'h0000\n    words<7> = 16'h0000\n    write_index = 16'h0000",
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run1/grow/proofs/2026-12-30_00h38m01s_t021_d0_011_1b0de0/p2_alone/netlist_word_endian_queue_prove_bfc461bf/job/logfile.txt"
+    }
+   ]
+  },
+  "grade_wall_s": 488.56,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 186.64637591500014,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run1/grow/proofs/2026-12-30_00h38m01s_t021_d0_011_1b0de0/with/netlist_word_endian_queue_prove_d0357137/job",
+      "log_excerpt": "SBY  0:48:40 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 7..\nSBY  0:48:40 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 7..\nSBY  0:48:42 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 8..\nSBY  0:48:42 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 8..\nSBY  0:48:42 [job] engine_0.induction: ##   0:00:03  Temporal induction successful.\nSBY  0:48:42 [job] engine_0.induction: ##   0:00:03  Status: passed\nSBY  0:48:42 [job] engine_0.induction: finished (returncode=0)\nSBY  0:48:42 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY  0:48:44 [job] engine_0.basecase: ##   0:00:06  Checking assumptions in step 9..\nSBY  0:48:44 [job] engine_0.basecase: ##   0:00:06  Checking assertions in step 9..\nSBY  0:48:48 [job] engine_0.basecase: ##   0:00:09  Checking assumptions in step 10..\nSBY  0:48:48 [job] engine_0.basecase: ##   0:00:09  Checking assertions in step 10..\nSBY  0:48:55 [job] engine_0.basecase: ##   0:00:17  Checking assumptions in step 11..\nSBY  0:48:55 [job] engine_0.basecase: ##   0:00:17  Checking assertions in step 11..\nSBY  0:49:07 [job] engine_0.basecase: ##   0:00:29  Checking assumptions in step 12..\nSBY  0:49:08 [job] engine_0.basecase: ##   0:00:29  Checking assertions in step 12..\nSBY  0:49:22 [job] engine_0.basecase: ##   0:00:43  Checking assumptions in step 13..\nSBY  0:49:22 [job] engine_0.basecase: ##   0:00:44  Checking assertions in step 13..\nSBY  0:49:44 [job] engine_0.basecase: ##   0:01:06  Checking assumptions in step 14..\nSBY  0:49:45 [job] engine_0.basecase: ##   0:01:06  Checking assertions in step 14..\nSBY  0:49:59 [job] engine_0.basecase: ##   0:01:21  Checking assumptions in step 15..\nSBY  0:50:00 [job] engine_0.basecase: ##   0:01:21  Checking assertions in step 15..\nSBY  0:50:20 [job] engine_0.basecase: ##   0:01:41  Checking assumptions in step 16..\nSBY  0:50:20 [job] engine_0.basecase: ##   0:01:42  Checking assertions in step 16..\nSBY  0:50:48 [job] engine_0.basecase: ##   0:02:09  Checking assumptions in step 17..\nSBY  0:50:48 [job] engine_0.basecase: ##   0:02:09  Checking assertions in step 17..\nSBY  0:51:12 [job] engine_0.basecase: ##   0:02:33  Checking assumptions in step 18..\nSBY  0:51:13 [job] engine_0.basecase: ##   0:02:34  Checking assertions in step 18..\nSBY  0:51:25 [job] engine_0.basecase: ##   0:02:47  Checking assumptions in step 19..\nSBY  0:51:26 [job] engine_0.basecase: ##   0:02:47  Checking assertions in step 19..\nSBY  0:51:44 [job] engine_0.basecase: ##   0:03:06  Status: passed\nSBY  0:51:44 [job] engine_0.basecase: finished (returncode=0)\nSBY  0:51:44 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  0:51:44 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:03:06 (186)\nSBY  0:51:44 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:02:23 (143)\nSBY  0:51:44 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  0:51:44 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY  0:51:44 [job] summary: engine_0 did not produce any traces\nSBY  0:51:44 [job] summary: successful proof by k-induction.\nSBY  0:51:44 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run1/grow/proofs/2026-12-30_00h38m01s_t021_d0_011_1b0de0/with/netlist_word_endian_queue_prove_d0357137/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.6041376740004125,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run1/grow/proofs/2026-12-30_00h38m01s_t021_d0_011_1b0de0/with/netlist_word_endian_queue_cover_1d7eaa49/job",
+      "log_excerpt": "SBY  0:51:45 [job] engine_0: ##   0:00:00  Checking cover reachability in step 0..\nSBY  0:51:45 [job] engine_0: ##   0:00:00  Checking cover reachability in step 1..\nSBY  0:51:45 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY  0:51:45 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at netlist_word_endian_queue: netlist_word_endian_queue.sv:235.5-235.18 (_witness_.check_cover_netlist_word_endian_queue_sv_235_596)\nSBY  0:51:45 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace0.vcd\nSBY  0:51:45 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace0_tb.v\nSBY  0:51:45 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace0.smtc\nSBY  0:51:45 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace0.yw\nSBY  0:51:45 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY  0:51:45 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at netlist_word_endian_queue: netlist_word_endian_queue.sv:236.5-236.71 (_witness_.check_cover_netlist_word_endian_queue_sv_236_597)\nSBY  0:51:45 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY  0:51:45 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY  0:51:45 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY  0:51:45 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY  0:51:45 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY  0:51:45 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY  0:51:45 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY  0:51:45 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY  0:51:45 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY  0:51:45 [job] engine_0: ##   0:00:00  Checking cover reachability in step 7..\nSBY  0:51:45 [job] engine_0: ##   0:00:00  Checking cover reachability in step 8..\nSBY  0:51:45 [job] engine_0: ##   0:00:00  Checking cover reachability in step 9..\nSBY  0:51:45 [job] engine_0: ##   0:00:00  Reached cover statement in step 9 at netlist_word_endian_queue: netlist_word_endian_queue.sv:237.5-237.71 (_witness_.check_cover_netlist_word_endian_queue_sv_237_602)\nSBY  0:51:45 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY  0:51:45 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY  0:51:45 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY  0:51:45 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY  0:51:45 [job] engine_0: ##   0:00:00  Status: passed\nSBY  0:51:45 [job] engine_0: finished (returncode=0)\nSBY  0:51:45 [job] engine_0: Status returned by engine: pass\nSBY  0:51:45 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  0:51:45 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  0:51:45 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY  0:51:45 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY  0:51:45 [job] summary:   reached cover statement netlist_word_endian_queue._witness_.check_cover_netlist_word_endian_queue_sv_235_596 at netlist_word_endian_queue.sv:235.5-235.18 step 2\nSBY  0:51:45 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY  0:51:45 [job] summary:   reached cover statement netlist_word_endian_queue._witness_.check_cover_netlist_word_endian_queue_sv_236_597 at netlist_word_endian_queue.sv:236.5-236.71 step 2\nSBY  0:51:45 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY  0:51:45 [job] summary:   reached cover statement netlist_word_endian_queue._witness_.check_cover_netlist_word_endian_queue_sv_237_602 at netlist_word_endian_queue.sv:237.5-237.71 step 9\nSBY  0:51:45 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-30_run1/grow/proofs/2026-12-30_00h38m01s_t021_d0_011_1b0de0/with/netlist_word_endian_queue_cover_1d7eaa49/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-30_run1/grow/proofs/2026-12-30_00h38m01s_t021_d0_011_1b0de0/with/netlist_word_endian_queue_cover_1d7eaa49/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-30_run1/grow/proofs/2026-12-30_00h38m01s_t021_d0_011_1b0de0/with/netlist_word_endian_queue_cover_1d7eaa49/job/engine_0/trace2.vcd"
+      ],
+      "reached_covers": [
+       "armed",
+       "armed && occupancy == 16'd1 && reversed_occupancy == 16'd1",
+       "armed && occupancy == 16'd8 && reversed_occupancy == 16'd8"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    armed = 0\n    check_scan_word = 16'h0000\n    clk = 1\n    in_ready = 1\n    in_reverse = 0\n    in_valid = 1\n    in_word = 16'h0000\n    init_index = 32'h00000008\n    bank_parity = 64'h0000000000000000\n    check_bank = 32'h00000004\n    clk = 1\n    fault = 0\n    init_bank = 32'h00000004\n    parity<0> = 16'h0000\n    parity<1> = 16'h0000\n    parity<2> = 16'h0000\n    parity<3> = 16'h0000\n    partial<0> = 16'h0000\n    partial<1> = 16'h0000\n    partial<2> = 16'h0000\n    partial<3> = 16'h0000\n    pop = 0\n    pop_index = 16'h0000\n    pop_word = 16'h0000\n    push = 1\n    push_index = 16'h0000\n    push_word = 16'h0000\n    scan_done = 0\n    scan_index = 3'h0\n    scan_partial = 64'h0000000000000000\n    scan_word = 16'h0000\n    step = 1\n    o_check_cursor = 3'h0\n    o_check_done = 0\n    o_check_fault = 0\n    o_check_parity = 64'h0000000000000000\n    o_check_partial = 64'h0000000000000000\n    o_occupancy = 16'h0000\n    o_reversed_occupancy = 16'h0000\n    occupancy = 16'h0000\n    occupied_prefix<0> = 16'h0000\n    out_ready = 0\n    out_reverse = 0\n    out_valid = 0\n    out_word = 16'h0000\n    pop = 0\n    pop_reversed = 0\n    push = 1\n    push_reversed = 0\n    read_index = 16'h0000\n    reverse_bits = 8'h00\n    reversed_occupancy = 16'h0000\n    reversed_prefix<0> = 16'h0000\n    valid_bits = 8'h00\n    words<0> = 16'h0000\n    words<1> = 16'h0000\n    words<2> = 16'h0000\n    words<3> = 16'h0000\n    words<4> = 16'h0000\n    words<5> = 16'h0000\n    words<6> = 16'h0000\n    words<7> = 16'h0000\n    write_index = 16'h0000\n  At cover reached (step 3):\n    armed = 1\n    check_scan_word = 16'h0000\n    clk = 1\n    in_ready = 1\n    in_reverse = 0\n    in_valid = 0\n    in_word = 16'h0000\n    init_index = 32'h00000008\n    bank_parity = 64'h0000000000000000\n    check_bank = 32'h00000004\n    clk = 1\n    fault = 0\n    init_bank = 32'h00000004\n    parity<0> = 16'h0000\n    parity<1> = 16'h0000\n    parity<2> = 16'h0000\n    parity<3> = 16'h0000\n    partial<0> = 16'h0000\n    partial<1> = 16'h0000\n    partial<2> = 16'h0000\n    partial<3> = 16'h0000\n    pop = 0\n    pop_index = 16'h0000\n    pop_word = 16'h0000\n    push = 0\n    push_index = 16'h0001\n    push_word = 16'h0000\n    scan_done = 0\n    scan_index = 3'h1\n    scan_partial = 64'h0000000000000000\n    scan_word = 16'h0000\n    step = 0\n    o_check_cursor = 3'h1\n    o_check_done = 0\n    o_check_fault = 0\n    o_check_parity = 64'h0000000000000000\n    o_check_partial = 64'h0000000000000000\n    o_occupancy = 16'h0001\n    o_reversed_occupancy = 16'h0000\n    occupancy = 16'h0001\n    occupied_prefix<0> = 16'h0000\n    out_ready = 0\n    out_reverse = 0\n    out_valid = 1\n    out_word = 16'h0000\n    pop = 0\n    pop_reversed = 0\n    push = 0\n    push_reversed = 0\n    read_index = 16'h0000\n    reverse_bits = 8'h00\n    reversed_occupancy = 16'h0000\n    reversed_prefix<0> = 16'h0000\n    valid_bits = 8'h01\n    words<0> = 16'h0000\n    words<1> = 16'h0000\n    words<2> = 16'h0000\n    words<3> = 16'h0000\n    words<4> = 16'h0000\n    words<5> = 16'h0000\n    words<6> = 16'h0000\n    words<7> = 16'h0000\n    write_index = 16'h0001",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run1/grow/proofs/2026-12-30_00h38m01s_t021_d0_011_1b0de0/with/netlist_word_endian_queue_cover_1d7eaa49/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 1,
+    "reason": "prove run hit sby timeout (300s)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 301.1306492069998,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run1/grow/proofs/2026-12-30_00h38m01s_t021_d0_011_1b0de0/without/netlist_word_endian_queue_prove_2e4e1e14/job",
+      "log_excerpt": "SBY  0:51:45 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY  0:51:45 [job] engine_0.induction: ##   0:00:00  Trying induction in step 10..\nSBY  0:51:46 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY  0:51:46 [job] engine_0.induction: ##   0:00:00  Trying induction in step 9..\nSBY  0:51:46 [job] engine_0.induction: ##   0:00:00  Trying induction in step 8..\nSBY  0:51:46 [job] engine_0.induction: ##   0:00:00  Trying induction in step 7..\nSBY  0:51:46 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY  0:51:46 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY  0:51:46 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY  0:51:46 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY  0:51:46 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY  0:51:46 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY  0:51:46 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY  0:51:46 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY  0:51:46 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY  0:51:46 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY  0:51:46 [job] engine_0.induction: ##   0:00:00  Assert failed in netlist_word_endian_queue: netlist_word_endian_queue.sv:217.13-217.36 (_witness_.check_assert_netlist_word_endian_queue_sv_217_419)\nSBY  0:51:46 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  0:51:46 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  0:51:46 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  0:51:46 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  0:51:46 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY  0:51:46 [job] engine_0.induction: finished (returncode=1)\nSBY  0:51:46 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  0:51:47 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 9..\nSBY  0:51:47 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 9..\nSBY  0:51:56 [job] engine_0.basecase: ##   0:00:11  Checking assumptions in step 10..\nSBY  0:51:56 [job] engine_0.basecase: ##   0:00:11  Checking assertions in step 10..\nSBY  0:52:56 [job] engine_0.basecase: ##   0:01:11  waiting for solver (1 minute)\nSBY  0:52:59 [job] engine_0.basecase: ##   0:01:13  Checking assumptions in step 11..\nSBY  0:52:59 [job] engine_0.basecase: ##   0:01:13  Checking assertions in step 11..\nSBY  0:53:59 [job] engine_0.basecase: ##   0:02:13  waiting for solver (1 minute)\nSBY  0:56:46 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY  0:56:46 [job] engine_0.basecase: terminating process\nSBY  0:56:46 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY  0:56:46 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  0:56:46 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  0:56:46 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  0:56:46 [job] summary:   failed assertion netlist_word_endian_queue._witness_.check_assert_netlist_word_endian_queue_sv_217_419 at netlist_word_endian_queue.sv:217.13-217.36\nSBY  0:56:46 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-30_run1/grow/proofs/2026-12-30_00h38m01s_t021_d0_011_1b0de0/without/netlist_word_endian_queue_prove_2e4e1e14/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": "sby",
+      "notes": [
+       "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       217
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    armed = 0\n    check_scan_word = 16'h0000\n    clk = 1\n    in_ready = 1\n    in_reverse = 0\n    in_valid = 0\n    in_word = 16'h0000\n    init_index = 32'h00000008\n    bank_parity = 64'h8000800080008000\n    check_bank = 32'h00000004\n    clk = 1\n    fault = 0\n    init_bank = 32'h00000004\n    parity<0> = 16'h8000\n    parity<1> = 16'h8000\n    parity<2> = 16'h8000\n    parity<3> = 16'h8000\n    partial<0> = 16'h0000\n    partial<1> = 16'h0000\n    partial<2> = 16'h0000\n    partial<3> = 16'h0000\n    pop = 0\n    pop_index = 16'h0000\n    pop_word = 16'h0000\n    push = 0\n    push_index = 16'hffff\n    push_word = 16'h0000\n    scan_done = 0\n    scan_index = 3'h7\n    scan_partial = 64'h0000000000000000\n    scan_word = 16'h0000\n    step = 0\n    o_check_cursor = 3'h7\n    o_check_done = 0\n    o_check_fault = 0\n    o_check_parity = 64'h8000800080008000\n    o_check_partial = 64'h0000000000000000\n    o_occupancy = 16'h8000\n    o_reversed_occupancy = 16'h8000\n    occupancy = 16'h8000\n    occupied_prefix<0> = 16'h0000\n    out_ready = 0\n    out_reverse = 0\n    out_valid = 0\n    out_word = 16'h0000\n    pop = 0\n    pop_reversed = 0\n    push = 0\n    push_reversed = 0\n    read_index = 16'h0000\n    reverse_bits = 8'h00\n    reversed_occupancy = 16'h8000\n    reversed_prefix<0> = 16'h0000\n    valid_bits = 8'h00\n    words<0> = 16'h0000\n    words<7> = 16'h0000\n    write_index = 16'hffff\n  At failure (step 21):\n    armed = 1\n    check_scan_word = 16'h0000\n    clk = 1\n    in_ready = 1\n    in_reverse = 0\n    in_valid = 0\n    in_word = 16'h0000\n    init_index = 32'h00000008\n    bank_parity = 64'h8000800080008000\n    check_bank = 32'h00000004\n    clk = 1\n    fault = 0\n    init_bank = 32'h00000004\n    parity<0> = 16'h8000\n    parity<1> = 16'h8000\n    parity<2> = 16'h8000\n    parity<3> = 16'h8000\n    partial<0> = 16'h0000\n    partial<1> = 16'h0000\n    partial<2> = 16'h0000\n    partial<3> = 16'h0000\n    pop = 0\n    pop_index = 16'h0000\n    pop_word = 16'h0000\n    push = 0\n    push_index = 16'h0000\n    push_word = 16'h0000\n    scan_done = 0\n    scan_index = 3'h0\n    scan_partial = 64'h0000000000000000\n    scan_word = 16'h0000\n    step = 0\n    o_check_cursor = 3'h0\n    o_check_done = 0\n    o_check_fault = 0\n    o_check_parity = 64'h8000800080008000\n    o_check_partial = 64'h0000000000000000\n    o_occupancy = 16'h8001\n    o_reversed_occupancy = 16'h8000\n    occupancy = 16'h8001\n    occupied_prefix<0> = 16'h0000\n    out_ready = 0\n    out_reverse = 0\n    out_valid = 0\n    out_word = 16'h0000\n    pop = 0\n    pop_reversed = 0\n    push = 0\n    push_reversed = 0\n    read_index = 16'h0000\n    reverse_bits = 8'h00\n    reversed_occupancy = 16'h8000\n    reversed_prefix<0> = 16'h0000\n    valid_bits = 8'h00\n    words<0> = 16'h0000\n    words<7> = 16'h0000\n    write_index = 16'h0000",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run1/grow/proofs/2026-12-30_00h38m01s_t021_d0_011_1b0de0/without/netlist_word_endian_queue_prove_2e4e1e14/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "new_shapes": [
+   "id [ N * id + : id ] == ( ( ( id [ N ] && ( N < id ) ) ? id [ N ] : { id { N } } ) ^ ( ( id [ N + N ] && ( ( N + N ) < id ) ) ? id [ N + N ] : { id { N } } ) )",
+   "id [ N * id + : id ] == ( ( id [ N ] ? id [ N ] : { id { N } } ) ^ ( id [ N + N ] ? id [ N + N ] : { id { N } } ) )"
+  ],
+  "grew_by": 0.824,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  }
+ },
+ "label": {
+  "key": "2026-12-30_run1_d1_014",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 6483,
+   "output": 142
+  },
+  "stop": "ok",
+  "parent_key": "2026-12-30_run1_d0_011",
+  "parent_label": "good",
+  "reason": "The added integrity scanner checks stored queue contents against independently maintained parity without changing queue behavior, and its helper facts describe meaningful relationships between stored data and checking state.",
+  "concern": "Checked simultaneous scanning, insertion, and removal: partial checksums account for changes to already-scanned entries, while queue backpressure and output handshakes remain unchanged.",
+  "stored_data_facts": true,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "Endian-swap register: Stores a multi-byte word and presents it on its output in either its natural or byte-reversed order, depending on an endianness control bit it also keeps."
+ ],
+ "parents": [
+  {
+   "id": "2026-12-30_run1_d0_011",
+   "invariants": [
+    "read_index < CAPACITY",
+    "write_index < CAPACITY",
+    "occupancy == occupied_slots",
+    "reversed_occupancy == reversed_slots",
+    "occupancy <= CAPACITY",
+    "reversed_occupancy <= CAPACITY"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2026-12-30_run1_d0_011",
+  "verilog": "module netlist_word_endian_queue #(\n    parameter integer WORD_WIDTH = 16,\n    parameter integer ENTRIES = 8\n) (\n    input  wire                  clk,\n    input  wire                  in_valid,\n    output wire                  in_ready,\n    input  wire [WORD_WIDTH-1:0] in_word,\n    input  wire                  in_reverse,\n    output wire                  out_valid,\n    input  wire                  out_ready,\n    output wire [WORD_WIDTH-1:0] out_word,\n    output wire                  out_reverse,\n    output wire [15:0]           o_occupancy,\n    output wire [15:0]           o_reversed_occupancy\n);\n    // WORD_WIDTH is a positive multiple of eight.\n    localparam integer BYTES = WORD_WIDTH / 8;\n    localparam [15:0] CAPACITY = ENTRIES;\n    localparam [15:0] LAST_INDEX = ENTRIES - 1;\n\n    reg [WORD_WIDTH-1:0] words [0:ENTRIES-1];\n    reg [ENTRIES-1:0] valid_bits;\n    reg [ENTRIES-1:0] reverse_bits;\n    reg [15:0] read_index;\n    reg [15:0] write_index;\n    reg [15:0] occupancy;\n    reg [15:0] reversed_occupancy;\n    reg armed;\n\n    integer init_index;\n    initial begin\n        valid_bits = {ENTRIES{1'b0}};\n        reverse_bits = {ENTRIES{1'b0}};\n        read_index = 16'd0;\n        write_index = 16'd0;\n        occupancy = 16'd0;\n        reversed_occupancy = 16'd0;\n        armed = 1'b0;\n        for (init_index = 0; init_index < ENTRIES; init_index = init_index + 1)\n            words[init_index] = {WORD_WIDTH{1'b0}};\n    end\n\n    // A full queue conservatively waits until the cycle after a removal.\n    assign in_ready = !valid_bits[write_index];\n    assign out_valid = valid_bits[read_index];\n    assign out_reverse = reverse_bits[read_index];\n    assign o_occupancy = occupancy;\n    assign o_reversed_occupancy = reversed_occupancy;\n\n    wire push = in_valid && in_ready;\n    wire pop = out_valid && out_ready;\n    wire push_reversed = push && in_reverse;\n    wire pop_reversed = pop && reverse_bits[read_index];\n\n    genvar byte_index;\n    generate\n        for (byte_index = 0; byte_index < BYTES; byte_index = byte_index + 1) begin : output_bytes\n            assign out_word[8*byte_index +: 8] = out_reverse\n                ? words[read_index][8*(BYTES-1-byte_index) +: 8]\n                : words[read_index][8*byte_index +: 8];\n        end\n    endgenerate\n\n    // Structural tallies of occupied endian-swap registers.\n    wire [15:0] occupied_prefix [0:ENTRIES];\n    wire [15:0] reversed_prefix [0:ENTRIES];\n    wire [15:0] occupied_slots;\n    wire [15:0] reversed_slots;\n    assign occupied_prefix[0] = 16'd0;\n    assign reversed_prefix[0] = 16'd0;\n\n    genvar slot;\n    generate\n        for (slot = 0; slot < ENTRIES; slot = slot + 1) begin : tallies\n            assign occupied_prefix[slot+1] = occupied_prefix[slot]\n                + (valid_bits[slot] ? 16'd1 : 16'd0);\n            assign reversed_prefix[slot+1] = reversed_prefix[slot]\n                + ((valid_bits[slot] && reverse_bits[slot]) ? 16'd1 : 16'd0);\n        end\n    endgenerate\n    assign occupied_slots = occupied_prefix[ENTRIES];\n    assign reversed_slots = reversed_prefix[ENTRIES];\n\n    always @(posedge clk) begin\n        if (push) begin\n            words[write_index] <= in_word;\n            reverse_bits[write_index] <= in_reverse;\n            valid_bits[write_index] <= 1'b1;\n            write_index <= (write_index == LAST_INDEX)\n                ? 16'd0 : write_index + 16'd1;\n            armed <= 1'b1;\n        end\n\n        if (pop) begin\n            valid_bits[read_index] <= 1'b0;\n            read_index <= (read_index == LAST_INDEX)\n                ? 16'd0 : read_index + 16'd1;\n        end\n\n        case ({push, pop})\n            2'b10: occupancy <= occupancy + 16'd1;\n            2'b01: occupancy <= occupancy - 16'd1;\n            default: occupancy <= occupancy;\n        endcase\n\n        case ({push_reversed, pop_reversed})\n            2'b10: reversed_occupancy <= reversed_occupancy + 16'd1;\n            2'b01: reversed_occupancy <= reversed_occupancy - 16'd1;\n            default: reversed_occupancy <= reversed_occupancy;\n        endcase\n    end\n\n    // Scope begins with the first accepted serialization word.\n    always @(posedge clk)\n        if (armed)\n            assert (occupancy <= CAPACITY);\n\n    always @(posedge clk)\n        if (armed)\n            assert (reversed_occupancy <= CAPACITY);\nendmodule\n"
+ },
+ "closest_logic": [
+  {
+   "id": "2026-12-30_run1_d0_011",
+   "verilog": "module netlist_word_endian_queue #(\n    parameter integer WORD_WIDTH = 16,\n    parameter integer ENTRIES = 8\n) (\n    input  wire                  clk,\n    input  wire                  in_valid,\n    output wire                  in_ready,\n    input  wire [WORD_WIDTH-1:0] in_word,\n    input  wire                  in_reverse,\n    output wire                  out_valid,\n    input  wire                  out_ready,\n    output wire [WORD_WIDTH-1:0] out_word,\n    output wire                  out_reverse,\n    output wire [15:0]           o_occupancy,\n    output wire [15:0]           o_reversed_occupancy\n);\n    // WORD_WIDTH is a positive multiple of eight.\n    localparam integer BYTES = WORD_WIDTH / 8;\n    localparam [15:0] CAPACITY = ENTRIES;\n    localparam [15:0] LAST_INDEX = ENTRIES - 1;\n\n    reg [WORD_WIDTH-1:0] words [0:ENTRIES-1];\n    reg [ENTRIES-1:0] valid_bits;\n    reg [ENTRIES-1:0] reverse_bits;\n    reg [15:0] read_index;\n    reg [15:0] write_index;\n    reg [15:0] occupancy;\n    reg [15:0] reversed_occupancy;\n    reg armed;\n\n    integer init_index;\n    initial begin\n        valid_bits = {ENTRIES{1'b0}};\n        reverse_bits = {ENTRIES{1'b0}};\n        read_index = 16'd0;\n        write_index = 16'd0;\n        occupancy = 16'd0;\n        reversed_occupancy = 16'd0;\n        armed = 1'b0;\n        for (init_index = 0; init_index < ENTRIES; init_index = init_index + 1)\n            words[init_index] = {WORD_WIDTH{1'b0}};\n    end\n\n    // A full queue conservatively waits until the cycle after a removal.\n    assign in_ready = !valid_bits[write_index];\n    assign out_valid = valid_bits[read_index];\n    assign out_reverse = reverse_bits[read_index];\n    assign o_occupancy = occupancy;\n    assign o_reversed_occupancy = reversed_occupancy;\n\n    wire push = in_valid && in_ready;\n    wire pop = out_valid && out_ready;\n    wire push_reversed = push && in_reverse;\n    wire pop_reversed = pop && reverse_bits[read_index];\n\n    genvar byte_index;\n    generate\n        for (byte_index = 0; byte_index < BYTES; byte_index = byte_index + 1) begin : output_bytes\n            assign out_word[8*byte_index +: 8] = out_reverse\n                ? words[read_index][8*(BYTES-1-byte_index) +: 8]\n                : words[read_index][8*byte_index +: 8];\n        end\n    endgenerate\n\n    // Structural tallies of occupied endian-swap registers.\n    wire [15:0] occupied_prefix [0:ENTRIES];\n    wire [15:0] reversed_prefix [0:ENTRIES];\n    wire [15:0] occupied_slots;\n    wire [15:0] reversed_slots;\n    assign occupied_prefix[0] = 16'd0;\n    assign reversed_prefix[0] = 16'd0;\n\n    genvar slot;\n    generate\n        for (slot = 0; slot < ENTRIES; slot = slot + 1) begin : tallies\n            assign occupied_prefix[slot+1] = occupied_prefix[slot]\n                + (valid_bits[slot] ? 16'd1 : 16'd0);\n            assign reversed_prefix[slot+1] = reversed_prefix[slot]\n                + ((valid_bits[slot] && reverse_bits[slot]) ? 16'd1 : 16'd0);\n        end\n    endgenerate\n    assign occupied_slots = occupied_prefix[ENTRIES];\n    assign reversed_slots = reversed_prefix[ENTRIES];\n\n    always @(posedge clk) begin\n        if (push) begin\n            words[write_index] <= in_word;\n            reverse_bits[write_index] <= in_reverse;\n            valid_bits[write_index] <= 1'b1;\n            write_index <= (write_index == LAST_INDEX)\n                ? 16'd0 : write_index + 16'd1;\n            armed <= 1'b1;\n        end\n\n        if (pop) begin\n            valid_bits[read_index] <= 1'b0;\n            read_index <= (read_index == LAST_INDEX)\n                ? 16'd0 : read_index + 16'd1;\n        end\n\n        case ({push, pop})\n            2'b10: occupancy <= occupancy + 16'd1;\n            2'b01: occupancy <= occupancy - 16'd1;\n            default: occupancy <= occupancy;\n        endcase\n\n        case ({push_reversed, pop_reversed})\n            2'b10: reversed_occupancy <= reversed_occupancy + 16'd1;\n            2'b01: reversed_occupancy <= reversed_occupancy - 16'd1;\n            default: reversed_occupancy <= reversed_occupancy;\n        endcase\n    end\n\n    // Scope begins with the first accepted serialization word.\n    always @(posedge clk)\n        if (armed)\n            assert (occupancy <= CAPACITY);\n\n    always @(posedge clk)\n        if (armed)\n            assert (reversed_occupancy <= CAPACITY);\nendmodule\n",
+   "top_module": "netlist_word_endian_queue"
+  }
+ ]
+}

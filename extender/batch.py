@@ -45,6 +45,7 @@ import sys
 import threading
 import time
 from collections import Counter, defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -67,12 +68,14 @@ from build_corpus import (engine_alone_share, extract_asserts,    # noqa: E402
 from distractor import (Spinner, dump, OUT_LOG, MODEL, EFFORT,    # noqa: E402
                         GRADE_KWARGS, build_prompt as distractor_prompt,
                         call_model as distractor_call, grade_extension)
-from promote import (FIXER_QUEUE, children, history, lineage,     # noqa: E402
+from promote import (FIXER_QUEUE, child_top, children, history,   # noqa: E402
+                     lineage,
                      promote, ratchet, route, step_kind,
                      what_was_added)
 import distractor                                                # noqa: E402
 import freeze_check                                              # noqa: E402
 import gates                                                     # noqa: E402
+import moves_check                                               # noqa: E402
 import sense_check                                               # noqa: E402
 
 import contextlib
@@ -101,6 +104,38 @@ def left_out_by_labels(corpus_rows, labels):
         r["id"] for r in corpus_rows
         if labels.get(r["id"]) == "wrong"
         or (not r.get("generation") and r["id"] not in labels))
+
+
+# This run's moves_check.MovesCheck, --moves-check: a design that stands
+# still is not grown from, nor offered as a partner (30 Dec 2026).
+MOVES = None
+
+
+def _leave_out(ids):
+    global NOT_GROWN
+    NOT_GROWN = NOT_GROWN | frozenset(ids)
+
+
+def left_out_standing_still(corpus_rows, look, workers):
+    """The ids whose design does not pass the check, or gets no answer from
+    it. A design that is left out already is not looked at."""
+    rows = [r for r in corpus_rows if r["id"] not in NOT_GROWN]
+    with ThreadPoolExecutor(max(1, workers)) as pool:
+        got = list(pool.map(look, rows))
+    return {r["id"]: why for r, (ok, why) in zip(rows, got) if ok is not True}
+
+
+def look_at_child(record, parent):
+    """The check of a step that will be kept: record["moves"]."""
+    if MOVES is None or route(record.get("verdict", "ERROR")) != "accept":
+        return
+    with _grading():
+        ok, why = MOVES({"id": record.get("extension_id"),
+                         "verilog": record["child_verilog"],
+                         "top_module": child_top(record, parent),
+                         "invariants": record.get("invariants", []),
+                         "clock": parent.get("clock", "clk")})
+    record["moves"] = {"ok": ok, "why": why}
 
 
 # The second-model review (sense_check.py) of every proved step; a step it
@@ -559,6 +594,8 @@ def run_loop(corpus_rows, executor, *, max_calls, max_gen=MAX_GEN,
             new_rows.extend(promoted)
             branch_fails[parent["id"]] = 0
             w = without_wall(record)
+            if (record.get("moves") or {"ok": True})["ok"] is not True:
+                _leave_out(c["id"] for c in promoted)
             for child in promoted:
                 if on_promote:
                     on_promote(child)
@@ -966,6 +1003,7 @@ def _real_executor(task, corpus_rows):
     if SENSE_CHECK:
         sense_check.review(record, history=history(
             by_id.get(task["parent_id"]), by_id))
+    look_at_child(record, by_id[task["parent_id"]])
     if record.get("verdict") in REMEMBERED:
         with _rejected_lock:
             REJECTED[task["parent_id"]].append(rejection_note(record))
@@ -1004,16 +1042,17 @@ def _plural(n, word):
 
 
 def _labels_put_back(run):
-    """What --labels left out is put back when the run ends, so a later
-    run in the same process starts from every design again."""
+    """What --labels and --moves-check left out is put back when the run
+    ends, so a later run in the same process starts from every design
+    again."""
     @functools.wraps(run)
     def wrapped(argv=None):
-        global NOT_GROWN
-        before = NOT_GROWN
+        global NOT_GROWN, MOVES
+        before = NOT_GROWN, MOVES
         try:
             return run(argv)
         finally:
-            NOT_GROWN = before
+            NOT_GROWN, MOVES = before
     return wrapped
 
 
@@ -1093,6 +1132,10 @@ def main(argv=None):
                         "or combined, nor is a starting design the file "
                         "does not mention; without it every design is "
                         "grown, as before")
+    p.add_argument("--moves-check", action="store_true",
+                   help="grow only from designs whose registers and outputs "
+                        "really change in a run from reset (moves_check.py, "
+                        "30 Dec 2026); off, as before")
     args = p.parse_args(argv)
     prefer = not args.no_prefer_engine_hard
     if args.start and args.start_largest:
@@ -1105,7 +1148,7 @@ def main(argv=None):
     # v2's, so a later promote or fix run could copy another corpus's
     # designs into v2's corpus under clashing names.
     global QUEUE_LOG, FIXER_QUEUE, GRADE_SLOTS, SENSE_CHECK, DISTILL_LOG
-    global NOT_GROWN
+    global NOT_GROWN, MOVES
     if args.labels is not None and not args.labels.exists():
         sys.exit(f"no labels file at {args.labels}; nothing was run")
     SENSE_CHECK = args.sense_check
@@ -1136,6 +1179,15 @@ def main(argv=None):
               f"left out ({wrong} labeled wrong, "
               + _plural(len(NOT_GROWN) - wrong, "starting design")
               + " with no label)")
+    if args.moves_check and not args.dry:
+        MOVES = moves_check.MovesCheck(QUEUE_LOG.with_name("moves.jsonl"))
+        still = left_out_standing_still(
+            corpus_rows, MOVES,
+            args.grade_slots or max(1, (os.cpu_count() or 4) - 2))
+        _leave_out(still)
+        print(f"moves check: {len(still)} of {len(corpus_rows)} designs are "
+              "left out, for they stand still or gave no answer"
+              + "".join(f"\n  {i}: {why}" for i, why in still.items()))
     rng = random.Random(args.seed)
     if args.start_largest:
         args.start = ",".join(largest_starts(corpus_rows, args.start_largest,

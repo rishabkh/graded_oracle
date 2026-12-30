@@ -1,6 +1,7 @@
 """The sprint's planner (synthlab/done/sprint.py): jobs, claims, money and
 which changes are kept (29 Dec 2026)."""
 import json
+import os
 import subprocess
 import threading
 import sys
@@ -29,7 +30,7 @@ class Lab:
         self.n = 0
 
     def claim(self, when, job="best", change=None, version=(), scores=None,
-              money=10.0, spent=None):
+              money=10.0, spent=None, mix=None):
         date = str(when.astimezone(sprint.INDIA).date())
         self.n += 1
         c = {"run": f"{date}_run{self.n}", "date": date, "job": job,
@@ -46,7 +47,8 @@ class Lab:
             sprint._write(
                 self.root / f"synthlab/batches/{c['run']}/scores.json",
                 {"tries": tries, "kept": kept, "hard": hard,
-                 "variety": variety})
+                 "variety": variety, **(dict(zip(("starts", "steps"), mix))
+                                        if mix else {})})
         return c["run"]
 
     def change(self, name, **more):
@@ -103,6 +105,33 @@ def test_on_day_1_every_change_gets_its_first_batch_before_any_second(lab):
     lab.change("three", order=0)
     lab.claim(at(2), "best", scores=BASE)
     assert lab.job(at(2, 4)) == ("second try", "one", ["one"])
+
+
+def test_a_lopsided_batch_is_compared_with_nothing(lab):
+    """30 Dec 2026: steps come out HARD three times as often as starts, and
+    the first run had 42 starts and 25 steps. A batch is half and half as
+    long as nothing breaks; one that is not says nothing about a change."""
+    lab.change("one", order=1)
+    lab.claim(at(), "baseline", scores=(67, 56, 6, 1), mix=(42, 25))
+    lab.claim(at(hour=4), "baseline", scores=BASE, mix=(50, 50))
+    assert lab.job(at(hour=8)) == ("baseline", None, [])
+    lab.claim(at(hour=8), "baseline", scores=BASE, mix=(52, 48))
+    assert sprint.pool(lab.state, [])["tries"] == 200
+    lab.claim(at(hour=12), "first try", "one", ["one"],
+              scores=(80, 60, 20, 1), mix=(60, 20))
+    assert sprint.judge(lab.state, at(hour=16)) == {}
+    assert lab.job(at(hour=16)) == ("first try", "one", ["one"])
+    lab.claim(at(hour=16), "first try", "one", ["one"],
+              scores=(80, 60, 20, 1), mix=(41, 39))
+    assert len(sprint.judge(lab.state, at(hour=20))["one"]["batches"]) == 1
+
+
+def test_the_status_says_which_batches_do_not_count(lab):
+    lab.claim(at(), "baseline", scores=(67, 56, 6, 1), mix=(42, 25))
+    lab.claim(at(hour=4), "baseline", scores=(38, 26, 0, 1), mix=(19, 19))
+    text = sprint.status(lab.state, at(hour=8))
+    assert "42 starts and 25 steps: not compared" in text
+    assert text.count("not compared") == 1
 
 
 def test_what_learns_from_earlier_batches_waits_for_one(lab):
@@ -350,6 +379,74 @@ def test_a_small_batch_is_not_a_test_of_anything(lab):
     assert lab.job(at(hour=16)) == ("first try", "c", ["c"])
 
 
+def two_that_say_nothing(lab, name, first=8):
+    """One batch too small to judge, and one far from half and half."""
+    return [lab.claim(at(1, first), "first try", name, [name],
+                      scores=(20, 15, 9, 1), mix=(10, 10)),
+            lab.claim(at(1, first + 4), "first try", name, [name],
+                      scores=(80, 60, 20, 1), mix=(60, 20))]
+
+
+def test_a_change_is_set_aside_after_two_batches_that_cannot_be_judged(lab):
+    """Rishab, 30 Dec 2026: else it is tried again and again, at about $10
+    each time, and no other change gets its turn."""
+    two_baselines(lab)
+    lab.change("c", order=1)
+    lab.change("d", order=2)
+    runs = two_that_say_nothing(lab, "c")
+    assert lab.job(at(hour=16)) == ("first try", "d", ["d"])
+    r = sprint.judge(lab.state, at(hour=16))["c"]
+    assert r["kept"] is False and r["aside"] == runs and r["batches"] == []
+    lab.result("c", **r)
+    assert sprint.judge(lab.state, at(hour=20)) == {}
+    assert lab.state.best() == []
+    text = sprint.status(lab.state, at(hour=20))
+    assert f"change c: set aside: no batch to judge from {runs[0]}, " \
+           f"{runs[1]}" in text
+    assert "20 tries: too few to judge" in text
+
+
+def test_runs_that_spent_money_and_gave_no_batch_count_too(lab):
+    """No design was kept, or the machine went: the money is gone as well."""
+    two_baselines(lab)
+    lab.change("c")
+
+    def ended(hour, spent):
+        run = lab.claim(at(1, hour), "first try", "c", ["c"], spent=spent)
+        path = lab.root / f"synthlab/claims/{run}.json"
+        sprint._write(path, {**sprint._json(path), "ended": "it broke"})
+        return run
+    ended(8, None)                          # broke before it asked anything
+    ended(9, None)
+    first = ended(10, 9.0)
+    assert lab.job(at(hour=11)) == ("first try", "c", ["c"])
+    gone = lab.claim(at(hour=11), "first try", "c", ["c"], spent=4.0)
+    assert sprint.judge(lab.state, at(hour=12)) == {}       # still running
+    assert sprint.judge(lab.state, at(hour=19))["c"]["aside"] == [first, gone]
+    assert lab.job(at(hour=19))[1] is None
+
+
+def test_a_change_that_cleared_the_bar_once_is_set_aside_as_well(lab):
+    two_baselines(lab)
+    lab.change("c")
+    good = lab.claim(at(hour=6), "first try", "c", ["c"],
+                     scores=(100, 70, 20, 1))
+    lab.result("c", **sprint.judge(lab.state, at(hour=7))["c"])
+    two_that_say_nothing(lab, "c")
+    r = sprint.judge(lab.state, at(hour=20))["c"]
+    assert r["kept"] is False and [b["run"] for b in r["batches"]] == [good]
+
+
+def test_a_change_that_cleared_the_bar_twice_is_not_set_aside(lab):
+    two_baselines(lab)
+    lab.change("c")
+    two_that_say_nothing(lab, "c", first=2)
+    for h in (8, 12):
+        lab.claim(at(1, h), "first try", "c", ["c"], scores=(100, 70, 20, 1))
+    r = sprint.judge(lab.state, at(hour=20))["c"]
+    assert r["kept"] is True and "aside" not in r
+
+
 def test_a_change_to_the_assume_ban_waits_for_rishab(lab):
     two_baselines(lab)
     lab.change("lift", batch=None, initiator={"rewords": [
@@ -377,6 +474,8 @@ def github(request, tmp_path, monkeypatch):
     A cloud machine may get a copy that knows of no branch but main."""
     how = ["--depth", "1"] if request.param.startswith("only") else []
     monkeypatch.setenv("SYNTH_LAB", "1")
+    # a cloud machine has none of the laptop's git settings (fetch.prune)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setattr(sprint, "change_problems", lambda *a: [])
     hub, seed = tmp_path / "hub.git", tmp_path / "seed"
     sh(tmp_path, "git", "init", "-q", "--bare", "-b", "main", str(hub))
@@ -456,7 +555,7 @@ def test_two_runs_can_save_at_the_same_time(github):
 
 
 def test_a_new_machine_goes_on_from_the_branch_after_main_moved_on(github):
-    sprint.start(github("m"), lambda: at())
+    first = sprint.start(github("m"), lambda: at())["run"]
     seed = github.hub.parent / "seed"
     (seed / "new.txt").write_text("new on main\n")
     sh(seed, "git", "add", "-A")
@@ -464,8 +563,50 @@ def test_a_new_machine_goes_on_from_the_branch_after_main_moved_on(github):
        "-qm", "later")
     sh(seed, "git", "push", "-q", str(github.hub), "main")
     later = github("later")
-    assert sprint.start(later, lambda: at(hour=4))["run"].endswith("_run2")
+    second = sprint.start(later, lambda: at(hour=4))["run"]
+    assert [int(r.rsplit("_run", 1)[1]) for r in (first, second)] == [4, 5]
     assert len(sprint.State(later).claims) == 2
+
+
+# --- the 7 days start again (30 Dec 2026) ----------------------------------
+
+def old_branch(github):
+    """The branch of the first three runs, as GitHub has it."""
+    m = github("old")
+    sh(m, "git", "switch", "-q", "-c", sprint.BRANCH)
+    lab = Lab(m)
+    for hour in (5, 8, 12):
+        lab.claim(at(hour=hour))
+    sh(m, "git", "add", "-A")
+    sh(m, "git", "commit", "-qm", "the first three runs")
+    sh(m, "git", "push", "-q", "origin", f"HEAD:refs/heads/{sprint.BRANCH}")
+
+
+def test_nothing_starts_while_the_first_runs_still_have_the_branch(github):
+    old_branch(github)
+    m = github("m")
+    for _ in range(2):      # nor on a second try: it never goes to the branch,
+        with pytest.raises(sprint.NotHere, match="renamed"):   # whose scripts
+            sprint.start(m, lambda: at(hour=20))               # are the old ones
+    assert sprint.git(m, "branch", "--show-current").stdout.strip() == "main"
+    assert sprint.current(m) is None
+
+
+def test_once_it_is_renamed_the_7_days_start_again_from_main(github):
+    old_branch(github)
+    m = github("m")         # this machine's copy still knows the old branch
+    sh(github.hub, "git", "branch", "-m", sprint.BRANCH,
+       "synthlab-first-three-runs")
+    now = at(hour=22)
+    c = sprint.start(m, lambda: now)
+    assert (c["run"], c["job"], c["day"], c["may_spend"]) == (
+        "2026-12-30_run4", "baseline", 1, 10.66)
+    assert [x["run"] for x in sprint.State(m).claims] == [c["run"]]
+    # the next day's runs count from 1, as ever
+    later = sprint.start(github("later"), lambda: at(2))
+    assert (later["run"], later["day"]) == ("2026-12-31_run1", 1)
+    assert sprint.git(m, "ls-remote", "origin",
+                      "refs/heads/synthlab-first-three-runs").stdout
 
 
 def test_a_change_that_no_longer_fits_is_dropped_and_the_next_taken(
@@ -717,7 +858,7 @@ def test_day_1_has_the_four_changes_rishab_chose_in_line():
      None),
 ])
 def test_a_change_that_cannot_be_tested_is_refused(change, why):
-    name = "zz-only-for-a-test"
+    name = f"zz-only-for-a-test-{os.getpid()}"
     folder = ROOT / "synthlab/changes" / name
     try:
         write(ROOT, name, change)

@@ -28,11 +28,13 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 for _p in (ROOT, ROOT / "training", ROOT / "initiator", ROOT / "extender"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
+from build_corpus import extract_asserts                          # noqa: E402
 from catalog_kinds import _names, held_out_lists                 # noqa: E402
 from likeness import jaccard, windows                            # noqa: E402
 from one_step import prove, prove_true                           # noqa: E402
 from oracle.fact_rule import _code_tokens, writers                # noqa: E402
-from oracle.inject import _mask_comments, strip_assertions       # noqa: E402
+from oracle.inject import (InjectionError, _mask_comments,        # noqa: E402
+                           inject_invariants, strip_assertions)
 from oracle.same_design import (CouldNotCheck, _build, _named,   # noqa: E402
                                 problem, set_twice)
 from oracle.sby import PDR_ENGINE, make_sby_text                    # noqa: E402
@@ -52,6 +54,10 @@ PDR_SEEDS = (1, 2, 3)   # pdr is asked again with each of these...
 PDR_AGAIN = 3           # ...for a third of the main try's time
 STEADY_S = 100
 NAMES_S = 60            # only to say which registers never change
+# the proof that the property and the facts keep an output still: from any
+# state in which they held for 3 cycles. It takes a second or two.
+HELD_CYCLES, HELD_S = 3, 60
+OUT_OF_TIME = 8         # what sby ends with when its time is up
 
 
 @dataclass
@@ -369,6 +375,10 @@ select -set clocked t:$check r:TRG_ENABLE=1 %i
 async2sync
 chformal -assume -early @clocked %ci2
 """
+# the same, but what the design asserts now holds instead of being dropped
+_HOLDS_SCRIPT = _BUSY_SCRIPT.replace(
+    "chformal -assert -cover -live -fair -remove",
+    "chformal -cover -live -fair -remove\nchformal -assert2assume")
 # abc's own run cannot be read back when an array is read past its end (the
 # value there has no name), so for abc that value is 0
 _NO_LOOSE_ENDS = """memory_map
@@ -587,7 +597,7 @@ def _set_to_a_number(netlist):
 
 
 def _ask_solver(row, netlist, work, goal, options, engine, limit_s,
-                steady=False):
+                steady=False, script=_BUSY_SCRIPT):
     top = row["top_module"]
     netlist, sv, items, first, need, clock = _watch(netlist, goal, steady)
     td = _folder(work, "busy")
@@ -595,7 +605,7 @@ def _ask_solver(row, netlist, work, goal, options, engine, limit_s,
     (td / "watch.sv").write_text(sv.replace("TOP_MODULE", f"\\{top} "))
     (td / "job.sby").write_text(
         f"[options]\n{options}\ntimeout {limit_s}\n\n"
-        f"[engines]\n{engine}\n\n[script]\n{_BUSY_SCRIPT}"
+        f"[engines]\n{engine}\n\n[script]\n{script}"
         f"{_NO_LOOSE_ENDS if engine.startswith('abc') else ''}\n"
         "[files]\ndesign.json\nwatch.sv\n")
     try:
@@ -643,6 +653,23 @@ def _slow_output(row, netlist, work, i):
     return (False if rc == 0 else None), "\n\n".join(logs)
 
 
+def _held_still(row, work, i):
+    """(does output `i` never change whenever the property and the design's
+    facts hold; the log). A proof, not a search: only a finished one says
+    yes. Rule 1 has shown that they do hold."""
+    facts = list(row.get("invariants", ()))
+    try:
+        text = inject_invariants(row["verilog"], row["top_module"], facts
+                                 ).text
+        netlist = _build(text, row["top_module"], BUILD_S)[1]
+    except (InjectionError, CouldNotCheck) as exc:
+        return False, f"the design with its facts could not be read: {exc}"
+    rc, _, log, *_ = _ask_solver(row, netlist, work, i,
+                                 f"mode prove\ndepth {HELD_CYCLES}",
+                                 "smtbmc yices", HELD_S, script=_HOLDS_SCRIPT)
+    return rc == 0, "\n".join([f"--- facts given ({len(facts)})", *facts, log])
+
+
 def _last_moved(td, n):
     """Which things had changed by the end of the run sby found."""
     vcds = sorted((td / "job").rglob("trace*.vcd"))
@@ -676,8 +703,10 @@ def busy(row, work):
     """Rule 5a: some 30-cycle run from reset, with inputs that obey the
     design's own assumes, changes 80% of the registers, and every output
     changes in that run or in another of at most 300 cycles. The solver
-    looks among all the allowed runs, so a no means there is none. Outputs
-    the text sets to a plain number are left out, but most must change."""
+    looks among all the allowed runs, so a no means there is none. Two kinds
+    of output are left out: those the text sets to a plain number, and (30
+    Dec 2026) those the property names and, with the facts, proves to never
+    change, such as an alarm. More than half must be left."""
     try:
         netlist = _build(row["verilog"], row["top_module"], BUILD_S)[1]
     except CouldNotCheck as exc:
@@ -689,6 +718,7 @@ def busy(row, work):
                                                    ALL_AT_ONCE)
     numbers = {"cycles": RUN_CYCLES, "outputs": first,
                "outputs_set_to_a_number": fixed,
+               "outputs_the_property_holds_still": [],
                "outputs_in_a_run_of_their_own": {},
                "registers": len(items) - first, "registers_to_change": need}
     logs = {"busy_run": log}
@@ -696,8 +726,10 @@ def busy(row, work):
         return Result(False, f"{len(fixed)} of its {first} outputs are set "
                       "to a plain number: " + ", ".join(
                           f"`{p}`" for p in fixed[:8]), numbers, logs)
-    if rc == 2:
-        # the registers without the outputs, which may take longer
+    if rc in (2, OUT_OF_TIME):
+        # the registers without the outputs, which may take longer. Also when
+        # one run for all of it took too long to look for (30 Dec 2026: two
+        # designs got no answer that way, and this answers in half a second)
         rc, said, logs["busy_registers"], td, *_ = _cover(
             row, netlist, work, REGISTERS)
         if rc == 2:
@@ -712,8 +744,9 @@ def busy(row, work):
                           + (f"; these never change: {names}"
                              if names else ""), numbers, logs)
     if rc != 0:
-        return Result(None, f"the 30-cycle run gave no answer (sby ended "
-                            f"with {rc})", numbers, logs)
+        return Result(None, "the 30-cycle run gave no answer ("
+                      + ("it ran out of time" if rc == OUT_OF_TIME else
+                         f"sby ended with {rc}") + ")", numbers, logs)
     moved = _last_moved(td, len(items))
     if moved is None:
         return Result(None, "the run sby found could not be read", numbers,
@@ -723,6 +756,21 @@ def busy(row, work):
                                  if i not in moved]
     left = [i for i in range(first) if i not in moved
             and items[i] not in [f"output `{p}`" for p in fixed]]
+    named = " ".join(extract_asserts(row["verilog"]))
+    held = numbers["outputs_the_property_holds_still"]
+    for i in list(left):
+        name = items[i].split("`")[1]
+        if re.search(rf"(?<![\w$]){re.escape(name)}(?![\w$])", named):
+            still, log = _held_still(row, work, i)
+            if still:
+                held.append(name)
+                left.remove(i)
+                logs[f"output_held_still_{len(held):02d}"] = log
+    if held and 2 * len(fixed + held) >= first:
+        return Result(False, f"{len(fixed + held)} of its {first} outputs "
+                      "are set to a plain number or kept still by its "
+                      "property: " + ", ".join(
+                          f"`{p}`" for p in (fixed + held)[:8]), numbers, logs)
     for k, i in enumerate(left):
         at, logs[f"output_run_{k + 1:02d}"] = _slow_output(
             row, netlist, work, i)

@@ -1,0 +1,443 @@
+{
+ "row": {
+  "id": "2026-12-30_run1_d1_012",
+  "generation": 1,
+  "parent": "2026-12-30_run1_d0_011",
+  "parent2": null,
+  "source_extension_id": "2026-12-30_00h17m28s_t012",
+  "ext_type": "structural",
+  "move": "STORAGE",
+  "added": "A six-entry read-ahead FIFO stores words and endian flags fetched from the existing words and reverse_bits arrays. Wrap-bit read/write pointers control its storage.",
+  "content_hash": "5a0340ce1341c9305e88e90702ddd4eb072b3f74abd7c4f63795a4367744e2bf",
+  "top_module": "netlist_word_endian_queue",
+  "clock": "clk",
+  "antecedents": [
+   "armed"
+  ],
+  "sanity_covers": [
+   "armed && occupancy == 16'd1 && reversed_occupancy == 16'd1",
+   "armed && occupancy == 16'd8 && reversed_occupancy == 16'd8"
+  ],
+  "verilog": "module netlist_word_endian_queue #(\n    parameter integer WORD_WIDTH = 16,\n    parameter integer ENTRIES = 8,\n    parameter integer PREFETCH_DEPTH = 6\n) (\n    input  wire                  clk,\n    input  wire                  in_valid,\n    output wire                  in_ready,\n    input  wire [WORD_WIDTH-1:0] in_word,\n    input  wire                  in_reverse,\n    output wire                  out_valid,\n    input  wire                  out_ready,\n    output wire [WORD_WIDTH-1:0] out_word,\n    output wire                  out_reverse,\n    output wire [15:0]           o_occupancy,\n    output wire [15:0]           o_reversed_occupancy,\n    output wire [$clog2(PREFETCH_DEPTH+2)-1:0] o_prefetched,\n    output wire [15:0]           o_fetch_pending\n);\n    // WORD_WIDTH is a positive multiple of eight.\n    localparam integer BYTES = WORD_WIDTH / 8;\n    localparam [15:0] CAPACITY = ENTRIES;\n    localparam [15:0] LAST_INDEX = ENTRIES - 1;\n    localparam integer PREFETCH_AW = $clog2(PREFETCH_DEPTH);\n    localparam integer SOURCE_AW = (ENTRIES > 1)\n        ? $clog2(ENTRIES) : 1;\n    localparam [PREFETCH_AW-1:0] PREFETCH_LAST = PREFETCH_DEPTH - 1;\n    localparam [PREFETCH_AW:0] PREFETCH_CAPACITY = PREFETCH_DEPTH;\n\n    reg [WORD_WIDTH-1:0] words [0:ENTRIES-1];\n    reg [ENTRIES-1:0] valid_bits;\n    reg [ENTRIES-1:0] reverse_bits;\n    reg [15:0] read_index;\n    reg [15:0] write_index;\n    reg [15:0] occupancy;\n    reg [15:0] reversed_occupancy;\n    reg armed;\n\n    reg [WORD_WIDTH-1:0] prefetch_words [0:PREFETCH_DEPTH-1];\n    reg [PREFETCH_DEPTH-1:0] prefetch_reverse;\n    reg [PREFETCH_AW:0] prefetch_read_ptr;\n    reg [PREFETCH_AW:0] prefetch_write_ptr;\n    reg [WORD_WIDTH-1:0] delivery_word;\n    reg delivery_reverse;\n    reg delivery_valid;\n\n    integer init_index;\n    initial begin\n        valid_bits = {ENTRIES{1'b0}};\n        reverse_bits = {ENTRIES{1'b0}};\n        read_index = 16'd0;\n        write_index = 16'd0;\n        occupancy = 16'd0;\n        reversed_occupancy = 16'd0;\n        armed = 1'b0;\n        prefetch_read_ptr = {(PREFETCH_AW+1){1'b0}};\n        prefetch_write_ptr = {(PREFETCH_AW+1){1'b0}};\n        prefetch_reverse = {PREFETCH_DEPTH{1'b0}};\n        delivery_word = {WORD_WIDTH{1'b0}};\n        delivery_reverse = 1'b0;\n        delivery_valid = 1'b0;\n        for (init_index = 0; init_index < PREFETCH_DEPTH; init_index = init_index + 1)\n            prefetch_words[init_index] = {WORD_WIDTH{1'b0}};\n        for (init_index = 0; init_index < ENTRIES; init_index = init_index + 1)\n            words[init_index] = {WORD_WIDTH{1'b0}};\n    end\n\n    wire [PREFETCH_AW-1:0] prefetch_raddr;\n    wire [PREFETCH_AW-1:0] prefetch_waddr;\n    wire prefetch_read_wrap;\n    wire prefetch_write_wrap;\n    wire prefetch_empty;\n    wire prefetch_full;\n    wire [PREFETCH_AW:0] prefetch_used;\n    wire [PREFETCH_AW:0] buffered_words;\n    wire [15:0] prefetch_position;\n    wire [SOURCE_AW-1:0] prefetch_index;\n    wire delivery_ready;\n    wire prefetch_take;\n    wire prefetch_fill;\n\n    assign prefetch_raddr = prefetch_read_ptr[PREFETCH_AW-1:0];\n    assign prefetch_waddr = prefetch_write_ptr[PREFETCH_AW-1:0];\n    assign prefetch_read_wrap = prefetch_read_ptr[PREFETCH_AW];\n    assign prefetch_write_wrap = prefetch_write_ptr[PREFETCH_AW];\n    assign prefetch_empty = prefetch_read_ptr == prefetch_write_ptr;\n    assign prefetch_full = (prefetch_raddr == prefetch_waddr)\n        && (prefetch_read_wrap != prefetch_write_wrap);\n    assign prefetch_used = (prefetch_read_wrap == prefetch_write_wrap)\n        ? ({1'b0, prefetch_waddr} - {1'b0, prefetch_raddr})\n        : (PREFETCH_CAPACITY - {1'b0, prefetch_raddr}\n            + {1'b0, prefetch_waddr});\n    assign buffered_words = prefetch_used\n        + {{PREFETCH_AW{1'b0}}, delivery_valid};\n    assign prefetch_position = read_index + buffered_words;\n    assign prefetch_index = (prefetch_position >= CAPACITY)\n        ? prefetch_position - CAPACITY : prefetch_position;\n    assign delivery_ready = !delivery_valid || out_ready;\n    assign prefetch_take = !prefetch_empty && delivery_ready;\n    assign prefetch_fill = !prefetch_full\n        && (buffered_words < occupancy)\n        && valid_bits[prefetch_index];\n\n    // A full queue conservatively waits until the cycle after a removal.\n    assign in_ready = !valid_bits[write_index];\n    assign out_valid = delivery_valid;\n    assign out_reverse = delivery_reverse;\n    assign o_occupancy = occupancy;\n    assign o_reversed_occupancy = reversed_occupancy;\n    assign o_prefetched = buffered_words;\n    assign o_fetch_pending = occupancy - buffered_words;\n\n    wire push = in_valid && in_ready;\n    wire pop = out_valid && out_ready;\n    wire push_reversed = push && in_reverse;\n    wire pop_reversed = pop && reverse_bits[read_index];\n\n    genvar byte_index;\n    generate\n        for (byte_index = 0; byte_index < BYTES; byte_index = byte_index + 1) begin : output_bytes\n            assign out_word[8*byte_index +: 8] = out_reverse\n                ? delivery_word[8*(BYTES-1-byte_index) +: 8]\n                : delivery_word[8*byte_index +: 8];\n        end\n    endgenerate\n\n    // Structural tallies of occupied endian-swap registers.\n    wire [15:0] occupied_prefix [0:ENTRIES];\n    wire [15:0] reversed_prefix [0:ENTRIES];\n    wire [15:0] occupied_slots;\n    wire [15:0] reversed_slots;\n    assign occupied_prefix[0] = 16'd0;\n    assign reversed_prefix[0] = 16'd0;\n\n    genvar slot;\n    generate\n        for (slot = 0; slot < ENTRIES; slot = slot + 1) begin : tallies\n            assign occupied_prefix[slot+1] = occupied_prefix[slot]\n                + (valid_bits[slot] ? 16'd1 : 16'd0);\n            assign reversed_prefix[slot+1] = reversed_prefix[slot]\n                + ((valid_bits[slot] && reverse_bits[slot]) ? 16'd1 : 16'd0);\n        end\n    endgenerate\n    assign occupied_slots = occupied_prefix[ENTRIES];\n    assign reversed_slots = reversed_prefix[ENTRIES];\n\n    // Keep source slots reserved while their read-ahead copies wait.\n    always @(posedge clk) begin\n        if (prefetch_fill) begin\n            prefetch_words[prefetch_waddr] <= words[prefetch_index];\n            prefetch_reverse[prefetch_waddr] <= reverse_bits[prefetch_index];\n            if (prefetch_waddr == PREFETCH_LAST)\n                prefetch_write_ptr <= {!prefetch_write_wrap, {PREFETCH_AW{1'b0}}};\n            else\n                prefetch_write_ptr <= prefetch_write_ptr + 1'b1;\n        end\n\n        if (prefetch_take) begin\n            delivery_word <= prefetch_words[prefetch_raddr];\n            delivery_reverse <= prefetch_reverse[prefetch_raddr];\n            if (prefetch_raddr == PREFETCH_LAST)\n                prefetch_read_ptr <= {!prefetch_read_wrap, {PREFETCH_AW{1'b0}}};\n            else\n                prefetch_read_ptr <= prefetch_read_ptr + 1'b1;\n        end\n\n        if (prefetch_take)\n            delivery_valid <= 1'b1;\n        else if (pop)\n            delivery_valid <= 1'b0;\n    end\n\n    always @(posedge clk) begin\n        if (push) begin\n            words[write_index] <= in_word;\n            reverse_bits[write_index] <= in_reverse;\n            valid_bits[write_index] <= 1'b1;\n            write_index <= (write_index == LAST_INDEX)\n                ? 16'd0 : write_index + 16'd1;\n            armed <= 1'b1;\n        end\n\n        if (pop) begin\n            valid_bits[read_index] <= 1'b0;\n            read_index <= (read_index == LAST_INDEX)\n                ? 16'd0 : read_index + 16'd1;\n        end\n\n        case ({push, pop})\n            2'b10: occupancy <= occupancy + 16'd1;\n            2'b01: occupancy <= occupancy - 16'd1;\n            default: occupancy <= occupancy;\n        endcase\n\n        case ({push_reversed, pop_reversed})\n            2'b10: reversed_occupancy <= reversed_occupancy + 16'd1;\n            2'b01: reversed_occupancy <= reversed_occupancy - 16'd1;\n            default: reversed_occupancy <= reversed_occupancy;\n        endcase\n    end\n\n    // Scope begins with the first accepted serialization word.\n    always @(posedge clk)\n        if (armed)\n            assert (occupancy <= CAPACITY);\n\n    always @(posedge clk)\n        if (armed)\n            assert (reversed_occupancy <= CAPACITY);\n\n    always @(posedge clk)\n        if (pop)\n            assert ((delivery_word == words[read_index])\n                && (delivery_reverse == reverse_bits[read_index]));\nendmodule\n",
+  "property": [
+   "occupancy <= CAPACITY",
+   "reversed_occupancy <= CAPACITY",
+   "(delivery_word == words[read_index])\n                && (delivery_reverse == reverse_bits[read_index])"
+  ],
+  "invariants": [
+   "read_index < CAPACITY",
+   "write_index < CAPACITY",
+   "occupancy == occupied_slots",
+   "reversed_occupancy == reversed_slots",
+   "prefetch_read_ptr[PREFETCH_AW-1:0] < PREFETCH_DEPTH",
+   "prefetch_write_ptr[PREFETCH_AW-1:0] < PREFETCH_DEPTH",
+   "prefetch_used <= PREFETCH_CAPACITY",
+   "buffered_words <= occupancy",
+   "!delivery_valid || (valid_bits[read_index] && (delivery_word == words[read_index]) && (delivery_reverse == reverse_bits[read_index]))",
+   "!(((0 + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH) < prefetch_used) || (valid_bits[(read_index + delivery_valid + ((0 + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH)) % ENTRIES] && (prefetch_words[0] == words[(read_index + delivery_valid + ((0 + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH)) % ENTRIES]) && (prefetch_reverse[0] == reverse_bits[(read_index + delivery_valid + ((0 + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH)) % ENTRIES]))",
+   "!(((1 + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH) < prefetch_used) || (valid_bits[(read_index + delivery_valid + ((1 + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH)) % ENTRIES] && (prefetch_words[1] == words[(read_index + delivery_valid + ((1 + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH)) % ENTRIES]) && (prefetch_reverse[1] == reverse_bits[(read_index + delivery_valid + ((1 + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH)) % ENTRIES]))",
+   "!(((2 + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH) < prefetch_used) || (valid_bits[(read_index + delivery_valid + ((2 + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH)) % ENTRIES] && (prefetch_words[2] == words[(read_index + delivery_valid + ((2 + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH)) % ENTRIES]) && (prefetch_reverse[2] == reverse_bits[(read_index + delivery_valid + ((2 + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH)) % ENTRIES]))",
+   "!(((3 + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH) < prefetch_used) || (valid_bits[(read_index + delivery_valid + ((3 + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH)) % ENTRIES] && (prefetch_words[3] == words[(read_index + delivery_valid + ((3 + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH)) % ENTRIES]) && (prefetch_reverse[3] == reverse_bits[(read_index + delivery_valid + ((3 + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH)) % ENTRIES]))",
+   "!(((4 + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH) < prefetch_used) || (valid_bits[(read_index + delivery_valid + ((4 + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH)) % ENTRIES] && (prefetch_words[4] == words[(read_index + delivery_valid + ((4 + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH)) % ENTRIES]) && (prefetch_reverse[4] == reverse_bits[(read_index + delivery_valid + ((4 + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH)) % ENTRIES]))",
+   "!(((5 + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH) < prefetch_used) || (valid_bits[(read_index + delivery_valid + ((5 + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH)) % ENTRIES] && (prefetch_words[5] == words[(read_index + delivery_valid + ((5 + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH)) % ENTRIES]) && (prefetch_reverse[5] == reverse_bits[(read_index + delivery_valid + ((5 + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH)) % ENTRIES]))"
+  ],
+  "metrics": {
+   "state_bits": 337,
+   "coi_ratio": 0.265,
+   "pdr_wall_s": null,
+   "engine_alone": "not_tried",
+   "without_main_s": 301.36960903,
+   "clause_count": 15,
+   "invariant_templates": [
+    "id < id",
+    "id < id",
+    "id == id",
+    "id == id",
+    "id [ id - N : N ] < id",
+    "id [ id - N : N ] < id",
+    "id <= id",
+    "id <= id",
+    "! id || ( id [ id ] && ( id == id [ id ] ) && ( id == id [ id ] ) )",
+    "! ( ( ( N + id - id ) % id ) < id ) || ( id [ ( id + id + ( ( N + id - id ) % id ) ) % id ] && ( id [ N ] == id [ ( id + id + ( ( N + id - id ) % id ) ) % id ] ) && ( id [ N ] == id [ ( id + id + ( ( N + id - id ) % id ) ) % id ] ) )",
+    "! ( ( ( N + id - id ) % id ) < id ) || ( id [ ( id + id + ( ( N + id - id ) % id ) ) % id ] && ( id [ N ] == id [ ( id + id + ( ( N + id - id ) % id ) ) % id ] ) && ( id [ N ] == id [ ( id + id + ( ( N + id - id ) % id ) ) % id ] ) )",
+    "! ( ( ( N + id - id ) % id ) < id ) || ( id [ ( id + id + ( ( N + id - id ) % id ) ) % id ] && ( id [ N ] == id [ ( id + id + ( ( N + id - id ) % id ) ) % id ] ) && ( id [ N ] == id [ ( id + id + ( ( N + id - id ) % id ) ) % id ] ) )",
+    "! ( ( ( N + id - id ) % id ) < id ) || ( id [ ( id + id + ( ( N + id - id ) % id ) ) % id ] && ( id [ N ] == id [ ( id + id + ( ( N + id - id ) % id ) ) % id ] ) && ( id [ N ] == id [ ( id + id + ( ( N + id - id ) % id ) ) % id ] ) )",
+    "! ( ( ( N + id - id ) % id ) < id ) || ( id [ ( id + id + ( ( N + id - id ) % id ) ) % id ] && ( id [ N ] == id [ ( id + id + ( ( N + id - id ) % id ) ) % id ] ) && ( id [ N ] == id [ ( id + id + ( ( N + id - id ) % id ) ) % id ] ) )",
+    "! ( ( ( N + id - id ) % id ) < id ) || ( id [ ( id + id + ( ( N + id - id ) % id ) ) % id ] && ( id [ N ] == id [ ( id + id + ( ( N + id - id ) % id ) ) % id ] ) && ( id [ N ] == id [ ( id + id + ( ( N + id - id ) % id ) ) % id ] ) )"
+   ]
+  },
+  "invariants_compact": [
+   "read_index < CAPACITY",
+   "write_index < CAPACITY",
+   "occupancy == occupied_slots",
+   "reversed_occupancy == reversed_slots",
+   "prefetch_read_ptr[PREFETCH_AW-1:0] < PREFETCH_DEPTH",
+   "prefetch_write_ptr[PREFETCH_AW-1:0] < PREFETCH_DEPTH",
+   "prefetch_used <= PREFETCH_CAPACITY",
+   "buffered_words <= occupancy",
+   "!delivery_valid || (valid_bits[read_index] && (delivery_word == words[read_index]) && (delivery_reverse == reverse_bits[read_index]))",
+   "forall k in 0..5: !(((k + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH) < prefetch_used) || (valid_bits[(read_index + delivery_valid + ((k + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH)) % ENTRIES] && (prefetch_words[k] == words[(read_index + delivery_valid + ((k + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH)) % ENTRIES]) && (prefetch_reverse[k] == reverse_bits[(read_index + delivery_valid + ((k + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH)) % ENTRIES]))"
+  ]
+ },
+ "record": {
+  "extension_id": "2026-12-30_00h17m28s_t012",
+  "ext_type": "structural",
+  "move": "STORAGE",
+  "k": 1,
+  "parent_id": "2026-12-30_run1_d0_011",
+  "parent2_id": null,
+  "batch_task": 12,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "42afabd74e0c",
+  "usage": {
+   "input": 6124,
+   "output": 14463
+  },
+  "new_state": "A six-entry read-ahead FIFO stores words and endian flags fetched from the existing words and reverse_bits arrays. Wrap-bit read/write pointers control its storage. A delivery register holds the FIFO's oldest word and flag; delivery_valid drives out_valid and therefore gates pop, read_index, valid_bits, occupancy, and reversed_occupancy. Existing slots remain reserved until delivery. One new assertion checks that each delivered word and endian flag match the existing queue's oldest slot.",
+  "coupling": "The delivery register followed by the live FIFO entries must contain an ordered prefix of the occupied original queue, with matching word values and endian flags.",
+  "induction_gap": "Set armed=1, read_index=write_index=0, occupancy=reversed_occupancy=0, valid_bits=reverse_bits=0, and all original words to zero. Set both prefetch pointers to zero, delivery_valid=1, delivery_word=0, and delivery_reverse=0. All parent invariants hold. With in_valid=0 and out_ready=0, this unreachable state remains unchanged indefinitely: the FIFO is empty and buffered_words < occupancy is false. Raising out_ready causes pop to decrement zero occupancy to 16'hffff, violating the existing occupancy property in the resulting state.",
+  "why_parent_insufficient": "The parent clauses constrain the original indexes and relate the original counters to valid_bits and reverse_bits, but none requires a valid delivery register to correspond to an occupied original slot. They therefore permit the spurious delivery in the induction-gap state.",
+  "patch": "@@ parameter integer WORD_WIDTH = 16, @@\n-     parameter integer ENTRIES = 8\n+     parameter integer ENTRIES = 8,\n+     parameter integer PREFETCH_DEPTH = 6\n@@ output wire [15:0]           o_occupancy, @@\n-     output wire [15:0]           o_reversed_occupancy\n+     output wire [15:0]           o_reversed_occupancy,\n+     output wire [$clog2(PREFETCH_DEPTH+2)-1:0] o_prefetched,\n+     output wire [15:0]           o_fetch_pending\n@@ localparam [15:0] LAST_INDEX = ENTRIES - 1; @@\n+     localparam integer PREFETCH_AW = $clog2(PREFETCH_DEPTH);\n+     localparam integer SOURCE_AW = (ENTRIES > 1)\n+         ? $clog2(ENTRIES) : 1;\n+     localparam [PREFETCH_AW-1:0] PREFETCH_LAST = PREFETCH_DEPTH - 1;\n+     localparam [PREFETCH_AW:0] PREFETCH_CAPACITY = PREFETCH_DEPTH;\n@@ reg armed; @@\n+\n+     reg [WORD_WIDTH-1:0] prefetch_words [0:PREFETCH_DEPTH-1];\n+     reg [PREFETCH_DEPTH-1:0] prefetch_reverse;\n+     reg [PREFETCH_AW:0] prefetch_read_ptr;\n+     reg [PREFETCH_AW:0] prefetch_write_ptr;\n+     reg [WORD_WIDTH-1:0] delivery_word;\n+     reg delivery_reverse;\n+     reg delivery_valid;\n@@ armed = 1'b0; @@\n+         prefetch_read_ptr = {(PREFETCH_AW+1){1'b0}};\n+         prefetch_write_ptr = {(PREFETCH_AW+1){1'b0}};\n+         prefetch_reverse = {PREFETCH_DEPTH{1'b0}};\n+         delivery_word = {WORD_WIDTH{1'b0}};\n+         delivery_reverse = 1'b0;\n+         delivery_valid = 1'b0;\n+         for (init_index = 0; init_index < PREFETCH_DEPTH; init_index = init_index + 1)\n+             prefetch_words[init_index] = {WORD_WIDTH{1'b0}};\n=         for (init_index = 0; init_index < ENTRIES; init_index = init_index + 1)\n=             words[init_index] = {WORD_WIDTH{1'b0}};\n=     end\n+\n+     wire [PREFETCH_AW-1:0] prefetch_raddr;\n+     wire [PREFETCH_AW-1:0] prefetch_waddr;\n+     wire prefetch_read_wrap;\n+     wire prefetch_write_wrap;\n+     wire prefetch_empty;\n+     wire prefetch_full;\n+     wire [PREFETCH_AW:0] prefetch_used;\n+     wire [PREFETCH_AW:0] buffered_words;\n+     wire [15:0] prefetch_position;\n+     wire [SOURCE_AW-1:0] prefetch_index;\n+     wire delivery_ready;\n+     wire prefetch_take;\n+     wire prefetch_fill;\n+\n+     assign prefetch_raddr = prefetch_read_ptr[PREFETCH_AW-1:0];\n+     assign prefetch_waddr = prefetch_write_ptr[PREFETCH_AW-1:0];\n+     assign prefetch_read_wrap = prefetch_read_ptr[PREFETCH_AW];\n+     assign prefetch_write_wrap = prefetch_write_ptr[PREFETCH_AW];\n+     assign prefetch_empty = prefetch_read_ptr == prefetch_write_ptr;\n+     assign prefetch_full = (prefetch_raddr == prefetch_waddr)\n+         && (prefetch_read_wrap != prefetch_write_wrap);\n+     assign prefetch_used = (prefetch_read_wrap == prefetch_write_wrap)\n+         ? ({1'b0, prefetch_waddr} - {1'b0, prefetch_raddr})\n+         : (PREFETCH_CAPACITY - {1'b0, prefetch_raddr}\n+             + {1'b0, prefetch_waddr});\n+     assign buffered_words = prefetch_used\n+         + {{PREFETCH_AW{1'b0}}, delivery_valid};\n+     assign prefetch_position = read_index + buffered_words;\n+     assign prefetch_index = (prefetch_position >= CAPACITY)\n+         ? prefetch_position - CAPACITY : prefetch_position;\n+     assign delivery_ready = !delivery_valid || out_ready;\n+     assign prefetch_take = !prefetch_empty && delivery_ready;\n+     assign prefetch_fill = !prefetch_full\n+         && (buffered_words < occupancy)\n+         && valid_bits[prefetch_index];\n@@ assign in_ready = !valid_bits[write_index]; @@\n-     assign out_valid = valid_bits[read_index];\n-     assign out_reverse = reverse_bits[read_index];\n+     assign out_valid = delivery_valid;\n+     assign out_reverse = delivery_reverse;\n=     assign o_occupancy = occupancy;\n=     assign o_reversed_occupancy = reversed_occupancy;\n+     assign o_prefetched = buffered_words;\n+     assign o_fetch_pending = occupancy - buffered_words;\n@@ assign out_word[8*byte_index +: 8] = out_reverse @@\n-                 ? words[read_index][8*(BYTES-1-byte_index) +: 8]\n-                 : words[read_index][8*byte_index +: 8];\n+                 ? delivery_word[8*(BYTES-1-byte_index) +: 8]\n+                 : delivery_word[8*byte_index +: 8];\n@@ assign reversed_slots = reversed_prefix[ENTRIES]; @@\n+\n+     // Keep source slots reserved while their read-ahead copies wait.\n+     always @(posedge clk) begin\n+         if (prefetch_fill) begin\n+             prefetch_words[prefetch_waddr] <= words[prefetch_index];\n+             prefetch_reverse[prefetch_waddr] <= reverse_bits[prefetch_index];\n+             if (prefetch_waddr == PREFETCH_LAST)\n+                 prefetch_write_ptr <= {!prefetch_write_wrap, {PREFETCH_AW{1'b0}}};\n+             else\n+                 prefetch_write_ptr <= prefetch_write_ptr + 1'b1;\n+         end\n+\n+         if (prefetch_take) begin\n+             delivery_word <= prefetch_words[prefetch_raddr];\n+             delivery_reverse <= prefetch_reverse[prefetch_raddr];\n+             if (prefetch_raddr == PREFETCH_LAST)\n+                 prefetch_read_ptr <= {!prefetch_read_wrap, {PREFETCH_AW{1'b0}}};\n+             else\n+                 prefetch_read_ptr <= prefetch_read_ptr + 1'b1;\n+         end\n+\n+         if (prefetch_take)\n+             delivery_valid <= 1'b1;\n+         else if (pop)\n+             delivery_valid <= 1'b0;\n+     end\n@@ assert (reversed_occupancy <= CAPACITY); @@\n+\n+     always @(posedge clk)\n+         if (pop)\n+             assert ((delivery_word == words[read_index])\n+                 && (delivery_reverse == reverse_bits[read_index]));",
+  "dispositions": [
+   {
+    "clause": "read_index < CAPACITY",
+    "status": "kept",
+    "replaced_by": [],
+    "reason": "The original read index still identifies the oldest reserved source slot."
+   },
+   {
+    "clause": "write_index < CAPACITY",
+    "status": "kept",
+    "replaced_by": [],
+    "reason": "Original enqueue indexing and wrap behavior are unchanged."
+   },
+   {
+    "clause": "occupancy == occupied_slots",
+    "status": "kept",
+    "replaced_by": [],
+    "reason": "Prefetching does not release source slots; only delivery decrements occupancy."
+   },
+   {
+    "clause": "reversed_occupancy == reversed_slots",
+    "status": "kept",
+    "replaced_by": [],
+    "reason": "Endian occupancy continues to count reserved original slots."
+   },
+   {
+    "clause": "occupancy <= CAPACITY",
+    "status": "superseded",
+    "replaced_by": [
+     "occupancy == occupied_slots"
+    ],
+    "reason": "The structural tally is a sum of ENTRIES Boolean contributions, so equality to that tally implies the capacity bound without repeating an assertion."
+   },
+   {
+    "clause": "reversed_occupancy <= CAPACITY",
+    "status": "superseded",
+    "replaced_by": [
+     "reversed_occupancy == reversed_slots"
+    ],
+    "reason": "The reversed-slot tally has at most ENTRIES unit contributions, so its equality implies the capacity bound without repeating an assertion."
+   }
+  ],
+  "streams": [
+   {
+    "name": "words through read-ahead storage",
+    "inputs": [
+     {
+      "offer": "in_valid",
+      "ready": "in_ready"
+     }
+    ],
+    "delivered": "pop",
+    "held": "occupancy",
+    "flush": ""
+   }
+  ],
+  "invariants": [
+   "read_index < CAPACITY",
+   "write_index < CAPACITY",
+   "occupancy == occupied_slots",
+   "reversed_occupancy == reversed_slots",
+   "prefetch_read_ptr[PREFETCH_AW-1:0] < PREFETCH_DEPTH",
+   "prefetch_write_ptr[PREFETCH_AW-1:0] < PREFETCH_DEPTH",
+   "prefetch_used <= PREFETCH_CAPACITY",
+   "buffered_words <= occupancy",
+   "!delivery_valid || (valid_bits[read_index] && (delivery_word == words[read_index]) && (delivery_reverse == reverse_bits[read_index]))",
+   "!(((0 + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH) < prefetch_used) || (valid_bits[(read_index + delivery_valid + ((0 + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH)) % ENTRIES] && (prefetch_words[0] == words[(read_index + delivery_valid + ((0 + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH)) % ENTRIES]) && (prefetch_reverse[0] == reverse_bits[(read_index + delivery_valid + ((0 + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH)) % ENTRIES]))",
+   "!(((1 + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH) < prefetch_used) || (valid_bits[(read_index + delivery_valid + ((1 + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH)) % ENTRIES] && (prefetch_words[1] == words[(read_index + delivery_valid + ((1 + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH)) % ENTRIES]) && (prefetch_reverse[1] == reverse_bits[(read_index + delivery_valid + ((1 + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH)) % ENTRIES]))",
+   "!(((2 + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH) < prefetch_used) || (valid_bits[(read_index + delivery_valid + ((2 + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH)) % ENTRIES] && (prefetch_words[2] == words[(read_index + delivery_valid + ((2 + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH)) % ENTRIES]) && (prefetch_reverse[2] == reverse_bits[(read_index + delivery_valid + ((2 + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH)) % ENTRIES]))",
+   "!(((3 + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH) < prefetch_used) || (valid_bits[(read_index + delivery_valid + ((3 + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH)) % ENTRIES] && (prefetch_words[3] == words[(read_index + delivery_valid + ((3 + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH)) % ENTRIES]) && (prefetch_reverse[3] == reverse_bits[(read_index + delivery_valid + ((3 + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH)) % ENTRIES]))",
+   "!(((4 + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH) < prefetch_used) || (valid_bits[(read_index + delivery_valid + ((4 + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH)) % ENTRIES] && (prefetch_words[4] == words[(read_index + delivery_valid + ((4 + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH)) % ENTRIES]) && (prefetch_reverse[4] == reverse_bits[(read_index + delivery_valid + ((4 + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH)) % ENTRIES]))",
+   "!(((5 + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH) < prefetch_used) || (valid_bits[(read_index + delivery_valid + ((5 + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH)) % ENTRIES] && (prefetch_words[5] == words[(read_index + delivery_valid + ((5 + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH)) % ENTRIES]) && (prefetch_reverse[5] == reverse_bits[(read_index + delivery_valid + ((5 + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH)) % ENTRIES]))"
+  ],
+  "invariants_compact": [
+   "read_index < CAPACITY",
+   "write_index < CAPACITY",
+   "occupancy == occupied_slots",
+   "reversed_occupancy == reversed_slots",
+   "prefetch_read_ptr[PREFETCH_AW-1:0] < PREFETCH_DEPTH",
+   "prefetch_write_ptr[PREFETCH_AW-1:0] < PREFETCH_DEPTH",
+   "prefetch_used <= PREFETCH_CAPACITY",
+   "buffered_words <= occupancy",
+   "!delivery_valid || (valid_bits[read_index] && (delivery_word == words[read_index]) && (delivery_reverse == reverse_bits[read_index]))",
+   "forall k in 0..5: !(((k + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH) < prefetch_used) || (valid_bits[(read_index + delivery_valid + ((k + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH)) % ENTRIES] && (prefetch_words[k] == words[(read_index + delivery_valid + ((k + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH)) % ENTRIES]) && (prefetch_reverse[k] == reverse_bits[(read_index + delivery_valid + ((k + PREFETCH_DEPTH - prefetch_raddr) % PREFETCH_DEPTH)) % ENTRIES]))"
+  ],
+  "child_verilog": "module netlist_word_endian_queue #(\n    parameter integer WORD_WIDTH = 16,\n    parameter integer ENTRIES = 8,\n    parameter integer PREFETCH_DEPTH = 6\n) (\n    input  wire                  clk,\n    input  wire                  in_valid,\n    output wire                  in_ready,\n    input  wire [WORD_WIDTH-1:0] in_word,\n    input  wire                  in_reverse,\n    output wire                  out_valid,\n    input  wire                  out_ready,\n    output wire [WORD_WIDTH-1:0] out_word,\n    output wire                  out_reverse,\n    output wire [15:0]           o_occupancy,\n    output wire [15:0]           o_reversed_occupancy,\n    output wire [$clog2(PREFETCH_DEPTH+2)-1:0] o_prefetched,\n    output wire [15:0]           o_fetch_pending\n);\n    // WORD_WIDTH is a positive multiple of eight.\n    localparam integer BYTES = WORD_WIDTH / 8;\n    localparam [15:0] CAPACITY = ENTRIES;\n    localparam [15:0] LAST_INDEX = ENTRIES - 1;\n    localparam integer PREFETCH_AW = $clog2(PREFETCH_DEPTH);\n    localparam integer SOURCE_AW = (ENTRIES > 1)\n        ? $clog2(ENTRIES) : 1;\n    localparam [PREFETCH_AW-1:0] PREFETCH_LAST = PREFETCH_DEPTH - 1;\n    localparam [PREFETCH_AW:0] PREFETCH_CAPACITY = PREFETCH_DEPTH;\n\n    reg [WORD_WIDTH-1:0] words [0:ENTRIES-1];\n    reg [ENTRIES-1:0] valid_bits;\n    reg [ENTRIES-1:0] reverse_bits;\n    reg [15:0] read_index;\n    reg [15:0] write_index;\n    reg [15:0] occupancy;\n    reg [15:0] reversed_occupancy;\n    reg armed;\n\n    reg [WORD_WIDTH-1:0] prefetch_words [0:PREFETCH_DEPTH-1];\n    reg [PREFETCH_DEPTH-1:0] prefetch_reverse;\n    reg [PREFETCH_AW:0] prefetch_read_ptr;\n    reg [PREFETCH_AW:0] prefetch_write_ptr;\n    reg [WORD_WIDTH-1:0] delivery_word;\n    reg delivery_reverse;\n    reg delivery_valid;\n\n    integer init_index;\n    initial begin\n        valid_bits = {ENTRIES{1'b0}};\n        reverse_bits = {ENTRIES{1'b0}};\n        read_index = 16'd0;\n        write_index = 16'd0;\n        occupancy = 16'd0;\n        reversed_occupancy = 16'd0;\n        armed = 1'b0;\n        prefetch_read_ptr = {(PREFETCH_AW+1){1'b0}};\n        prefetch_write_ptr = {(PREFETCH_AW+1){1'b0}};\n        prefetch_reverse = {PREFETCH_DEPTH{1'b0}};\n        delivery_word = {WORD_WIDTH{1'b0}};\n        delivery_reverse = 1'b0;\n        delivery_valid = 1'b0;\n        for (init_index = 0; init_index < PREFETCH_DEPTH; init_index = init_index + 1)\n            prefetch_words[init_index] = {WORD_WIDTH{1'b0}};\n        for (init_index = 0; init_index < ENTRIES; init_index = init_index + 1)\n            words[init_index] = {WORD_WIDTH{1'b0}};\n    end\n\n    wire [PREFETCH_AW-1:0] prefetch_raddr;\n    wire [PREFETCH_AW-1:0] prefetch_waddr;\n    wire prefetch_read_wrap;\n    wire prefetch_write_wrap;\n    wire prefetch_empty;\n    wire prefetch_full;\n    wire [PREFETCH_AW:0] prefetch_used;\n    wire [PREFETCH_AW:0] buffered_words;\n    wire [15:0] prefetch_position;\n    wire [SOURCE_AW-1:0] prefetch_index;\n    wire delivery_ready;\n    wire prefetch_take;\n    wire prefetch_fill;\n\n    assign prefetch_raddr = prefetch_read_ptr[PREFETCH_AW-1:0];\n    assign prefetch_waddr = prefetch_write_ptr[PREFETCH_AW-1:0];\n    assign prefetch_read_wrap = prefetch_read_ptr[PREFETCH_AW];\n    assign prefetch_write_wrap = prefetch_write_ptr[PREFETCH_AW];\n    assign prefetch_empty = prefetch_read_ptr == prefetch_write_ptr;\n    assign prefetch_full = (prefetch_raddr == prefetch_waddr)\n        && (prefetch_read_wrap != prefetch_write_wrap);\n    assign prefetch_used = (prefetch_read_wrap == prefetch_write_wrap)\n        ? ({1'b0, prefetch_waddr} - {1'b0, prefetch_raddr})\n        : (PREFETCH_CAPACITY - {1'b0, prefetch_raddr}\n            + {1'b0, prefetch_waddr});\n    assign buffered_words = prefetch_used\n        + {{PREFETCH_AW{1'b0}}, delivery_valid};\n    assign prefetch_position = read_index + buffered_words;\n    assign prefetch_index = (prefetch_position >= CAPACITY)\n        ? prefetch_position - CAPACITY : prefetch_position;\n    assign delivery_ready = !delivery_valid || out_ready;\n    assign prefetch_take = !prefetch_empty && delivery_ready;\n    assign prefetch_fill = !prefetch_full\n        && (buffered_words < occupancy)\n        && valid_bits[prefetch_index];\n\n    // A full queue conservatively waits until the cycle after a removal.\n    assign in_ready = !valid_bits[write_index];\n    assign out_valid = delivery_valid;\n    assign out_reverse = delivery_reverse;\n    assign o_occupancy = occupancy;\n    assign o_reversed_occupancy = reversed_occupancy;\n    assign o_prefetched = buffered_words;\n    assign o_fetch_pending = occupancy - buffered_words;\n\n    wire push = in_valid && in_ready;\n    wire pop = out_valid && out_ready;\n    wire push_reversed = push && in_reverse;\n    wire pop_reversed = pop && reverse_bits[read_index];\n\n    genvar byte_index;\n    generate\n        for (byte_index = 0; byte_index < BYTES; byte_index = byte_index + 1) begin : output_bytes\n            assign out_word[8*byte_index +: 8] = out_reverse\n                ? delivery_word[8*(BYTES-1-byte_index) +: 8]\n                : delivery_word[8*byte_index +: 8];\n        end\n    endgenerate\n\n    // Structural tallies of occupied endian-swap registers.\n    wire [15:0] occupied_prefix [0:ENTRIES];\n    wire [15:0] reversed_prefix [0:ENTRIES];\n    wire [15:0] occupied_slots;\n    wire [15:0] reversed_slots;\n    assign occupied_prefix[0] = 16'd0;\n    assign reversed_prefix[0] = 16'd0;\n\n    genvar slot;\n    generate\n        for (slot = 0; slot < ENTRIES; slot = slot + 1) begin : tallies\n            assign occupied_prefix[slot+1] = occupied_prefix[slot]\n                + (valid_bits[slot] ? 16'd1 : 16'd0);\n            assign reversed_prefix[slot+1] = reversed_prefix[slot]\n                + ((valid_bits[slot] && reverse_bits[slot]) ? 16'd1 : 16'd0);\n        end\n    endgenerate\n    assign occupied_slots = occupied_prefix[ENTRIES];\n    assign reversed_slots = reversed_prefix[ENTRIES];\n\n    // Keep source slots reserved while their read-ahead copies wait.\n    always @(posedge clk) begin\n        if (prefetch_fill) begin\n            prefetch_words[prefetch_waddr] <= words[prefetch_index];\n            prefetch_reverse[prefetch_waddr] <= reverse_bits[prefetch_index];\n            if (prefetch_waddr == PREFETCH_LAST)\n                prefetch_write_ptr <= {!prefetch_write_wrap, {PREFETCH_AW{1'b0}}};\n            else\n                prefetch_write_ptr <= prefetch_write_ptr + 1'b1;\n        end\n\n        if (prefetch_take) begin\n            delivery_word <= prefetch_words[prefetch_raddr];\n            delivery_reverse <= prefetch_reverse[prefetch_raddr];\n            if (prefetch_raddr == PREFETCH_LAST)\n                prefetch_read_ptr <= {!prefetch_read_wrap, {PREFETCH_AW{1'b0}}};\n            else\n                prefetch_read_ptr <= prefetch_read_ptr + 1'b1;\n        end\n\n        if (prefetch_take)\n            delivery_valid <= 1'b1;\n        else if (pop)\n            delivery_valid <= 1'b0;\n    end\n\n    always @(posedge clk) begin\n        if (push) begin\n            words[write_index] <= in_word;\n            reverse_bits[write_index] <= in_reverse;\n            valid_bits[write_index] <= 1'b1;\n            write_index <= (write_index == LAST_INDEX)\n                ? 16'd0 : write_index + 16'd1;\n            armed <= 1'b1;\n        end\n\n        if (pop) begin\n            valid_bits[read_index] <= 1'b0;\n            read_index <= (read_index == LAST_INDEX)\n                ? 16'd0 : read_index + 16'd1;\n        end\n\n        case ({push, pop})\n            2'b10: occupancy <= occupancy + 16'd1;\n            2'b01: occupancy <= occupancy - 16'd1;\n            default: occupancy <= occupancy;\n        endcase\n\n        case ({push_reversed, pop_reversed})\n            2'b10: reversed_occupancy <= reversed_occupancy + 16'd1;\n            2'b01: reversed_occupancy <= reversed_occupancy - 16'd1;\n            default: reversed_occupancy <= reversed_occupancy;\n        endcase\n    end\n\n    // Scope begins with the first accepted serialization word.\n    always @(posedge clk)\n        if (armed)\n            assert (occupancy <= CAPACITY);\n\n    always @(posedge clk)\n        if (armed)\n            assert (reversed_occupancy <= CAPACITY);\n\n    always @(posedge clk)\n        if (pop)\n            assert ((delivery_word == words[read_index])\n                && (delivery_reverse == reverse_bits[read_index]));\nendmodule\n",
+  "new_inputs": [],
+  "own_property": "(delivery_word == words[read_index])\n                && (delivery_reverse == reverse_bits[read_index])",
+  "p2_new_ids": [
+   "delivery_reverse",
+   "delivery_word",
+   "read_index",
+   "reverse_bits",
+   "words"
+  ],
+  "parent_state_bits": 209,
+  "child_state_bits": 337,
+  "state_grew": true,
+  "new_identifiers": [
+   "PREFETCH_AW",
+   "PREFETCH_CAPACITY",
+   "PREFETCH_DEPTH",
+   "PREFETCH_LAST",
+   "SOURCE_AW",
+   "buffered_words",
+   "clog2",
+   "delivery_ready",
+   "delivery_reverse",
+   "delivery_valid",
+   "delivery_word",
+   "o_fetch_pending",
+   "o_prefetched",
+   "prefetch_empty",
+   "prefetch_fill",
+   "prefetch_full",
+   "prefetch_index",
+   "prefetch_position",
+   "prefetch_raddr",
+   "prefetch_read_ptr",
+   "prefetch_read_wrap",
+   "prefetch_reverse",
+   "prefetch_take",
+   "prefetch_used",
+   "prefetch_waddr",
+   "prefetch_words",
+   "prefetch_write_ptr",
+   "prefetch_write_wrap"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2026-12-30_00h17m28s_t012_d0_011_2d877c",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 2.3,
+   "reset": null,
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run1/grow/proofs/2026-12-30_00h17m28s_t012_d0_011_2d877c/nothing_lost/nothing_lost_bmc_dea39dd8/job"
+  },
+  "freeze_check": {
+   "result": "moves",
+   "moved": 1512,
+   "still": 0,
+   "last_move": 1999,
+   "quiet": {
+    "bursts": [
+     1,
+     2,
+     4
+    ],
+    "stuck": false
+   },
+   "channels": [
+    {
+     "name": "in",
+     "valid": "in_valid",
+     "ready": "in_ready",
+     "side": "in"
+    },
+    {
+     "name": "out",
+     "valid": "out_valid",
+     "ready": "out_ready",
+     "side": "out"
+    }
+   ]
+  },
+  "p2_unaided_tier": "TIMEOUT",
+  "p2_unaided_result": {
+   "tier": 1,
+   "reason": "prove run hit sby timeout (300s)",
+   "runs": [
+    {
+     "mode": "prove",
+     "rc": 8,
+     "depth": 20,
+     "engine": "smtbmc yices",
+     "duration_s": 302.0464113400003,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run1/grow/proofs/2026-12-30_00h17m28s_t012_d0_011_2d877c/p2_alone/netlist_word_endian_queue_prove_76e2dd5c/job",
+     "log_excerpt": "SBY  0:23:55 [job] engine_0.induction: ##   0:00:00  Trying induction in step 8..\nSBY  0:23:55 [job] engine_0.induction: ##   0:00:00  Trying induction in step 7..\nSBY  0:23:55 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY  0:23:55 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 9..\nSBY  0:23:55 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY  0:23:55 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY  0:23:56 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 10..\nSBY  0:23:56 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 10..\nSBY  0:23:59 [job] engine_0.induction: ##   0:00:04  Trying induction in step 4..\nSBY  0:23:59 [job] engine_0.induction: ##   0:00:04  Trying induction in step 3..\nSBY  0:23:59 [job] engine_0.induction: ##   0:00:04  Trying induction in step 2..\nSBY  0:23:59 [job] engine_0.induction: ##   0:00:04  Trying induction in step 1..\nSBY  0:23:59 [job] engine_0.induction: ##   0:00:04  Trying induction in step 0..\nSBY  0:23:59 [job] engine_0.induction: ##   0:00:04  Temporal induction failed!\nSBY  0:23:59 [job] engine_0.induction: ##   0:00:04  Assert failed in netlist_word_endian_queue: netlist_word_endian_queue.sv:213.13-214.67 (_witness_.check_assert_netlist_word_endian_queue_sv_213_137)\nSBY  0:23:59 [job] engine_0.induction: ##   0:00:04  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  0:23:59 [job] engine_0.induction: ##   0:00:04  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  0:23:59 [job] engine_0.induction: ##   0:00:04  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  0:23:59 [job] engine_0.induction: ##   0:00:04  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  0:23:59 [job] engine_0.induction: ##   0:00:04  Status: failed\nSBY  0:23:59 [job] engine_0.induction: finished (returncode=1)\nSBY  0:23:59 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  0:24:02 [job] engine_0.basecase: ##   0:00:08  Checking assumptions in step 11..\nSBY  0:24:02 [job] engine_0.basecase: ##   0:00:08  Checking assertions in step 11..\nSBY  0:24:16 [job] engine_0.basecase: ##   0:00:21  Checking assumptions in step 12..\nSBY  0:24:16 [job] engine_0.basecase: ##   0:00:21  Checking assertions in step 12..\nSBY  0:24:50 [job] engine_0.basecase: ##   0:00:56  Checking assumptions in step 13..\nSBY  0:24:50 [job] engine_0.basecase: ##   0:00:56  Checking assertions in step 13..\nSBY  0:25:50 [job] engine_0.basecase: ##   0:01:56  waiting for solver (1 minute)\nSBY  0:27:55 [job] engine_0.basecase: ##   0:04:00  Checking assumptions in step 14..\nSBY  0:27:55 [job] engine_0.basecase: ##   0:04:00  Checking assertions in step 14..\nSBY  0:28:55 [job] engine_0.basecase: ##   0:05:00  waiting for solver (1 minute)\nSBY  0:28:56 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY  0:28:56 [job] engine_0.basecase: terminating process\nSBY  0:28:56 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY  0:28:56 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:02 (2)\nSBY  0:28:56 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  0:28:56 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  0:28:56 [job] summary:   failed assertion netlist_word_endian_queue._witness_.check_assert_netlist_word_endian_queue_sv_213_137 at netlist_word_endian_queue.sv:213.13-214.67\nSBY  0:28:56 [job] DONE (TIMEOUT, rc=8)",
+     "trace_paths": [
+      "/home/user/graded_oracle/runs/synthlab/2026-12-30_run1/grow/proofs/2026-12-30_00h17m28s_t012_d0_011_2d877c/p2_alone/netlist_word_endian_queue_prove_76e2dd5c/job/engine_0/trace_induct.vcd"
+     ],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": "sby",
+     "notes": [
+      "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)"
+     ],
+     "failed_assert_lines": [
+      213
+     ],
+     "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    buffered_words = 4'h7\n    clk = 1\n    delivery_ready = 0\n    delivery_reverse = 0\n    delivery_valid = 1\n    delivery_word = 16'hcb85\n    in_ready = 1\n    in_reverse = 0\n    in_valid = 1\n    in_word = 16'hcb85\n    init_index = 32'h00000008\n    o_fetch_pending = 16'hfffc\n    o_occupancy = 16'h0003\n    o_prefetched = 3'h7\n    o_reversed_occupancy = 16'h0000\n    occupancy = 16'h0003\n    occupied_prefix<0> = 16'h0000\n    out_ready = 0\n    out_reverse = 0\n    out_valid = 1\n    out_word = 16'hcb85\n    pop = 0\n    pop_reversed = 0\n    prefetch_empty = 0\n    prefetch_fill = 0\n    prefetch_full = 1\n    prefetch_index = 3'h0\n    prefetch_position = 16'h8008\n    prefetch_raddr = 3'h6\n    prefetch_read_ptr = 4'h6\n    prefetch_read_wrap = 0\n    prefetch_reverse = 6'h0c\n    prefetch_take = 0\n    prefetch_used = 4'h6\n    prefetch_waddr = 3'h6\n    prefetch_words<0> = 16'hdb85\n    prefetch_words<1> = 16'hcb85\n    prefetch_words<2> = 16'hdf5d\n    prefetch_words<3> = 16'hcb85\n    prefetch_words<4> = 16'hdb85\n    prefetch_words<5> = 16'bxxxxxxxxxxxxxxxx\n    prefetch_words<6> = 16'hdb85\n    prefetch_words<7> = 16'h5f5d\n    prefetch_write_ptr = 4'he\n    prefetch_write_wrap = 1\n    push = 1\n    push_reversed = 0\n    read_index = 16'h8001\n    reverse_bits = 8'he7\n    reversed_occupancy = 16'h0000\n    reversed_prefix<0> = 16'h0000\n    valid_bits = 8'hf7\n    words<0> = 16'hdb85\n    words<1> = 16'h0000\n    words<2> = 16'hdb85\n    words<3> = 16'h5f5d\n    words<4> = 16'hdb85\n    words<5> = 16'hcb85\n    words<6> = 16'hcb85\n    words<7> = 16'hcb85\n    write_index = 16'h2001\n  At failure (step 21):\n    buffered_words = 4'h4\n    clk = 1\n    delivery_ready = 0\n    delivery_reverse = 1\n    delivery_valid = 1\n    delivery_word = 16'hcb85\n    in_ready = 1\n    in_reverse = 0\n    in_valid = 0\n    in_word = 16'h0000\n    init_index = 32'h00000008\n    o_fetch_pending = 16'h0002\n    o_occupancy = 16'h0006\n    o_prefetched = 3'h4\n    o_reversed_occupancy = 16'h0000\n    occupancy = 16'h0006\n    occupied_prefix<0> = 16'h0000\n    out_ready = 0\n    out_reverse = 1\n    out_valid = 1\n    out_word = 16'h85cb\n    pop = 0\n    pop_reversed = 0\n    prefetch_empty = 0\n    prefetch_fill = 0\n    prefetch_full = 0\n    prefetch_index = 3'h3\n    prefetch_position = 16'h800b\n    prefetch_raddr = 3'h4\n    prefetch_read_ptr = 4'hc\n    prefetch_read_wrap = 1\n    prefetch_reverse = 6'h0c\n    prefetch_take = 0\n    prefetch_used = 4'h3\n    prefetch_waddr = 3'h7\n    prefetch_words<0> = 16'hdb85\n    prefetch_words<1> = 16'hcb85\n    prefetch_words<2> = 16'hdf5d\n    prefetch_words<3> = 16'hcb85\n    prefetch_words<4> = 16'hdb85\n    prefetch_words<5> = 16'bxxxxxxxxxxxxxxxx\n    prefetch_words<6> = 16'hdb85\n    prefetch_words<7> = 16'h5f5d\n    prefetch_write_ptr = 4'hf\n    prefetch_write_wrap = 1\n    push = 0\n    push_reversed = 0\n    read_index = 16'h8007\n    reverse_bits = 8'he7\n    reversed_occupancy = 16'h0000\n    reversed_prefix<0> = 16'h0000\n    valid_bits = 8'hf7\n    words<0> = 16'hcb85\n    words<1> = 16'hcb85\n    words<2> = 16'hdb85\n    words<3> = 16'h5f5d\n    words<4> = 16'hdb85\n    words<5> = 16'hcb85\n    words<6> = 16'hcb85\n    words<7> = 16'hcb85\n    write_index = 16'h200a",
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run1/grow/proofs/2026-12-30_00h17m28s_t012_d0_011_2d877c/p2_alone/netlist_word_endian_queue_prove_76e2dd5c/job/logfile.txt"
+    }
+   ]
+  },
+  "grade_wall_s": 538.74,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 236.07223087500006,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run1/grow/proofs/2026-12-30_00h17m28s_t012_d0_011_2d877c/with/netlist_word_endian_queue_prove_e45066cb/job",
+      "log_excerpt": "SBY  0:28:57 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY  0:28:57 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 7..\nSBY  0:28:59 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 8..\nSBY  0:28:59 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 8..\nSBY  0:28:59 [job] engine_0.induction: ##   0:00:02  Temporal induction successful.\nSBY  0:28:59 [job] engine_0.induction: ##   0:00:03  Status: passed\nSBY  0:28:59 [job] engine_0.induction: finished (returncode=0)\nSBY  0:28:59 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY  0:29:01 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 9..\nSBY  0:29:01 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 9..\nSBY  0:29:04 [job] engine_0.basecase: ##   0:00:07  Checking assumptions in step 10..\nSBY  0:29:04 [job] engine_0.basecase: ##   0:00:07  Checking assertions in step 10..\nSBY  0:29:10 [job] engine_0.basecase: ##   0:00:13  Checking assumptions in step 11..\nSBY  0:29:10 [job] engine_0.basecase: ##   0:00:13  Checking assertions in step 11..\nSBY  0:29:19 [job] engine_0.basecase: ##   0:00:22  Checking assumptions in step 12..\nSBY  0:29:19 [job] engine_0.basecase: ##   0:00:22  Checking assertions in step 12..\nSBY  0:29:31 [job] engine_0.basecase: ##   0:00:34  Checking assumptions in step 13..\nSBY  0:29:32 [job] engine_0.basecase: ##   0:00:35  Checking assertions in step 13..\nSBY  0:29:45 [job] engine_0.basecase: ##   0:00:48  Checking assumptions in step 14..\nSBY  0:29:45 [job] engine_0.basecase: ##   0:00:49  Checking assertions in step 14..\nSBY  0:30:01 [job] engine_0.basecase: ##   0:01:04  Checking assumptions in step 15..\nSBY  0:30:01 [job] engine_0.basecase: ##   0:01:05  Checking assertions in step 15..\nSBY  0:30:25 [job] engine_0.basecase: ##   0:01:29  Checking assumptions in step 16..\nSBY  0:30:26 [job] engine_0.basecase: ##   0:01:29  Checking assertions in step 16..\nSBY  0:30:56 [job] engine_0.basecase: ##   0:01:59  Checking assumptions in step 17..\nSBY  0:30:56 [job] engine_0.basecase: ##   0:01:59  Checking assertions in step 17..\nSBY  0:31:34 [job] engine_0.basecase: ##   0:02:37  Checking assumptions in step 18..\nSBY  0:31:35 [job] engine_0.basecase: ##   0:02:38  Checking assertions in step 18..\nSBY  0:32:09 [job] engine_0.basecase: ##   0:03:12  Checking assumptions in step 19..\nSBY  0:32:10 [job] engine_0.basecase: ##   0:03:13  Checking assertions in step 19..\nSBY  0:32:52 [job] engine_0.basecase: ##   0:03:55  Status: passed\nSBY  0:32:52 [job] engine_0.basecase: finished (returncode=0)\nSBY  0:32:52 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  0:32:52 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:03:55 (235)\nSBY  0:32:52 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:02:57 (177)\nSBY  0:32:52 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  0:32:52 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY  0:32:52 [job] summary: engine_0 did not produce any traces\nSBY  0:32:52 [job] summary: successful proof by k-induction.\nSBY  0:32:52 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run1/grow/proofs/2026-12-30_00h17m28s_t012_d0_011_2d877c/with/netlist_word_endian_queue_prove_e45066cb/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.9822333120000621,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run1/grow/proofs/2026-12-30_00h17m28s_t012_d0_011_2d877c/with/netlist_word_endian_queue_cover_98e7029d/job",
+      "log_excerpt": "SBY  0:32:53 [job] engine_0: ##   0:00:00  Checking cover reachability in step 0..\nSBY  0:32:53 [job] engine_0: ##   0:00:00  Checking cover reachability in step 1..\nSBY  0:32:53 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY  0:32:53 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at netlist_word_endian_queue: netlist_word_endian_queue.sv:235.5-235.18 (_witness_.check_cover_netlist_word_endian_queue_sv_235_349)\nSBY  0:32:53 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace0.vcd\nSBY  0:32:53 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace0_tb.v\nSBY  0:32:53 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace0.smtc\nSBY  0:32:53 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace0.yw\nSBY  0:32:53 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY  0:32:53 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at netlist_word_endian_queue: netlist_word_endian_queue.sv:236.5-236.71 (_witness_.check_cover_netlist_word_endian_queue_sv_236_350)\nSBY  0:32:53 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY  0:32:53 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY  0:32:53 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY  0:32:53 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY  0:32:53 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY  0:32:53 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY  0:32:53 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY  0:32:53 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY  0:32:53 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY  0:32:53 [job] engine_0: ##   0:00:00  Checking cover reachability in step 7..\nSBY  0:32:53 [job] engine_0: ##   0:00:00  Checking cover reachability in step 8..\nSBY  0:32:53 [job] engine_0: ##   0:00:00  Checking cover reachability in step 9..\nSBY  0:32:53 [job] engine_0: ##   0:00:00  Reached cover statement in step 9 at netlist_word_endian_queue: netlist_word_endian_queue.sv:237.5-237.71 (_witness_.check_cover_netlist_word_endian_queue_sv_237_355)\nSBY  0:32:53 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY  0:32:53 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY  0:32:53 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY  0:32:53 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY  0:32:53 [job] engine_0: ##   0:00:00  Status: passed\nSBY  0:32:53 [job] engine_0: finished (returncode=0)\nSBY  0:32:53 [job] engine_0: Status returned by engine: pass\nSBY  0:32:53 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  0:32:53 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  0:32:53 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY  0:32:53 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY  0:32:53 [job] summary:   reached cover statement netlist_word_endian_queue._witness_.check_cover_netlist_word_endian_queue_sv_235_349 at netlist_word_endian_queue.sv:235.5-235.18 step 2\nSBY  0:32:53 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY  0:32:53 [job] summary:   reached cover statement netlist_word_endian_queue._witness_.check_cover_netlist_word_endian_queue_sv_236_350 at netlist_word_endian_queue.sv:236.5-236.71 step 2\nSBY  0:32:53 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY  0:32:53 [job] summary:   reached cover statement netlist_word_endian_queue._witness_.check_cover_netlist_word_endian_queue_sv_237_355 at netlist_word_endian_queue.sv:237.5-237.71 step 9\nSBY  0:32:53 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-30_run1/grow/proofs/2026-12-30_00h17m28s_t012_d0_011_2d877c/with/netlist_word_endian_queue_cover_98e7029d/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-30_run1/grow/proofs/2026-12-30_00h17m28s_t012_d0_011_2d877c/with/netlist_word_endian_queue_cover_98e7029d/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-30_run1/grow/proofs/2026-12-30_00h17m28s_t012_d0_011_2d877c/with/netlist_word_endian_queue_cover_98e7029d/job/engine_0/trace2.vcd"
+      ],
+      "reached_covers": [
+       "armed",
+       "armed && occupancy == 16'd1 && reversed_occupancy == 16'd1",
+       "armed && occupancy == 16'd8 && reversed_occupancy == 16'd8"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    armed = 0\n    buffered_words = 4'h0\n    clk = 1\n    delivery_ready = 1\n    delivery_reverse = 0\n    delivery_valid = 0\n    delivery_word = 16'h0000\n    in_ready = 1\n    in_reverse = 0\n    in_valid = 1\n    in_word = 16'h0000\n    init_index = 32'h00000008\n    o_fetch_pending = 16'h0000\n    o_occupancy = 16'h0000\n    o_prefetched = 3'h0\n    o_reversed_occupancy = 16'h0000\n    occupancy = 16'h0000\n    occupied_prefix<0> = 16'h0000\n    out_ready = 0\n    out_reverse = 0\n    out_valid = 0\n    out_word = 16'h0000\n    pop = 0\n    pop_reversed = 0\n    prefetch_empty = 1\n    prefetch_fill = 0\n    prefetch_full = 0\n    prefetch_index = 3'h0\n    prefetch_position = 16'h0000\n    prefetch_raddr = 3'h0\n    prefetch_read_ptr = 4'h0\n    prefetch_read_wrap = 0\n    prefetch_reverse = 6'h00\n    prefetch_take = 0\n    prefetch_used = 4'h0\n    prefetch_waddr = 3'h0\n    prefetch_words<0> = 16'h0000\n    prefetch_words<1> = 16'h0000\n    prefetch_words<2> = 16'h0000\n    prefetch_words<3> = 16'h0000\n    prefetch_words<4> = 16'h0000\n    prefetch_words<5> = 16'h0000\n    prefetch_write_ptr = 4'h0\n    prefetch_write_wrap = 0\n    push = 1\n    push_reversed = 0\n    read_index = 16'h0000\n    reverse_bits = 8'h00\n    reversed_occupancy = 16'h0000\n    reversed_prefix<0> = 16'h0000\n    valid_bits = 8'h00\n    words<0> = 16'h0000\n    words<1> = 16'h0000\n    words<2> = 16'h0000\n    words<3> = 16'h0000\n    words<4> = 16'h0000\n    words<5> = 16'h0000\n    write_index = 16'h0000\n  At cover reached (step 3):\n    armed = 1\n    buffered_words = 4'h1\n    clk = 1\n    delivery_ready = 1\n    delivery_reverse = 0\n    delivery_valid = 0\n    delivery_word = 16'h0000\n    in_ready = 1\n    in_reverse = 0\n    in_valid = 0\n    in_word = 16'h0000\n    init_index = 32'h00000008\n    o_fetch_pending = 16'h0000\n    o_occupancy = 16'h0001\n    o_prefetched = 3'h1\n    o_reversed_occupancy = 16'h0000\n    occupancy = 16'h0001\n    occupied_prefix<0> = 16'h0000\n    out_ready = 0\n    out_reverse = 0\n    out_valid = 0\n    out_word = 16'h0000\n    pop = 0\n    pop_reversed = 0\n    prefetch_empty = 0\n    prefetch_fill = 0\n    prefetch_full = 0\n    prefetch_index = 3'h1\n    prefetch_position = 16'h0001\n    prefetch_raddr = 3'h0\n    prefetch_read_ptr = 4'h0\n    prefetch_read_wrap = 0\n    prefetch_reverse = 6'h00\n    prefetch_take = 1\n    prefetch_used = 4'h1\n    prefetch_waddr = 3'h1\n    prefetch_words<0> = 16'h0000\n    prefetch_words<1> = 16'h0000\n    prefetch_words<2> = 16'h0000\n    prefetch_words<3> = 16'h0000\n    prefetch_words<4> = 16'h0000\n    prefetch_words<5> = 16'h0000\n    prefetch_write_ptr = 4'h1\n    prefetch_write_wrap = 0\n    push = 0\n    push_reversed = 0\n    read_index = 16'h0000\n    reverse_bits = 8'h00\n    reversed_occupancy = 16'h0000\n    reversed_prefix<0> = 16'h0000\n    valid_bits = 8'h01\n    words<0> = 16'h0000\n    words<1> = 16'h0000\n    words<2> = 16'h0000\n    words<3> = 16'h0000\n    words<4> = 16'h0000\n    words<5> = 16'h0000\n    write_index = 16'h0001",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run1/grow/proofs/2026-12-30_00h17m28s_t012_d0_011_2d877c/with/netlist_word_endian_queue_cover_98e7029d/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 1,
+    "reason": "prove run hit sby timeout (300s)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 301.36960903,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run1/grow/proofs/2026-12-30_00h17m28s_t012_d0_011_2d877c/without/netlist_word_endian_queue_prove_32e8d8b8/job",
+      "log_excerpt": "SBY  0:32:54 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY  0:32:54 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY  0:32:55 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 9..\nSBY  0:32:55 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 9..\nSBY  0:32:56 [job] engine_0.induction: ##   0:00:01  Trying induction in step 8..\nSBY  0:32:56 [job] engine_0.induction: ##   0:00:02  Trying induction in step 7..\nSBY  0:32:56 [job] engine_0.induction: ##   0:00:02  Trying induction in step 6..\nSBY  0:32:56 [job] engine_0.induction: ##   0:00:02  Trying induction in step 5..\nSBY  0:32:58 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 10..\nSBY  0:32:58 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 10..\nSBY  0:33:09 [job] engine_0.basecase: ##   0:00:14  Checking assumptions in step 11..\nSBY  0:33:09 [job] engine_0.basecase: ##   0:00:14  Checking assertions in step 11..\nSBY  0:33:12 [job] engine_0.induction: ##   0:00:18  Trying induction in step 4..\nSBY  0:33:17 [job] engine_0.induction: ##   0:00:23  Trying induction in step 3..\nSBY  0:33:38 [job] engine_0.induction: ##   0:00:44  Trying induction in step 2..\nSBY  0:33:38 [job] engine_0.induction: ##   0:00:44  Trying induction in step 1..\nSBY  0:33:39 [job] engine_0.induction: ##   0:00:45  Trying induction in step 0..\nSBY  0:33:39 [job] engine_0.induction: ##   0:00:45  Temporal induction failed!\nSBY  0:33:39 [job] engine_0.induction: ##   0:00:45  Assert failed in netlist_word_endian_queue: netlist_word_endian_queue.sv:213.13-214.67 (_witness_.check_assert_netlist_word_endian_queue_sv_213_141)\nSBY  0:33:39 [job] engine_0.induction: ##   0:00:45  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  0:33:40 [job] engine_0.induction: ##   0:00:45  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  0:33:40 [job] engine_0.induction: ##   0:00:45  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  0:33:40 [job] engine_0.induction: ##   0:00:45  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  0:33:40 [job] engine_0.induction: ##   0:00:45  Status: failed\nSBY  0:33:40 [job] engine_0.induction: finished (returncode=1)\nSBY  0:33:40 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  0:33:47 [job] engine_0.basecase: ##   0:00:53  Checking assumptions in step 12..\nSBY  0:33:47 [job] engine_0.basecase: ##   0:00:53  Checking assertions in step 12..\nSBY  0:34:47 [job] engine_0.basecase: ##   0:01:53  waiting for solver (1 minute)\nSBY  0:35:09 [job] engine_0.basecase: ##   0:02:15  Checking assumptions in step 13..\nSBY  0:35:09 [job] engine_0.basecase: ##   0:02:15  Checking assertions in step 13..\nSBY  0:36:09 [job] engine_0.basecase: ##   0:03:15  waiting for solver (1 minute)\nSBY  0:37:55 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY  0:37:55 [job] engine_0.basecase: terminating process\nSBY  0:37:55 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY  0:37:55 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:26 (26)\nSBY  0:37:55 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  0:37:55 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  0:37:55 [job] summary:   failed assertion netlist_word_endian_queue._witness_.check_assert_netlist_word_endian_queue_sv_213_141 at netlist_word_endian_queue.sv:213.13-214.67\nSBY  0:37:55 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-30_run1/grow/proofs/2026-12-30_00h17m28s_t012_d0_011_2d877c/without/netlist_word_endian_queue_prove_32e8d8b8/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": "sby",
+      "notes": [
+       "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       213
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    armed = 1\n    buffered_words = 4'h5\n    clk = 1\n    delivery_ready = 0\n    delivery_reverse = 0\n    delivery_valid = 1\n    delivery_word = 16'h8101\n    in_ready = 1\n    in_reverse = 0\n    in_valid = 0\n    in_word = 16'h0000\n    init_index = 32'h00000008\n    o_fetch_pending = 16'hfffe\n    o_occupancy = 16'h0003\n    o_prefetched = 3'h5\n    o_reversed_occupancy = 16'h0006\n    occupancy = 16'h0003\n    occupied_prefix<0> = 16'h0000\n    out_ready = 0\n    out_reverse = 0\n    out_valid = 1\n    out_word = 16'h8101\n    pop = 0\n    pop_reversed = 0\n    prefetch_empty = 0\n    prefetch_fill = 0\n    prefetch_full = 0\n    prefetch_index = 3'h1\n    prefetch_position = 16'h8009\n    prefetch_raddr = 3'h6\n    prefetch_read_ptr = 4'h6\n    prefetch_read_wrap = 0\n    prefetch_reverse = 6'h00\n    prefetch_take = 0\n    prefetch_used = 4'h4\n    prefetch_waddr = 3'h4\n    prefetch_words<0> = 16'h9af7\n    prefetch_words<1> = 16'hbaf5\n    prefetch_words<2> = 16'h0100\n    prefetch_words<3> = 16'h0100\n    prefetch_words<4> = 16'bxxxxxxxxxxxxxxxx\n    prefetch_words<5> = 16'bxxxxxxxxxxxxxxxx\n    prefetch_words<6> = 16'h9af7\n    prefetch_words<7> = 16'h9af5\n    prefetch_write_ptr = 4'hc\n    prefetch_write_wrap = 1\n    push = 0\n    push_reversed = 0\n    read_index = 16'h8004\n    reverse_bits = 8'h80\n    reversed_occupancy = 16'h0006\n    reversed_prefix<0> = 16'h0000\n    valid_bits = 8'he0\n    words<0> = 16'h9abc\n    words<1> = 16'hbaf5\n    words<2> = 16'bxxxxxxxxxxxxxxxx\n    words<3> = 16'h9abc\n    words<4> = 16'h8101\n    words<5> = 16'h9af7\n    words<6> = 16'h9af5\n    words<7> = 16'h9af7\n    write_index = 16'hffff\n  At failure (step 21):\n    armed = 1\n    buffered_words = 4'h4\n    clk = 1\n    delivery_ready = 0\n    delivery_reverse = 0\n    delivery_valid = 1\n    delivery_word = 16'h0100\n    in_ready = 0\n    in_reverse = 0\n    in_valid = 0\n    in_word = 16'h0000\n    init_index = 32'h00000008\n    o_fetch_pending = 16'h0000\n    o_occupancy = 16'h0004\n    o_prefetched = 3'h4\n    o_reversed_occupancy = 16'h0008\n    occupancy = 16'h0004\n    occupied_prefix<0> = 16'h0000\n    out_ready = 0\n    out_reverse = 0\n    out_valid = 1\n    out_word = 16'h0100\n    pop = 0\n    pop_reversed = 0\n    prefetch_empty = 0\n    prefetch_fill = 0\n    prefetch_full = 0\n    prefetch_index = 3'h5\n    prefetch_position = 16'h800d\n    prefetch_raddr = 3'h3\n    prefetch_read_ptr = 4'hb\n    prefetch_read_wrap = 1\n    prefetch_reverse = 6'h10\n    prefetch_take = 0\n    prefetch_used = 4'h3\n    prefetch_waddr = 3'h0\n    prefetch_words<0> = 16'h9af7\n    prefetch_words<1> = 16'hbaf5\n    prefetch_words<2> = 16'h0100\n    prefetch_words<3> = 16'h0100\n    prefetch_words<4> = 16'h9abc\n    prefetch_words<5> = 16'h8101\n    prefetch_words<6> = 16'h9af7\n    prefetch_words<7> = 16'h9af5\n    prefetch_write_ptr = 4'h0\n    prefetch_write_wrap = 0\n    push = 0\n    push_reversed = 0\n    read_index = 16'h8009\n    reverse_bits = 8'h8c\n    reversed_occupancy = 16'h0008\n    reversed_prefix<0> = 16'h0000\n    valid_bits = 8'hff\n    words<0> = 16'h9abc\n    words<1> = 16'h9af5\n    words<2> = 16'h8101\n    words<3> = 16'h9abc\n    words<4> = 16'h8101\n    words<5> = 16'h9af7\n    words<6> = 16'h9af5\n    words<7> = 16'h9af7\n    write_index = 16'h0005",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run1/grow/proofs/2026-12-30_00h17m28s_t012_d0_011_2d877c/without/netlist_word_endian_queue_prove_32e8d8b8/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "new_shapes": [
+   "! ( ( ( N + id - id ) % id ) < id ) || ( id [ ( id + id + ( ( N + id - id ) % id ) ) % id ] && ( id [ N ] == id [ ( id + id + ( ( N + id - id ) % id ) ) % id ] ) && ( id [ N ] == id [ ( id + id + ( ( N + id - id ) % id ) ) % id ] ) )",
+   "! id || ( id [ id ] && ( id == id [ id ] ) && ( id == id [ id ] ) )",
+   "id [ id - N : N ] < id"
+  ],
+  "grew_by": 0.857,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  }
+ },
+ "label": {
+  "key": "2026-12-30_run1_d1_012",
+  "label": "weak",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 6748,
+   "output": 163
+  },
+  "stop": "ok",
+  "parent_key": "2026-12-30_run1_d0_011",
+  "parent_label": "good",
+  "reason": "The step piles another buffer onto the existing queue, copying words without adding capacity or a distinct processing function.",
+  "concern": "Source slots remain reserved until delivery, preventing overwrite; output validity does not depend on receiver readiness, so waiting receivers do not cause deadlock.",
+  "stored_data_facts": true,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "Endian-swap register: Stores a multi-byte word and presents it on its output in either its natural or byte-reversed order, depending on an endianness control bit it also keeps."
+ ],
+ "parents": [
+  {
+   "id": "2026-12-30_run1_d0_011",
+   "invariants": [
+    "read_index < CAPACITY",
+    "write_index < CAPACITY",
+    "occupancy == occupied_slots",
+    "reversed_occupancy == reversed_slots",
+    "occupancy <= CAPACITY",
+    "reversed_occupancy <= CAPACITY"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2026-12-30_run1_d0_011",
+  "verilog": "module netlist_word_endian_queue #(\n    parameter integer WORD_WIDTH = 16,\n    parameter integer ENTRIES = 8\n) (\n    input  wire                  clk,\n    input  wire                  in_valid,\n    output wire                  in_ready,\n    input  wire [WORD_WIDTH-1:0] in_word,\n    input  wire                  in_reverse,\n    output wire                  out_valid,\n    input  wire                  out_ready,\n    output wire [WORD_WIDTH-1:0] out_word,\n    output wire                  out_reverse,\n    output wire [15:0]           o_occupancy,\n    output wire [15:0]           o_reversed_occupancy\n);\n    // WORD_WIDTH is a positive multiple of eight.\n    localparam integer BYTES = WORD_WIDTH / 8;\n    localparam [15:0] CAPACITY = ENTRIES;\n    localparam [15:0] LAST_INDEX = ENTRIES - 1;\n\n    reg [WORD_WIDTH-1:0] words [0:ENTRIES-1];\n    reg [ENTRIES-1:0] valid_bits;\n    reg [ENTRIES-1:0] reverse_bits;\n    reg [15:0] read_index;\n    reg [15:0] write_index;\n    reg [15:0] occupancy;\n    reg [15:0] reversed_occupancy;\n    reg armed;\n\n    integer init_index;\n    initial begin\n        valid_bits = {ENTRIES{1'b0}};\n        reverse_bits = {ENTRIES{1'b0}};\n        read_index = 16'd0;\n        write_index = 16'd0;\n        occupancy = 16'd0;\n        reversed_occupancy = 16'd0;\n        armed = 1'b0;\n        for (init_index = 0; init_index < ENTRIES; init_index = init_index + 1)\n            words[init_index] = {WORD_WIDTH{1'b0}};\n    end\n\n    // A full queue conservatively waits until the cycle after a removal.\n    assign in_ready = !valid_bits[write_index];\n    assign out_valid = valid_bits[read_index];\n    assign out_reverse = reverse_bits[read_index];\n    assign o_occupancy = occupancy;\n    assign o_reversed_occupancy = reversed_occupancy;\n\n    wire push = in_valid && in_ready;\n    wire pop = out_valid && out_ready;\n    wire push_reversed = push && in_reverse;\n    wire pop_reversed = pop && reverse_bits[read_index];\n\n    genvar byte_index;\n    generate\n        for (byte_index = 0; byte_index < BYTES; byte_index = byte_index + 1) begin : output_bytes\n            assign out_word[8*byte_index +: 8] = out_reverse\n                ? words[read_index][8*(BYTES-1-byte_index) +: 8]\n                : words[read_index][8*byte_index +: 8];\n        end\n    endgenerate\n\n    // Structural tallies of occupied endian-swap registers.\n    wire [15:0] occupied_prefix [0:ENTRIES];\n    wire [15:0] reversed_prefix [0:ENTRIES];\n    wire [15:0] occupied_slots;\n    wire [15:0] reversed_slots;\n    assign occupied_prefix[0] = 16'd0;\n    assign reversed_prefix[0] = 16'd0;\n\n    genvar slot;\n    generate\n        for (slot = 0; slot < ENTRIES; slot = slot + 1) begin : tallies\n            assign occupied_prefix[slot+1] = occupied_prefix[slot]\n                + (valid_bits[slot] ? 16'd1 : 16'd0);\n            assign reversed_prefix[slot+1] = reversed_prefix[slot]\n                + ((valid_bits[slot] && reverse_bits[slot]) ? 16'd1 : 16'd0);\n        end\n    endgenerate\n    assign occupied_slots = occupied_prefix[ENTRIES];\n    assign reversed_slots = reversed_prefix[ENTRIES];\n\n    always @(posedge clk) begin\n        if (push) begin\n            words[write_index] <= in_word;\n            reverse_bits[write_index] <= in_reverse;\n            valid_bits[write_index] <= 1'b1;\n            write_index <= (write_index == LAST_INDEX)\n                ? 16'd0 : write_index + 16'd1;\n            armed <= 1'b1;\n        end\n\n        if (pop) begin\n            valid_bits[read_index] <= 1'b0;\n            read_index <= (read_index == LAST_INDEX)\n                ? 16'd0 : read_index + 16'd1;\n        end\n\n        case ({push, pop})\n            2'b10: occupancy <= occupancy + 16'd1;\n            2'b01: occupancy <= occupancy - 16'd1;\n            default: occupancy <= occupancy;\n        endcase\n\n        case ({push_reversed, pop_reversed})\n            2'b10: reversed_occupancy <= reversed_occupancy + 16'd1;\n            2'b01: reversed_occupancy <= reversed_occupancy - 16'd1;\n            default: reversed_occupancy <= reversed_occupancy;\n        endcase\n    end\n\n    // Scope begins with the first accepted serialization word.\n    always @(posedge clk)\n        if (armed)\n            assert (occupancy <= CAPACITY);\n\n    always @(posedge clk)\n        if (armed)\n            assert (reversed_occupancy <= CAPACITY);\nendmodule\n"
+ },
+ "closest_logic": [
+  {
+   "id": "2026-12-30_run1_d0_011",
+   "verilog": "module netlist_word_endian_queue #(\n    parameter integer WORD_WIDTH = 16,\n    parameter integer ENTRIES = 8\n) (\n    input  wire                  clk,\n    input  wire                  in_valid,\n    output wire                  in_ready,\n    input  wire [WORD_WIDTH-1:0] in_word,\n    input  wire                  in_reverse,\n    output wire                  out_valid,\n    input  wire                  out_ready,\n    output wire [WORD_WIDTH-1:0] out_word,\n    output wire                  out_reverse,\n    output wire [15:0]           o_occupancy,\n    output wire [15:0]           o_reversed_occupancy\n);\n    // WORD_WIDTH is a positive multiple of eight.\n    localparam integer BYTES = WORD_WIDTH / 8;\n    localparam [15:0] CAPACITY = ENTRIES;\n    localparam [15:0] LAST_INDEX = ENTRIES - 1;\n\n    reg [WORD_WIDTH-1:0] words [0:ENTRIES-1];\n    reg [ENTRIES-1:0] valid_bits;\n    reg [ENTRIES-1:0] reverse_bits;\n    reg [15:0] read_index;\n    reg [15:0] write_index;\n    reg [15:0] occupancy;\n    reg [15:0] reversed_occupancy;\n    reg armed;\n\n    integer init_index;\n    initial begin\n        valid_bits = {ENTRIES{1'b0}};\n        reverse_bits = {ENTRIES{1'b0}};\n        read_index = 16'd0;\n        write_index = 16'd0;\n        occupancy = 16'd0;\n        reversed_occupancy = 16'd0;\n        armed = 1'b0;\n        for (init_index = 0; init_index < ENTRIES; init_index = init_index + 1)\n            words[init_index] = {WORD_WIDTH{1'b0}};\n    end\n\n    // A full queue conservatively waits until the cycle after a removal.\n    assign in_ready = !valid_bits[write_index];\n    assign out_valid = valid_bits[read_index];\n    assign out_reverse = reverse_bits[read_index];\n    assign o_occupancy = occupancy;\n    assign o_reversed_occupancy = reversed_occupancy;\n\n    wire push = in_valid && in_ready;\n    wire pop = out_valid && out_ready;\n    wire push_reversed = push && in_reverse;\n    wire pop_reversed = pop && reverse_bits[read_index];\n\n    genvar byte_index;\n    generate\n        for (byte_index = 0; byte_index < BYTES; byte_index = byte_index + 1) begin : output_bytes\n            assign out_word[8*byte_index +: 8] = out_reverse\n                ? words[read_index][8*(BYTES-1-byte_index) +: 8]\n                : words[read_index][8*byte_index +: 8];\n        end\n    endgenerate\n\n    // Structural tallies of occupied endian-swap registers.\n    wire [15:0] occupied_prefix [0:ENTRIES];\n    wire [15:0] reversed_prefix [0:ENTRIES];\n    wire [15:0] occupied_slots;\n    wire [15:0] reversed_slots;\n    assign occupied_prefix[0] = 16'd0;\n    assign reversed_prefix[0] = 16'd0;\n\n    genvar slot;\n    generate\n        for (slot = 0; slot < ENTRIES; slot = slot + 1) begin : tallies\n            assign occupied_prefix[slot+1] = occupied_prefix[slot]\n                + (valid_bits[slot] ? 16'd1 : 16'd0);\n            assign reversed_prefix[slot+1] = reversed_prefix[slot]\n                + ((valid_bits[slot] && reverse_bits[slot]) ? 16'd1 : 16'd0);\n        end\n    endgenerate\n    assign occupied_slots = occupied_prefix[ENTRIES];\n    assign reversed_slots = reversed_prefix[ENTRIES];\n\n    always @(posedge clk) begin\n        if (push) begin\n            words[write_index] <= in_word;\n            reverse_bits[write_index] <= in_reverse;\n            valid_bits[write_index] <= 1'b1;\n            write_index <= (write_index == LAST_INDEX)\n                ? 16'd0 : write_index + 16'd1;\n            armed <= 1'b1;\n        end\n\n        if (pop) begin\n            valid_bits[read_index] <= 1'b0;\n            read_index <= (read_index == LAST_INDEX)\n                ? 16'd0 : read_index + 16'd1;\n        end\n\n        case ({push, pop})\n            2'b10: occupancy <= occupancy + 16'd1;\n            2'b01: occupancy <= occupancy - 16'd1;\n            default: occupancy <= occupancy;\n        endcase\n\n        case ({push_reversed, pop_reversed})\n            2'b10: reversed_occupancy <= reversed_occupancy + 16'd1;\n            2'b01: reversed_occupancy <= reversed_occupancy - 16'd1;\n            default: reversed_occupancy <= reversed_occupancy;\n        endcase\n    end\n\n    // Scope begins with the first accepted serialization word.\n    always @(posedge clk)\n        if (armed)\n            assert (occupancy <= CAPACITY);\n\n    always @(posedge clk)\n        if (armed)\n            assert (reversed_occupancy <= CAPACITY);\nendmodule\n",
+   "top_module": "netlist_word_endian_queue"
+  }
+ ]
+}

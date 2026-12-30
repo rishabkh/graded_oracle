@@ -212,3 +212,140 @@ def test_the_plan_leaves_them_out_too(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "frontier: 2 extendable rows" in out
     assert " on c0_2 " not in out
+
+
+# --- a design that stands still (30 Dec 2026) --------------------------------------
+# In the sprint's first run four of the seven designs that failed "it really
+# does something" were grown from one start that had failed it too, or from
+# its children: a step hardly ever wakes a design that stands still. So with
+# --moves-check a design has to pass that rule before anything is grown from
+# it, or combined with it.
+
+import moves_check                                              # noqa: E402
+
+
+class Look:
+    """Stands in for the check: the designs named here do not pass."""
+
+    def __init__(self, still=(), silent=()):
+        self.still, self.silent, self.asked = still, silent, []
+
+    def __call__(self, row, work=None):
+        self.asked.append(row["top_module"])
+        name = row["top_module"]
+        ok = False if name in self.still else \
+            None if name in self.silent else True
+        return type("Result", (), {"ok": ok, "why": "" if ok else "still"})()
+
+
+def test_a_design_that_stands_still_is_not_grown(command, monkeypatch,
+                                                 capsys, tmp_path):
+    look = Look(still=["m_c0_2"], silent=["m_c0_3"])
+    monkeypatch.setattr(moves_check, "_busy", look)
+    assert command(["--moves-check"])["left_out"] == {"c0_2", "c0_3"}
+    out = capsys.readouterr().out
+    assert "2 of 4 designs are left out" in out and "c0_2" in out
+    assert batch.NOT_GROWN == frozenset()
+
+
+def test_without_the_switch_nothing_is_looked_at(command, monkeypatch):
+    look = Look(still=["m_c0_2"])
+    monkeypatch.setattr(moves_check, "_busy", look)
+    assert command([])["left_out"] == frozenset() and look.asked == []
+
+
+def test_a_design_already_left_out_is_not_looked_at(command, tmp_path,
+                                                    monkeypatch):
+    look = Look()
+    monkeypatch.setattr(moves_check, "_busy", look)
+    labels = labels_file(tmp_path, ("c0_1", "good"), ("c0_2", "wrong"))
+    command(["--labels", str(labels), "--moves-check"])
+    assert sorted(look.asked) == ["m_c0_1", "m_c1_000"]
+
+
+def test_a_design_is_looked_at_once_in_all_runs(command, monkeypatch):
+    look = Look(still=["m_c0_2"])
+    monkeypatch.setattr(moves_check, "_busy", look)
+    command(["--moves-check"])
+    assert command(["--moves-check"])["left_out"] == {"c0_2"}
+    assert len(look.asked) == 4
+
+
+def test_a_design_that_got_no_answer_is_not_asked_again(command, monkeypatch):
+    """That search can take 10 minutes, and a batch grows in several runs."""
+    look = Look(silent=["m_c0_2"])
+    monkeypatch.setattr(moves_check, "_busy", look)
+    command(["--moves-check"])
+    assert command(["--moves-check"])["left_out"] == {"c0_2"}
+    assert look.asked.count("m_c0_2") == 1
+
+
+def test_a_check_that_broke_is_tried_again_in_the_next_run(command,
+                                                           monkeypatch):
+    def boom(row, work):
+        raise OSError("no such tool")
+    monkeypatch.setattr(moves_check, "_busy", boom)
+    assert len(command(["--moves-check"])["left_out"]) == 4
+    monkeypatch.setattr(moves_check, "_busy", Look())
+    assert command(["--moves-check"])["left_out"] == frozenset()
+
+
+def test_a_check_that_breaks_is_no_answer(monkeypatch, tmp_path):
+    def boom(row, work):
+        raise OSError("no such tool")
+    monkeypatch.setattr(moves_check, "_busy", boom)
+    ok, why = moves_check.MovesCheck(tmp_path / "moves.jsonl")(design("x"))
+    assert ok is None and "no such tool" in why
+
+
+def test_a_child_that_stands_still_is_kept_but_not_grown(monkeypatch):
+    monkeypatch.setattr(batch, "NOT_GROWN", frozenset())
+    asked = []
+
+    def executor(task, corpus):
+        asked.append(task["parent_id"])
+        return {**kept(task, corpus), "moves": {"ok": False, "why": "still"}}
+    new = batch.run_loop([design("c0_1")], executor, max_calls=5,
+                         max_gen=3, rng=random.Random(0),
+                         prefer_engine_hard=False)
+    assert new and set(asked) == {"c0_1"}
+    assert {r["id"] for r in new} <= batch.NOT_GROWN
+
+
+def test_the_look_at_a_step_gets_its_facts_and_its_clock(monkeypatch):
+    """An output the property and the facts hold still is not counted (rule
+    5a, 30 Dec 2026), so a look without the facts would stop good designs
+    from being grown."""
+    seen = []
+    monkeypatch.setattr(batch, "MOVES", lambda row: seen.append(row)
+                        or (True, ""))
+    record = {"verdict": "NECESSARY", "child_verilog": "module grown;",
+              "extension_id": "e1", "invariants": ["a == b"]}
+    batch.look_at_child(record, design("c0_1", top="grown"))
+    assert seen == [{"id": "e1", "verilog": "module grown;",
+                     "top_module": "grown", "invariants": ["a == b"],
+                     "clock": "clk"}]
+
+
+def test_the_same_text_with_other_facts_is_looked_at_again(monkeypatch,
+                                                           tmp_path):
+    look = Look()
+    monkeypatch.setattr(moves_check, "_busy", look)
+    known = moves_check.MovesCheck(tmp_path / "moves.jsonl")
+    for facts in (["a == b"], ["a == b"], ["a == c"], []):
+        known({**design("c0_1"), "invariants": facts})
+    assert len(look.asked) == 3
+
+
+def test_each_kept_step_is_looked_at(monkeypatch, tmp_path):
+    """The real executor, with the model and the checker replaced."""
+    look = Look(still=["grown"])
+    monkeypatch.setattr(moves_check, "_busy", look)
+    monkeypatch.setattr(batch, "MOVES", moves_check.MovesCheck(
+        tmp_path / "moves.jsonl"))
+    for verdict, seen in (("NECESSARY", 1), ("NOT_PROVEN", 1)):
+        record = {"verdict": verdict, "child_verilog": "module grown;"}
+        batch.look_at_child(record, design("c0_1", top="grown"))
+        assert len(look.asked) == seen
+        assert record.get("moves") == (
+            {"ok": False, "why": "still"} if verdict == "NECESSARY" else None)

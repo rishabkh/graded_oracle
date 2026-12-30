@@ -69,13 +69,18 @@ tested, but it is kept only once Rishab says so. The script sees to that.
 
     bash synthlab/done/make_batch.sh
 
-It makes about 84 tries (42 starts by the initiator, 42 steps by the extender),
-labels them, scores them, saves the evidence and judges the change. If an earlier
-run's time was over before its HARD designs were checked a second time, it does
-that first and says what came of it: name it in your entry. It takes 3 to 5 hours. Each call waits 9 minutes at most: call it again until it prints
-`BATCH DONE`. Don't do other work meanwhile, and don't read its log unless it
-stops with an error. If the money runs out it stops making designs, then labels
-and scores the ones it has. That is fine.
+It makes about 84 tries: 42 starts by the initiator, and a step by the extender for
+every start. If the money buys fewer, it asks for fewer of both, so a batch is
+always half and half. (One that broke off with less than 40% of either, or with
+fewer than 60 tries, can't judge a change; `status` says so. After two runs that
+gave nothing to judge it by, a change is set aside.) The extender grows no design
+that was labeled wrong or that stands still (rule 5a). Then the script labels the
+tries, scores them, saves the evidence and judges the change. If an earlier run's
+time was over before its HARD designs were checked a second time, it does that first
+and says what came of it: name it in your entry. It takes 3 to 5 hours. Each call
+waits 9 minutes at most: call it again until it prints `BATCH DONE`. Don't do other work
+meanwhile, and don't read its log unless it stops with an error. If the money runs
+out it stops making designs, then labels and scores the ones it has. That is fine.
 
 A third of the starts are asked to be about a memory, and about a third of the
 extender's steps to add one. That is built in. So is this: the extender takes no
@@ -131,7 +136,9 @@ hours are over: end here.
   else is closed, also through the shell. If a script is broken, say so in
   NOTES.md, run `bash synthlab/done/sprint.sh end "<what is broken>"` and stop.
 - Paid calls are made only by `make_batch.sh`. If it says OpenAI refused a call for
-  the monthly limit, make no more in this run.
+  the monthly limit, make no more in this run. The spend log (`synthlab/spend/`)
+  has a `failed` line with the reason for every call that got no answer: when there
+  are many, say so in your entry.
 - Commit and push only through `sprint.sh`, and only to `synthlab-sprint`. Never
   run `git commit` yourself, never touch main, and never open or merge a pull
   request. A hook blocks all three.

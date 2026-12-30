@@ -148,7 +148,7 @@ class Fake(make_batch.Run):
     """The programs replaced by ones that write what those would."""
     dies_at = None
 
-    def call(self, *cmd, labels=False):
+    def call(self, *cmd, labels=False, limit=None):
         self.calls = getattr(self, "calls", []) + [cmd]
         if len(self.calls) == self.dies_at:
             raise KeyboardInterrupt
@@ -160,7 +160,8 @@ class Fake(make_batch.Run):
         elif cmd[0].endswith("build_corpus.py"):
             old = [r for r in make_batch._lines(self.corpus) if r["parent"]]
             make_batch._put(self.corpus, [
-                {"id": f"d0_{i:03d}", "parent": None, "verilog": "x"}
+                {"id": f"d0_{i:03d}", "parent": None, "verilog": "x",
+                 "top_module": "m"}
                 for i, _ in enumerate(make_batch._lines(self.starts))] + old)
         elif cmd[0].endswith("label_designs.py"):
             make_batch._put(self.labels, [
@@ -177,14 +178,14 @@ class Fake(make_batch.Run):
                              + "\n")
             k = sum(bool(r["parent"]) for r in rows)
             make_batch._put(self.corpus, rows + [
-                {"id": f"d1_{k:03d}", "parent": fresh[0], "verilog": "y"}])
+                {"id": f"d1_{k:03d}", "parent": fresh[0], "verilog": "y",
+                 "top_module": "m"}])
         return 0
 
 
 @pytest.fixture
 def run(root, monkeypatch):
     monkeypatch.setattr(make_batch, "STARTS", 20)
-    monkeypatch.setattr(make_batch, "STEPS", 11)
     monkeypatch.setattr(sprint, "save", lambda *a: None)
     monkeypatch.setattr(sprint, "settle", lambda *a: {})
     monkeypatch.setattr(Fake, "dies_at", None)
@@ -202,7 +203,7 @@ def test_a_batch_is_made_in_two_even_halves(run):
     asked = [c[c.index("--n") + 1] for c in r.calls if "--n" in c]
     grown = [c[c.index("--max-calls") + 1] for c in r.calls
              if "--max-calls" in c]
-    assert (asked, grown) == ([10, 10], [6, 5])
+    assert (asked, grown) == ([10, 10], [10, 10])
     kinds = [x["construct"] for x in make_batch._lines(r.starts)]
     assert sorted(kinds) == sorted(sum(json.loads(
         (r.work / "plan.json").read_text())["starts"], []))
@@ -212,10 +213,9 @@ def test_a_batch_is_made_in_two_even_halves(run):
 def test_a_batch_is_half_starts_half_steps_and_fits_its_money():
     """What the pilot's questions cost: a start $0.086, a label $0.0087, a
     step $0.138 without those that add unneeded logic, $0.145 when most add a
-    memory. When the money runs out only steps are left to cut, and steps are
-    what comes out HARD, so nearly all of them must fit."""
+    memory."""
     n = make_batch.STARTS
-    assert make_batch.STEPS == n == 42
+    assert n == 42
     held = 0.45             # set aside for a question until it is answered
     room = sprint.DAY_CAP / sprint.RUNS_A_DAY - make_batch.FOR_LABELS - held
     assert n * 0.086 + n * 0.138 < room
@@ -235,7 +235,7 @@ def test_a_run_that_dies_anywhere_goes_on_without_asking_twice(run, n,
     r.go()
     kinds = [x["construct"] for x in make_batch._lines(r.starts)]
     assert len(kinds) == len(set(kinds)) == 20
-    assert len(make_batch._lines(r.steps)) == 11
+    assert len(make_batch._lines(r.steps)) == 20
 
 
 def test_what_an_earlier_run_left_is_checked_before_anything_is_asked(
@@ -262,7 +262,7 @@ def test_the_second_half_grows_designs_not_tried_yet(run):
     r.go()
     a, b = ([c[c.index("--start") + 1].split(",") for c in r.calls
              if "--start" in c])
-    tried = {s["parent_id"] for s in make_batch._lines(r.steps)[:6]}
+    tried = {s["parent_id"] for s in make_batch._lines(r.steps)[:10]}
     assert tried <= set(a) and not tried & set(b)
 
 
@@ -273,8 +273,8 @@ def test_with_the_money_spent_the_rest_is_still_labeled_and_scored(run, root):
                                    "dollars": 1.0}) + "\n")
     real = r.call
 
-    def call(*cmd, labels=False):
-        got = real(*cmd, labels=labels)
+    def call(*cmd, **more):
+        got = real(*cmd, **more)
         if cmd[0].endswith("run.py"):
             r.spend.write_text(json.dumps({"kind": "paid", "id": "a",
                                            "dollars": 9.2}) + "\n")
@@ -284,6 +284,128 @@ def test_with_the_money_spent_the_rest_is_still_labeled_and_scored(run, root):
     assert len(make_batch._lines(r.starts)) == 10
     assert not r.steps.exists()
     assert len(make_batch._lines(r.folder() / "labels.jsonl")) == 10
+
+
+# --- half starts and half steps, whatever the money buys (30 Dec 2026) -------
+# In the sprint's first run the money ran short: 42 starts and 25 steps, and
+# in its third 10 starts and no step at all. Steps come out HARD three times
+# as often as starts, so such batches cannot be compared.
+
+class Paid(Fake):
+    """Each try costs its price, and no try is made that could pass the
+    limit the program was given, as spend_guard sees to."""
+    prices = {"run.py": 0.1, "batch.py": 0.13, "label_designs.py": 0}
+    parents = True
+
+    def call(self, *cmd, labels=False, limit=None):
+        name = cmd[0].split("/")[-1]
+        flag = {"run.py": "--n", "batch.py": "--max-calls"}.get(name)
+        if flag:
+            room = min(limit or 99, self.claim["may_spend"]
+                       - make_batch.FOR_LABELS) - 0.4
+            spent = make_batch.spend_guard.spent(self.spend)
+            n = int(cmd[cmd.index(flag) + 1])
+            buys = max(0, int((room - spent) / self.prices[name] + 1e-6))
+            n = min(n, buys if self.parents or flag == "--n" else 0)
+            cmd = list(cmd)
+            cmd[cmd.index(flag) + 1] = n
+            if flag == "--n":
+                file = Path(cmd[cmd.index("--constructs") + 1])
+                file.write_text("\n".join(file.read_text().splitlines()[:n]))
+            self.spend.parent.mkdir(parents=True, exist_ok=True)
+            with open(self.spend, "a") as fh:
+                fh.write(json.dumps({"kind": "paid", "id": str(time.time()),
+                                     "dollars": n * self.prices[name]}) + "\n")
+        return super().call(*cmd, labels=labels, limit=limit)
+
+
+@pytest.fixture
+def paid(run, root, monkeypatch):
+    monkeypatch.setattr(make_batch, "STARTS", 42)
+    with open(root / make_batch.KINDS, "a") as fh:
+        fh.write("".join(f"\nGadget {i}: does" for i in range(30)))
+
+    def made(start, step, may_spend=10.66, **more):
+        r = Paid(claim(may_spend=may_spend), root)
+        r.prices = {**Paid.prices, "run.py": start, "batch.py": step}
+        for k, v in more.items():
+            setattr(r, k, v)
+        r.go()
+        return (len(make_batch._lines(r.starts)),
+                len(make_batch._lines(r.steps)), r)
+    return made
+
+
+@pytest.mark.parametrize("start, step, least", [
+    (0.099, 0.126, 82),         # the prices of the sprint's first run
+    (0.12, 0.16, 60), (0.15, 0.25, 40), (0.3, 0.4, 20), (0.05, 0.3, 40),
+    (0.4, 0.2, 20)])
+def test_a_batch_is_half_steps_whatever_its_tries_cost(paid, start, step,
+                                                       least):
+    starts, steps, r = paid(start, step)
+    assert abs(starts - steps) <= max(2, 0.1 * starts), (starts, steps)
+    assert starts + steps >= least
+    assert make_batch.spend_guard.spent(r.spend) <= 10.66 - \
+        make_batch.FOR_LABELS
+
+
+def test_little_money_buys_a_small_batch_that_is_still_even(paid):
+    starts, steps, _ = paid(0.1, 0.13, may_spend=4.0)
+    assert 8 <= starts <= 14 and abs(starts - steps) <= 1
+
+
+def test_a_batch_no_step_can_be_made_for_ends(paid):
+    starts, steps, r = paid(0.1, 0.13, parents=False)
+    assert steps == 0 and starts <= 21          # no second half of starts
+    assert make_batch._lines(r.folder() / "designs.jsonl")
+
+
+@pytest.mark.parametrize("hours, starts", [(3, 21), (5, 41)])
+def test_no_round_is_begun_that_the_time_is_too_short_for(
+        paid, root, monkeypatch, hours, starts):
+    """Its starts would be made and their steps would not."""
+    now = [time.time()]
+    monkeypatch.setattr(make_batch.time, "time", lambda: now[0])
+    r = Paid(claim(may_spend=10.66), root)
+    r.until, real = now[0] + hours * 3600, r.call
+
+    def call(*cmd, **more):             # half an hour each: 2 hours a round
+        now[0] += 1800
+        return real(*cmd, **more)
+    r.call = call
+    r.go()
+    assert len(make_batch._lines(r.starts)) == starts
+    assert len(make_batch._lines(r.steps)) == starts
+
+
+def test_the_batch_says_how_many_of_each_it_holds(paid):
+    _, _, r = paid(0.1, 0.13)
+    s = json.loads((r.folder() / "scores.json").read_text())
+    assert (s["starts"], s["steps"]) == (42, 42) or s["starts"] == s["steps"]
+
+
+def test_only_designs_that_may_grow_are_named_as_parents(run):
+    """--start names the designs to grow; if all of them were left out, no
+    step would be made at all."""
+    r = run()
+    make_batch._put(r.corpus, [{"id": f"d0_{i:03d}", "parent": None,
+                                "top_module": "m", "verilog": str(i)}
+                               for i in range(8)])
+    make_batch._put(r.labels, [{"key": f"d0_{i:03d}", "label": "wrong" if i < 2
+                                else "good"} for i in range(7)])
+    from extender import moves_check
+    rows = make_batch._lines(r.corpus)
+    make_batch._put(r.grow / "moves.jsonl", [
+        {"design": moves_check.key(rows[i]), "ok": ok}
+        for i, ok in ((2, False), (3, None), (4, True))])
+    assert r.may_grow() == ["d0_004", "d0_005", "d0_006"]
+
+
+def test_designs_that_stand_still_are_not_grown(run):
+    r = run()
+    r.go()
+    assert all("--moves-check" in c for c in r.calls
+               if c[0].endswith("extender/batch.py"))
 
 
 def test_designs_get_names_no_other_run_uses(run):
@@ -310,6 +432,21 @@ def test_the_programs_get_the_runs_money_less_what_labels_need(root,
     assert [e["SYNTH_SPEND_LIMIT"] for e in seen] == ["9.30", "10.00"]
     assert float(seen[0]["SYNTH_ASK_UNTIL"]) > time.time()
     assert "SYNTH_ASK_UNTIL" not in seen[1]
+    r.call("x.py", limit=4)
+    assert seen[2]["SYNTH_SPEND_LIMIT"] == "4.00"
+    assert all(e["OPENAI_IN_BACKGROUND"] == "1" for e in seen)
     assert all(e["SYNTH_LAB"] == "1" and e["LLM_PROVIDER"] == "openai"
                and e["SYNTH_SPEND_FILE"].endswith(f"{RUN}.jsonl")
                for e in seen)
+
+
+def test_a_call_lost_when_a_program_died_is_counted_at_its_cost(
+        root, monkeypatch):
+    looked = []
+    monkeypatch.setattr(make_batch.subprocess, "run", lambda *a, **k: type(
+        "R", (), {"returncode": 1})())
+    monkeypatch.setattr(make_batch.llm_client, "settle_lost_calls",
+                        looked.append)
+    r = make_batch.Run(claim(), root)
+    r.call("x.py")
+    assert looked == [r.spend]

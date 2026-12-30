@@ -57,7 +57,8 @@ checks() {
 
     echo "== the synthlab's own tests"
     "$python" -m pytest -q -p no:cacheprovider tests/test_synthlab_*.py tests/test_spend_guard.py \
-        tests/test_asking.py tests/test_openai_key_from_network.py 2>&1 | tail -n 5
+        tests/test_asking.py tests/test_openai_key_from_network.py \
+        tests/test_openai_in_background.py tests/test_extender_grows_only_sound_designs.py 2>&1 | tail -n 5
     [ "${PIPESTATUS[0]}" = 0 ] || no "some of the synthlab's own tests failed here"
 
     if [ ${#bad[@]} -eq 0 ]; then echo "ALL GOOD"; return 0; fi

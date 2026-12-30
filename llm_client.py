@@ -18,6 +18,8 @@ or OpenAI - so the harness runs on whichever key the project has.
   export OPENAI_MODEL=gpt-6.1-sol        # optional; the default
   # where a network secret adds the key to each request (cloud sessions):
   export OPENAI_KEY_FROM_NETWORK=1       # in place of OPENAI_API_KEY
+  # where a connection held open for minutes is cut off (cloud sessions):
+  export OPENAI_IN_BACKGROUND=1          # ask, then fetch the answer
 
 Differences that matter, handled here:
 - Anthropic enforces the JSON schema server-side (output_config); OpenRouter
@@ -568,6 +570,8 @@ def read_openai_completion(body):
 def _call_openai(body, limit_s=None, retries=None):
     """(text, usage, stop, raw, refusal), as _call_anthropic gives.
     limit_s, retries: see call_claude."""
+    if os.environ.get("OPENAI_IN_BACKGROUND") == "1":
+        return _ask_in_background(body, limit_s, retries)
     client = _openai()
     options = {k: v for k, v in (("timeout", limit_s), ("max_retries", retries))
                if v is not None}
@@ -575,6 +579,132 @@ def _call_openai(body, limit_s=None, retries=None):
         client = client.with_options(**options)
     resp = client.chat.completions.create(**body)
     return read_openai_completion(resp.model_dump())
+
+
+# --- asking OpenAI in the background (30 Dec 2026) --------------------------
+# In the cloud something between our machine and OpenAI cuts off a
+# connection after 5 minutes ("upstream request failed"): 40 answers were
+# lost on the sprint's first day, and none of the 207 that came took longer.
+# From the laptop 21 of 161 did, and all came. So the question is handed
+# over, with OpenAI's Responses API in its background mode, and its answer
+# is fetched with short requests: same model, same price. A lost connection
+# then loses one look and no answer, and a call that is given up is ended
+# at OpenAI too, which says what it used.
+
+LOOK_EVERY_S = 5
+LOOK_FOR_S = 60             # one short request may take this long
+_WAITING = ("queued", "in_progress")
+
+
+class NoAnswer(Exception):
+    """OpenAI took the question and gave no answer. `usage` is what it says
+    it used, None when it does not say."""
+
+    def __init__(self, why, usage=None):
+        super().__init__(why)
+        self.usage = usage
+
+
+def _for_responses(body):
+    """A Chat Completions request as the Responses API reads it. `store`
+    keeps the answer at OpenAI (30 days), so that it, and its cost, can
+    still be fetched after a break of any length."""
+    out = {"model": body["model"], "input": body["messages"],
+           "max_output_tokens": body["max_completion_tokens"],
+           "background": True, "store": True}
+    if body.get("reasoning_effort"):
+        out["reasoning"] = {"effort": body["reasoning_effort"]}
+    if body.get("response_format"):
+        out["text"] = {"format": {"type": "json_schema",
+                                  **body["response_format"]["json_schema"]}}
+    return out
+
+
+def _used(got):
+    u = got.get("usage")
+    return u and {"input": u["input_tokens"], "output": u["output_tokens"]}
+
+
+def _as_completion(got):
+    """A response in the form of a chat completion, so that
+    read_openai_completion reads both the same way."""
+    parts = [c for o in got.get("output") or () if o["type"] == "message"
+             for c in o["content"]]
+    text, refusal = ("".join(c.get(k) or "" for c in parts)
+                     for k in ("text", "refusal"))
+    used = _used(got) or {"input": 0, "output": 0}
+    finish = {"max_output_tokens": "length",
+              "content_filter": "content_filter"}.get(
+        (got.get("incomplete_details") or {}).get("reason"), "stop")
+    return {"choices": [{"finish_reason": finish, "message": {
+                "content": text, "refusal": refusal or None}}],
+            "usage": {"prompt_tokens": used["input"],
+                      "completion_tokens": used["output"]}}
+
+
+def _short_requests(retries=0):
+    return _openai().with_options(timeout=LOOK_FOR_S, max_retries=retries
+                                  ).responses
+
+
+def _ask_in_background(body, limit_s=None, retries=None):
+    limit_s, began = limit_s or 3600, time.monotonic()
+    got = _short_requests(retries or 0).create(
+        **_for_responses(body)).model_dump()
+    spend_guard.asked(got["id"])
+    look = _short_requests()
+    while got["status"] in _WAITING:
+        if time.monotonic() - began > limit_s:
+            got = _end(look, got, limit_s)
+            break
+        time.sleep(LOOK_EVERY_S)
+        try:
+            got = look.retrieve(got["id"]).model_dump()
+        except Exception as exc:
+            if not _network_drop(exc):
+                raise
+    if got["status"] not in ("completed", "incomplete"):
+        why = got.get("error") or {}
+        raise NoAnswer(f"{why.get('code')}: {why.get('message')}" if why
+                       else f"the answer was {got['status']}", _used(got))
+    return read_openai_completion(_as_completion(got))
+
+
+def _end(look, got, limit_s):
+    """End a call that took too long. The answer, should it have come just
+    now; else NoAnswer, with what OpenAI says the call used."""
+    why = f"no answer in {limit_s:.0f} s"
+    try:
+        ended = look.cancel(got["id"]).model_dump()
+        for _ in range(3):
+            if _used(ended) or ended["status"] == "completed":
+                break
+            time.sleep(LOOK_EVERY_S)
+            ended = look.retrieve(got["id"]).model_dump()
+    except Exception as exc:
+        raise NoAnswer(f"{why}, and it could not be ended "
+                       f"({type(exc).__name__}: {exc})") from exc
+    if ended["status"] in ("completed", "incomplete"):
+        return ended
+    used = _used(ended)
+    if not used and got["status"] == "queued":      # it never began
+        used = {"input": 0, "output": 0}
+    raise NoAnswer(why, used)
+
+
+def settle_lost_calls(path):
+    """Ask OpenAI what the calls of a program that died cost, ending those
+    it is still answering. How many it could say."""
+    def used(response):
+        look = _short_requests()
+        try:
+            got = look.retrieve(response).model_dump()
+            if got["status"] in _WAITING:
+                got = look.cancel(response).model_dump()
+        except Exception:
+            return None
+        return _used(got)
+    return spend_guard.look_up(path, used, dollars)
 
 
 def _openai_batch_submit(items):

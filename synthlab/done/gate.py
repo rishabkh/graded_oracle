@@ -119,8 +119,8 @@ def withdraw(root, run, gone):
         if any(b["run"] == run for b in r["batches"]):
             r["batches"] = [b for b in r["batches"] if b["run"] != run]
             r["kept"] = None
-            r.pop("place", None)
-            r.pop("waits", None)
+            for k in ("place", "waits", "aside"):
+                r.pop(k, None)
             sprint._write(path, r)
     sprint.save(root, list(MAY_CHANGE), f"{run}: checked again and "
                 f"withdrawn: {', '.join(sorted(gone))}")
@@ -244,6 +244,10 @@ def rule_problems(state, claim, now):
         if r["kept"] is True and (over < 2 or over < len(r["batches"])):
             out.append(f"{name} is kept without clearing the bar on two "
                        "batches")
+        tried = {c["run"] for c in state.claims if c["change"] == name}
+        if "aside" in r and len(tried & set(r["aside"])) < sprint.CHANCES:
+            out.append(f"{name} is set aside, but not after two runs of it "
+                       "that gave nothing to judge")
         if r["kept"] is True and sprint.needs_ok(
                 state.root, name, state.changes[name]):
             out.append(f"{name} is kept; it {sprint.WAITS_FOR_OK}")
