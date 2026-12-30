@@ -60,3 +60,40 @@ entries are in the branch `synthlab-first-three-runs`.
 
 - Next: as planned before the sprint, two batches of the starting setup, then the
   first tries of the changes in line.
+
+## 2026-12-30_run4
+- Changed: nothing. This is the first of the two batches of the starting setup.
+- Before: no earlier batch of the sprint to compare with. The November pilot, as a
+  guide only: 8.7% hard, 76% kept, variety 93%.
+- After: 74 tries (37 starts, 37 steps): 14.9% hard (11), 66.2% kept (49), variety
+  100%. Of the starts 3 of 37 came out HARD, of the extender's steps 8 of 37.
+- Kept: nothing to judge. This batch is what the first changes will be compared with.
+- Memory designs: 30 tried, 17 kept, 4 hard. Counted by what the design really holds,
+  asked for or not, those with an array did far better: 10 hard of 29 kept, against 1
+  of 20 without one.
+- Why designs failed: of the 38 kept designs that are not HARD,
+  - 18 needed fewer than 3 of their facts, and all 18 are starts. In the three opened
+    (d0_002, d0_008, d0_024) the property is a bound or a check on a stored record, and
+    one fact says exactly what that record is (`pending_count == valid_population`,
+    `dirty_count == dirty_total`). That fact alone finishes the proof, and the memory or
+    pipeline beside it plays no part in it.
+  - 11 were solved by pdr (6 starts, 5 steps). In two of the three opened (d0_012,
+    d0_026) the property rests on a few control bits, a 4-state phase or a ring of
+    sync flags, however wide the data. In the third (d0_030) the counters are 64 bits
+    wide but never pass 8, and the four banks are separate copies of one small problem.
+  - The rest: 7 labeled "wrong", 1 wrote 'bz, and 1 got no answer (d1_007, the 1-step
+    check with all its facts ran out of time).
+  - The 25 tries that were not kept: 6 starts and 7 steps whose own proof ran out of
+    time or failed, and 12 steps turned away before that. All 4 steps that combined two
+    designs were among those 12, each because the new property read no register the old
+    ones did not. By kind of step: a sub-unit 4 hard of 13 tried, a memory 4 of 16, a
+    second lane 0 of 4, combining two designs 0 of 4.
+- Spent: $9.79, $0.13 per try. No call to GPT failed.
+- Next: the second batch of the starting setup is already running (2026-12-31_run1).
+  After it `tell-common-reasons`, because needing fewer than 3 facts is again the
+  biggest reason and here it hit only starts. No new change was written, since five are
+  waiting. One to write when there is room: no steps that combine two designs
+  (`MULTIPLIER_RATE` 0), 0 hard of 4 here and 0 of 14 in the pilot. One batch is few
+  tries, so treat all these shares as rough.
+- For the time: scoring took 81 minutes, about an hour of it on one design, d0_017. It
+  came with 72 facts, and they are tried for removal one at a time.
