@@ -37,8 +37,9 @@ The evidence lists every fact that was removed.
      reset of at most 300 cycles, because a "ready" may only fall once a buffer
      is full. The runs must use inputs that obey the design's own assumes, so an
      assume that quietly pins an input can't pass as busy. An output that the
-     text sets to a plain number is not counted, but more than half of the
-     outputs must be left.
+     text sets to a plain number is not counted. An output is also not counted if
+     the property names it, and the property and the facts together prove it never
+     changes. More than half of the outputs must still be left.
    - b. At most 1,500 lines.
    - c. Less than 80% alike to every design already kept: its parent, the
      designs kept before this run, and those kept earlier in the same run. Two

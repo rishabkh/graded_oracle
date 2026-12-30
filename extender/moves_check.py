@@ -30,16 +30,19 @@ def _busy(row, work):
 
 
 def key(row):
-    """A design's name in the file of answers: a mark of its text."""
+    """A design's name in the file of answers: a mark of its text and its
+    facts, which can show that an output is meant to stay still."""
     return hashlib.sha256(json.dumps(
-        [row["verilog"], row["top_module"]]).encode()).hexdigest()[:16]
+        [row["verilog"], row["top_module"], row.get("invariants", [])]
+    ).encode()).hexdigest()[:16]
 
 
 class MovesCheck:
     """(True, False or None for no answer; why not) for a design. Answers are
-    kept in `path`, by the design's text, so later runs need not ask again:
-    not for a design whose search ran out of time either, which takes 10
-    minutes. Only a check that broke is tried again in the next run."""
+    kept in `path`, by the design's text and facts, so later runs need not
+    ask again: not for a design whose search ran out of time either, which
+    takes 10 minutes. Only a check that broke is tried again in the next
+    run."""
 
     def __init__(self, path):
         self.path, self.lock = Path(path), threading.Lock()

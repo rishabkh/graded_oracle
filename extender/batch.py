@@ -132,7 +132,9 @@ def look_at_child(record, parent):
     with _grading():
         ok, why = MOVES({"id": record.get("extension_id"),
                          "verilog": record["child_verilog"],
-                         "top_module": child_top(record, parent)})
+                         "top_module": child_top(record, parent),
+                         "invariants": record.get("invariants", []),
+                         "clock": parent.get("clock", "clk")})
     record["moves"] = {"ok": ok, "why": why}
 
 

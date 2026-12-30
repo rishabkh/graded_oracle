@@ -331,6 +331,15 @@ def test_a_change_kept_against_the_rule_blocks(lab):
     assert "without clearing the bar on two batches" in text
 
 
+def test_a_change_set_aside_without_two_runs_in_vain_blocks(lab):
+    sprint._write(lab / "synthlab/changes/c/change.json", {"what": "w"})
+    sprint._write(lab / "synthlab/changes/c/results.json", {
+        "kept": False, "batches": [], "aside": [run_of(lab), "x"]})
+    save(lab)
+    text, code = said(lab)
+    assert code == 2 and "c is set aside, but not after two runs" in text
+
+
 def test_past_six_hours_it_lets_go_and_says_what_is_missing(lab, monkeypatch):
     monkeypatch.setattr(score, "recheck", lambda *a: pytest.fail("rerun"))
     shutil.rmtree(lab / "synthlab/batches")

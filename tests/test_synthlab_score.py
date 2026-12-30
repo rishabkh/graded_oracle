@@ -406,6 +406,27 @@ def test_a_real_design_from_start_to_recheck(batch, tmp_path, monkeypatch):
         folder, tmp_path / "again3", held_out=str(tmp_path / "lists")))
 
 
+@needs_tools
+def test_a_silent_alarm_is_counted_out_and_stays_out_in_the_recheck(
+        batch, tmp_path, monkeypatch):
+    """Rule 5a since 30 Dec 2026, from the first look to the second."""
+    monkeypatch.setattr(checks, "too_hard_for_pdr", lambda row, work, limit:
+                        Result(True, numbers={"pdr_limit_s": limit},
+                               logs=ALL_FAKE_PDR))
+    alarm = V.replace("output wire busy", "output wire bad, output wire busy"
+                      ).replace("    assign busy", "    assign bad = a == 4'd3 "
+                                "&& e != 4'd3;\n    assign busy").replace(
+        "assert (a != 4'd3 || e == 4'd3)", "assert (!bad)")
+    got = run(batch([start(1, alarm)]), tmp_path)
+    assert got["hard"] == 1, got["designs"]
+    folder = tmp_path / "evidence" / "p0_001"
+    s = json.loads((folder / "summary.json").read_text())
+    assert s["checks"]["busy"]["outputs_the_property_holds_still"] == ["bad"]
+    assert "mode prove" in (folder / "output_held_still_01.log").read_text()
+    assert score.recheck(folder, tmp_path / "again", held_out=str(
+        tmp_path / "lists")) == []
+
+
 def test_score_sh_runs_from_any_folder(tmp_path):
     r = subprocess.run(["bash", str(ROOT / "synthlab/done/score.sh"), "--help"],
                        cwd=tmp_path, capture_output=True, text=True)

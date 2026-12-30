@@ -55,6 +55,7 @@ FEWEST_TRIES = 60               # a smaller batch says too little to judge by
 # a batch is half starts and half steps, which come out HARD three times as
 # often; one that broke off with less of either is not compared (30 Dec 2026)
 LEAST_OF_EACH = 0.4
+CHANCES = 2                     # runs of a change that give nothing to judge
 FIRST_TRIES_ON_LAST_DAY = 4     # later ones have no time for a second batch
 APPROVED = "synthlab/done/approved_changes.txt"
 # Rishab, 30 Dec: nothing committed says which tool made it. Every commit has
@@ -83,6 +84,15 @@ def even(scores):
 
 def can_be_judged(scores):
     return scores["tries"] >= FEWEST_TRIES and even(scores)
+
+
+def not_compared(scores):
+    """Why a batch says nothing about a change, in a few words."""
+    if not even(scores):
+        return (f"{scores['starts']} starts and {scores['steps']} steps: "
+                "not compared")
+    return "" if can_be_judged(scores) else \
+        f"{scores['tries']} tries: too few to judge a change by"
 
 
 # --- what the branch says --------------------------------------------------
@@ -114,6 +124,18 @@ class State:
         return [c["run"] for c in self.claims if c["run"] in self.scores
                 and even(self.scores[c["run"]])
                 and sorted(c["version"]) == sorted(version)]
+
+    def in_vain(self, name, now):
+        """Runs of a change that are over, spent money, and gave no batch it
+        can be judged by. After CHANCES of them it is set aside (Rishab,
+        30 Dec 2026), or it would be tried again for ever."""
+        def nothing(c):
+            if c["run"] in self.scores:
+                return not can_be_judged(self.scores[c["run"]])
+            return not self.running(c, now) and \
+                spend_guard.spent(self.root / spend_file(c)) > 0
+        return [c["run"] for c in self.claims
+                if c["change"] == name and nothing(c)]
 
     def unchecked(self, run):
         """Its HARD designs that were not checked a second time yet."""
@@ -220,7 +242,8 @@ def next_job(state, now):
     def waiting(n):
         """Batches of a change that may still be made, or None."""
         r = state.results.get(n)
-        if n in busy or r and r["kept"] is not None:
+        if n in busy or r and r["kept"] is not None or \
+                len(state.in_vain(n, now)) >= CHANCES:
             return None
         unjudged = [c for c in state.claims if c["change"] == n
                     and c["run"] in state.scores and c["run"] not in
@@ -269,7 +292,8 @@ def compare(scores, base, start):
 
 def judge(state, now):
     """{change: its results} for every change with a batch not judged yet.
-    One batch under the bar ends a change; two over it keep it."""
+    One batch under the bar ends a change; two over it keep it. One that has
+    not cleared it twice is set aside after two runs in vain."""
     out = {}
     for name in state.changes:
         r = state.results.get(name) or {"kept": None, "batches": []}
@@ -300,10 +324,13 @@ def judge(state, now):
             new = True
             if not passed:
                 r["kept"] = False
+        in_vain = state.in_vain(name, now)
+        over = sum(b["passed"] for b in r["batches"])
+        if r["kept"] is None and over < 2 and len(in_vain) >= CHANCES:
+            r["kept"], r["aside"], new = False, in_vain, True
         if not new:
             continue
-        if r["kept"] is None and \
-                sum(b["passed"] for b in r["batches"]) >= 2:
+        if r["kept"] is None and over >= 2:
             if needs_ok(state.root, name, state.changes[name]):
                 r["waits"] = WAITS_FOR_OK
             else:
@@ -581,6 +608,8 @@ def settle(root=ROOT, clock=lambda: datetime.now(timezone.utc)):
 def verdict(r):
     if r["kept"] is True:
         return "kept"
+    if r.get("aside"):
+        return "set aside: no batch to judge from " + ", ".join(r["aside"])
     if r["kept"] is False:
         return "not kept"
     return r.get("waits") or f"cleared {len(r['batches'])} batch of 2"
@@ -690,8 +719,8 @@ def status(state, now):
         s = state.scores.get(c["run"])
         out.append(f"  {c['run']}: {c['job']} {c['change'] or ''} - " + (
             f"kept {s['kept']}/{s['tries']}, hard {s['hard']}, "
-            f"${state.spent(c):.2f}" + ("" if even(s) else
-                f"; {s['starts']} starts and {s['steps']} steps: not compared")
+            f"${state.spent(c):.2f}"
+            + "".join(f"; {w}" for w in [not_compared(s)] if w)
             if s else "running" if
             state.running(c, now) else "ended with no scores"))
     for n in sorted(state.changes):

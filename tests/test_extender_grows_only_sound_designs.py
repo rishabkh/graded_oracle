@@ -312,6 +312,31 @@ def test_a_child_that_stands_still_is_kept_but_not_grown(monkeypatch):
     assert {r["id"] for r in new} <= batch.NOT_GROWN
 
 
+def test_the_look_at_a_step_gets_its_facts_and_its_clock(monkeypatch):
+    """An output the property and the facts hold still is not counted (rule
+    5a, 30 Dec 2026), so a look without the facts would stop good designs
+    from being grown."""
+    seen = []
+    monkeypatch.setattr(batch, "MOVES", lambda row: seen.append(row)
+                        or (True, ""))
+    record = {"verdict": "NECESSARY", "child_verilog": "module grown;",
+              "extension_id": "e1", "invariants": ["a == b"]}
+    batch.look_at_child(record, design("c0_1", top="grown"))
+    assert seen == [{"id": "e1", "verilog": "module grown;",
+                     "top_module": "grown", "invariants": ["a == b"],
+                     "clock": "clk"}]
+
+
+def test_the_same_text_with_other_facts_is_looked_at_again(monkeypatch,
+                                                           tmp_path):
+    look = Look()
+    monkeypatch.setattr(moves_check, "_busy", look)
+    known = moves_check.MovesCheck(tmp_path / "moves.jsonl")
+    for facts in (["a == b"], ["a == b"], ["a == c"], []):
+        known({**design("c0_1"), "invariants": facts})
+    assert len(look.asked) == 3
+
+
 def test_each_kept_step_is_looked_at(monkeypatch, tmp_path):
     """The real executor, with the model and the checker replaced."""
     look = Look(still=["grown"])

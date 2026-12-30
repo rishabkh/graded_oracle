@@ -297,6 +297,87 @@ def test_most_outputs_must_still_change(tmp_path):
     assert got.ok is False and "`busy`" in got.why and "`x`" in got.why
 
 
+# an alarm that rises when two registers differ, which they never do, and
+# whose silence is what the property says (30 Dec 2026)
+ALARM = PLAIN.replace("output wire busy", "output wire bad, output wire busy"
+                      ).replace("    assign busy", "    assign bad = a != e;\n"
+                                "    assign busy")
+
+
+def alarm(prop, text=ALARM):
+    return text.replace("assert (a == e)", f"assert ({prop})")
+
+
+@needs_tools
+def test_an_alarm_the_property_keeps_silent_is_not_counted(tmp_path):
+    """Rishab, 30 Dec: "An output is also not counted if the property names
+    it, and the property and the facts together prove it never changes." """
+    got = checks.busy(row(alarm("!bad")), tmp_path)
+    assert got.ok is True, got.why
+    assert got.numbers["outputs_the_property_holds_still"] == ["bad"]
+    assert list(got.numbers["outputs_in_a_run_of_their_own"]) == ["busy"]
+    log = got.logs["output_held_still_01"]
+    assert "mode prove" in log and "DONE (PASS" in log
+
+
+@needs_tools
+def test_the_facts_help_to_show_that_the_alarm_is_silent(tmp_path):
+    text = alarm("!(bad && go)").replace("bad = a != e;",
+                                         "bad = a != e && d[0];")
+    got = checks.busy(row(text, ["a == e"]), tmp_path)
+    assert got.ok is True, got.why
+    assert got.numbers["outputs_the_property_holds_still"] == ["bad"]
+    assert "a == e" in got.logs["output_held_still_01"]
+    got = checks.busy(row(text), tmp_path)
+    assert got.ok is False and "`bad`" in got.why
+    assert got.numbers["outputs_the_property_holds_still"] == []
+
+
+@needs_tools
+@pytest.mark.parametrize("prop", ["a == e", "a == e /* bad */", "!badly"])
+def test_a_silent_output_the_property_does_not_name_still_counts(tmp_path,
+                                                                 prop):
+    text = alarm(prop).replace("    assign bad ", "    wire badly = a != e;\n"
+                               "    assign bad ")
+    got = checks.busy(row(text, ["a == e"]), tmp_path)
+    assert got.ok is False and "`bad`" in got.why
+
+
+@needs_tools
+def test_a_named_output_that_can_change_is_searched_for_as_before(tmp_path):
+    """Named and slow: it changes after 40 cycles, so it is not left out.
+    Named and too slow: it changes after 600, so nothing proves it never
+    does, and the rule turns the design away as it did."""
+    text = slow(40).replace("assert (a == e)",
+                            "assert (late_o == (n == 10'd40))")
+    got = checks.busy(row(text), tmp_path)
+    assert got.ok is True, got.why
+    assert got.numbers["outputs_the_property_holds_still"] == []
+    assert got.numbers["outputs_in_a_run_of_their_own"]["late_o"] == 40
+    got = checks.busy(row(text.replace("10'd40", "10'd600")), tmp_path)
+    assert got.ok is False and "`late_o`" in got.why
+
+
+@needs_tools
+def test_silent_alarms_and_plain_numbers_are_under_half_together(tmp_path):
+    """"More than half of the outputs must still be left." """
+    one = alarm("!bad").replace("output wire busy", "output wire x, "
+                                "output wire busy").replace(
+        "    assign busy", "    assign x = 1'b0;\n    assign busy")
+    got = checks.busy(row(one), tmp_path)           # 2 of its 4 are left
+    assert got.ok is False and "`bad`" in got.why and "`x`" in got.why
+    more = one.replace("output wire busy", "output wire y, output wire busy"
+                       ).replace("    assign busy", "    assign y = !go;\n"
+                                 "    assign busy")
+    assert checks.busy(row(more), tmp_path).ok is True      # 3 of its 5
+
+
+@needs_tools
+def test_a_fact_that_cannot_be_put_in_leaves_the_output_counted(tmp_path):
+    got = checks.busy(row(alarm("!bad"), ["a == $anyconst"]), tmp_path)
+    assert got.ok is False and "`bad`" in got.why
+
+
 # --- rule 6: no tricks in the design's own text ----------------------------
 
 @needs_tools

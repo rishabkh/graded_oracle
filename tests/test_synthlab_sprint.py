@@ -1,6 +1,7 @@
 """The sprint's planner (synthlab/done/sprint.py): jobs, claims, money and
 which changes are kept (29 Dec 2026)."""
 import json
+import os
 import subprocess
 import threading
 import sys
@@ -378,6 +379,74 @@ def test_a_small_batch_is_not_a_test_of_anything(lab):
     assert lab.job(at(hour=16)) == ("first try", "c", ["c"])
 
 
+def two_that_say_nothing(lab, name, first=8):
+    """One batch too small to judge, and one far from half and half."""
+    return [lab.claim(at(1, first), "first try", name, [name],
+                      scores=(20, 15, 9, 1), mix=(10, 10)),
+            lab.claim(at(1, first + 4), "first try", name, [name],
+                      scores=(80, 60, 20, 1), mix=(60, 20))]
+
+
+def test_a_change_is_set_aside_after_two_batches_that_cannot_be_judged(lab):
+    """Rishab, 30 Dec 2026: else it is tried again and again, at about $10
+    each time, and no other change gets its turn."""
+    two_baselines(lab)
+    lab.change("c", order=1)
+    lab.change("d", order=2)
+    runs = two_that_say_nothing(lab, "c")
+    assert lab.job(at(hour=16)) == ("first try", "d", ["d"])
+    r = sprint.judge(lab.state, at(hour=16))["c"]
+    assert r["kept"] is False and r["aside"] == runs and r["batches"] == []
+    lab.result("c", **r)
+    assert sprint.judge(lab.state, at(hour=20)) == {}
+    assert lab.state.best() == []
+    text = sprint.status(lab.state, at(hour=20))
+    assert f"change c: set aside: no batch to judge from {runs[0]}, " \
+           f"{runs[1]}" in text
+    assert "20 tries: too few to judge" in text
+
+
+def test_runs_that_spent_money_and_gave_no_batch_count_too(lab):
+    """No design was kept, or the machine went: the money is gone as well."""
+    two_baselines(lab)
+    lab.change("c")
+
+    def ended(hour, spent):
+        run = lab.claim(at(1, hour), "first try", "c", ["c"], spent=spent)
+        path = lab.root / f"synthlab/claims/{run}.json"
+        sprint._write(path, {**sprint._json(path), "ended": "it broke"})
+        return run
+    ended(8, None)                          # broke before it asked anything
+    ended(9, None)
+    first = ended(10, 9.0)
+    assert lab.job(at(hour=11)) == ("first try", "c", ["c"])
+    gone = lab.claim(at(hour=11), "first try", "c", ["c"], spent=4.0)
+    assert sprint.judge(lab.state, at(hour=12)) == {}       # still running
+    assert sprint.judge(lab.state, at(hour=19))["c"]["aside"] == [first, gone]
+    assert lab.job(at(hour=19))[1] is None
+
+
+def test_a_change_that_cleared_the_bar_once_is_set_aside_as_well(lab):
+    two_baselines(lab)
+    lab.change("c")
+    good = lab.claim(at(hour=6), "first try", "c", ["c"],
+                     scores=(100, 70, 20, 1))
+    lab.result("c", **sprint.judge(lab.state, at(hour=7))["c"])
+    two_that_say_nothing(lab, "c")
+    r = sprint.judge(lab.state, at(hour=20))["c"]
+    assert r["kept"] is False and [b["run"] for b in r["batches"]] == [good]
+
+
+def test_a_change_that_cleared_the_bar_twice_is_not_set_aside(lab):
+    two_baselines(lab)
+    lab.change("c")
+    two_that_say_nothing(lab, "c", first=2)
+    for h in (8, 12):
+        lab.claim(at(1, h), "first try", "c", ["c"], scores=(100, 70, 20, 1))
+    r = sprint.judge(lab.state, at(hour=20))["c"]
+    assert r["kept"] is True and "aside" not in r
+
+
 def test_a_change_to_the_assume_ban_waits_for_rishab(lab):
     two_baselines(lab)
     lab.change("lift", batch=None, initiator={"rewords": [
@@ -745,7 +814,7 @@ def test_day_1_has_the_four_changes_rishab_chose_in_line():
      None),
 ])
 def test_a_change_that_cannot_be_tested_is_refused(change, why):
-    name = "zz-only-for-a-test"
+    name = f"zz-only-for-a-test-{os.getpid()}"
     folder = ROOT / "synthlab/changes" / name
     try:
         write(ROOT, name, change)
