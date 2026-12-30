@@ -1,6 +1,7 @@
 """Collects every design our programs kept before the sprint, so that a copy
-of one never counts as new (29 Dec 2026). Run once on the laptop, before
-the setup is merged; the cloud only reads what it writes:
+of one never counts as new (29 Dec 2026). On 30 Dec the designs of the first
+three runs joined them, because the sprint then started again. Run on the
+laptop, before the setup is merged; the cloud only reads what it writes:
 
   designs_before_the_sprint.jsonl.gz          name, top module and text
   designs_before_the_sprint_logic.jsonl.gz    the logic behind their
@@ -11,6 +12,7 @@ the setup is merged; the cloud only reads what it writes:
 """
 import gzip
 import json
+import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -23,24 +25,40 @@ import score                                                     # noqa: E402
 from run import Spinner                                          # noqa: E402
 
 FILES = ("extender/corpus*.jsonl", "extender/all_unique_designs_*.jsonl")
+# the last commit of the first three runs, whatever their branch is called now
+FIRST_START = "6b2ef995a0dab74671a89a7bd23c8ce5c45939f6"
 
 
-def collect(root=ROOT):
-    """One row per different text, named after the file it was found in."""
-    seen, out = set(), []
+def files(root, commit):
+    """(name, text) of every file with designs, the first three runs' last."""
     for pattern in FILES:
         for path in sorted(root.glob(pattern)):
-            for line in path.read_text().splitlines():
-                r = json.loads(line) if line.strip() else {}
-                text, top = r.get("verilog"), r.get("top_module")
-                key = " ".join((text or "").split())
-                if not key or not top or key in seen:
-                    continue
-                seen.add(key)
-                name = r.get("id") or r.get("key") or "?"
-                out.append({"id": f"before_{len(out):04d}_{name}",
-                            "found_in": path.name, "top_module": top,
-                            "verilog": text})
+            yield path.name, path.read_text()
+
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=root, check=True,
+                              capture_output=True, text=True).stdout
+    for f in git("ls-tree", "-r", "--name-only", commit,
+                 "synthlab/batches").splitlines():
+        if f.endswith("/designs.jsonl"):
+            yield f, git("show", f"{commit}:{f}")
+
+
+def collect(root=ROOT, commit=FIRST_START):
+    """One row per different text, named after the file it was found in."""
+    seen, out = set(), []
+    for found_in, lines in files(root, commit):
+        for line in lines.splitlines():
+            r = json.loads(line) if line.strip() else {}
+            text, top = r.get("verilog"), r.get("top_module")
+            key = " ".join((text or "").split())
+            if not key or not top or key in seen:
+                continue
+            seen.add(key)
+            name = r.get("id") or r.get("key") or "?"
+            out.append({"id": f"before_{len(out):04d}_{name}",
+                        "found_in": found_in, "top_module": top,
+                        "verilog": text})
     return out
 
 

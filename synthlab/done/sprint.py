@@ -38,6 +38,10 @@ import asking                                                    # noqa: E402
 import spend_guard                                               # noqa: E402
 
 BRANCH = "synthlab-sprint"
+# The sprint was started twice. These runs, of 30 Dec 2026, lost every call to
+# GPT longer than 5 minutes; the 7 days then began again from main (Rishab).
+# Their names stay theirs, and their branch got another name.
+FIRST_START = {f"2026-12-30_run{n}" for n in (1, 2, 3)}
 INDIA = ZoneInfo("Asia/Kolkata")
 DAYS, LEARNING_DAYS, RUNS_A_DAY = 7, 5, 6
 DAY = timedelta(hours=24)
@@ -396,10 +400,12 @@ def _only_in_the_lab(root):
 def fetch(root, ok=False):
     """Bring in main and the shared branch as they are at GitHub now, by
     name: a cloud machine's copy may hold only the newest commit of main and
-    know of no other branch. The * lets it work before the branch exists."""
+    know of no other branch. The * lets it work before the branch exists, and
+    --prune forgets one that is gone."""
     short = git(root, "rev-parse",
                 "--is-shallow-repository").stdout.strip() == "true"
-    return git(root, "fetch", *(["--unshallow"] if short else []), "origin",
+    return git(root, "fetch", "--prune",
+               *(["--unshallow"] if short else []), "origin",
                "+refs/heads/main:refs/remotes/origin/main",
                f"+refs/heads/{BRANCH}*:refs/remotes/origin/{BRANCH}*", ok=ok)
 
@@ -415,6 +421,14 @@ def _on_the_branch(root):
     fetch(root)
     there = git(root, "rev-parse", "--verify", f"origin/{BRANCH}",
                 ok=True).returncode == 0
+    if there and FIRST_START & {Path(f).stem for f in git(
+            root, "ls-tree", "-r", "--name-only", f"origin/{BRANCH}",
+            "synthlab/claims").stdout.splitlines()}:
+        # going there would bring back its old scripts too
+        raise NotHere(f"{BRANCH} at GitHub is still the branch of the first "
+                      "three runs, with their old scripts. Rishab must have it "
+                      "renamed before the 7 days start again; nothing was "
+                      "claimed, and no paid call may be made")
     here = git(root, "rev-parse", "--verify", f"refs/heads/{BRANCH}",
                ok=True).returncode == 0
     if here:
@@ -527,8 +541,9 @@ def start(root=ROOT, clock=lambda: datetime.now(timezone.utc)):
         if job["job"] == "stop":
             return {**job, "run": None}, dropped, "changes that do not fit"
         date = str(now.astimezone(INDIA).date())    # only for its name
-        n = 1 + max([int(c["run"].rsplit("_run", 1)[1])
-                     for c in state.claims if c["date"] == date], default=0)
+        n = 1 + max([int(r.rsplit("_run", 1)[1]) for r in
+                     FIRST_START | {c["run"] for c in state.claims}
+                     if r.startswith(date)], default=0)
         claim = {"run": f"{date}_run{n}", "date": date,
                  "day": state.day(now), "claimed": now.isoformat(
                      timespec="seconds"), "may_spend": money,

@@ -474,6 +474,8 @@ def github(request, tmp_path, monkeypatch):
     A cloud machine may get a copy that knows of no branch but main."""
     how = ["--depth", "1"] if request.param.startswith("only") else []
     monkeypatch.setenv("SYNTH_LAB", "1")
+    # a cloud machine has none of the laptop's git settings (fetch.prune)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setattr(sprint, "change_problems", lambda *a: [])
     hub, seed = tmp_path / "hub.git", tmp_path / "seed"
     sh(tmp_path, "git", "init", "-q", "--bare", "-b", "main", str(hub))
@@ -553,7 +555,7 @@ def test_two_runs_can_save_at_the_same_time(github):
 
 
 def test_a_new_machine_goes_on_from_the_branch_after_main_moved_on(github):
-    sprint.start(github("m"), lambda: at())
+    first = sprint.start(github("m"), lambda: at())["run"]
     seed = github.hub.parent / "seed"
     (seed / "new.txt").write_text("new on main\n")
     sh(seed, "git", "add", "-A")
@@ -561,8 +563,50 @@ def test_a_new_machine_goes_on_from_the_branch_after_main_moved_on(github):
        "-qm", "later")
     sh(seed, "git", "push", "-q", str(github.hub), "main")
     later = github("later")
-    assert sprint.start(later, lambda: at(hour=4))["run"].endswith("_run2")
+    second = sprint.start(later, lambda: at(hour=4))["run"]
+    assert [int(r.rsplit("_run", 1)[1]) for r in (first, second)] == [4, 5]
     assert len(sprint.State(later).claims) == 2
+
+
+# --- the 7 days start again (30 Dec 2026) ----------------------------------
+
+def old_branch(github):
+    """The branch of the first three runs, as GitHub has it."""
+    m = github("old")
+    sh(m, "git", "switch", "-q", "-c", sprint.BRANCH)
+    lab = Lab(m)
+    for hour in (5, 8, 12):
+        lab.claim(at(hour=hour))
+    sh(m, "git", "add", "-A")
+    sh(m, "git", "commit", "-qm", "the first three runs")
+    sh(m, "git", "push", "-q", "origin", f"HEAD:refs/heads/{sprint.BRANCH}")
+
+
+def test_nothing_starts_while_the_first_runs_still_have_the_branch(github):
+    old_branch(github)
+    m = github("m")
+    for _ in range(2):      # nor on a second try: it never goes to the branch,
+        with pytest.raises(sprint.NotHere, match="renamed"):   # whose scripts
+            sprint.start(m, lambda: at(hour=20))               # are the old ones
+    assert sprint.git(m, "branch", "--show-current").stdout.strip() == "main"
+    assert sprint.current(m) is None
+
+
+def test_once_it_is_renamed_the_7_days_start_again_from_main(github):
+    old_branch(github)
+    m = github("m")         # this machine's copy still knows the old branch
+    sh(github.hub, "git", "branch", "-m", sprint.BRANCH,
+       "synthlab-first-three-runs")
+    now = at(hour=22)
+    c = sprint.start(m, lambda: now)
+    assert (c["run"], c["job"], c["day"], c["may_spend"]) == (
+        "2026-12-30_run4", "baseline", 1, 10.66)
+    assert [x["run"] for x in sprint.State(m).claims] == [c["run"]]
+    # the next day's runs count from 1, as ever
+    later = sprint.start(github("later"), lambda: at(2))
+    assert (later["run"], later["day"]) == ("2026-12-31_run1", 1)
+    assert sprint.git(m, "ls-remote", "origin",
+                      "refs/heads/synthlab-first-three-runs").stdout
 
 
 def test_a_change_that_no_longer_fits_is_dropped_and_the_next_taken(
