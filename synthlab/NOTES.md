@@ -97,3 +97,52 @@ entries are in the branch `synthlab-first-three-runs`.
   tries, so treat all these shares as rough.
 - For the time: scoring took 81 minutes, about an hour of it on one design, d0_017. It
   came with 72 facts, and they are tried for removal one at a time.
+
+## 2026-12-31_run1
+- Changed: nothing. This is the second of the two batches of the starting setup.
+- Before: the first batch of the starting setup (2026-12-30_run4, 74 tries): 14.9% hard,
+  66.2% kept, variety 100%.
+- After: 42 tries (21 starts, 21 steps): 21.4% hard (9), 78.6% kept (33), variety 100%.
+  Of the starts 2 of 21 came out HARD, of the extender's steps 7 of 21. Both batches
+  together: 116 tries, 17.2% hard, 70.7% kept.
+- Kept: nothing to judge, it is the starting setup. With 42 tries the batch is also under
+  the 60 that a batch needs to judge a change by.
+- Memory designs: 18 tried, 15 kept, 6 hard. By what the design really holds: with an
+  array 9 hard of 21 kept, without one 0 of 12. With run4 that makes 19 of 50 against
+  1 of 32.
+- Why designs failed: of the 24 kept designs that are not HARD,
+  - 12 needed fewer than 3 of their facts, and all 12 are starts. In the three opened
+    the property needs only a record of the same event. In d0_001 `row_count` is a second
+    copy of the number of set bits in `resident_rows`, and that one fact is enough. In
+    d0_004 all three flags are read off a 4-state phase, and the 64-bit clamp beside
+    them plays no part. In d0_012 the property is about one flag and one word of the
+    output, and one fact about the stage before it is enough.
+  - 10 were solved by pdr (4 starts, 6 steps). d0_000 has 28 bits of state, all small
+    counters. In d1_010 and d1_012 the step added a queue of 6 or 7 places, but the facts
+    say the same simple thing of each place by itself ("if the flag is set, the word is
+    zero"), and no fact ties what is in one place to what is in another. So more state
+    did not make these two harder. (It is no rule: d0_013 has facts of that kind too and is
+    HARD, but there each one is about a 32-bit difference or comparison.)
+  - The other 2 were labeled "wrong".
+  - The 9 tries that were not kept: 3 starts whose proof ran out of time, and 6 steps (one
+    false fact, one proof out of time, one patch that did not fit, one design that gets
+    stuck, and both steps that combined two designs).
+  - By kind of step: a memory 4 hard of 6 tried, a sub-unit 3 of 10, a second lane 0 of 3,
+    combining two designs 0 of 2. With run4: a memory 8 of 22, a sub-unit 7 of 23, a
+    second lane 0 of 7, combining 0 of 6.
+- Spent: $5.08, $0.12 per try, of the $10.66 it could spend. No call to GPT failed.
+- Next: the first try of `tell-common-reasons`, because needing fewer than 3 facts is the
+  biggest reason in both batches (30 of 62 kept designs that are not HARD) and hits
+  only starts. `add-a-memory-more-often` also looks promising from the numbers above, but
+  they are few. No new change was written, since five are waiting. Ideas for when there is
+  room: no steps that combine two designs, and asking that the facts about a memory tie its
+  places together (a count, an order, a sum) and not say one thing of each place alone.
+- Look at: d0_013 is HARD by the rules, but the scores list it as having fewer than 3
+  different facts: its 6 facts are 2 facts, each said of 3 regions.
+- For the time: the batch stopped at half its size because of time, not money. The first
+  half took 129 minutes, not the 75 that are planned for, so the second did not fit before
+  the 4-hour limit for new questions. The end of each part was a few proofs of up to 15
+  minutes with the other cores idle. Scoring took 107 minutes, about 90 of them on one
+  design, d0_017: it came with 138 facts, 136 stayed, and they are tried for removal one
+  at a time, twice over, then each checked once more. run4 saw the same on its own d0_017.
+  If batches of this size come again, the first tries of changes can't be judged.
