@@ -1,0 +1,428 @@
+{
+ "row": {
+  "id": "2026-12-30_run1_d1_000",
+  "generation": 1,
+  "parent": "2026-12-30_run1_d0_003",
+  "parent2": null,
+  "source_extension_id": "2026-12-30_00h08m33s_t004",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "added": "A five-entry command-queue submodule adds header, payload and read-mode arrays, an occupancy counter, and an outstanding wire-bit budget. Queue occupancy gates opening window; queued fields load frame_hi, frame_lo and read_mode.",
+  "content_hash": "3a11dffcec448ce841840e235731b8ade5942e8cfc67278bc7a5fd095dac875e",
+  "top_module": "scoped_mdio_master",
+  "clock": "i_clk",
+  "antecedents": [
+   "window"
+  ],
+  "sanity_covers": [
+   "window && read_mode && (preamble_left == PREAMBLE_BITS)"
+  ],
+  "verilog": "module mdio_request_queue #(\n    parameter integer WORD_W = 16,\n    parameter integer DEPTH = 5,\n    parameter integer COUNT_W = $clog2(DEPTH + 1),\n    parameter integer WORK_W = $clog2((DEPTH + 1) * (4 * WORD_W) + 1)\n) (\n    input wire i_clk, i_ce,\n    input wire i_valid, i_take, i_bit_tick,\n    input wire i_read,\n    input wire [WORD_W-1:0] i_hi, i_lo,\n    output wire o_ready,\n    output wire o_read,\n    output wire [WORD_W-1:0] o_hi, o_lo,\n    output reg [COUNT_W-1:0] o_count,\n    output reg [WORK_W-1:0] o_work_bits\n);\n    localparam [WORK_W-1:0] COMMAND_BITS = 4 * WORD_W;\n    reg [WORD_W-1:0] headers [0:DEPTH-1];\n    reg [WORD_W-1:0] payloads [0:DEPTH-1];\n    reg modes [0:DEPTH-1];\n    wire pop = i_ce && i_take && (o_count != 0);\n    wire push = i_valid && o_ready;\n    integer n;\n    assign o_ready = i_ce && ((o_count < DEPTH) || pop);\n    assign o_hi = headers[0];\n    assign o_lo = payloads[0];\n    assign o_read = modes[0];\n    initial begin\n        o_count = 0;\n        o_work_bits = 0;\n        for (n = 0; n < DEPTH; n = n + 1) begin\n            headers[n] = {WORD_W{1'b0}};\n            payloads[n] = {WORD_W{1'b0}};\n            modes[n] = 1'b0;\n        end\n    end\n    always @(posedge i_clk) begin\n        if (i_ce) begin\n            case ({push, pop})\n                2'b10: o_count <= o_count + 1'b1;\n                2'b01: o_count <= o_count - 1'b1;\n                default: begin end\n            endcase\n            if (pop) begin\n                for (n = 0; n < DEPTH-1; n = n + 1) begin\n                    headers[n] <= headers[n+1];\n                    payloads[n] <= payloads[n+1];\n                    modes[n] <= modes[n+1];\n                end\n            end\n            if (push) begin\n                headers[o_count - pop] <= i_hi;\n                payloads[o_count - pop] <= i_lo;\n                modes[o_count - pop] <= i_read;\n            end\n            case ({push, i_bit_tick})\n                2'b10: o_work_bits <= o_work_bits + COMMAND_BITS;\n                2'b01: o_work_bits <= o_work_bits - 1'b1;\n                2'b11: o_work_bits <= o_work_bits + COMMAND_BITS - 1'b1;\n                default: begin end\n            endcase\n        end\n    end\nendmodule\n\nmodule scoped_mdio_master #(\n    parameter integer WORD_W = 16,\n    parameter integer QUEUE_DEPTH = 5\n) (\n    input  wire                  i_clk,\n    input  wire                  i_ce,\n    input  wire                  i_start,\n    input  wire                  i_read,\n    input  wire [4:0]            i_phy_addr,\n    input  wire [4:0]            i_reg_addr,\n    input  wire [WORD_W-1:0]     i_write_data,\n    input  wire                  i_mdio,\n    output wire                  o_busy,\n    output wire                  o_done,\n    output wire                  o_mdc,\n    output wire                  o_mdio,\n    output wire                  o_mdio_oe,\n    output wire [WORD_W-1:0]     o_read_data,\n    output wire [$clog2(QUEUE_DEPTH+1)-1:0] o_queued,\n    output wire [$clog2((QUEUE_DEPTH+1)*(4*WORD_W)+1)-1:0] o_work_bits\n);\n    // Clause 22 uses WORD_W=16. The frame shifter has two word halves.\n    localparam [WORD_W-1:0] ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] ONE = {{(WORD_W-1){1'b0}}, 1'b1};\n    localparam [WORD_W-1:0] DATA_BITS = WORD_W;\n    localparam [WORD_W-1:0] FRAME_BITS = DATA_BITS + DATA_BITS;\n    localparam [WORD_W-1:0] PREAMBLE_BITS = FRAME_BITS;\n    localparam [WORD_W-1:0] TOTAL_BITS = PREAMBLE_BITS + FRAME_BITS;\n    localparam [WORD_W-1:0] TA_FIRST = DATA_BITS + ONE + ONE;\n    localparam [WORD_W-1:0] TA_SECOND = DATA_BITS + ONE;\n\n    reg [WORD_W-1:0] preamble_left;\n    reg [WORD_W-1:0] frame_left;\n    reg [WORD_W-1:0] total_left;\n    reg [WORD_W-1:0] frame_hi;\n    reg [WORD_W-1:0] frame_lo;\n    reg [WORD_W-1:0] read_data;\n    reg read_mode;\n    reg turnaround;\n    reg window;\n    reg mdc;\n    reg done;\n    wire q_read, q_ready;\n    wire [WORD_W-1:0] q_hi, q_lo;\n    wire q_launch = i_ce && !window && (o_queued != 0);\n    wire q_tick = window && mdc;\n\n    mdio_request_queue #(\n        .WORD_W(WORD_W), .DEPTH(QUEUE_DEPTH)\n    ) command_queue (\n        .i_clk(i_clk), .i_ce(i_ce),\n        .i_valid(i_start), .i_take(q_launch), .i_bit_tick(q_tick),\n        .i_read(i_read),\n        .i_hi({2'b01, (i_read ? 2'b10 : 2'b01),\n               i_phy_addr, i_reg_addr, 2'b10}),\n        .i_lo(i_write_data), .o_ready(q_ready),\n        .o_read(q_read), .o_hi(q_hi), .o_lo(q_lo),\n        .o_count(o_queued), .o_work_bits(o_work_bits)\n    );\n\n    initial begin\n        preamble_left = ZERO;\n        frame_left = ZERO;\n        total_left = ZERO;\n        frame_hi = ZERO;\n        frame_lo = ZERO;\n        read_data = ZERO;\n        read_mode = 1'b0;\n        turnaround = 1'b0;\n        window = 1'b0;\n        mdc = 1'b0;\n        done = 1'b0;\n    end\n\n    // Busy applies to command admission; queued transfers run in FIFO order.\n    // Disabled clocks also backpressure the command sender.\n    assign o_busy = !q_ready;\n    assign o_done = done;\n    assign o_mdc = mdc;\n    assign o_read_data = read_data;\n    assign o_mdio = (!window || (preamble_left != ZERO))\n                  ? 1'b1 : frame_hi[WORD_W-1];\n\n    // The global wire-bit budget controls release for read turnaround/data.\n    assign o_mdio_oe = window &&\n                       (!read_mode || (total_left > TA_FIRST));\n\n    always @(posedge i_clk) begin\n        if (i_ce) begin\n            if (!window) begin\n                if (q_launch) begin\n                    // Q: an accepted command opens the transaction window.\n                    window <= 1'b1;\n                    done <= 1'b0;\n                    mdc <= 1'b0;\n                    read_mode <= q_read;\n                    turnaround <= 1'b0;\n                    preamble_left <= PREAMBLE_BITS;\n                    frame_left <= FRAME_BITS;\n                    total_left <= TOTAL_BITS;\n                    frame_hi <= q_hi;\n                    frame_lo <= q_lo;\n                    read_data <= ZERO;\n                end\n            end else if (!mdc) begin\n                // Rising MDC samples PHY read data without further commands.\n                mdc <= 1'b1;\n                if (read_mode && (preamble_left == ZERO) &&\n                    (frame_left <= DATA_BITS) && (frame_left != ZERO))\n                    read_data <= {read_data[WORD_W-2:0], i_mdio};\n            end else begin\n                // Falling MDC advances the serial frame and bit budgets.\n                mdc <= 1'b0;\n                total_left <= total_left - ONE;\n                if (preamble_left != ZERO) begin\n                    preamble_left <= preamble_left - ONE;\n                end else begin\n                    frame_left <= frame_left - ONE;\n                    {frame_hi, frame_lo} <=\n                        {frame_hi[WORD_W-2:0], frame_lo, 1'b0};\n                    turnaround <= read_mode &&\n                        ((frame_left == (TA_FIRST + ONE)) ||\n                         (frame_left == TA_FIRST));\n                    if (frame_left == ONE) begin\n                        // R: completion closes the window; another may open.\n                        window <= 1'b0;\n                        turnaround <= 1'b0;\n                        done <= 1'b1;\n                    end\n                end\n            end\n        end\n    end\n\n    // Absence: read turnaround and master drive never overlap in the window.\n    always @(posedge i_clk)\n        assert (!window || !(turnaround && o_mdio_oe));\n\n    // Reserved wire time must cover the transfer currently on the bus.\n    always @(posedge i_clk)\n        assert (!window || (o_work_bits >= total_left));\nendmodule\n",
+  "property": [
+   "!window || !(turnaround && o_mdio_oe)",
+   "!window || (o_work_bits >= total_left)"
+  ],
+  "invariants": [
+   "preamble_left <= PREAMBLE_BITS",
+   "frame_left <= FRAME_BITS",
+   "total_left <= TOTAL_BITS",
+   "total_left == (preamble_left + frame_left)",
+   "window == (total_left != ZERO)",
+   "!window || (frame_left != ZERO)",
+   "(preamble_left == ZERO) || (frame_left == FRAME_BITS)",
+   "turnaround == (window && read_mode && (preamble_left == ZERO) && ((frame_left == TA_FIRST) || (frame_left == TA_SECOND)))",
+   "o_queued <= QUEUE_DEPTH",
+   "o_work_bits <= ((QUEUE_DEPTH + 1) * TOTAL_BITS)",
+   "o_work_bits == ((o_queued * TOTAL_BITS) + total_left)"
+  ],
+  "metrics": {
+   "state_bits": 263,
+   "coi_ratio": 0.155,
+   "pdr_wall_s": 59.09598107000011,
+   "engine_alone": "proved",
+   "without_main_s": 7.17951292700036,
+   "clause_count": 11,
+   "invariant_templates": [
+    "id <= id",
+    "id <= id",
+    "id <= id",
+    "id == ( id + id )",
+    "id == ( id != id )",
+    "! id || ( id != id )",
+    "( id == id ) || ( id == id )",
+    "id == ( id && id && ( id == id ) && ( ( id == id ) || ( id == id ) ) )",
+    "id <= id",
+    "id <= ( ( id + N ) * id )",
+    "id == ( ( id * id ) + id )"
+   ]
+  }
+ },
+ "record": {
+  "extension_id": "2026-12-30_00h08m33s_t004",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "k": 1,
+  "parent_id": "2026-12-30_run1_d0_003",
+  "parent2_id": null,
+  "batch_task": 4,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "42afabd74e0c",
+  "usage": {
+   "input": 6257,
+   "output": 7129
+  },
+  "new_state": "A five-entry command-queue submodule adds header, payload and read-mode arrays, an occupancy counter, and an outstanding wire-bit budget. Queue occupancy gates opening window; queued fields load frame_hi, frame_lo and read_mode. The budget reads window and mdc through a bit-consumption signal and is exposed for scheduling. A new top-level assertion checks that outstanding wire time always covers total_left during an active transaction.",
+  "coupling": "Outstanding wire bits equal the full-frame cost of queued commands plus total_left for the active transaction.",
+  "induction_gap": "At WORD_W=16, let o_queued=1 and o_work_bits=0, with all original registers and queue entries zero. All parent invariants and both assertions hold. Holding i_ce=0 preserves this unreachable state indefinitely, including twenty induction steps. Then set i_ce=1 and i_start=0: the queued command launches, making window=1 and total_left=64 while o_work_bits remains zero, so the new assertion fails in the next state.",
+  "why_parent_insufficient": "Every parent clause constrains only the original transaction state. They all permit the idle transaction state in the counterexample, but none relates queue occupancy or outstanding wire bits to total_left. The new accounting equality excludes that state.",
+  "patch": "+ module mdio_request_queue #(\n+     parameter integer WORD_W = 16,\n+     parameter integer DEPTH = 5,\n+     parameter integer COUNT_W = $clog2(DEPTH + 1),\n+     parameter integer WORK_W = $clog2((DEPTH + 1) * (4 * WORD_W) + 1)\n+ ) (\n+     input wire i_clk, i_ce,\n+     input wire i_valid, i_take, i_bit_tick,\n+     input wire i_read,\n+     input wire [WORD_W-1:0] i_hi, i_lo,\n+     output wire o_ready,\n+     output wire o_read,\n+     output wire [WORD_W-1:0] o_hi, o_lo,\n+     output reg [COUNT_W-1:0] o_count,\n+     output reg [WORK_W-1:0] o_work_bits\n+ );\n+     localparam [WORK_W-1:0] COMMAND_BITS = 4 * WORD_W;\n+     reg [WORD_W-1:0] headers [0:DEPTH-1];\n+     reg [WORD_W-1:0] payloads [0:DEPTH-1];\n+     reg modes [0:DEPTH-1];\n+     wire pop = i_ce && i_take && (o_count != 0);\n+     wire push = i_valid && o_ready;\n+     integer n;\n+     assign o_ready = i_ce && ((o_count < DEPTH) || pop);\n+     assign o_hi = headers[0];\n+     assign o_lo = payloads[0];\n+     assign o_read = modes[0];\n+     initial begin\n+         o_count = 0;\n+         o_work_bits = 0;\n+         for (n = 0; n < DEPTH; n = n + 1) begin\n+             headers[n] = {WORD_W{1'b0}};\n+             payloads[n] = {WORD_W{1'b0}};\n+             modes[n] = 1'b0;\n+         end\n+     end\n+     always @(posedge i_clk) begin\n+         if (i_ce) begin\n+             case ({push, pop})\n+                 2'b10: o_count <= o_count + 1'b1;\n+                 2'b01: o_count <= o_count - 1'b1;\n+                 default: begin end\n+             endcase\n+             if (pop) begin\n+                 for (n = 0; n < DEPTH-1; n = n + 1) begin\n+                     headers[n] <= headers[n+1];\n+                     payloads[n] <= payloads[n+1];\n+                     modes[n] <= modes[n+1];\n+                 end\n+             end\n+             if (push) begin\n+                 headers[o_count - pop] <= i_hi;\n+                 payloads[o_count - pop] <= i_lo;\n+                 modes[o_count - pop] <= i_read;\n+             end\n+             case ({push, i_bit_tick})\n+                 2'b10: o_work_bits <= o_work_bits + COMMAND_BITS;\n+                 2'b01: o_work_bits <= o_work_bits - 1'b1;\n+                 2'b11: o_work_bits <= o_work_bits + COMMAND_BITS - 1'b1;\n+                 default: begin end\n+             endcase\n+         end\n+     end\n+ endmodule\n+\n@@ module scoped_mdio_master #( @@\n-     parameter integer WORD_W = 16\n+     parameter integer WORD_W = 16,\n+     parameter integer QUEUE_DEPTH = 5\n@@     output wire                  o_mdio_oe, @@\n-     output wire [WORD_W-1:0]     o_read_data\n+     output wire [WORD_W-1:0]     o_read_data,\n+     output wire [$clog2(QUEUE_DEPTH+1)-1:0] o_queued,\n+     output wire [$clog2((QUEUE_DEPTH+1)*(4*WORD_W)+1)-1:0] o_work_bits\n@@     reg done; @@\n+     wire q_read, q_ready;\n+     wire [WORD_W-1:0] q_hi, q_lo;\n+     wire q_launch = i_ce && !window && (o_queued != 0);\n+     wire q_tick = window && mdc;\n+\n+     mdio_request_queue #(\n+         .WORD_W(WORD_W), .DEPTH(QUEUE_DEPTH)\n+     ) command_queue (\n+         .i_clk(i_clk), .i_ce(i_ce),\n+         .i_valid(i_start), .i_take(q_launch), .i_bit_tick(q_tick),\n+         .i_read(i_read),\n+         .i_hi({2'b01, (i_read ? 2'b10 : 2'b01),\n+                i_phy_addr, i_reg_addr, 2'b10}),\n+         .i_lo(i_write_data), .o_ready(q_ready),\n+         .o_read(q_read), .o_hi(q_hi), .o_lo(q_lo),\n+         .o_count(o_queued), .o_work_bits(o_work_bits)\n+     );\n@@         done = 1'b0; @@\n=     end\n-     // Commands are sampled on enabled clocks only when busy is low.\n-     // Busy tells the sender to retain any command offered during a transfer.\n-     assign o_busy = window;\n+     // Busy applies to command admission; queued transfers run in FIFO order.\n+     // Disabled clocks also backpressure the command sender.\n+     assign o_busy = !q_ready;\n@@             if (!window) begin @@\n-                 if (i_start) begin\n+                 if (q_launch) begin\n@@                     mdc <= 1'b0; @@\n-                     read_mode <= i_read;\n+                     read_mode <= q_read;\n@@                     total_left <= TOTAL_BITS; @@\n-                     frame_hi <= {2'b01,\n-                                  (i_read ? 2'b10 : 2'b01),\n-                                  i_phy_addr, i_reg_addr, 2'b10};\n-                     frame_lo <= i_write_data;\n+                     frame_hi <= q_hi;\n+                     frame_lo <= q_lo;\n@@         assert (!window || !(turnaround && o_mdio_oe)); @@\n+\n+     // Reserved wire time must cover the transfer currently on the bus.\n+     always @(posedge i_clk)\n+         assert (!window || (o_work_bits >= total_left));",
+  "dispositions": [
+   {
+    "clause": "preamble_left <= PREAMBLE_BITS",
+    "status": "kept",
+    "replaced_by": [],
+    "reason": "Queued launches initialize the same preamble budget."
+   },
+   {
+    "clause": "frame_left <= FRAME_BITS",
+    "status": "kept",
+    "replaced_by": [],
+    "reason": "Queued launches initialize the same frame budget."
+   },
+   {
+    "clause": "total_left <= TOTAL_BITS",
+    "status": "kept",
+    "replaced_by": [],
+    "reason": "The active transaction retains its original total budget."
+   },
+   {
+    "clause": "total_left == (preamble_left + frame_left)",
+    "status": "kept",
+    "replaced_by": [],
+    "reason": "Launch and serial advancement preserve the original budget decomposition."
+   },
+   {
+    "clause": "window == (total_left != ZERO)",
+    "status": "kept",
+    "replaced_by": [],
+    "reason": "Queue dispatch replaces command acceptance without changing window accounting."
+   },
+   {
+    "clause": "!window || (frame_left != ZERO)",
+    "status": "kept",
+    "replaced_by": [],
+    "reason": "The final frame bit still closes the transaction window."
+   },
+   {
+    "clause": "(preamble_left == ZERO) || (frame_left == FRAME_BITS)",
+    "status": "kept",
+    "replaced_by": [],
+    "reason": "Frame advancement still waits for the preamble to finish."
+   },
+   {
+    "clause": "turnaround == (window && read_mode && (preamble_left == ZERO) && ((frame_left == TA_FIRST) || (frame_left == TA_SECOND)))",
+    "status": "kept",
+    "replaced_by": [],
+    "reason": "Queued read-mode selection does not change turnaround timing."
+   }
+  ],
+  "streams": [
+   {
+    "name": "queued MDIO commands through completion",
+    "inputs": [
+     {
+      "offer": "i_ce && i_start",
+      "ready": "!o_busy"
+     }
+    ],
+    "delivered": "i_ce && window && mdc && (preamble_left == ZERO) && (frame_left == ONE)",
+    "held": "o_queued + window",
+    "flush": ""
+   }
+  ],
+  "invariants": [
+   "preamble_left <= PREAMBLE_BITS",
+   "frame_left <= FRAME_BITS",
+   "total_left <= TOTAL_BITS",
+   "total_left == (preamble_left + frame_left)",
+   "window == (total_left != ZERO)",
+   "!window || (frame_left != ZERO)",
+   "(preamble_left == ZERO) || (frame_left == FRAME_BITS)",
+   "turnaround == (window && read_mode && (preamble_left == ZERO) && ((frame_left == TA_FIRST) || (frame_left == TA_SECOND)))",
+   "o_queued <= QUEUE_DEPTH",
+   "o_work_bits <= ((QUEUE_DEPTH + 1) * TOTAL_BITS)",
+   "o_work_bits == ((o_queued * TOTAL_BITS) + total_left)"
+  ],
+  "child_verilog": "module mdio_request_queue #(\n    parameter integer WORD_W = 16,\n    parameter integer DEPTH = 5,\n    parameter integer COUNT_W = $clog2(DEPTH + 1),\n    parameter integer WORK_W = $clog2((DEPTH + 1) * (4 * WORD_W) + 1)\n) (\n    input wire i_clk, i_ce,\n    input wire i_valid, i_take, i_bit_tick,\n    input wire i_read,\n    input wire [WORD_W-1:0] i_hi, i_lo,\n    output wire o_ready,\n    output wire o_read,\n    output wire [WORD_W-1:0] o_hi, o_lo,\n    output reg [COUNT_W-1:0] o_count,\n    output reg [WORK_W-1:0] o_work_bits\n);\n    localparam [WORK_W-1:0] COMMAND_BITS = 4 * WORD_W;\n    reg [WORD_W-1:0] headers [0:DEPTH-1];\n    reg [WORD_W-1:0] payloads [0:DEPTH-1];\n    reg modes [0:DEPTH-1];\n    wire pop = i_ce && i_take && (o_count != 0);\n    wire push = i_valid && o_ready;\n    integer n;\n    assign o_ready = i_ce && ((o_count < DEPTH) || pop);\n    assign o_hi = headers[0];\n    assign o_lo = payloads[0];\n    assign o_read = modes[0];\n    initial begin\n        o_count = 0;\n        o_work_bits = 0;\n        for (n = 0; n < DEPTH; n = n + 1) begin\n            headers[n] = {WORD_W{1'b0}};\n            payloads[n] = {WORD_W{1'b0}};\n            modes[n] = 1'b0;\n        end\n    end\n    always @(posedge i_clk) begin\n        if (i_ce) begin\n            case ({push, pop})\n                2'b10: o_count <= o_count + 1'b1;\n                2'b01: o_count <= o_count - 1'b1;\n                default: begin end\n            endcase\n            if (pop) begin\n                for (n = 0; n < DEPTH-1; n = n + 1) begin\n                    headers[n] <= headers[n+1];\n                    payloads[n] <= payloads[n+1];\n                    modes[n] <= modes[n+1];\n                end\n            end\n            if (push) begin\n                headers[o_count - pop] <= i_hi;\n                payloads[o_count - pop] <= i_lo;\n                modes[o_count - pop] <= i_read;\n            end\n            case ({push, i_bit_tick})\n                2'b10: o_work_bits <= o_work_bits + COMMAND_BITS;\n                2'b01: o_work_bits <= o_work_bits - 1'b1;\n                2'b11: o_work_bits <= o_work_bits + COMMAND_BITS - 1'b1;\n                default: begin end\n            endcase\n        end\n    end\nendmodule\n\nmodule scoped_mdio_master #(\n    parameter integer WORD_W = 16,\n    parameter integer QUEUE_DEPTH = 5\n) (\n    input  wire                  i_clk,\n    input  wire                  i_ce,\n    input  wire                  i_start,\n    input  wire                  i_read,\n    input  wire [4:0]            i_phy_addr,\n    input  wire [4:0]            i_reg_addr,\n    input  wire [WORD_W-1:0]     i_write_data,\n    input  wire                  i_mdio,\n    output wire                  o_busy,\n    output wire                  o_done,\n    output wire                  o_mdc,\n    output wire                  o_mdio,\n    output wire                  o_mdio_oe,\n    output wire [WORD_W-1:0]     o_read_data,\n    output wire [$clog2(QUEUE_DEPTH+1)-1:0] o_queued,\n    output wire [$clog2((QUEUE_DEPTH+1)*(4*WORD_W)+1)-1:0] o_work_bits\n);\n    // Clause 22 uses WORD_W=16. The frame shifter has two word halves.\n    localparam [WORD_W-1:0] ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] ONE = {{(WORD_W-1){1'b0}}, 1'b1};\n    localparam [WORD_W-1:0] DATA_BITS = WORD_W;\n    localparam [WORD_W-1:0] FRAME_BITS = DATA_BITS + DATA_BITS;\n    localparam [WORD_W-1:0] PREAMBLE_BITS = FRAME_BITS;\n    localparam [WORD_W-1:0] TOTAL_BITS = PREAMBLE_BITS + FRAME_BITS;\n    localparam [WORD_W-1:0] TA_FIRST = DATA_BITS + ONE + ONE;\n    localparam [WORD_W-1:0] TA_SECOND = DATA_BITS + ONE;\n\n    reg [WORD_W-1:0] preamble_left;\n    reg [WORD_W-1:0] frame_left;\n    reg [WORD_W-1:0] total_left;\n    reg [WORD_W-1:0] frame_hi;\n    reg [WORD_W-1:0] frame_lo;\n    reg [WORD_W-1:0] read_data;\n    reg read_mode;\n    reg turnaround;\n    reg window;\n    reg mdc;\n    reg done;\n    wire q_read, q_ready;\n    wire [WORD_W-1:0] q_hi, q_lo;\n    wire q_launch = i_ce && !window && (o_queued != 0);\n    wire q_tick = window && mdc;\n\n    mdio_request_queue #(\n        .WORD_W(WORD_W), .DEPTH(QUEUE_DEPTH)\n    ) command_queue (\n        .i_clk(i_clk), .i_ce(i_ce),\n        .i_valid(i_start), .i_take(q_launch), .i_bit_tick(q_tick),\n        .i_read(i_read),\n        .i_hi({2'b01, (i_read ? 2'b10 : 2'b01),\n               i_phy_addr, i_reg_addr, 2'b10}),\n        .i_lo(i_write_data), .o_ready(q_ready),\n        .o_read(q_read), .o_hi(q_hi), .o_lo(q_lo),\n        .o_count(o_queued), .o_work_bits(o_work_bits)\n    );\n\n    initial begin\n        preamble_left = ZERO;\n        frame_left = ZERO;\n        total_left = ZERO;\n        frame_hi = ZERO;\n        frame_lo = ZERO;\n        read_data = ZERO;\n        read_mode = 1'b0;\n        turnaround = 1'b0;\n        window = 1'b0;\n        mdc = 1'b0;\n        done = 1'b0;\n    end\n\n    // Busy applies to command admission; queued transfers run in FIFO order.\n    // Disabled clocks also backpressure the command sender.\n    assign o_busy = !q_ready;\n    assign o_done = done;\n    assign o_mdc = mdc;\n    assign o_read_data = read_data;\n    assign o_mdio = (!window || (preamble_left != ZERO))\n                  ? 1'b1 : frame_hi[WORD_W-1];\n\n    // The global wire-bit budget controls release for read turnaround/data.\n    assign o_mdio_oe = window &&\n                       (!read_mode || (total_left > TA_FIRST));\n\n    always @(posedge i_clk) begin\n        if (i_ce) begin\n            if (!window) begin\n                if (q_launch) begin\n                    // Q: an accepted command opens the transaction window.\n                    window <= 1'b1;\n                    done <= 1'b0;\n                    mdc <= 1'b0;\n                    read_mode <= q_read;\n                    turnaround <= 1'b0;\n                    preamble_left <= PREAMBLE_BITS;\n                    frame_left <= FRAME_BITS;\n                    total_left <= TOTAL_BITS;\n                    frame_hi <= q_hi;\n                    frame_lo <= q_lo;\n                    read_data <= ZERO;\n                end\n            end else if (!mdc) begin\n                // Rising MDC samples PHY read data without further commands.\n                mdc <= 1'b1;\n                if (read_mode && (preamble_left == ZERO) &&\n                    (frame_left <= DATA_BITS) && (frame_left != ZERO))\n                    read_data <= {read_data[WORD_W-2:0], i_mdio};\n            end else begin\n                // Falling MDC advances the serial frame and bit budgets.\n                mdc <= 1'b0;\n                total_left <= total_left - ONE;\n                if (preamble_left != ZERO) begin\n                    preamble_left <= preamble_left - ONE;\n                end else begin\n                    frame_left <= frame_left - ONE;\n                    {frame_hi, frame_lo} <=\n                        {frame_hi[WORD_W-2:0], frame_lo, 1'b0};\n                    turnaround <= read_mode &&\n                        ((frame_left == (TA_FIRST + ONE)) ||\n                         (frame_left == TA_FIRST));\n                    if (frame_left == ONE) begin\n                        // R: completion closes the window; another may open.\n                        window <= 1'b0;\n                        turnaround <= 1'b0;\n                        done <= 1'b1;\n                    end\n                end\n            end\n        end\n    end\n\n    // Absence: read turnaround and master drive never overlap in the window.\n    always @(posedge i_clk)\n        assert (!window || !(turnaround && o_mdio_oe));\n\n    // Reserved wire time must cover the transfer currently on the bus.\n    always @(posedge i_clk)\n        assert (!window || (o_work_bits >= total_left));\nendmodule\n",
+  "new_inputs": [],
+  "own_property": "!window || (o_work_bits >= total_left)",
+  "p2_new_ids": [
+   "o_work_bits",
+   "total_left"
+  ],
+  "parent_state_bits": 101,
+  "child_state_bits": 263,
+  "state_grew": true,
+  "new_identifiers": [
+   "COMMAND_BITS",
+   "COUNT_W",
+   "DEPTH",
+   "QUEUE_DEPTH",
+   "WORK_W",
+   "clog2",
+   "command_queue",
+   "for",
+   "headers",
+   "i_bit_tick",
+   "i_hi",
+   "i_lo",
+   "i_take",
+   "i_valid",
+   "mdio_request_queue",
+   "modes",
+   "n",
+   "o_count",
+   "o_hi",
+   "o_lo",
+   "o_queued",
+   "o_read",
+   "o_ready",
+   "o_work_bits",
+   "payloads",
+   "pop",
+   "push",
+   "q_hi",
+   "q_launch",
+   "q_lo",
+   "q_read",
+   "q_ready",
+   "q_tick"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2026-12-30_00h08m33s_t004_d0_003_4fd901",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 0.9,
+   "reset": null,
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run1/grow/proofs/2026-12-30_00h08m33s_t004_d0_003_4fd901/nothing_lost/nothing_lost_bmc_d6a1fc06/job"
+  },
+  "freeze_check": {
+   "result": "not_checked",
+   "why": "no valid/ready pair"
+  },
+  "p2_unaided_tier": "NOT_INDUCTIVE",
+  "p2_unaided_result": {
+   "tier": 4,
+   "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+   "runs": [
+    {
+     "mode": "prove",
+     "rc": 4,
+     "depth": 20,
+     "engine": "smtbmc yices",
+     "duration_s": 3.2176151390003724,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run1/grow/proofs/2026-12-30_00h08m33s_t004_d0_003_4fd901/p2_alone/scoped_mdio_master_prove_2a0dd47c/job",
+     "log_excerpt": "SBY  0:10:57 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY  0:10:57 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 12..\nSBY  0:10:57 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 12..\nSBY  0:10:57 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY  0:10:57 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 13..\nSBY  0:10:57 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 13..\nSBY  0:10:57 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY  0:10:57 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 14..\nSBY  0:10:57 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 14..\nSBY  0:10:57 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY  0:10:57 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY  0:10:57 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY  0:10:57 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 15..\nSBY  0:10:57 [job] engine_0.induction: ##   0:00:00  Assert failed in scoped_mdio_master: scoped_mdio_master.sv:206.9-206.56 (_witness_.check_assert_scoped_mdio_master_sv_206_38)\nSBY  0:10:57 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  0:10:57 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 15..\nSBY  0:10:57 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  0:10:57 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  0:10:57 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  0:10:57 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 16..\nSBY  0:10:57 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 16..\nSBY  0:10:57 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY  0:10:57 [job] engine_0.induction: finished (returncode=1)\nSBY  0:10:57 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  0:10:58 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 17..\nSBY  0:10:58 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 17..\nSBY  0:10:58 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 18..\nSBY  0:10:58 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 18..\nSBY  0:10:59 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 19..\nSBY  0:10:59 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 19..\nSBY  0:10:59 [job] engine_0.basecase: ##   0:00:02  Status: passed\nSBY  0:10:59 [job] engine_0.basecase: finished (returncode=0)\nSBY  0:10:59 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  0:10:59 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:03 (3)\nSBY  0:10:59 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:04 (4)\nSBY  0:10:59 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  0:10:59 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  0:10:59 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  0:10:59 [job] summary:   failed assertion scoped_mdio_master._witness_.check_assert_scoped_mdio_master_sv_206_38 at scoped_mdio_master.sv:206.9-206.56\nSBY  0:10:59 [job] DONE (UNKNOWN, rc=4)",
+     "trace_paths": [
+      "/home/user/graded_oracle/runs/synthlab/2026-12-30_run1/grow/proofs/2026-12-30_00h08m33s_t004_d0_003_4fd901/p2_alone/scoped_mdio_master_prove_2a0dd47c/job/engine_0/trace_induct.vcd"
+     ],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": null,
+     "notes": [
+      "vacuity_check: not_applicable (no antecedent)"
+     ],
+     "failed_assert_lines": [
+      206
+     ],
+     "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    headers<0> = 16'h0000\n    headers<1> = 16'h0000\n    headers<2> = 16'h0000\n    headers<3> = 16'h0000\n    headers<4> = 16'h0000\n    headers<5> = 16'bxxxxxxxxxxxxxxxx\n    headers<6> = 16'bxxxxxxxxxxxxxxxx\n    headers<7> = 16'bxxxxxxxxxxxxxxxx\n    i_bit_tick = 0\n    i_ce = 1\n    i_clk = 1\n    i_hi = 16'h5002\n    i_lo = 16'h0000\n    i_read = 0\n    i_take = 0\n    i_valid = 1\n    modes<0> = 0\n    modes<1> = 0\n    modes<2> = 0\n    modes<3> = 1\n    modes<4> = 1\n    modes<5> = x\n    modes<6> = x\n    modes<7> = x\n    o_count = 3'h7\n    o_hi = 16'h0000\n    o_lo = 16'h0000\n    o_read = 0\n    o_ready = 0\n    o_work_bits = 9'h0c3\n    payloads<0> = 16'h0000\n    payloads<1> = 16'h0000\n    payloads<2> = 16'h0000\n    payloads<3> = 16'h0000\n    payloads<4> = 16'h0000\n    payloads<5> = 16'bxxxxxxxxxxxxxxxx\n    payloads<6> = 16'bxxxxxxxxxxxxxxxx\n    payloads<7> = 16'bxxxxxxxxxxxxxxxx\n    pop = 0\n    push = 0\n    done = 0\n    frame_hi = 16'h0000\n    frame_left = 16'h0020\n    frame_lo = 16'h0000\n    i_ce = 1\n    i_clk = 1\n    i_mdio = 0\n    i_phy_addr = 5'h00\n    i_read = 0\n    i_reg_addr = 5'h00\n    i_start = 1\n    i_write_data = 16'h0000\n    mdc = 0\n    o_busy = 1\n    o_done = 0\n    o_mdc = 0\n    o_mdio = 1\n    o_mdio_oe = 1\n    o_queued = 3'h7\n    o_read_data = 16'h0000\n    o_work_bits = 9'h0c3\n    preamble_left = 16'h0022\n    q_hi = 16'h0000\n    q_launch = 0\n    q_lo = 16'h0000\n    q_read = 0\n    q_ready = 0\n    q_tick = 0\n    read_data = 16'h0000\n    read_mode = 0\n    total_left = 16'h0007\n    window = 1\n  At failure (step 21):\n    headers<0> = 16'h0000\n    headers<1> = 16'h0000\n    headers<2> = 16'h0000\n    headers<3> = 16'h0000\n    headers<4> = 16'h0000\n    headers<5> = 16'bxxxxxxxxxxxxxxxx\n    headers<6> = 16'bxxxxxxxxxxxxxxxx\n    headers<7> = 16'bxxxxxxxxxxxxxxxx\n    i_bit_tick = 1\n    i_ce = 0\n    i_clk = 1\n    i_hi = 16'h5002\n    i_lo = 16'h0000\n    i_read = 0\n    i_take = 0\n    i_valid = 0\n    modes<0> = 0\n    modes<1> = 0\n    modes<2> = 0\n    modes<3> = 1\n    modes<4> = 1\n    modes<5> = x\n    modes<6> = x\n    modes<7> = x\n    o_count = 3'h7\n    o_hi = 16'h0000\n    o_lo = 16'h0000\n    o_read = 0\n    o_ready = 0\n    o_work_bits = 9'h0bb\n    payloads<0> = 16'h0000\n    payloads<1> = 16'h0000\n    payloads<2> = 16'h0000\n    payloads<3> = 16'h0000\n    payloads<4> = 16'h0000\n    payloads<5> = 16'bxxxxxxxxxxxxxxxx\n    payloads<6> = 16'bxxxxxxxxxxxxxxxx\n    payloads<7> = 16'bxxxxxxxxxxxxxxxx\n    pop = 0\n    push = 0\n    done = 0\n    frame_hi = 16'h0000\n    frame_left = 16'h0020\n    frame_lo = 16'h0000\n    i_ce = 0\n    i_clk = 1\n    i_mdio = 0\n    i_phy_addr = 5'h00\n    i_read = 0\n    i_reg_addr = 5'h00\n    i_start = 0\n    i_write_data = 16'h0000\n    mdc = 1\n    o_busy = 1\n    o_done = 0\n    o_mdc = 1\n    o_mdio = 1\n    o_mdio_oe = 1\n    o_queued = 3'h7\n    o_read_data = 16'h0000\n    o_work_bits = 9'h0bb\n    preamble_left = 16'h001a\n    q_hi = 16'h0000\n    q_launch = 0\n    q_lo = 16'h0000\n    q_read = 0\n    q_ready = 0\n    q_tick = 1\n    read_data = 16'h0000\n    read_mode = 0\n    total_left = 16'hffff\n    window = 1",
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run1/grow/proofs/2026-12-30_00h08m33s_t004_d0_003_4fd901/p2_alone/scoped_mdio_master_prove_2a0dd47c/job/logfile.txt"
+    },
+    {
+     "mode": "prove",
+     "rc": 0,
+     "depth": 20,
+     "engine": "abc pdr",
+     "duration_s": 45.086580395000055,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run1/grow/proofs/2026-12-30_00h08m33s_t004_d0_003_4fd901/p2_alone/scoped_mdio_master_pdr2nd_prove_aca7efe2/job",
+     "log_excerpt": "SBY  0:11:44 [job] engine_0: 164 : ... 1 1 1 1 2 1 1 1 1 1 2 1 2 5 2 4 3 4 2 4 3 1 2 2 5 61 5 ~123     29    63     19.06 sec  T/O =  0  PRV =  0\nSBY  0:11:44 [job] engine_0: 164 : ... 1 1 1 1 3 2 2 2 2 2 3 3 5 5 3 5 5 5 4 7 4 1 2 2 5 61 5 ~123     57    63     19.08 sec  T/O =  0  PRV =  0\nSBY  0:11:44 [job] engine_0: 164 : ... 4 5 3 4 6 3 2 2 2 2 3 3 5 5 3 5 5 5 4 7 4 1 2 2 5 61 5 ~123     64    63     19.11 sec  T/O =  0  PRV =  0\nSBY  0:11:44 [job] engine_0: 164 : ... 8 6 4 4 6 3 2 2 2 2 3 3 5 5 3 5 5 5 4 7 4 1 2 2 5 61 5 ~123     70    63     19.14 sec  T/O =  0  PRV =  0\nSBY  0:11:44 [job] engine_0: 164 : ... 8 9 10 11 9 7 3 3 2 3 3 5 5 3 5 5 5 4 7 4 1 2 2 5 61 5 ~123     70    63     19.17 sec  T/O =  0  PRV =  0\nSBY  0:11:44 [job] engine_0: 164 : ... 16 18 15 10 7 3 3 2 3 3 5 5 3 5 5 5 4 7 4 1 2 2 5 61 5 ~123     79    63     19.19 sec  T/O =  0  PRV =  0\nSBY  0:11:44 [job] engine_0: 164 : ... 16 18 15 10 7 3 3 2 3 3 5 5 3 5 5 5 4 7 4 1 2 2 5 61 5 ~123    147    63     19.22 sec  T/O =  0  PRV =  0\nSBY  0:11:44 [job] engine_0: 164 : ... 16 18 15 10 7 3 3 2 3 3 5 5 3 5 5 5 4 7 4 1 2 2 5 61 5 ~123    202    63     19.25 sec  T/O =  0  PRV =  0\nSBY  0:11:44 [job] engine_0: 164 : ... 16 18 15 10 7 3 3 2 3 3 5 5 3 5 5 5 4 7 4 1 2 2 5 61 5 ~123    167    63     19.29 sec  T/O =  0  PRV =  0\nSBY  0:11:44 [job] engine_0: 164 : ... 16 18 15 10 7 3 3 2 3 3 5 5 3 5 5 5 4 7 4 1 2 2 5 61 5 ~123    174    63     19.31 sec  T/O =  0  PRV =  0\nSBY  0:11:44 [job] engine_0: 164 : ... 16 18 15 10 7 3 3 2 3 3 5 5 3 5 5 5 4 7 4 1 2 2 5 61 5 ~123    203    63     19.35 sec  T/O =  0  PRV =  0\nSBY  0:11:44 [job] engine_0: 164 : ... 16 18 15 10 7 3 3 2 3 3 5 5 3 5 5 5 4 7 4 1 2 2 5 61 5 ~123    108    63     19.36 sec  T/O =  0  PRV =  0\nSBY  0:11:44 [job] engine_0: 164 : ... 16 18 15 10 7 3 3 2 3 3 5 5 3 5 5 5 4 7 4 1 2 2 5 61 5 ~123    205    63     19.40 sec  T/O =  0  PRV =  0\nSBY  0:11:44 [job] engine_0: 164 : ... 16 18 15 10 7 3 3 2 3 3 5 5 3 5 5 5 4 7 4 1 2 2 5 61 5 ~123      0    63     19.40 sec  T/O =  0  PRV =  0\nSBY  0:11:44 [job] engine_0: 164 : ... 23 19 15 10 7 3 3 2 3 3 5 5 3 5 5 5 4 7 4 1 2 2 5 61 5 ~123     81    63     19.44 sec  T/O =  0  PRV =  0\nSBY  0:11:44 [job] engine_0: 164 : ... 22 16 14 9 10 10 12 11 14 6 3 5 5 5 4 7 4 1 2 2 5 61 5 ~123     68    63     19.48 sec  T/O =  0  PRV =  0\nSBY  0:11:44 [job] engine_0: 164 : ... 9 10 10 12 11 14 13 12 13 14 13 13 15 13 9 4 2 5 61 5 ~123      40    63     19.53 sec  T/O =  0  PRV =  0\nSBY  0:11:44 [job] engine_0: 164 : ... 10 12 11 14 13 12 13 14 13 13 15 13 9 11 10 13 69 17 ~123       18    63     19.56 sec  T/O =  0  PRV =  0\nSBY  0:11:44 [job] engine_0: 165 : ... 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 71 ~123      0    63     19.67 sec  T/O =  0  PRV =  0\nSBY  0:11:44 [job] engine_0: Proved output 0 in frame 1 (converged).\nSBY  0:11:44 [job] engine_0: Block =   79  Oblig = 57948  Clause = 24550  Call =735074 (sat=57.6%)  Cex =   0  Start =2187\nSBY  0:11:44 [job] engine_0: SAT solving =    29.97 sec ( 67.10 %)\nSBY  0:11:44 [job] engine_0: unsat     =     7.74 sec ( 17.33 %)\nSBY  0:11:44 [job] engine_0: sat       =    22.23 sec ( 49.77 %)\nSBY  0:11:44 [job] engine_0: Generalize  =    17.03 sec ( 38.12 %)\nSBY  0:11:44 [job] engine_0: Push clause =    15.23 sec ( 34.11 %)\nSBY  0:11:44 [job] engine_0: Ternary sim =     0.98 sec (  2.18 %)\nSBY  0:11:44 [job] engine_0: Containment =     0.25 sec (  0.57 %)\nSBY  0:11:44 [job] engine_0: CNF compute =     1.38 sec (  3.08 %)\nSBY  0:11:44 [job] engine_0: Refinement  =     0.00 sec (  0.00 %)\nSBY  0:11:44 [job] engine_0: TOTAL       =    44.67 sec (100.00 %)\nSBY  0:11:44 [job] engine_0: Property proved.  Time =    44.72 sec\nSBY  0:11:44 [job] engine_0: Counter-example is not available.\nSBY  0:11:44 [job] engine_0: finished (returncode=0)\nSBY  0:11:44 [job] engine_0: Status returned by engine: PASS\nSBY  0:11:44 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:44 (44)\nSBY  0:11:44 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:44 (44)\nSBY  0:11:44 [job] summary: engine_0 (abc pdr) returned PASS\nSBY  0:11:44 [job] summary: engine_0 did not produce any traces\nSBY  0:11:44 [job] DONE (PASS, rc=0)",
+     "trace_paths": [],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": null,
+     "notes": [
+      "pdr_second_opinion: property proven true (unbounded) by abc pdr \u2014 induction failure is a strengthening gap, not falsity"
+     ],
+     "failed_assert_lines": [],
+     "trace_text": null,
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run1/grow/proofs/2026-12-30_00h08m33s_t004_d0_003_4fd901/p2_alone/scoped_mdio_master_pdr2nd_prove_aca7efe2/job/logfile.txt"
+    }
+   ]
+  },
+  "grade_wall_s": 69.25,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 2.331785344999844,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run1/grow/proofs/2026-12-30_00h08m33s_t004_d0_003_4fd901/with/scoped_mdio_master_prove_53afd6f9/job",
+      "log_excerpt": "SBY  0:11:45 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 5..\nSBY  0:11:45 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 5..\nSBY  0:11:45 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 6..\nSBY  0:11:45 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 6..\nSBY  0:11:45 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY  0:11:45 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY  0:11:45 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY  0:11:45 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY  0:11:45 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY  0:11:45 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 9..\nSBY  0:11:45 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 10..\nSBY  0:11:45 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 10..\nSBY  0:11:45 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 11..\nSBY  0:11:45 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 11..\nSBY  0:11:45 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 12..\nSBY  0:11:45 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 12..\nSBY  0:11:45 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 13..\nSBY  0:11:45 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 13..\nSBY  0:11:45 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 14..\nSBY  0:11:45 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 14..\nSBY  0:11:45 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 15..\nSBY  0:11:45 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 15..\nSBY  0:11:46 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 16..\nSBY  0:11:46 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 16..\nSBY  0:11:46 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 17..\nSBY  0:11:46 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 17..\nSBY  0:11:46 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 18..\nSBY  0:11:46 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 18..\nSBY  0:11:46 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 19..\nSBY  0:11:47 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 19..\nSBY  0:11:47 [job] engine_0.basecase: ##   0:00:02  Status: passed\nSBY  0:11:47 [job] engine_0.basecase: finished (returncode=0)\nSBY  0:11:47 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  0:11:47 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:02 (2)\nSBY  0:11:47 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:02 (2)\nSBY  0:11:47 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  0:11:47 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY  0:11:47 [job] summary: engine_0 did not produce any traces\nSBY  0:11:47 [job] summary: successful proof by k-induction.\nSBY  0:11:47 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run1/grow/proofs/2026-12-30_00h08m33s_t004_d0_003_4fd901/with/scoped_mdio_master_prove_53afd6f9/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.5081545230000302,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run1/grow/proofs/2026-12-30_00h08m33s_t004_d0_003_4fd901/with/scoped_mdio_master_cover_74ac7c1c/job",
+      "log_excerpt": "SBY  0:11:47 [job] Removing directory '/home/user/graded_oracle/runs/synthlab/2026-12-30_run1/grow/proofs/2026-12-30_00h08m33s_t004_d0_003_4fd901/with/scoped_mdio_master_cover_74ac7c1c/job'.\nSBY  0:11:47 [job] Copy '/home/user/graded_oracle/runs/synthlab/2026-12-30_run1/grow/proofs/2026-12-30_00h08m33s_t004_d0_003_4fd901/with/scoped_mdio_master_cover_74ac7c1c/scoped_mdio_master.sv' to '/home/user/graded_oracle/runs/synthlab/2026-12-30_run1/grow/proofs/2026-12-30_00h08m33s_t004_d0_003_4fd901/with/scoped_mdio_master_cover_74ac7c1c/job/src/scoped_mdio_master.sv'.\nSBY  0:11:47 [job] engine_0: smtbmc yices\nSBY  0:11:47 [job] base: starting process \"cd job/src; yosys -ql ../model/design.log ../model/design.ys\"\nSBY  0:11:47 [job] base: finished (returncode=0)\nSBY  0:11:47 [job] prep: starting process \"cd job/model; yosys -ql design_prep.log design_prep.ys\"\nSBY  0:11:47 [job] prep: finished (returncode=0)\nSBY  0:11:47 [job] smt2: starting process \"cd job/model; yosys -ql design_smt2.log design_smt2.ys\"\nSBY  0:11:47 [job] smt2: finished (returncode=0)\nSBY  0:11:47 [job] engine_0: starting process \"cd job; yosys-smtbmc -s yices --presat --unroll -c --noprogress -t 20  --append 0 --dump-vcd engine_0/trace%.vcd --dump-yw engine_0/trace%.yw --dump-vlogtb engine_0/trace%_tb.v --dump-smtc engine_0/trace%.smtc model/design_smt2.smt2\"\nSBY  0:11:47 [job] engine_0: ##   0:00:00  Solver: yices\nSBY  0:11:47 [job] engine_0: ##   0:00:00  Checking cover reachability in step 0..\nSBY  0:11:47 [job] engine_0: ##   0:00:00  Checking cover reachability in step 1..\nSBY  0:11:47 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY  0:11:47 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY  0:11:47 [job] engine_0: ##   0:00:00  Reached cover statement in step 3 at scoped_mdio_master: scoped_mdio_master.sv:223.5-223.19 (_witness_.check_cover_scoped_mdio_master_sv_223_86)\nSBY  0:11:47 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace0.vcd\nSBY  0:11:47 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace0_tb.v\nSBY  0:11:47 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace0.smtc\nSBY  0:11:47 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace0.yw\nSBY  0:11:47 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY  0:11:47 [job] engine_0: ##   0:00:00  Reached cover statement in step 3 at scoped_mdio_master: scoped_mdio_master.sv:224.5-224.68 (_witness_.check_cover_scoped_mdio_master_sv_224_87)\nSBY  0:11:47 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY  0:11:47 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY  0:11:47 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY  0:11:47 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY  0:11:47 [job] engine_0: ##   0:00:00  Status: passed\nSBY  0:11:47 [job] engine_0: finished (returncode=0)\nSBY  0:11:47 [job] engine_0: Status returned by engine: pass\nSBY  0:11:47 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  0:11:47 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  0:11:47 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY  0:11:47 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY  0:11:47 [job] summary:   reached cover statement scoped_mdio_master._witness_.check_cover_scoped_mdio_master_sv_223_86 at scoped_mdio_master.sv:223.5-223.19 step 3\nSBY  0:11:47 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY  0:11:47 [job] summary:   reached cover statement scoped_mdio_master._witness_.check_cover_scoped_mdio_master_sv_224_87 at scoped_mdio_master.sv:224.5-224.68 step 3\nSBY  0:11:47 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-30_run1/grow/proofs/2026-12-30_00h08m33s_t004_d0_003_4fd901/with/scoped_mdio_master_cover_74ac7c1c/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-30_run1/grow/proofs/2026-12-30_00h08m33s_t004_d0_003_4fd901/with/scoped_mdio_master_cover_74ac7c1c/job/engine_0/trace1.vcd"
+      ],
+      "reached_covers": [
+       "window",
+       "window && read_mode && (preamble_left == PREAMBLE_BITS)"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    headers<0> = 16'h0000\n    headers<1> = 16'h0000\n    headers<2> = 16'h0000\n    headers<3> = 16'h0000\n    headers<4> = 16'h0000\n    i_bit_tick = 0\n    i_ce = 1\n    i_clk = 1\n    i_hi = 16'h5002\n    i_lo = 16'h0000\n    i_read = 0\n    i_take = 0\n    i_valid = 1\n    modes<0> = 0\n    modes<1> = 0\n    modes<2> = 0\n    modes<3> = 0\n    modes<4> = 0\n    o_count = 3'h0\n    o_hi = 16'h0000\n    o_lo = 16'h0000\n    o_read = 0\n    o_ready = 1\n    o_work_bits = 9'h000\n    payloads<0> = 16'h0000\n    payloads<1> = 16'h0000\n    payloads<2> = 16'h0000\n    payloads<3> = 16'h0000\n    payloads<4> = 16'h0000\n    pop = 0\n    push = 1\n    done = 0\n    frame_hi = 16'h0000\n    frame_left = 16'h0000\n    frame_lo = 16'h0000\n    i_ce = 1\n    i_clk = 1\n    i_mdio = 0\n    i_phy_addr = 5'h00\n    i_read = 0\n    i_reg_addr = 5'h00\n    i_start = 1\n    i_write_data = 16'h0000\n    mdc = 0\n    o_busy = 0\n    o_done = 0\n    o_mdc = 0\n    o_mdio = 1\n    o_mdio_oe = 0\n    o_queued = 3'h0\n    o_read_data = 16'h0000\n    o_work_bits = 9'h000\n    preamble_left = 16'h0000\n    q_hi = 16'h0000\n    q_launch = 0\n    q_lo = 16'h0000\n    q_read = 0\n    q_ready = 1\n    q_tick = 0\n    read_data = 16'h0000\n    read_mode = 0\n    total_left = 16'h0000\n    window = 0\n  At cover reached (step 4):\n    headers<0> = 16'h0000\n    headers<1> = 16'h0000\n    headers<2> = 16'h0000\n    headers<3> = 16'h0000\n    headers<4> = 16'h0000\n    i_bit_tick = 0\n    i_ce = 0\n    i_clk = 1\n    i_hi = 16'h5002\n    i_lo = 16'h0000\n    i_read = 0\n    i_take = 0\n    i_valid = 0\n    modes<0> = 0\n    modes<1> = 0\n    modes<2> = 0\n    modes<3> = 0\n    modes<4> = 0\n    o_count = 3'h0\n    o_hi = 16'h0000\n    o_lo = 16'h0000\n    o_read = 0\n    o_ready = 0\n    o_work_bits = 9'h040\n    payloads<0> = 16'h0000\n    payloads<1> = 16'h0000\n    payloads<2> = 16'h0000\n    payloads<3> = 16'h0000\n    payloads<4> = 16'h0000\n    pop = 0\n    push = 0\n    done = 0\n    frame_hi = 16'h5002\n    frame_left = 16'h0020\n    frame_lo = 16'h0000\n    i_ce = 0\n    i_clk = 1\n    i_mdio = 0\n    i_phy_addr = 5'h00\n    i_read = 0\n    i_reg_addr = 5'h00\n    i_start = 0\n    i_write_data = 16'h0000\n    mdc = 0\n    o_busy = 1\n    o_done = 0\n    o_mdc = 0\n    o_mdio = 1\n    o_mdio_oe = 1\n    o_queued = 3'h0\n    o_read_data = 16'h0000\n    o_work_bits = 9'h040\n    preamble_left = 16'h0020\n    q_hi = 16'h0000\n    q_launch = 0\n    q_lo = 16'h0000\n    q_read = 0\n    q_ready = 0\n    q_tick = 0\n    read_data = 16'h0000\n    read_mode = 0\n    total_left = 16'h0040\n    window = 1",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run1/grow/proofs/2026-12-30_00h08m33s_t004_d0_003_4fd901/with/scoped_mdio_master_cover_74ac7c1c/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 4,
+    "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 4,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 7.17951292700036,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run1/grow/proofs/2026-12-30_00h08m33s_t004_d0_003_4fd901/without/scoped_mdio_master_prove_942069e1/job",
+      "log_excerpt": "SBY  0:11:48 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY  0:11:48 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 11..\nSBY  0:11:48 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY  0:11:48 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY  0:11:48 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 12..\nSBY  0:11:48 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 12..\nSBY  0:11:48 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 13..\nSBY  0:11:48 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 13..\nSBY  0:11:48 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 14..\nSBY  0:11:48 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 14..\nSBY  0:11:48 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 15..\nSBY  0:11:48 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 15..\nSBY  0:11:49 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 16..\nSBY  0:11:49 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 16..\nSBY  0:11:50 [job] engine_0.induction: ##   0:00:01  Trying induction in step 0..\nSBY  0:11:50 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 17..\nSBY  0:11:50 [job] engine_0.induction: ##   0:00:01  Temporal induction failed!\nSBY  0:11:50 [job] engine_0.induction: ##   0:00:01  Assert failed in scoped_mdio_master: scoped_mdio_master.sv:206.9-206.56 (_witness_.check_assert_scoped_mdio_master_sv_206_43)\nSBY  0:11:50 [job] engine_0.induction: ##   0:00:01  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  0:11:50 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 17..\nSBY  0:11:50 [job] engine_0.induction: ##   0:00:02  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  0:11:50 [job] engine_0.induction: ##   0:00:02  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  0:11:50 [job] engine_0.induction: ##   0:00:02  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  0:11:50 [job] engine_0.induction: ##   0:00:02  Status: failed\nSBY  0:11:50 [job] engine_0.induction: finished (returncode=1)\nSBY  0:11:50 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  0:11:50 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 18..\nSBY  0:11:50 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 18..\nSBY  0:11:51 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 19..\nSBY  0:11:51 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 19..\nSBY  0:11:55 [job] engine_0.basecase: ##   0:00:06  Status: passed\nSBY  0:11:55 [job] engine_0.basecase: finished (returncode=0)\nSBY  0:11:55 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  0:11:55 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:07 (7)\nSBY  0:11:55 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:09 (9)\nSBY  0:11:55 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  0:11:55 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  0:11:55 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  0:11:55 [job] summary:   failed assertion scoped_mdio_master._witness_.check_assert_scoped_mdio_master_sv_206_43 at scoped_mdio_master.sv:206.9-206.56\nSBY  0:11:55 [job] DONE (UNKNOWN, rc=4)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-30_run1/grow/proofs/2026-12-30_00h08m33s_t004_d0_003_4fd901/without/scoped_mdio_master_prove_942069e1/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "vacuity_check: not_applicable (no antecedent)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       206
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    headers<0> = 16'h0000\n    headers<1> = 16'h0000\n    headers<2> = 16'h0000\n    headers<3> = 16'h0000\n    headers<4> = 16'h0000\n    i_bit_tick = 1\n    i_ce = 1\n    i_clk = 1\n    i_hi = 16'h6002\n    i_lo = 16'h0000\n    i_read = 1\n    i_take = 0\n    i_valid = 0\n    modes<0> = 1\n    modes<1> = 0\n    modes<2> = 0\n    modes<3> = 1\n    modes<4> = 0\n    o_count = 3'h0\n    o_hi = 16'h0000\n    o_lo = 16'h0000\n    o_read = 1\n    o_ready = 1\n    o_work_bits = 9'h166\n    payloads<0> = 16'h0000\n    payloads<1> = 16'h0000\n    payloads<2> = 16'h0000\n    payloads<3> = 16'h0000\n    payloads<4> = 16'h0000\n    pop = 0\n    push = 0\n    done = 0\n    frame_hi = 16'h0000\n    frame_left = 16'h8002\n    frame_lo = 16'h0000\n    i_ce = 1\n    i_clk = 1\n    i_mdio = 0\n    i_phy_addr = 5'h00\n    i_read = 1\n    i_reg_addr = 5'h00\n    i_start = 0\n    i_write_data = 16'h0000\n    mdc = 1\n    o_busy = 0\n    o_done = 0\n    o_mdc = 1\n    o_mdio = 1\n    o_mdio_oe = 1\n    o_queued = 3'h0\n    o_read_data = 16'h0000\n    o_work_bits = 9'h166\n    preamble_left = 16'h0004\n    q_hi = 16'h0000\n    q_launch = 0\n    q_lo = 16'h0000\n    q_read = 1\n    q_ready = 1\n    q_tick = 1\n    read_data = 16'h0000\n    read_mode = 1\n    total_left = 16'h0047\n    turnaround = 0\n    window = 1\n  At failure (step 21):\n    headers<0> = 16'h6002\n    headers<1> = 16'h5002\n    headers<2> = 16'h5002\n    headers<3> = 16'h0000\n    headers<4> = 16'h0000\n    i_bit_tick = 0\n    i_ce = 0\n    i_clk = 1\n    i_hi = 16'h5002\n    i_lo = 16'h0000\n    i_read = 0\n    i_take = 0\n    i_valid = 0\n    modes<0> = 1\n    modes<1> = 0\n    modes<2> = 0\n    modes<3> = 1\n    modes<4> = 0\n    o_count = 3'h3\n    o_hi = 16'h6002\n    o_lo = 16'h0000\n    o_read = 1\n    o_ready = 0\n    o_work_bits = 9'h01e\n    payloads<0> = 16'h0000\n    payloads<1> = 16'h0000\n    payloads<2> = 16'h0000\n    payloads<3> = 16'h0000\n    payloads<4> = 16'h0000\n    pop = 0\n    push = 0\n    done = 0\n    frame_hi = 16'h0000\n    frame_left = 16'h7ffe\n    frame_lo = 16'h0000\n    i_ce = 0\n    i_clk = 1\n    i_mdio = 0\n    i_phy_addr = 5'h00\n    i_read = 0\n    i_reg_addr = 5'h00\n    i_start = 0\n    i_write_data = 16'h0000\n    mdc = 0\n    o_busy = 1\n    o_done = 0\n    o_mdc = 0\n    o_mdio = 0\n    o_mdio_oe = 1\n    o_queued = 3'h3\n    o_read_data = 16'h0000\n    o_work_bits = 9'h01e\n    preamble_left = 16'h0000\n    q_hi = 16'h6002\n    q_launch = 0\n    q_lo = 16'h0000\n    q_read = 1\n    q_ready = 0\n    q_tick = 0\n    read_data = 16'h0000\n    read_mode = 1\n    total_left = 16'h003f\n    turnaround = 0\n    window = 1",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run1/grow/proofs/2026-12-30_00h08m33s_t004_d0_003_4fd901/without/scoped_mdio_master_prove_942069e1/job/logfile.txt"
+     },
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "abc pdr",
+      "duration_s": 59.09598107000011,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run1/grow/proofs/2026-12-30_00h08m33s_t004_d0_003_4fd901/without/scoped_mdio_master_pdr2nd_prove_268a6c9e/job",
+      "log_excerpt": "SBY  0:12:53 [job] engine_0: 207 : ... 31 25 31 27 32 22 25 16 24 24 30 25 37 32 31 23 25 26 ~129     147    27      9.42 sec  T/O =  0  PRV =  1\nSBY  0:12:53 [job] engine_0: 207 : ... 31 25 31 27 32 22 25 16 24 24 30 25 37 32 31 23 25 26 ~129     155    27      9.46 sec  T/O =  0  PRV =  1\nSBY  0:12:53 [job] engine_0: 207 : ... 31 25 31 27 32 22 25 16 24 24 30 25 37 32 31 23 25 26 ~129     155    27      9.50 sec  T/O =  0  PRV =  1\nSBY  0:12:53 [job] engine_0: 207 : ... 31 25 31 27 32 22 25 16 24 24 30 25 37 32 31 23 25 26 ~129     178    28      9.53 sec  T/O =  0  PRV =  1\nSBY  0:12:53 [job] engine_0: 207 : ... 31 25 31 27 32 22 25 16 24 24 30 25 37 32 31 23 25 26 ~129     191    28      9.56 sec  T/O =  0  PRV =  1\nSBY  0:12:53 [job] engine_0: 207 : ... 31 25 31 27 32 22 25 16 24 24 30 25 37 32 31 23 25 26 ~129     154    28      9.59 sec  T/O =  0  PRV =  1\nSBY  0:12:53 [job] engine_0: 207 : ... 31 25 31 27 32 22 25 16 24 24 30 25 37 32 31 23 25 26 ~129     157    28      9.61 sec  T/O =  0  PRV =  1\nSBY  0:12:53 [job] engine_0: 207 : ... 31 25 31 27 32 22 25 16 24 24 30 25 37 32 31 23 25 26 ~129     170    28      9.64 sec  T/O =  0  PRV =  1\nSBY  0:12:53 [job] engine_0: 207 : ... 31 25 31 27 32 22 25 16 24 24 30 25 37 32 31 23 25 26 ~129     178    28      9.67 sec  T/O =  0  PRV =  1\nSBY  0:12:53 [job] engine_0: 207 : ... 31 25 31 27 32 22 25 16 24 24 30 25 37 32 31 23 25 26 ~129     169    28      9.70 sec  T/O =  0  PRV =  1\nSBY  0:12:53 [job] engine_0: 207 : ... 31 25 31 27 32 22 25 16 24 24 30 25 37 32 31 23 25 26 ~129     190    28      9.73 sec  T/O =  0  PRV =  1\nSBY  0:12:53 [job] engine_0: 207 : ... 31 25 31 27 32 22 25 16 24 24 30 25 37 32 31 23 25 26 ~129     198    28      9.75 sec  T/O =  0  PRV =  1\nSBY  0:12:53 [job] engine_0: 207 : ... 31 25 31 27 32 22 25 16 24 24 30 25 37 32 31 23 25 26 ~129     155    28      9.79 sec  T/O =  0  PRV =  1\nSBY  0:12:53 [job] engine_0: 207 : ... 31 25 31 27 32 22 25 16 24 24 30 25 37 32 31 23 25 26 ~129     122    28      9.86 sec  T/O =  0  PRV =  1\nSBY  0:12:53 [job] engine_0: 207 : ... 31 25 31 27 32 22 25 16 24 24 30 25 37 32 31 23 25 26 ~129      95    28      9.92 sec  T/O =  0  PRV =  1\nSBY  0:12:53 [job] engine_0: 207 : ... 39 33 39 31 32 22 25 16 24 24 30 25 37 32 31 23 25 26 ~129      72    28      9.99 sec  T/O =  0  PRV =  1\nSBY  0:12:53 [job] engine_0: 207 : ... 39 33 39 35 40 30 33 24 32 32 38 33 45 36 31 23 25 26 ~129      57    28     10.05 sec  T/O =  0  PRV =  1\nSBY  0:12:53 [job] engine_0: 207 : ... 39 33 39 35 40 30 33 24 32 32 38 33 45 40 39 31 33 37 ~129      37    28     10.08 sec  T/O =  0  PRV =  1\nSBY  0:12:54 [job] engine_0: Proved output 1 in frame 207.\nSBY  0:12:54 [job] engine_0: 208 : ... 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 -83 ~262      0    28     10.52 sec  T/O =  0  PRV =  2\nSBY  0:12:54 [job] engine_0: Block =  139  Oblig = 61019  Clause = 24922  Call =1069624 (sat=66.0%)  Cex =   0  Start =3150\nSBY  0:12:54 [job] engine_0: SAT solving =    39.42 sec ( 67.23 %)\nSBY  0:12:54 [job] engine_0: unsat     =     9.49 sec ( 16.19 %)\nSBY  0:12:54 [job] engine_0: sat       =    29.93 sec ( 51.04 %)\nSBY  0:12:54 [job] engine_0: Generalize  =    15.95 sec ( 27.19 %)\nSBY  0:12:54 [job] engine_0: Push clause =    27.11 sec ( 46.23 %)\nSBY  0:12:54 [job] engine_0: Ternary sim =     1.21 sec (  2.06 %)\nSBY  0:12:54 [job] engine_0: Containment =     0.41 sec (  0.69 %)\nSBY  0:12:54 [job] engine_0: CNF compute =     1.82 sec (  3.10 %)\nSBY  0:12:54 [job] engine_0: Refinement  =     0.00 sec (  0.00 %)\nSBY  0:12:54 [job] engine_0: TOTAL       =    58.64 sec (100.00 %)\nSBY  0:12:54 [job] engine_0: Property proved.  Time =    58.70 sec\nSBY  0:12:54 [job] engine_0: Counter-example is not available.\nSBY  0:12:54 [job] engine_0: finished (returncode=0)\nSBY  0:12:54 [job] engine_0: Status returned by engine: PASS\nSBY  0:12:54 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:58 (58)\nSBY  0:12:54 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:58 (58)\nSBY  0:12:54 [job] summary: engine_0 (abc pdr) returned PASS\nSBY  0:12:54 [job] summary: engine_0 did not produce any traces\nSBY  0:12:54 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "pdr_second_opinion: property proven true (unbounded) by abc pdr \u2014 induction failure is a strengthening gap, not falsity"
+      ],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-30_run1/grow/proofs/2026-12-30_00h08m33s_t004_d0_003_4fd901/without/scoped_mdio_master_pdr2nd_prove_268a6c9e/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "new_shapes": [
+   "id <= ( ( id + N ) * id )",
+   "id == ( ( id * id ) + id )"
+  ],
+  "grew_by": 1.604,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  }
+ },
+ "label": {
+  "key": "2026-12-30_run1_d1_000",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 5723,
+   "output": 152
+  },
+  "stop": "ok",
+  "parent_key": "2026-12-30_run1_d0_003",
+  "parent_label": "good",
+  "reason": "The command queue adds useful buffering with proper backpressure and meaningful facts linking queued commands to remaining wire time.",
+  "concern": "Checked full-queue simultaneous removal and insertion: the old head launches, remaining entries shift, and the new command fills the vacated tail without loss.",
+  "stored_data_facts": false,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "MDIO management master: Issues Clause 22/45 PHY register reads and writes over the MDC/MDIO two-wire interface, keeping a preamble counter, a 32-bit frame shift register, a turnaround phase flag and a read-data register."
+ ],
+ "parents": [
+  {
+   "id": "2026-12-30_run1_d0_003",
+   "invariants": [
+    "preamble_left <= PREAMBLE_BITS",
+    "frame_left <= FRAME_BITS",
+    "total_left <= TOTAL_BITS",
+    "total_left == (preamble_left + frame_left)",
+    "window == (total_left != ZERO)",
+    "!window || (frame_left != ZERO)",
+    "(preamble_left == ZERO) || (frame_left == FRAME_BITS)",
+    "turnaround == (window && read_mode && (preamble_left == ZERO) && ((frame_left == TA_FIRST) || (frame_left == TA_SECOND)))"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2026-12-30_run1_d0_003",
+  "verilog": "module scoped_mdio_master #(\n    parameter integer WORD_W = 16\n) (\n    input  wire                  i_clk,\n    input  wire                  i_ce,\n    input  wire                  i_start,\n    input  wire                  i_read,\n    input  wire [4:0]            i_phy_addr,\n    input  wire [4:0]            i_reg_addr,\n    input  wire [WORD_W-1:0]     i_write_data,\n    input  wire                  i_mdio,\n    output wire                  o_busy,\n    output wire                  o_done,\n    output wire                  o_mdc,\n    output wire                  o_mdio,\n    output wire                  o_mdio_oe,\n    output wire [WORD_W-1:0]     o_read_data\n);\n    // Clause 22 uses WORD_W=16. The frame shifter has two word halves.\n    localparam [WORD_W-1:0] ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] ONE = {{(WORD_W-1){1'b0}}, 1'b1};\n    localparam [WORD_W-1:0] DATA_BITS = WORD_W;\n    localparam [WORD_W-1:0] FRAME_BITS = DATA_BITS + DATA_BITS;\n    localparam [WORD_W-1:0] PREAMBLE_BITS = FRAME_BITS;\n    localparam [WORD_W-1:0] TOTAL_BITS = PREAMBLE_BITS + FRAME_BITS;\n    localparam [WORD_W-1:0] TA_FIRST = DATA_BITS + ONE + ONE;\n    localparam [WORD_W-1:0] TA_SECOND = DATA_BITS + ONE;\n\n    reg [WORD_W-1:0] preamble_left;\n    reg [WORD_W-1:0] frame_left;\n    reg [WORD_W-1:0] total_left;\n    reg [WORD_W-1:0] frame_hi;\n    reg [WORD_W-1:0] frame_lo;\n    reg [WORD_W-1:0] read_data;\n    reg read_mode;\n    reg turnaround;\n    reg window;\n    reg mdc;\n    reg done;\n\n    initial begin\n        preamble_left = ZERO;\n        frame_left = ZERO;\n        total_left = ZERO;\n        frame_hi = ZERO;\n        frame_lo = ZERO;\n        read_data = ZERO;\n        read_mode = 1'b0;\n        turnaround = 1'b0;\n        window = 1'b0;\n        mdc = 1'b0;\n        done = 1'b0;\n    end\n\n    // Commands are sampled on enabled clocks only when busy is low.\n    // Busy tells the sender to retain any command offered during a transfer.\n    assign o_busy = window;\n    assign o_done = done;\n    assign o_mdc = mdc;\n    assign o_read_data = read_data;\n    assign o_mdio = (!window || (preamble_left != ZERO))\n                  ? 1'b1 : frame_hi[WORD_W-1];\n\n    // The global wire-bit budget controls release for read turnaround/data.\n    assign o_mdio_oe = window &&\n                       (!read_mode || (total_left > TA_FIRST));\n\n    always @(posedge i_clk) begin\n        if (i_ce) begin\n            if (!window) begin\n                if (i_start) begin\n                    // Q: an accepted command opens the transaction window.\n                    window <= 1'b1;\n                    done <= 1'b0;\n                    mdc <= 1'b0;\n                    read_mode <= i_read;\n                    turnaround <= 1'b0;\n                    preamble_left <= PREAMBLE_BITS;\n                    frame_left <= FRAME_BITS;\n                    total_left <= TOTAL_BITS;\n                    frame_hi <= {2'b01,\n                                 (i_read ? 2'b10 : 2'b01),\n                                 i_phy_addr, i_reg_addr, 2'b10};\n                    frame_lo <= i_write_data;\n                    read_data <= ZERO;\n                end\n            end else if (!mdc) begin\n                // Rising MDC samples PHY read data without further commands.\n                mdc <= 1'b1;\n                if (read_mode && (preamble_left == ZERO) &&\n                    (frame_left <= DATA_BITS) && (frame_left != ZERO))\n                    read_data <= {read_data[WORD_W-2:0], i_mdio};\n            end else begin\n                // Falling MDC advances the serial frame and bit budgets.\n                mdc <= 1'b0;\n                total_left <= total_left - ONE;\n                if (preamble_left != ZERO) begin\n                    preamble_left <= preamble_left - ONE;\n                end else begin\n                    frame_left <= frame_left - ONE;\n                    {frame_hi, frame_lo} <=\n                        {frame_hi[WORD_W-2:0], frame_lo, 1'b0};\n                    turnaround <= read_mode &&\n                        ((frame_left == (TA_FIRST + ONE)) ||\n                         (frame_left == TA_FIRST));\n                    if (frame_left == ONE) begin\n                        // R: completion closes the window; another may open.\n                        window <= 1'b0;\n                        turnaround <= 1'b0;\n                        done <= 1'b1;\n                    end\n                end\n            end\n        end\n    end\n\n    // Absence: read turnaround and master drive never overlap in the window.\n    always @(posedge i_clk)\n        assert (!window || !(turnaround && o_mdio_oe));\nendmodule\n"
+ },
+ "closest_logic": [
+  {
+   "id": "2026-12-30_run1_d0_003",
+   "verilog": "module scoped_mdio_master #(\n    parameter integer WORD_W = 16\n) (\n    input  wire                  i_clk,\n    input  wire                  i_ce,\n    input  wire                  i_start,\n    input  wire                  i_read,\n    input  wire [4:0]            i_phy_addr,\n    input  wire [4:0]            i_reg_addr,\n    input  wire [WORD_W-1:0]     i_write_data,\n    input  wire                  i_mdio,\n    output wire                  o_busy,\n    output wire                  o_done,\n    output wire                  o_mdc,\n    output wire                  o_mdio,\n    output wire                  o_mdio_oe,\n    output wire [WORD_W-1:0]     o_read_data\n);\n    // Clause 22 uses WORD_W=16. The frame shifter has two word halves.\n    localparam [WORD_W-1:0] ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] ONE = {{(WORD_W-1){1'b0}}, 1'b1};\n    localparam [WORD_W-1:0] DATA_BITS = WORD_W;\n    localparam [WORD_W-1:0] FRAME_BITS = DATA_BITS + DATA_BITS;\n    localparam [WORD_W-1:0] PREAMBLE_BITS = FRAME_BITS;\n    localparam [WORD_W-1:0] TOTAL_BITS = PREAMBLE_BITS + FRAME_BITS;\n    localparam [WORD_W-1:0] TA_FIRST = DATA_BITS + ONE + ONE;\n    localparam [WORD_W-1:0] TA_SECOND = DATA_BITS + ONE;\n\n    reg [WORD_W-1:0] preamble_left;\n    reg [WORD_W-1:0] frame_left;\n    reg [WORD_W-1:0] total_left;\n    reg [WORD_W-1:0] frame_hi;\n    reg [WORD_W-1:0] frame_lo;\n    reg [WORD_W-1:0] read_data;\n    reg read_mode;\n    reg turnaround;\n    reg window;\n    reg mdc;\n    reg done;\n\n    initial begin\n        preamble_left = ZERO;\n        frame_left = ZERO;\n        total_left = ZERO;\n        frame_hi = ZERO;\n        frame_lo = ZERO;\n        read_data = ZERO;\n        read_mode = 1'b0;\n        turnaround = 1'b0;\n        window = 1'b0;\n        mdc = 1'b0;\n        done = 1'b0;\n    end\n\n    // Commands are sampled on enabled clocks only when busy is low.\n    // Busy tells the sender to retain any command offered during a transfer.\n    assign o_busy = window;\n    assign o_done = done;\n    assign o_mdc = mdc;\n    assign o_read_data = read_data;\n    assign o_mdio = (!window || (preamble_left != ZERO))\n                  ? 1'b1 : frame_hi[WORD_W-1];\n\n    // The global wire-bit budget controls release for read turnaround/data.\n    assign o_mdio_oe = window &&\n                       (!read_mode || (total_left > TA_FIRST));\n\n    always @(posedge i_clk) begin\n        if (i_ce) begin\n            if (!window) begin\n                if (i_start) begin\n                    // Q: an accepted command opens the transaction window.\n                    window <= 1'b1;\n                    done <= 1'b0;\n                    mdc <= 1'b0;\n                    read_mode <= i_read;\n                    turnaround <= 1'b0;\n                    preamble_left <= PREAMBLE_BITS;\n                    frame_left <= FRAME_BITS;\n                    total_left <= TOTAL_BITS;\n                    frame_hi <= {2'b01,\n                                 (i_read ? 2'b10 : 2'b01),\n                                 i_phy_addr, i_reg_addr, 2'b10};\n                    frame_lo <= i_write_data;\n                    read_data <= ZERO;\n                end\n            end else if (!mdc) begin\n                // Rising MDC samples PHY read data without further commands.\n                mdc <= 1'b1;\n                if (read_mode && (preamble_left == ZERO) &&\n                    (frame_left <= DATA_BITS) && (frame_left != ZERO))\n                    read_data <= {read_data[WORD_W-2:0], i_mdio};\n            end else begin\n                // Falling MDC advances the serial frame and bit budgets.\n                mdc <= 1'b0;\n                total_left <= total_left - ONE;\n                if (preamble_left != ZERO) begin\n                    preamble_left <= preamble_left - ONE;\n                end else begin\n                    frame_left <= frame_left - ONE;\n                    {frame_hi, frame_lo} <=\n                        {frame_hi[WORD_W-2:0], frame_lo, 1'b0};\n                    turnaround <= read_mode &&\n                        ((frame_left == (TA_FIRST + ONE)) ||\n                         (frame_left == TA_FIRST));\n                    if (frame_left == ONE) begin\n                        // R: completion closes the window; another may open.\n                        window <= 1'b0;\n                        turnaround <= 1'b0;\n                        done <= 1'b1;\n                    end\n                end\n            end\n        end\n    end\n\n    // Absence: read turnaround and master drive never overlap in the window.\n    always @(posedge i_clk)\n        assert (!window || !(turnaround && o_mdio_oe));\nendmodule\n",
+   "top_module": "scoped_mdio_master"
+  }
+ ]
+}
