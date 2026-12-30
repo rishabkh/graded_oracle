@@ -1,0 +1,413 @@
+{
+ "row": {
+  "id": "2026-12-31_run1_d1_007",
+  "generation": 1,
+  "parent": "2026-12-31_run1_d0_004",
+  "parent2": null,
+  "source_extension_id": "2026-12-30_19h46m59s_t005",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "added": "A four-entry request FIFO adds pixel_mem, lower_mem, upper_mem, read_ptr, write_ptr, and count. Its normalized head feeds sample, lower_limit, and upper_limit during ARM; head_valid gates that transition, and count supplies input backpressure.",
+  "content_hash": "47ef6f6c58cf32f79913fd2b714a31f3db95c45379099db43fc8bd110338edf7",
+  "top_module": "pixel_clamp_chain",
+  "clock": "clk",
+  "antecedents": [
+   "scope_window"
+  ],
+  "sanity_covers": [
+   "scope_window && (phase == ST_ARMED)",
+   "scope_window && (phase == ST_CLASSIFIED)",
+   "scope_window && (phase == ST_FINISHED) && clipped"
+  ],
+  "verilog": "module clamp_request_queue #(\n    parameter integer DATA_W = 64,\n    parameter integer DEPTH = 4,\n    parameter integer PTR_W = $clog2(DEPTH),\n    parameter integer COUNT_W = $clog2(DEPTH+1)\n) (\n    input wire clk, rst_n, i_ce,\n    input wire in_valid,\n    output wire in_ready,\n    input wire [DATA_W-1:0] pixel_in, lower_in, upper_in,\n    input wire retire,\n    output wire head_valid,\n    output wire [DATA_W-1:0] head_pixel, head_lower, head_upper,\n    output reg [PTR_W-1:0] read_ptr, write_ptr,\n    output reg [COUNT_W-1:0] count\n);\n    reg [DATA_W-1:0] pixel_mem [0:DEPTH-1];\n    reg [DATA_W-1:0] lower_mem [0:DEPTH-1];\n    reg [DATA_W-1:0] upper_mem [0:DEPTH-1];\n    integer k;\n    wire push, pop;\n    assign in_ready = i_ce && (count < DEPTH);\n    assign push = in_valid && in_ready;\n    assign pop = retire && head_valid;\n    assign head_valid = (count != 0);\n    assign head_pixel = pixel_mem[read_ptr];\n    assign head_lower = (lower_mem[read_ptr] <= upper_mem[read_ptr]) ?\n                        lower_mem[read_ptr] : upper_mem[read_ptr];\n    assign head_upper = (lower_mem[read_ptr] <= upper_mem[read_ptr]) ?\n                        upper_mem[read_ptr] : lower_mem[read_ptr];\n    initial begin\n        read_ptr = {PTR_W{1'b0}};\n        write_ptr = {PTR_W{1'b0}};\n        count = {COUNT_W{1'b0}};\n        for (k = 0; k < DEPTH; k = k + 1) begin\n            pixel_mem[k] = {DATA_W{1'b0}};\n            lower_mem[k] = {DATA_W{1'b0}};\n            upper_mem[k] = {DATA_W{1'b1}};\n        end\n    end\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            read_ptr <= {PTR_W{1'b0}};\n            write_ptr <= {PTR_W{1'b0}};\n            count <= {COUNT_W{1'b0}};\n            for (k = 0; k < DEPTH; k = k + 1) begin\n                pixel_mem[k] <= {DATA_W{1'b0}};\n                lower_mem[k] <= {DATA_W{1'b0}};\n                upper_mem[k] <= {DATA_W{1'b1}};\n            end\n        end else if (i_ce) begin\n            if (push) begin\n                pixel_mem[write_ptr] <= pixel_in;\n                lower_mem[write_ptr] <= lower_in;\n                upper_mem[write_ptr] <= upper_in;\n                write_ptr <= (write_ptr == DEPTH-1) ? {PTR_W{1'b0}} :\n                             write_ptr + 1'b1;\n            end\n            if (pop)\n                read_ptr <= (read_ptr == DEPTH-1) ? {PTR_W{1'b0}} :\n                            read_ptr + 1'b1;\n            case ({push, pop})\n                2'b10: count <= count + 1'b1;\n                2'b01: count <= count - 1'b1;\n                default: count <= count;\n            endcase\n        end\n    end\nendmodule\n\nmodule pixel_clamp_chain #(\n    parameter integer DATA_W = 64,\n    parameter integer QUEUE_DEPTH = 4\n) (\n    input  wire                  clk,\n    input  wire                  rst_n,\n    input  wire                  i_ce,\n    input  wire                  in_valid,\n    output wire                  in_ready,\n    input  wire [DATA_W-1:0]     pixel_in,\n    input  wire [DATA_W-1:0]     lower_in,\n    input  wire [DATA_W-1:0]     upper_in,\n    output wire                  out_valid,\n    input  wire                  out_ready,\n    output reg  [DATA_W-1:0]     result,\n    output reg                   clipped,\n    output reg                   arm_done,\n    output reg                   start_done,\n    output wire [$clog2(QUEUE_DEPTH+1)-1:0] queue_count\n);\n\n    localparam [1:0] ST_IDLE       = 2'd0;\n    localparam [1:0] ST_ARMED      = 2'd1;\n    localparam [1:0] ST_CLASSIFIED = 2'd2;\n    localparam [1:0] ST_FINISHED   = 2'd3;\n\n    reg [1:0] phase;\n    reg scope_window;\n    reg [DATA_W-1:0] lower_limit;\n    reg [DATA_W-1:0] upper_limit;\n    reg [DATA_W-1:0] sample;\n    reg below_limit;\n    reg above_limit;\n\n    wire queue_valid, queue_ready, queue_retire;\n    wire [DATA_W-1:0] queue_pixel, queue_lower, queue_upper;\n    wire [$clog2(QUEUE_DEPTH)-1:0] queue_read, queue_write;\n    assign queue_retire = out_valid && out_ready;\n    clamp_request_queue #(.DATA_W(DATA_W), .DEPTH(QUEUE_DEPTH)) requests (\n        .clk(clk), .rst_n(rst_n), .i_ce(i_ce),\n        .in_valid(in_valid), .in_ready(queue_ready),\n        .pixel_in(pixel_in), .lower_in(lower_in), .upper_in(upper_in),\n        .retire(queue_retire), .head_valid(queue_valid),\n        .head_pixel(queue_pixel), .head_lower(queue_lower), .head_upper(queue_upper),\n        .read_ptr(queue_read), .write_ptr(queue_write), .count(queue_count)\n    );\n\n    // Gating both handshake outputs prevents transfers on disabled edges.\n    // Output validity never depends on receiver readiness.\n    assign in_ready  = queue_ready;\n    assign out_valid = i_ce && (phase == ST_FINISHED);\n\n    initial begin\n        phase        = ST_IDLE;\n        scope_window = 1'b0;\n        lower_limit  = {DATA_W{1'b0}};\n        upper_limit  = {DATA_W{1'b1}};\n        sample       = {DATA_W{1'b0}};\n        below_limit  = 1'b0;\n        above_limit  = 1'b0;\n        result       = {DATA_W{1'b0}};\n        clipped      = 1'b0;\n        arm_done     = 1'b0;\n        start_done   = 1'b0;\n    end\n\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            phase        <= ST_IDLE;\n            scope_window <= 1'b0;\n            lower_limit  <= {DATA_W{1'b0}};\n            upper_limit  <= {DATA_W{1'b1}};\n            sample       <= {DATA_W{1'b0}};\n            below_limit  <= 1'b0;\n            above_limit  <= 1'b0;\n            result       <= {DATA_W{1'b0}};\n            clipped      <= 1'b0;\n            arm_done     <= 1'b0;\n            start_done   <= 1'b0;\n        end else if (i_ce) begin\n            case (phase)\n                ST_IDLE: begin\n                    if (queue_valid) begin\n                        // ARM: reserve the head until its result is accepted.\n                        lower_limit <= queue_lower;\n                        upper_limit <= queue_upper;\n                        sample       <= queue_pixel;\n                        below_limit  <= 1'b0;\n                        above_limit  <= 1'b0;\n                        arm_done     <= 1'b1;\n                        start_done   <= 1'b0;\n                        phase        <= ST_ARMED;\n                        // Q: acceptance opens the transaction scope.\n                        scope_window <= 1'b1;\n                    end\n                end\n\n                ST_ARMED: begin\n                    // START: classify autonomously after arming.\n                    below_limit <= (sample < lower_limit);\n                    above_limit <= (sample > upper_limit);\n                    start_done  <= 1'b1;\n                    phase       <= ST_CLASSIFIED;\n                end\n\n                ST_CLASSIFIED: begin\n                    // FINISH: register the selected value and clipping status.\n                    result  <= below_limit ? lower_limit :\n                               (above_limit ? upper_limit : sample);\n                    clipped <= below_limit || above_limit;\n                    phase   <= ST_FINISHED;\n                end\n\n                ST_FINISHED: begin\n                    if (out_ready) begin\n                        phase        <= ST_IDLE;\n                        arm_done     <= 1'b0;\n                        start_done   <= 1'b0;\n                        // R: output acceptance closes the scope.\n                        scope_window <= 1'b0;\n                    end\n                end\n            endcase\n        end\n    end\n\n    // Within the latched scope: START requires ARM, and FINISH requires both.\n    always @(posedge clk)\n        if (scope_window)\n            assert ((!start_done || arm_done) &&\n                    ((phase != ST_FINISHED) || (arm_done && start_done)));\n\n    always @(posedge clk)\n        if (out_valid)\n            assert ((result == ((queue_pixel < queue_lower) ? queue_lower :\n                                ((queue_pixel > queue_upper) ? queue_upper : queue_pixel))) &&\n                    (clipped == ((queue_pixel < queue_lower) || (queue_pixel > queue_upper))));\n\nendmodule\n",
+  "property": [
+   "(!start_done || arm_done) &&\n                    ((phase != ST_FINISHED) || (arm_done && start_done))",
+   "(result == ((queue_pixel < queue_lower) ? queue_lower :\n                                ((queue_pixel > queue_upper) ? queue_upper : queue_pixel))) &&\n                    (clipped == ((queue_pixel < queue_lower) || (queue_pixel > queue_upper)))"
+  ],
+  "invariants": [
+   "scope_window == (phase != ST_IDLE)",
+   "arm_done == (phase != ST_IDLE)",
+   "start_done == ((phase == ST_CLASSIFIED) || (phase == ST_FINISHED))",
+   "lower_limit <= upper_limit",
+   "((phase != ST_CLASSIFIED) && (phase != ST_FINISHED)) || ((below_limit == (sample < lower_limit)) && (above_limit == (sample > upper_limit)))",
+   "(phase != ST_FINISHED) || ((result == ((sample < lower_limit) ? lower_limit : ((sample > upper_limit) ? upper_limit : sample))) && (clipped == ((sample < lower_limit) || (sample > upper_limit))))",
+   "queue_count <= QUEUE_DEPTH",
+   "queue_write == (({1'b0, queue_read} + queue_count) & 3'd3)",
+   "!scope_window || (queue_count != 0)",
+   "!scope_window || ((sample == queue_pixel) && (lower_limit == queue_lower) && (upper_limit == queue_upper))"
+  ],
+  "metrics": {
+   "state_bits": 1038,
+   "coi_ratio": 0.215,
+   "pdr_wall_s": null,
+   "engine_alone": "not_tried",
+   "without_main_s": 301.68730031199993,
+   "clause_count": 10,
+   "invariant_templates": [
+    "id == ( id != id )",
+    "id == ( id != id )",
+    "id == ( ( id == id ) || ( id == id ) )",
+    "id <= id",
+    "( ( id != id ) && ( id != id ) ) || ( ( id == ( id < id ) ) && ( id == ( id > id ) ) )",
+    "( id != id ) || ( ( id == ( ( id < id ) ? id : ( ( id > id ) ? id : id ) ) ) && ( id == ( ( id < id ) || ( id > id ) ) ) )",
+    "id <= id",
+    "id == ( ( id + id ) & N )",
+    "! id || ( id != N )",
+    "! id || ( ( id == id ) && ( id == id ) && ( id == id ) )"
+   ]
+  }
+ },
+ "record": {
+  "extension_id": "2026-12-30_19h46m59s_t005",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "k": 1,
+  "parent_id": "2026-12-31_run1_d0_004",
+  "parent2_id": null,
+  "batch_task": 5,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "42afabd74e0c",
+  "usage": {
+   "input": 6180,
+   "output": 8992
+  },
+  "new_state": "A four-entry request FIFO adds pixel_mem, lower_mem, upper_mem, read_ptr, write_ptr, and count. Its normalized head feeds sample, lower_limit, and upper_limit during ARM; head_valid gates that transition, and count supplies input backpressure. The head remains reserved until the existing result handshake retires it. The new top-level assertion checks that every advertised result and clipped flag describe the retained FIFO head, thereby checking the association between the new storage and the existing processing state.",
+  "coupling": "While scope_window is open, the FIFO must retain a nonempty head whose pixel and normalized limits equal sample, lower_limit, and upper_limit.",
+  "induction_gap": "Take phase=ST_FINISHED, scope_window=arm_done=start_done=1, sample=lower_limit=result=0, upper_limit all ones, and below_limit=above_limit=clipped=0. Set queue_count=1, queue_read=0, queue_write=1, and FIFO entry zero to pixel=1, lower=0, upper=all ones. Every parent invariant holds, as do the FIFO count and pointer facts. With i_ce=0 and out_ready=0 this unreachable state persists indefinitely and the new assertion is disabled, so it survives twenty induction steps. Raising i_ce makes out_valid true and immediately fails the new assertion: result is zero although the retained head clamps to one.",
+  "why_parent_insufficient": "All six parent clauses constrain the processing registers without relating them to the FIFO. They therefore allow a correctly computed result for sample=0 while the retained request has pixel=1. The new occupancy and pointer relation exclude overwriting a reserved head, and the scope-to-head coupling excludes processing a different request.",
+  "patch": "+ module clamp_request_queue #(\n+     parameter integer DATA_W = 64,\n+     parameter integer DEPTH = 4,\n+     parameter integer PTR_W = $clog2(DEPTH),\n+     parameter integer COUNT_W = $clog2(DEPTH+1)\n+ ) (\n+     input wire clk, rst_n, i_ce,\n+     input wire in_valid,\n+     output wire in_ready,\n+     input wire [DATA_W-1:0] pixel_in, lower_in, upper_in,\n+     input wire retire,\n+     output wire head_valid,\n+     output wire [DATA_W-1:0] head_pixel, head_lower, head_upper,\n+     output reg [PTR_W-1:0] read_ptr, write_ptr,\n+     output reg [COUNT_W-1:0] count\n+ );\n+     reg [DATA_W-1:0] pixel_mem [0:DEPTH-1];\n+     reg [DATA_W-1:0] lower_mem [0:DEPTH-1];\n+     reg [DATA_W-1:0] upper_mem [0:DEPTH-1];\n+     integer k;\n+     wire push, pop;\n+     assign in_ready = i_ce && (count < DEPTH);\n+     assign push = in_valid && in_ready;\n+     assign pop = retire && head_valid;\n+     assign head_valid = (count != 0);\n+     assign head_pixel = pixel_mem[read_ptr];\n+     assign head_lower = (lower_mem[read_ptr] <= upper_mem[read_ptr]) ?\n+                         lower_mem[read_ptr] : upper_mem[read_ptr];\n+     assign head_upper = (lower_mem[read_ptr] <= upper_mem[read_ptr]) ?\n+                         upper_mem[read_ptr] : lower_mem[read_ptr];\n+     initial begin\n+         read_ptr = {PTR_W{1'b0}};\n+         write_ptr = {PTR_W{1'b0}};\n+         count = {COUNT_W{1'b0}};\n+         for (k = 0; k < DEPTH; k = k + 1) begin\n+             pixel_mem[k] = {DATA_W{1'b0}};\n+             lower_mem[k] = {DATA_W{1'b0}};\n+             upper_mem[k] = {DATA_W{1'b1}};\n+         end\n+     end\n+     always @(posedge clk or negedge rst_n) begin\n+         if (!rst_n) begin\n+             read_ptr <= {PTR_W{1'b0}};\n+             write_ptr <= {PTR_W{1'b0}};\n+             count <= {COUNT_W{1'b0}};\n+             for (k = 0; k < DEPTH; k = k + 1) begin\n+                 pixel_mem[k] <= {DATA_W{1'b0}};\n+                 lower_mem[k] <= {DATA_W{1'b0}};\n+                 upper_mem[k] <= {DATA_W{1'b1}};\n+             end\n+         end else if (i_ce) begin\n+             if (push) begin\n+                 pixel_mem[write_ptr] <= pixel_in;\n+                 lower_mem[write_ptr] <= lower_in;\n+                 upper_mem[write_ptr] <= upper_in;\n+                 write_ptr <= (write_ptr == DEPTH-1) ? {PTR_W{1'b0}} :\n+                              write_ptr + 1'b1;\n+             end\n+             if (pop)\n+                 read_ptr <= (read_ptr == DEPTH-1) ? {PTR_W{1'b0}} :\n+                             read_ptr + 1'b1;\n+             case ({push, pop})\n+                 2'b10: count <= count + 1'b1;\n+                 2'b01: count <= count - 1'b1;\n+                 default: count <= count;\n+             endcase\n+         end\n+     end\n+ endmodule\n+\n@@ module pixel_clamp_chain #( @@\n-     parameter integer DATA_W = 64\n+     parameter integer DATA_W = 64,\n+     parameter integer QUEUE_DEPTH = 4\n@@     output reg                   arm_done, @@\n-     output reg                   start_done\n+     output reg                   start_done,\n+     output wire [$clog2(QUEUE_DEPTH+1)-1:0] queue_count\n@@     reg above_limit; @@\n+\n+     wire queue_valid, queue_ready, queue_retire;\n+     wire [DATA_W-1:0] queue_pixel, queue_lower, queue_upper;\n+     wire [$clog2(QUEUE_DEPTH)-1:0] queue_read, queue_write;\n+     assign queue_retire = out_valid && out_ready;\n+     clamp_request_queue #(.DATA_W(DATA_W), .DEPTH(QUEUE_DEPTH)) requests (\n+         .clk(clk), .rst_n(rst_n), .i_ce(i_ce),\n+         .in_valid(in_valid), .in_ready(queue_ready),\n+         .pixel_in(pixel_in), .lower_in(lower_in), .upper_in(upper_in),\n+         .retire(queue_retire), .head_valid(queue_valid),\n+         .head_pixel(queue_pixel), .head_lower(queue_lower), .head_upper(queue_upper),\n+         .read_ptr(queue_read), .write_ptr(queue_write), .count(queue_count)\n+     );\n@@     // Output validity never depends on receiver readiness. @@\n-     assign in_ready  = i_ce && (phase == ST_IDLE);\n+     assign in_ready  = queue_ready;\n@@                 ST_IDLE: begin @@\n-                     if (in_valid) begin\n+                     if (queue_valid) begin\n-                         // ARM: accept the pixel and normalize its limits.\n+                         // ARM: reserve the head until its result is accepted.\n-                         lower_limit <= (lower_in <= upper_in) ? lower_in : upper_in;\n-                         upper_limit <= (lower_in <= upper_in) ? upper_in : lower_in;\n-                         sample       <= pixel_in;\n+                         lower_limit <= queue_lower;\n+                         upper_limit <= queue_upper;\n+                         sample       <= queue_pixel;\n@@             assert ((!start_done || arm_done) && @@\n@@                     ((phase != ST_FINISHED) || (arm_done && start_done))); @@\n+\n+     always @(posedge clk)\n+         if (out_valid)\n+             assert ((result == ((queue_pixel < queue_lower) ? queue_lower :\n+                                 ((queue_pixel > queue_upper) ? queue_upper : queue_pixel))) &&\n+                     (clipped == ((queue_pixel < queue_lower) || (queue_pixel > queue_upper))));",
+  "dispositions": [
+   {
+    "reason": "The processing scope still opens on ARM and closes on output acceptance.",
+    "status": "kept",
+    "clause": "scope_window == (phase != ST_IDLE)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Queue reservation preserves the existing ARM sequencing.",
+    "status": "kept",
+    "clause": "arm_done == (phase != ST_IDLE)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Classification and completion sequencing are unchanged.",
+    "status": "kept",
+    "clause": "start_done == ((phase == ST_CLASSIFIED) || (phase == ST_FINISHED))",
+    "replaced_by": []
+   },
+   {
+    "reason": "The FIFO presents normalized head limits.",
+    "status": "kept",
+    "clause": "lower_limit <= upper_limit",
+    "replaced_by": []
+   },
+   {
+    "reason": "Classification still uses the latched sample and limits.",
+    "status": "kept",
+    "clause": "((phase != ST_CLASSIFIED) && (phase != ST_FINISHED)) || ((below_limit == (sample < lower_limit)) && (above_limit == (sample > upper_limit)))",
+    "replaced_by": []
+   },
+   {
+    "reason": "The registered clamp calculation is unchanged.",
+    "status": "kept",
+    "clause": "(phase != ST_FINISHED) || ((result == ((sample < lower_limit) ? lower_limit : ((sample > upper_limit) ? upper_limit : sample))) && (clipped == ((sample < lower_limit) || (sample > upper_limit))))",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "out_valid && out_ready",
+    "held": "queue_count",
+    "inputs": [
+     {
+      "offer": "i_ce && in_valid",
+      "ready": "in_ready"
+     }
+    ],
+    "flush": "",
+    "name": "accepted pixels through request FIFO and clamp"
+   }
+  ],
+  "invariants": [
+   "scope_window == (phase != ST_IDLE)",
+   "arm_done == (phase != ST_IDLE)",
+   "start_done == ((phase == ST_CLASSIFIED) || (phase == ST_FINISHED))",
+   "lower_limit <= upper_limit",
+   "((phase != ST_CLASSIFIED) && (phase != ST_FINISHED)) || ((below_limit == (sample < lower_limit)) && (above_limit == (sample > upper_limit)))",
+   "(phase != ST_FINISHED) || ((result == ((sample < lower_limit) ? lower_limit : ((sample > upper_limit) ? upper_limit : sample))) && (clipped == ((sample < lower_limit) || (sample > upper_limit))))",
+   "queue_count <= QUEUE_DEPTH",
+   "queue_write == (({1'b0, queue_read} + queue_count) & 3'd3)",
+   "!scope_window || (queue_count != 0)",
+   "!scope_window || ((sample == queue_pixel) && (lower_limit == queue_lower) && (upper_limit == queue_upper))"
+  ],
+  "child_verilog": "module clamp_request_queue #(\n    parameter integer DATA_W = 64,\n    parameter integer DEPTH = 4,\n    parameter integer PTR_W = $clog2(DEPTH),\n    parameter integer COUNT_W = $clog2(DEPTH+1)\n) (\n    input wire clk, rst_n, i_ce,\n    input wire in_valid,\n    output wire in_ready,\n    input wire [DATA_W-1:0] pixel_in, lower_in, upper_in,\n    input wire retire,\n    output wire head_valid,\n    output wire [DATA_W-1:0] head_pixel, head_lower, head_upper,\n    output reg [PTR_W-1:0] read_ptr, write_ptr,\n    output reg [COUNT_W-1:0] count\n);\n    reg [DATA_W-1:0] pixel_mem [0:DEPTH-1];\n    reg [DATA_W-1:0] lower_mem [0:DEPTH-1];\n    reg [DATA_W-1:0] upper_mem [0:DEPTH-1];\n    integer k;\n    wire push, pop;\n    assign in_ready = i_ce && (count < DEPTH);\n    assign push = in_valid && in_ready;\n    assign pop = retire && head_valid;\n    assign head_valid = (count != 0);\n    assign head_pixel = pixel_mem[read_ptr];\n    assign head_lower = (lower_mem[read_ptr] <= upper_mem[read_ptr]) ?\n                        lower_mem[read_ptr] : upper_mem[read_ptr];\n    assign head_upper = (lower_mem[read_ptr] <= upper_mem[read_ptr]) ?\n                        upper_mem[read_ptr] : lower_mem[read_ptr];\n    initial begin\n        read_ptr = {PTR_W{1'b0}};\n        write_ptr = {PTR_W{1'b0}};\n        count = {COUNT_W{1'b0}};\n        for (k = 0; k < DEPTH; k = k + 1) begin\n            pixel_mem[k] = {DATA_W{1'b0}};\n            lower_mem[k] = {DATA_W{1'b0}};\n            upper_mem[k] = {DATA_W{1'b1}};\n        end\n    end\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            read_ptr <= {PTR_W{1'b0}};\n            write_ptr <= {PTR_W{1'b0}};\n            count <= {COUNT_W{1'b0}};\n            for (k = 0; k < DEPTH; k = k + 1) begin\n                pixel_mem[k] <= {DATA_W{1'b0}};\n                lower_mem[k] <= {DATA_W{1'b0}};\n                upper_mem[k] <= {DATA_W{1'b1}};\n            end\n        end else if (i_ce) begin\n            if (push) begin\n                pixel_mem[write_ptr] <= pixel_in;\n                lower_mem[write_ptr] <= lower_in;\n                upper_mem[write_ptr] <= upper_in;\n                write_ptr <= (write_ptr == DEPTH-1) ? {PTR_W{1'b0}} :\n                             write_ptr + 1'b1;\n            end\n            if (pop)\n                read_ptr <= (read_ptr == DEPTH-1) ? {PTR_W{1'b0}} :\n                            read_ptr + 1'b1;\n            case ({push, pop})\n                2'b10: count <= count + 1'b1;\n                2'b01: count <= count - 1'b1;\n                default: count <= count;\n            endcase\n        end\n    end\nendmodule\n\nmodule pixel_clamp_chain #(\n    parameter integer DATA_W = 64,\n    parameter integer QUEUE_DEPTH = 4\n) (\n    input  wire                  clk,\n    input  wire                  rst_n,\n    input  wire                  i_ce,\n    input  wire                  in_valid,\n    output wire                  in_ready,\n    input  wire [DATA_W-1:0]     pixel_in,\n    input  wire [DATA_W-1:0]     lower_in,\n    input  wire [DATA_W-1:0]     upper_in,\n    output wire                  out_valid,\n    input  wire                  out_ready,\n    output reg  [DATA_W-1:0]     result,\n    output reg                   clipped,\n    output reg                   arm_done,\n    output reg                   start_done,\n    output wire [$clog2(QUEUE_DEPTH+1)-1:0] queue_count\n);\n\n    localparam [1:0] ST_IDLE       = 2'd0;\n    localparam [1:0] ST_ARMED      = 2'd1;\n    localparam [1:0] ST_CLASSIFIED = 2'd2;\n    localparam [1:0] ST_FINISHED   = 2'd3;\n\n    reg [1:0] phase;\n    reg scope_window;\n    reg [DATA_W-1:0] lower_limit;\n    reg [DATA_W-1:0] upper_limit;\n    reg [DATA_W-1:0] sample;\n    reg below_limit;\n    reg above_limit;\n\n    wire queue_valid, queue_ready, queue_retire;\n    wire [DATA_W-1:0] queue_pixel, queue_lower, queue_upper;\n    wire [$clog2(QUEUE_DEPTH)-1:0] queue_read, queue_write;\n    assign queue_retire = out_valid && out_ready;\n    clamp_request_queue #(.DATA_W(DATA_W), .DEPTH(QUEUE_DEPTH)) requests (\n        .clk(clk), .rst_n(rst_n), .i_ce(i_ce),\n        .in_valid(in_valid), .in_ready(queue_ready),\n        .pixel_in(pixel_in), .lower_in(lower_in), .upper_in(upper_in),\n        .retire(queue_retire), .head_valid(queue_valid),\n        .head_pixel(queue_pixel), .head_lower(queue_lower), .head_upper(queue_upper),\n        .read_ptr(queue_read), .write_ptr(queue_write), .count(queue_count)\n    );\n\n    // Gating both handshake outputs prevents transfers on disabled edges.\n    // Output validity never depends on receiver readiness.\n    assign in_ready  = queue_ready;\n    assign out_valid = i_ce && (phase == ST_FINISHED);\n\n    initial begin\n        phase        = ST_IDLE;\n        scope_window = 1'b0;\n        lower_limit  = {DATA_W{1'b0}};\n        upper_limit  = {DATA_W{1'b1}};\n        sample       = {DATA_W{1'b0}};\n        below_limit  = 1'b0;\n        above_limit  = 1'b0;\n        result       = {DATA_W{1'b0}};\n        clipped      = 1'b0;\n        arm_done     = 1'b0;\n        start_done   = 1'b0;\n    end\n\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            phase        <= ST_IDLE;\n            scope_window <= 1'b0;\n            lower_limit  <= {DATA_W{1'b0}};\n            upper_limit  <= {DATA_W{1'b1}};\n            sample       <= {DATA_W{1'b0}};\n            below_limit  <= 1'b0;\n            above_limit  <= 1'b0;\n            result       <= {DATA_W{1'b0}};\n            clipped      <= 1'b0;\n            arm_done     <= 1'b0;\n            start_done   <= 1'b0;\n        end else if (i_ce) begin\n            case (phase)\n                ST_IDLE: begin\n                    if (queue_valid) begin\n                        // ARM: reserve the head until its result is accepted.\n                        lower_limit <= queue_lower;\n                        upper_limit <= queue_upper;\n                        sample       <= queue_pixel;\n                        below_limit  <= 1'b0;\n                        above_limit  <= 1'b0;\n                        arm_done     <= 1'b1;\n                        start_done   <= 1'b0;\n                        phase        <= ST_ARMED;\n                        // Q: acceptance opens the transaction scope.\n                        scope_window <= 1'b1;\n                    end\n                end\n\n                ST_ARMED: begin\n                    // START: classify autonomously after arming.\n                    below_limit <= (sample < lower_limit);\n                    above_limit <= (sample > upper_limit);\n                    start_done  <= 1'b1;\n                    phase       <= ST_CLASSIFIED;\n                end\n\n                ST_CLASSIFIED: begin\n                    // FINISH: register the selected value and clipping status.\n                    result  <= below_limit ? lower_limit :\n                               (above_limit ? upper_limit : sample);\n                    clipped <= below_limit || above_limit;\n                    phase   <= ST_FINISHED;\n                end\n\n                ST_FINISHED: begin\n                    if (out_ready) begin\n                        phase        <= ST_IDLE;\n                        arm_done     <= 1'b0;\n                        start_done   <= 1'b0;\n                        // R: output acceptance closes the scope.\n                        scope_window <= 1'b0;\n                    end\n                end\n            endcase\n        end\n    end\n\n    // Within the latched scope: START requires ARM, and FINISH requires both.\n    always @(posedge clk)\n        if (scope_window)\n            assert ((!start_done || arm_done) &&\n                    ((phase != ST_FINISHED) || (arm_done && start_done)));\n\n    always @(posedge clk)\n        if (out_valid)\n            assert ((result == ((queue_pixel < queue_lower) ? queue_lower :\n                                ((queue_pixel > queue_upper) ? queue_upper : queue_pixel))) &&\n                    (clipped == ((queue_pixel < queue_lower) || (queue_pixel > queue_upper))));\n\nendmodule\n",
+  "new_inputs": [],
+  "own_property": "(result == ((queue_pixel < queue_lower) ? queue_lower :\n                                ((queue_pixel > queue_upper) ? queue_upper : queue_pixel))) &&\n                    (clipped == ((queue_pixel < queue_lower) || (queue_pixel > queue_upper)))",
+  "p2_new_ids": [
+   "clipped",
+   "queue_lower",
+   "queue_pixel",
+   "queue_upper",
+   "result"
+  ],
+  "parent_state_bits": 263,
+  "child_state_bits": 1038,
+  "state_grew": true,
+  "new_identifiers": [
+   "COUNT_W",
+   "DEPTH",
+   "PTR_W",
+   "QUEUE_DEPTH",
+   "clamp_request_queue",
+   "clog2",
+   "count",
+   "for",
+   "head_lower",
+   "head_pixel",
+   "head_upper",
+   "head_valid",
+   "k",
+   "lower_mem",
+   "pixel_mem",
+   "pop",
+   "push",
+   "queue_count",
+   "queue_lower",
+   "queue_pixel",
+   "queue_read",
+   "queue_ready",
+   "queue_retire",
+   "queue_upper",
+   "queue_valid",
+   "queue_write",
+   "read_ptr",
+   "requests",
+   "retire",
+   "upper_mem",
+   "write_ptr"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2026-12-30_19h46m59s_t005_d0_004_4e8600",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 0.8,
+   "reset": "(!rst_n)",
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_19h46m59s_t005_d0_004_4e8600/nothing_lost/nothing_lost_bmc_5a2f041c/job"
+  },
+  "freeze_check": {
+   "result": "moves",
+   "moved": 398,
+   "still": 0,
+   "last_move": 1999,
+   "quiet": {
+    "bursts": [
+     1,
+     2,
+     4
+    ],
+    "stuck": false
+   },
+   "channels": [
+    {
+     "name": "in",
+     "valid": "in_valid",
+     "ready": "in_ready",
+     "side": "in"
+    },
+    {
+     "name": "out",
+     "valid": "out_valid",
+     "ready": "out_ready",
+     "side": "out"
+    }
+   ]
+  },
+  "p2_unaided_tier": "TIMEOUT",
+  "p2_unaided_result": {
+   "tier": 1,
+   "reason": "prove run hit sby timeout (300s)",
+   "runs": [
+    {
+     "mode": "prove",
+     "rc": 8,
+     "depth": 20,
+     "engine": "smtbmc yices",
+     "duration_s": 301.774100396,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_19h46m59s_t005_d0_004_4e8600/p2_alone/pixel_clamp_chain_prove_bc329e4f/job",
+     "log_excerpt": "SBY 19:50:38 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 5..\nSBY 19:50:38 [job] engine_0.induction: ##   0:00:00  Trying induction in step 16..\nSBY 19:50:38 [job] engine_0.induction: ##   0:00:00  Trying induction in step 15..\nSBY 19:50:38 [job] engine_0.induction: ##   0:00:00  Trying induction in step 14..\nSBY 19:50:38 [job] engine_0.induction: ##   0:00:00  Trying induction in step 13..\nSBY 19:50:38 [job] engine_0.induction: ##   0:00:00  Trying induction in step 12..\nSBY 19:50:38 [job] engine_0.induction: ##   0:00:00  Trying induction in step 11..\nSBY 19:50:38 [job] engine_0.induction: ##   0:00:00  Trying induction in step 10..\nSBY 19:50:38 [job] engine_0.induction: ##   0:00:00  Trying induction in step 9..\nSBY 19:50:38 [job] engine_0.induction: ##   0:00:00  Trying induction in step 8..\nSBY 19:50:38 [job] engine_0.induction: ##   0:00:00  Trying induction in step 7..\nSBY 19:50:38 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY 19:50:38 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY 19:50:38 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY 19:50:38 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY 19:50:38 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY 19:50:38 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 19:50:38 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 19:50:38 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 19:50:38 [job] engine_0.induction: ##   0:00:00  Assert failed in pixel_clamp_chain: pixel_clamp_chain.sv:204.13-206.95 (_witness_.check_assert_pixel_clamp_chain_sv_204_15)\nSBY 19:50:38 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 19:50:39 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 19:50:39 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 19:50:39 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 19:50:39 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY 19:50:39 [job] engine_0.induction: finished (returncode=1)\nSBY 19:50:39 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 19:50:41 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 6..\nSBY 19:50:41 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 6..\nSBY 19:51:26 [job] engine_0.basecase: ##   0:00:48  Checking assumptions in step 7..\nSBY 19:51:26 [job] engine_0.basecase: ##   0:00:48  Checking assertions in step 7..\nSBY 19:52:26 [job] engine_0.basecase: ##   0:01:48  waiting for solver (1 minute)\nSBY 19:55:39 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY 19:55:39 [job] engine_0.basecase: terminating process\nSBY 19:55:39 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY 19:55:39 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 19:55:39 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 19:55:39 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 19:55:39 [job] summary:   failed assertion pixel_clamp_chain._witness_.check_assert_pixel_clamp_chain_sv_204_15 at pixel_clamp_chain.sv:204.13-206.95\nSBY 19:55:39 [job] DONE (TIMEOUT, rc=8)",
+     "trace_paths": [
+      "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_19h46m59s_t005_d0_004_4e8600/p2_alone/pixel_clamp_chain_prove_bc329e4f/job/engine_0/trace_induct.vcd"
+     ],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": "sby",
+     "notes": [
+      "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)"
+     ],
+     "failed_assert_lines": [
+      204
+     ],
+     "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    above_limit = 0\n    arm_done = 0\n    below_limit = 0\n    clipped = 0\n    clk = 1\n    i_ce = 0\n    in_ready = 0\n    in_valid = 0\n    lower_in = 64'h0000000000000000\n    lower_limit = 64'h0000000000000000\n    out_ready = 0\n    out_valid = 0\n    phase = 2'h3\n    pixel_in = 64'h0000000000000000\n    queue_count = 3'h2\n    queue_lower = 64'h0000000000000003\n    queue_pixel = 64'h0000000000000002\n    queue_read = 2'h0\n    queue_ready = 0\n    queue_retire = 0\n    queue_upper = 64'h8000000000000000\n    queue_valid = 1\n    queue_write = 2'h0\n    clk = 1\n    count = 3'h2\n    head_lower = 64'h0000000000000003\n    head_pixel = 64'h0000000000000002\n    head_upper = 64'h8000000000000000\n    head_valid = 1\n    i_ce = 0\n    in_ready = 0\n    in_valid = 0\n    lower_in = 64'h0000000000000000\n    lower_mem<0> = 64'h8000000000000000\n    lower_mem<1> = 64'h0000000000000000\n    lower_mem<2> = 64'h0000000000000000\n    lower_mem<3> = 64'h0000000000000000\n    pixel_in = 64'h0000000000000000\n    pixel_mem<0> = 64'h0000000000000002\n    pixel_mem<1> = 64'h0000000000000000\n    pixel_mem<2> = 64'h0000000000000000\n    pixel_mem<3> = 64'h0000000000000000\n    pop = 0\n    push = 0\n    read_ptr = 2'h0\n    retire = 0\n    rst_n = 1\n    upper_in = 64'h0000000000000000\n    upper_mem<0> = 64'h0000000000000003\n    upper_mem<1> = 64'h0000000000000000\n    upper_mem<2> = 64'h0000000000000000\n    upper_mem<3> = 64'h0000000000000000\n    write_ptr = 2'h0\n    result = 64'h0000000000000000\n    rst_n = 1\n    sample = 64'h0000000000000000\n    start_done = 0\n    upper_in = 64'h0000000000000000\n    upper_limit = 64'h0000000000000000\n  At failure (step 21):\n    above_limit = 0\n    arm_done = 0\n    below_limit = 0\n    clipped = 0\n    clk = 1\n    i_ce = 0\n    in_ready = 0\n    in_valid = 0\n    lower_in = 64'h0000000000000000\n    lower_limit = 64'h0000000000000000\n    out_ready = 0\n    out_valid = 0\n    phase = 2'h0\n    pixel_in = 64'h0000000000000000\n    queue_count = 3'h0\n    queue_lower = 64'h0000000000000000\n    queue_pixel = 64'h0000000000000000\n    queue_read = 2'h0\n    queue_ready = 0\n    queue_retire = 0\n    queue_upper = 64'hffffffffffffffff\n    queue_valid = 0\n    queue_write = 2'h0\n    clk = 1\n    count = 3'h0\n    head_lower = 64'h0000000000000000\n    head_pixel = 64'h0000000000000000\n    head_upper = 64'hffffffffffffffff\n    head_valid = 0\n    i_ce = 0\n    in_ready = 0\n    in_valid = 0\n    lower_in = 64'h0000000000000000\n    lower_mem<0> = 64'h0000000000000000\n    lower_mem<1> = 64'h0000000000000000\n    lower_mem<2> = 64'h0000000000000000\n    lower_mem<3> = 64'h0000000000000000\n    pixel_in = 64'h0000000000000000\n    pixel_mem<0> = 64'h0000000000000000\n    pixel_mem<1> = 64'h0000000000000000\n    pixel_mem<2> = 64'h0000000000000000\n    pixel_mem<3> = 64'h0000000000000000\n    pop = 0\n    push = 0\n    read_ptr = 2'h0\n    retire = 0\n    rst_n = 0\n    upper_in = 64'h0000000000000000\n    upper_mem<0> = 64'hffffffffffffffff\n    upper_mem<1> = 64'hffffffffffffffff\n    upper_mem<2> = 64'hffffffffffffffff\n    upper_mem<3> = 64'hffffffffffffffff\n    write_ptr = 2'h0\n    result = 64'h0000000000000000\n    rst_n = 0\n    sample = 64'h0000000000000000\n    start_done = 0\n    upper_in = 64'h0000000000000000\n    upper_limit = 64'hffffffffffffffff",
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_19h46m59s_t005_d0_004_4e8600/p2_alone/pixel_clamp_chain_prove_bc329e4f/job/logfile.txt"
+    }
+   ]
+  },
+  "grade_wall_s": 521.66,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 219.01828162400034,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_19h46m59s_t005_d0_004_4e8600/with/pixel_clamp_chain_prove_9c3eceb4/job",
+      "log_excerpt": "SBY 19:55:55 [job] engine_0.induction: ##   0:00:15  Temporal induction successful.\nSBY 19:55:55 [job] engine_0.induction: ##   0:00:15  Status: passed\nSBY 19:55:55 [job] engine_0.induction: finished (returncode=0)\nSBY 19:55:55 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY 19:55:59 [job] engine_0.basecase: ##   0:00:19  Checking assumptions in step 7..\nSBY 19:55:59 [job] engine_0.basecase: ##   0:00:19  Checking assertions in step 7..\nSBY 19:56:07 [job] engine_0.basecase: ##   0:00:27  Checking assumptions in step 8..\nSBY 19:56:07 [job] engine_0.basecase: ##   0:00:27  Checking assertions in step 8..\nSBY 19:56:18 [job] engine_0.basecase: ##   0:00:38  Checking assumptions in step 9..\nSBY 19:56:18 [job] engine_0.basecase: ##   0:00:38  Checking assertions in step 9..\nSBY 19:56:30 [job] engine_0.basecase: ##   0:00:50  Checking assumptions in step 10..\nSBY 19:56:30 [job] engine_0.basecase: ##   0:00:50  Checking assertions in step 10..\nSBY 19:56:39 [job] engine_0.basecase: ##   0:00:59  Checking assumptions in step 11..\nSBY 19:56:40 [job] engine_0.basecase: ##   0:00:59  Checking assertions in step 11..\nSBY 19:56:53 [job] engine_0.basecase: ##   0:01:13  Checking assumptions in step 12..\nSBY 19:56:53 [job] engine_0.basecase: ##   0:01:13  Checking assertions in step 12..\nSBY 19:57:03 [job] engine_0.basecase: ##   0:01:23  Checking assumptions in step 13..\nSBY 19:57:03 [job] engine_0.basecase: ##   0:01:23  Checking assertions in step 13..\nSBY 19:57:14 [job] engine_0.basecase: ##   0:01:34  Checking assumptions in step 14..\nSBY 19:57:14 [job] engine_0.basecase: ##   0:01:34  Checking assertions in step 14..\nSBY 19:57:29 [job] engine_0.basecase: ##   0:01:49  Checking assumptions in step 15..\nSBY 19:57:29 [job] engine_0.basecase: ##   0:01:49  Checking assertions in step 15..\nSBY 19:57:57 [job] engine_0.basecase: ##   0:02:17  Checking assumptions in step 16..\nSBY 19:57:57 [job] engine_0.basecase: ##   0:02:17  Checking assertions in step 16..\nSBY 19:58:21 [job] engine_0.basecase: ##   0:02:41  Checking assumptions in step 17..\nSBY 19:58:21 [job] engine_0.basecase: ##   0:02:41  Checking assertions in step 17..\nSBY 19:58:34 [job] engine_0.basecase: ##   0:02:54  Checking assumptions in step 18..\nSBY 19:58:36 [job] engine_0.basecase: ##   0:02:56  Checking assertions in step 18..\nSBY 19:59:01 [job] engine_0.basecase: ##   0:03:21  Checking assumptions in step 19..\nSBY 19:59:01 [job] engine_0.basecase: ##   0:03:21  Checking assertions in step 19..\nSBY 19:59:18 [job] engine_0.basecase: ##   0:03:38  Status: passed\nSBY 19:59:18 [job] engine_0.basecase: finished (returncode=0)\nSBY 19:59:18 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 19:59:18 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:03:38 (218)\nSBY 19:59:18 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:03:33 (213)\nSBY 19:59:18 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 19:59:18 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 19:59:18 [job] summary: engine_0 did not produce any traces\nSBY 19:59:18 [job] summary: successful proof by k-induction.\nSBY 19:59:18 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_19h46m59s_t005_d0_004_4e8600/with/pixel_clamp_chain_prove_9c3eceb4/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.6560398270003134,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_19h46m59s_t005_d0_004_4e8600/with/pixel_clamp_chain_cover_c844204b/job",
+      "log_excerpt": "SBY 19:59:19 [job] engine_0: starting process \"cd job; yosys-smtbmc -s yices --presat --unroll -c --noprogress -t 20  --append 0 --dump-vcd engine_0/trace%.vcd --dump-yw engine_0/trace%.yw --dump-vlogtb engine_0/trace%_tb.v --dump-smtc engine_0/trace%.smtc model/design_smt2.smt2\"\nSBY 19:59:19 [job] engine_0: ##   0:00:00  Solver: yices\nSBY 19:59:19 [job] engine_0: ##   0:00:00  Checking cover reachability in step 0..\nSBY 19:59:19 [job] engine_0: ##   0:00:00  Checking cover reachability in step 1..\nSBY 19:59:19 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 19:59:19 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY 19:59:19 [job] engine_0: ##   0:00:00  Reached cover statement in step 3 at pixel_clamp_chain: pixel_clamp_chain.sv:224.5-224.25 (_witness_.check_cover_pixel_clamp_chain_sv_224_89)\nSBY 19:59:19 [job] engine_0: ##   0:00:00  Reached cover statement in step 3 at pixel_clamp_chain: pixel_clamp_chain.sv:225.5-225.48 (_witness_.check_cover_pixel_clamp_chain_sv_225_90)\nSBY 19:59:19 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace0.vcd\nSBY 19:59:19 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace0_tb.v\nSBY 19:59:19 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace0.smtc\nSBY 19:59:19 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace0.yw\nSBY 19:59:19 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY 19:59:19 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY 19:59:19 [job] engine_0: ##   0:00:00  Reached cover statement in step 4 at pixel_clamp_chain: pixel_clamp_chain.sv:226.5-226.53 (_witness_.check_cover_pixel_clamp_chain_sv_226_93)\nSBY 19:59:19 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY 19:59:19 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY 19:59:19 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY 19:59:19 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY 19:59:19 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY 19:59:19 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY 19:59:19 [job] engine_0: ##   0:00:00  Reached cover statement in step 5 at pixel_clamp_chain: pixel_clamp_chain.sv:227.5-227.62 (_witness_.check_cover_pixel_clamp_chain_sv_227_96)\nSBY 19:59:19 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY 19:59:19 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY 19:59:19 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY 19:59:19 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY 19:59:19 [job] engine_0: ##   0:00:00  Status: passed\nSBY 19:59:19 [job] engine_0: finished (returncode=0)\nSBY 19:59:19 [job] engine_0: Status returned by engine: pass\nSBY 19:59:19 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 19:59:19 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 19:59:19 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY 19:59:19 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 19:59:19 [job] summary:   reached cover statement pixel_clamp_chain._witness_.check_cover_pixel_clamp_chain_sv_224_89 at pixel_clamp_chain.sv:224.5-224.25 step 3\nSBY 19:59:19 [job] summary:   reached cover statement pixel_clamp_chain._witness_.check_cover_pixel_clamp_chain_sv_225_90 at pixel_clamp_chain.sv:225.5-225.48 step 3\nSBY 19:59:19 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 19:59:19 [job] summary:   reached cover statement pixel_clamp_chain._witness_.check_cover_pixel_clamp_chain_sv_226_93 at pixel_clamp_chain.sv:226.5-226.53 step 4\nSBY 19:59:19 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY 19:59:19 [job] summary:   reached cover statement pixel_clamp_chain._witness_.check_cover_pixel_clamp_chain_sv_227_96 at pixel_clamp_chain.sv:227.5-227.62 step 5\nSBY 19:59:19 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_19h46m59s_t005_d0_004_4e8600/with/pixel_clamp_chain_cover_c844204b/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_19h46m59s_t005_d0_004_4e8600/with/pixel_clamp_chain_cover_c844204b/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_19h46m59s_t005_d0_004_4e8600/with/pixel_clamp_chain_cover_c844204b/job/engine_0/trace2.vcd"
+      ],
+      "reached_covers": [
+       "scope_window",
+       "scope_window && (phase == ST_ARMED)",
+       "scope_window && (phase == ST_CLASSIFIED)",
+       "scope_window && (phase == ST_FINISHED) && clipped"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    above_limit = 0\n    arm_done = 0\n    below_limit = 0\n    clipped = 0\n    clk = 1\n    i_ce = 1\n    in_ready = 1\n    in_valid = 1\n    lower_in = 64'h0000000000000000\n    lower_limit = 64'h0000000000000000\n    out_ready = 0\n    out_valid = 0\n    phase = 2'h0\n    pixel_in = 64'h0000000000000000\n    queue_count = 3'h0\n    queue_lower = 64'h0000000000000000\n    queue_pixel = 64'h0000000000000000\n    queue_read = 2'h0\n    queue_ready = 1\n    queue_retire = 0\n    queue_upper = 64'hffffffffffffffff\n    queue_valid = 0\n    queue_write = 2'h0\n    clk = 1\n    count = 3'h0\n    head_lower = 64'h0000000000000000\n    head_pixel = 64'h0000000000000000\n    head_upper = 64'hffffffffffffffff\n    head_valid = 0\n    i_ce = 1\n    in_ready = 1\n    in_valid = 1\n    lower_in = 64'h0000000000000000\n    lower_mem<0> = 64'h0000000000000000\n    lower_mem<1> = 64'h0000000000000000\n    lower_mem<2> = 64'h0000000000000000\n    lower_mem<3> = 64'h0000000000000000\n    pixel_in = 64'h0000000000000000\n    pixel_mem<0> = 64'h0000000000000000\n    pixel_mem<1> = 64'h0000000000000000\n    pixel_mem<2> = 64'h0000000000000000\n    pixel_mem<3> = 64'h0000000000000000\n    pop = 0\n    push = 1\n    read_ptr = 2'h0\n    retire = 0\n    rst_n = 1\n    upper_in = 64'h0000000000000000\n    upper_mem<0> = 64'hffffffffffffffff\n    upper_mem<1> = 64'hffffffffffffffff\n    upper_mem<2> = 64'hffffffffffffffff\n    upper_mem<3> = 64'hffffffffffffffff\n    write_ptr = 2'h0\n    result = 64'h0000000000000000\n    rst_n = 1\n    sample = 64'h0000000000000000\n    scope_window = 0\n    start_done = 0\n    upper_in = 64'h0000000000000000\n    upper_limit = 64'hffffffffffffffff\n  At cover reached (step 4):\n    above_limit = 0\n    arm_done = 0\n    below_limit = 0\n    clipped = 0\n    clk = 1\n    i_ce = 0\n    in_ready = 0\n    in_valid = 0\n    lower_in = 64'h0000000000000000\n    lower_limit = 64'h0000000000000000\n    out_ready = 0\n    out_valid = 0\n    phase = 2'h0\n    pixel_in = 64'h0000000000000000\n    queue_count = 3'h0\n    queue_lower = 64'h0000000000000000\n    queue_pixel = 64'h0000000000000000\n    queue_read = 2'h0\n    queue_ready = 0\n    queue_retire = 0\n    queue_upper = 64'hffffffffffffffff\n    queue_valid = 0\n    queue_write = 2'h0\n    clk = 1\n    count = 3'h0\n    head_lower = 64'h0000000000000000\n    head_pixel = 64'h0000000000000000\n    head_upper = 64'hffffffffffffffff\n    head_valid = 0\n    i_ce = 0\n    in_ready = 0\n    in_valid = 0\n    lower_in = 64'h0000000000000000\n    lower_mem<0> = 64'h0000000000000000\n    lower_mem<1> = 64'h0000000000000000\n    lower_mem<2> = 64'h0000000000000000\n    lower_mem<3> = 64'h0000000000000000\n    pixel_in = 64'h0000000000000000\n    pixel_mem<0> = 64'h0000000000000000\n    pixel_mem<1> = 64'h0000000000000000\n    pixel_mem<2> = 64'h0000000000000000\n    pixel_mem<3> = 64'h0000000000000000\n    pop = 0\n    push = 0\n    read_ptr = 2'h0\n    retire = 0\n    rst_n = 0\n    upper_in = 64'h0000000000000000\n    upper_mem<0> = 64'hffffffffffffffff\n    upper_mem<1> = 64'hffffffffffffffff\n    upper_mem<2> = 64'hffffffffffffffff\n    upper_mem<3> = 64'hffffffffffffffff\n    write_ptr = 2'h0\n    result = 64'h0000000000000000\n    rst_n = 0\n    sample = 64'h0000000000000000\n    scope_window = 0\n    start_done = 0\n    upper_in = 64'h0000000000000000\n    upper_limit = 64'hffffffffffffffff",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_19h46m59s_t005_d0_004_4e8600/with/pixel_clamp_chain_cover_c844204b/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 1,
+    "reason": "prove run hit sby timeout (300s)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 301.68730031199993,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_19h46m59s_t005_d0_004_4e8600/without/pixel_clamp_chain_prove_3f2207b6/job",
+      "log_excerpt": "SBY 19:59:20 [job] engine_0.induction: ##   0:00:00  Trying induction in step 17..\nSBY 19:59:20 [job] engine_0.induction: ##   0:00:00  Trying induction in step 16..\nSBY 19:59:20 [job] engine_0.induction: ##   0:00:00  Trying induction in step 15..\nSBY 19:59:20 [job] engine_0.induction: ##   0:00:00  Trying induction in step 14..\nSBY 19:59:20 [job] engine_0.induction: ##   0:00:00  Trying induction in step 13..\nSBY 19:59:20 [job] engine_0.induction: ##   0:00:00  Trying induction in step 12..\nSBY 19:59:20 [job] engine_0.induction: ##   0:00:00  Trying induction in step 11..\nSBY 19:59:20 [job] engine_0.induction: ##   0:00:00  Trying induction in step 10..\nSBY 19:59:20 [job] engine_0.induction: ##   0:00:00  Trying induction in step 9..\nSBY 19:59:20 [job] engine_0.induction: ##   0:00:00  Trying induction in step 8..\nSBY 19:59:20 [job] engine_0.induction: ##   0:00:00  Trying induction in step 7..\nSBY 19:59:20 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY 19:59:20 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY 19:59:20 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY 19:59:20 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY 19:59:20 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY 19:59:20 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 19:59:20 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 19:59:20 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 19:59:20 [job] engine_0.induction: ##   0:00:00  Assert failed in pixel_clamp_chain: pixel_clamp_chain.sv:205.13-207.95 (_witness_.check_assert_pixel_clamp_chain_sv_205_22)\nSBY 19:59:20 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 19:59:21 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 19:59:21 [job] engine_0.induction: ##   0:00:01  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 19:59:21 [job] engine_0.induction: ##   0:00:01  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 19:59:21 [job] engine_0.induction: ##   0:00:01  Status: failed\nSBY 19:59:21 [job] engine_0.induction: finished (returncode=1)\nSBY 19:59:21 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 19:59:23 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 6..\nSBY 19:59:23 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 6..\nSBY 20:00:04 [job] engine_0.basecase: ##   0:00:44  Checking assumptions in step 7..\nSBY 20:00:04 [job] engine_0.basecase: ##   0:00:44  Checking assertions in step 7..\nSBY 20:01:04 [job] engine_0.basecase: ##   0:01:44  waiting for solver (1 minute)\nSBY 20:04:21 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY 20:04:21 [job] engine_0.basecase: terminating process\nSBY 20:04:21 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY 20:04:21 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 20:04:21 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 20:04:21 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 20:04:21 [job] summary:   failed assertion pixel_clamp_chain._witness_.check_assert_pixel_clamp_chain_sv_205_22 at pixel_clamp_chain.sv:205.13-207.95\nSBY 20:04:21 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_19h46m59s_t005_d0_004_4e8600/without/pixel_clamp_chain_prove_3f2207b6/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": "sby",
+      "notes": [
+       "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       205
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    above_limit = 0\n    arm_done = 0\n    below_limit = 0\n    clipped = 0\n    clk = 1\n    i_ce = 0\n    in_ready = 0\n    in_valid = 0\n    lower_in = 64'h0000000000000000\n    lower_limit = 64'h0000000000000000\n    out_ready = 0\n    out_valid = 0\n    phase = 2'h3\n    pixel_in = 64'h0000000000000000\n    queue_count = 3'h2\n    queue_lower = 64'h0000000000000003\n    queue_pixel = 64'h0000000000000002\n    queue_read = 2'h0\n    queue_ready = 0\n    queue_retire = 0\n    queue_upper = 64'h8000000000000000\n    queue_valid = 1\n    queue_write = 2'h0\n    clk = 1\n    count = 3'h2\n    head_lower = 64'h0000000000000003\n    head_pixel = 64'h0000000000000002\n    head_upper = 64'h8000000000000000\n    head_valid = 1\n    i_ce = 0\n    in_ready = 0\n    in_valid = 0\n    lower_in = 64'h0000000000000000\n    lower_mem<0> = 64'h8000000000000000\n    lower_mem<1> = 64'h0000000000000000\n    lower_mem<2> = 64'h0000000000000000\n    lower_mem<3> = 64'h0000000000000000\n    pixel_in = 64'h0000000000000000\n    pixel_mem<0> = 64'h0000000000000002\n    pixel_mem<1> = 64'h0000000000000000\n    pixel_mem<2> = 64'h0000000000000000\n    pixel_mem<3> = 64'h0000000000000000\n    pop = 0\n    push = 0\n    read_ptr = 2'h0\n    retire = 0\n    rst_n = 1\n    upper_in = 64'h0000000000000000\n    upper_mem<0> = 64'h0000000000000003\n    upper_mem<1> = 64'h0000000000000000\n    upper_mem<2> = 64'h0000000000000000\n    upper_mem<3> = 64'h0000000000000000\n    write_ptr = 2'h0\n    result = 64'h0000000000000000\n    rst_n = 1\n    sample = 64'h0000000000000000\n    scope_window = 0\n    start_done = 0\n    upper_in = 64'h0000000000000000\n    upper_limit = 64'h0000000000000000\n  At failure (step 21):\n    above_limit = 0\n    arm_done = 0\n    below_limit = 0\n    clipped = 0\n    clk = 1\n    i_ce = 0\n    in_ready = 0\n    in_valid = 0\n    lower_in = 64'h0000000000000000\n    lower_limit = 64'h0000000000000000\n    out_ready = 0\n    out_valid = 0\n    phase = 2'h0\n    pixel_in = 64'h0000000000000000\n    queue_count = 3'h0\n    queue_lower = 64'h0000000000000000\n    queue_pixel = 64'h0000000000000000\n    queue_read = 2'h0\n    queue_ready = 0\n    queue_retire = 0\n    queue_upper = 64'hffffffffffffffff\n    queue_valid = 0\n    queue_write = 2'h0\n    clk = 1\n    count = 3'h0\n    head_lower = 64'h0000000000000000\n    head_pixel = 64'h0000000000000000\n    head_upper = 64'hffffffffffffffff\n    head_valid = 0\n    i_ce = 0\n    in_ready = 0\n    in_valid = 0\n    lower_in = 64'h0000000000000000\n    lower_mem<0> = 64'h0000000000000000\n    lower_mem<1> = 64'h0000000000000000\n    lower_mem<2> = 64'h0000000000000000\n    lower_mem<3> = 64'h0000000000000000\n    pixel_in = 64'h0000000000000000\n    pixel_mem<0> = 64'h0000000000000000\n    pixel_mem<1> = 64'h0000000000000000\n    pixel_mem<2> = 64'h0000000000000000\n    pixel_mem<3> = 64'h0000000000000000\n    pop = 0\n    push = 0\n    read_ptr = 2'h0\n    retire = 0\n    rst_n = 0\n    upper_in = 64'h0000000000000000\n    upper_mem<0> = 64'hffffffffffffffff\n    upper_mem<1> = 64'hffffffffffffffff\n    upper_mem<2> = 64'hffffffffffffffff\n    upper_mem<3> = 64'hffffffffffffffff\n    write_ptr = 2'h0\n    result = 64'h0000000000000000\n    rst_n = 0\n    sample = 64'h0000000000000000\n    scope_window = 0\n    start_done = 0\n    upper_in = 64'h0000000000000000\n    upper_limit = 64'hffffffffffffffff",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_19h46m59s_t005_d0_004_4e8600/without/pixel_clamp_chain_prove_3f2207b6/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "new_shapes": [
+   "! id || ( ( id == id ) && ( id == id ) && ( id == id ) )",
+   "! id || ( id != N )",
+   "id == ( ( id + id ) & N )"
+  ],
+  "grew_by": 2.947,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2026-12-31_run1_d1_007",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 5673,
+   "output": 135
+  },
+  "stop": "ok",
+  "parent_key": "2026-12-31_run1_d0_004",
+  "parent_label": "good",
+  "reason": "The request FIFO provides useful buffering with backpressure, and the facts connect its stored head values to the active clamping operation.",
+  "concern": "Checked full-queue backpressure, simultaneous push and retirement, and output stalls: the active head stays unchanged until its result is accepted, and output validity does not depend on readiness.",
+  "stored_data_facts": true,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "Clamp unit: Bounds an input value between programmable lower and upper limits, outputting the limit when exceeded; it keeps the lower-limit, upper-limit and result registers plus a clipped status flag."
+ ],
+ "parents": [
+  {
+   "id": "2026-12-31_run1_d0_004",
+   "invariants": [
+    "scope_window == (phase != ST_IDLE)",
+    "arm_done == (phase != ST_IDLE)",
+    "start_done == ((phase == ST_CLASSIFIED) || (phase == ST_FINISHED))",
+    "lower_limit <= upper_limit",
+    "((phase != ST_CLASSIFIED) && (phase != ST_FINISHED)) || ((below_limit == (sample < lower_limit)) && (above_limit == (sample > upper_limit)))",
+    "(phase != ST_FINISHED) || ((result == ((sample < lower_limit) ? lower_limit : ((sample > upper_limit) ? upper_limit : sample))) && (clipped == ((sample < lower_limit) || (sample > upper_limit))))"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2026-12-30_run4_d1_004",
+  "verilog": "module weight_spi_command_queue #(\n    parameter integer WORD_BITS = 16,\n    parameter integer DEPTH = 8,\n    parameter integer PTR_BITS = $clog2(DEPTH),\n    parameter integer LEVEL_BITS = $clog2(DEPTH+1)\n) (\n    input  wire clk, rst_n, ce,\n    input  wire in_valid,\n    output wire in_ready,\n    input  wire [WORD_BITS-1:0] in_word,\n    input  wire [1:0] in_mode,\n    input  wire launch, sample, retire, mosi,\n    output wire head_valid,\n    output wire [WORD_BITS-1:0] head_word, audit_next,\n    output wire [1:0] head_mode,\n    output reg [PTR_BITS-1:0] rd_ptr, wr_ptr,\n    output reg [LEVEL_BITS-1:0] count\n);\n    // A launched head slot is reused to accumulate the actual MOSI audit.\n    reg [WORD_BITS-1:0] words [0:DEPTH-1];\n    reg [1:0] modes [0:DEPTH-1];\n    wire push = in_valid && in_ready;\n    integer k;\n\n    assign in_ready = ce && (count < DEPTH);\n    assign head_valid = (count != 0);\n    assign head_word = words[rd_ptr];\n    assign head_mode = modes[rd_ptr];\n    assign audit_next = (head_word << 1) | {{(WORD_BITS-1){1'b0}}, mosi};\n\n    initial begin\n        rd_ptr = 0;\n        wr_ptr = 0;\n        count = 0;\n        for (k = 0; k < DEPTH; k = k + 1) begin\n            words[k] = {WORD_BITS{1'b0}};\n            modes[k] = 2'b00;\n        end\n    end\n\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            rd_ptr <= 0;\n            wr_ptr <= 0;\n            count <= 0;\n            for (k = 0; k < DEPTH; k = k + 1) begin\n                words[k] <= {WORD_BITS{1'b0}};\n                modes[k] <= 2'b00;\n            end\n        end else if (ce) begin\n            case ({push, retire})\n                2'b10: count <= count + 1'b1;\n                2'b01: count <= count - 1'b1;\n            endcase\n            if (push) begin\n                words[wr_ptr] <= in_word;\n                modes[wr_ptr] <= in_mode;\n                wr_ptr <= (wr_ptr == DEPTH-1) ? {PTR_BITS{1'b0}} : wr_ptr + 1'b1;\n            end\n            if (launch)\n                words[rd_ptr] <= {WORD_BITS{1'b0}};\n            else if (sample)\n                words[rd_ptr] <= audit_next;\n            if (retire)\n                rd_ptr <= (rd_ptr == DEPTH-1) ? {PTR_BITS{1'b0}} : rd_ptr + 1'b1;\n        end\n    end\nendmodule\n\nmodule weight_spi_master #(\n    parameter integer WORD_BITS = 16,\n    parameter integer COUNT_BITS = 16,\n    parameter integer QUEUE_DEPTH = 8\n) (\n    input  wire                     clk,\n    input  wire                     rst_n,\n    input  wire                     i_ce,\n    input  wire                     cmd_valid,\n    output wire                     cmd_ready,\n    input  wire [WORD_BITS-1:0]     cmd_word,\n    input  wire                     cmd_cpol,\n    input  wire                     cmd_cpha,\n    output wire                     spi_cs_n,\n    output reg                      spi_sclk,\n    output reg                      spi_mosi,\n    output reg                      busy,\n    output reg                      done,\n    output reg  [WORD_BITS-1:0]     completed_word,\n    output wire [$clog2(QUEUE_DEPTH+1)-1:0] queue_count\n);\n    localparam [COUNT_BITS-1:0] COUNT_ZERO = {COUNT_BITS{1'b0}};\n    localparam [COUNT_BITS-1:0] COUNT_ONE = {{(COUNT_BITS-1){1'b0}}, 1'b1};\n    localparam [COUNT_BITS-1:0] WORD_COUNT = WORD_BITS;\n    localparam [COUNT_BITS-1:0] LAST_BIT_COUNT = WORD_COUNT - COUNT_ONE;\n    localparam integer QUEUE_PTR_BITS = $clog2(QUEUE_DEPTH);\n    wire [QUEUE_PTR_BITS-1:0] queue_rd, queue_wr;\n    wire [WORD_BITS-1:0] queue_word, queue_audit_next;\n    wire [1:0] queue_mode;\n    wire queue_valid, queue_launch, queue_sample, queue_retire;\n\n    reg [WORD_BITS-1:0] command_word;\n    reg [WORD_BITS-1:0] tx_shift;\n    reg [COUNT_BITS-1:0] bit_count;\n    reg mode_cpol;\n    reg mode_cpha;\n    reg phase;\n    reg pv;\n\n    wire [WORD_BITS-1:0] advanced_tx;\n    assign advanced_tx = tx_shift << COUNT_ONE;\n    assign queue_launch = i_ce && !busy && queue_valid;\n    assign queue_sample = i_ce && busy && phase;\n    assign queue_retire = queue_sample && (bit_count == LAST_BIT_COUNT);\n    weight_spi_command_queue #(\n        .WORD_BITS(WORD_BITS), .DEPTH(QUEUE_DEPTH)\n    ) command_queue (\n        .clk(clk), .rst_n(rst_n), .ce(i_ce),\n        .in_valid(cmd_valid), .in_ready(cmd_ready),\n        .in_word(cmd_word), .in_mode({cmd_cpol, cmd_cpha}),\n        .launch(queue_launch), .sample(queue_sample),\n        .retire(queue_retire), .mosi(spi_mosi),\n        .head_valid(queue_valid), .head_word(queue_word),\n        .audit_next(queue_audit_next), .head_mode(queue_mode),\n        .rd_ptr(queue_rd), .wr_ptr(queue_wr), .count(queue_count)\n    );\n    assign spi_cs_n = !busy;\n\n    initial begin\n        command_word = {WORD_BITS{1'b0}};\n        tx_shift = {WORD_BITS{1'b0}};\n        completed_word = {WORD_BITS{1'b0}};\n        bit_count = COUNT_ZERO;\n        mode_cpol = 1'b0;\n        mode_cpha = 1'b0;\n        phase = 1'b0;\n        spi_sclk = 1'b0;\n        spi_mosi = 1'b0;\n        busy = 1'b0;\n        done = 1'b0;\n        pv = 1'b0;\n    end\n\n    // A command is accepted only through the valid/ready handshake.\n    // i_ce is a global clock enable: low freezes every state register.\n    // Once accepted, a command finishes without any further command input.\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            command_word <= {WORD_BITS{1'b0}};\n            tx_shift <= {WORD_BITS{1'b0}};\n            completed_word <= {WORD_BITS{1'b0}};\n            bit_count <= COUNT_ZERO;\n            mode_cpol <= 1'b0;\n            mode_cpha <= 1'b0;\n            phase <= 1'b0;\n            spi_sclk <= 1'b0;\n            spi_mosi <= 1'b0;\n            busy <= 1'b0;\n            done <= 1'b0;\n            pv <= 1'b0;\n        end else if (i_ce) begin\n            pv <= 1'b1;\n\n            if (!busy) begin\n                if (queue_launch) begin\n                    command_word <= queue_word;\n                    tx_shift <= queue_word;\n                    completed_word <= {WORD_BITS{1'b0}};\n                    bit_count <= COUNT_ZERO;\n                    mode_cpol <= queue_mode[1];\n                    mode_cpha <= queue_mode[0];\n                    phase <= 1'b0;\n                    spi_sclk <= queue_mode[1];\n                    spi_mosi <= queue_mode[0] ? 1'b0 : queue_word[WORD_BITS-1];\n                    busy <= 1'b1;\n                    done <= 1'b0;\n                end\n            end else if (!phase) begin\n                // Leading edge: CPHA=0 samples; CPHA=1 launches.\n                spi_sclk <= !mode_cpol;\n                phase <= 1'b1;\n                if (mode_cpha)\n                    spi_mosi <= tx_shift[WORD_BITS-1];\n            end else begin\n                // Trailing edge completes one serial bit in either mode.\n                // Record the actual MOSI level as a transmission audit.\n                spi_sclk <= mode_cpol;\n                phase <= 1'b0;\n                completed_word <= queue_audit_next;\n                tx_shift <= advanced_tx;\n                bit_count <= bit_count + COUNT_ONE;\n\n                if (bit_count == LAST_BIT_COUNT) begin\n                    busy <= 1'b0;\n                    done <= 1'b1;\n                end else if (!mode_cpha) begin\n                    spi_mosi <= advanced_tx[WORD_BITS-1];\n                end\n            end\n        end\n    end\n\n    // done and its report remain available until the next queued command starts.\n    // The completed serial word equals the previously latched command.\n    always @(posedge clk)\n        if (pv && done)\n            assert (completed_word == $past(command_word));\nendmodule"
+ },
+ "closest_logic": [
+  {
+   "id": "2026-12-31_run1_d0_004",
+   "verilog": "module pixel_clamp_chain #(\n    parameter integer DATA_W = 64\n) (\n    input  wire                  clk,\n    input  wire                  rst_n,\n    input  wire                  i_ce,\n    input  wire                  in_valid,\n    output wire                  in_ready,\n    input  wire [DATA_W-1:0]     pixel_in,\n    input  wire [DATA_W-1:0]     lower_in,\n    input  wire [DATA_W-1:0]     upper_in,\n    output wire                  out_valid,\n    input  wire                  out_ready,\n    output reg  [DATA_W-1:0]     result,\n    output reg                   clipped,\n    output reg                   arm_done,\n    output reg                   start_done\n);\n\n    localparam [1:0] ST_IDLE       = 2'd0;\n    localparam [1:0] ST_ARMED      = 2'd1;\n    localparam [1:0] ST_CLASSIFIED = 2'd2;\n    localparam [1:0] ST_FINISHED   = 2'd3;\n\n    reg [1:0] phase;\n    reg scope_window;\n    reg [DATA_W-1:0] lower_limit;\n    reg [DATA_W-1:0] upper_limit;\n    reg [DATA_W-1:0] sample;\n    reg below_limit;\n    reg above_limit;\n\n    // Gating both handshake outputs prevents transfers on disabled edges.\n    // Output validity never depends on receiver readiness.\n    assign in_ready  = i_ce && (phase == ST_IDLE);\n    assign out_valid = i_ce && (phase == ST_FINISHED);\n\n    initial begin\n        phase        = ST_IDLE;\n        scope_window = 1'b0;\n        lower_limit  = {DATA_W{1'b0}};\n        upper_limit  = {DATA_W{1'b1}};\n        sample       = {DATA_W{1'b0}};\n        below_limit  = 1'b0;\n        above_limit  = 1'b0;\n        result       = {DATA_W{1'b0}};\n        clipped      = 1'b0;\n        arm_done     = 1'b0;\n        start_done   = 1'b0;\n    end\n\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            phase        <= ST_IDLE;\n            scope_window <= 1'b0;\n            lower_limit  <= {DATA_W{1'b0}};\n            upper_limit  <= {DATA_W{1'b1}};\n            sample       <= {DATA_W{1'b0}};\n            below_limit  <= 1'b0;\n            above_limit  <= 1'b0;\n            result       <= {DATA_W{1'b0}};\n            clipped      <= 1'b0;\n            arm_done     <= 1'b0;\n            start_done   <= 1'b0;\n        end else if (i_ce) begin\n            case (phase)\n                ST_IDLE: begin\n                    if (in_valid) begin\n                        // ARM: accept the pixel and normalize its limits.\n                        lower_limit <= (lower_in <= upper_in) ? lower_in : upper_in;\n                        upper_limit <= (lower_in <= upper_in) ? upper_in : lower_in;\n                        sample       <= pixel_in;\n                        below_limit  <= 1'b0;\n                        above_limit  <= 1'b0;\n                        arm_done     <= 1'b1;\n                        start_done   <= 1'b0;\n                        phase        <= ST_ARMED;\n                        // Q: acceptance opens the transaction scope.\n                        scope_window <= 1'b1;\n                    end\n                end\n\n                ST_ARMED: begin\n                    // START: classify autonomously after arming.\n                    below_limit <= (sample < lower_limit);\n                    above_limit <= (sample > upper_limit);\n                    start_done  <= 1'b1;\n                    phase       <= ST_CLASSIFIED;\n                end\n\n                ST_CLASSIFIED: begin\n                    // FINISH: register the selected value and clipping status.\n                    result  <= below_limit ? lower_limit :\n                               (above_limit ? upper_limit : sample);\n                    clipped <= below_limit || above_limit;\n                    phase   <= ST_FINISHED;\n                end\n\n                ST_FINISHED: begin\n                    if (out_ready) begin\n                        phase        <= ST_IDLE;\n                        arm_done     <= 1'b0;\n                        start_done   <= 1'b0;\n                        // R: output acceptance closes the scope.\n                        scope_window <= 1'b0;\n                    end\n                end\n            endcase\n        end\n    end\n\n    // Within the latched scope: START requires ARM, and FINISH requires both.\n    always @(posedge clk)\n        if (scope_window)\n            assert ((!start_done || arm_done) &&\n                    ((phase != ST_FINISHED) || (arm_done && start_done)));\n\nendmodule\n",
+   "top_module": "pixel_clamp_chain"
+  },
+  {
+   "id": "before_2090_p1_030",
+   "verilog": "module stretch_config_queue #(\n    parameter integer WIDTH = 32, DEPTH = 4,\n    parameter integer PTR_WIDTH = $clog2(DEPTH), COUNT_WIDTH = $clog2(DEPTH+1)\n) (\n    input wire clk, rst_n, ce, valid,\n    input wire [WIDTH-1:0] data, measured,\n    output wire ready, preparing,\n    output reg apply,\n    output reg [WIDTH-1:0] limit,\n    output reg [COUNT_WIDTH-1:0] queued\n);\n    reg [WIDTH-1:0] entries [0:DEPTH-1];\n    reg [PTR_WIDTH-1:0] rd, wr;\n    integer k;\n    wire push = valid && ready;\n    assign ready = ce && (queued < DEPTH);\n    assign preparing = !apply && (queued != 0);\n    initial begin\n        rd = 0; wr = 0; queued = 0; apply = 0; limit = 0;\n        for (k = 0; k < DEPTH; k = k + 1) entries[k] = 0;\n    end\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            rd <= 0; wr <= 0; queued <= 0; apply <= 0; limit <= 0;\n            for (k = 0; k < DEPTH; k = k + 1) entries[k] <= 0;\n        end else if (ce) begin\n            apply <= preparing;\n            if (push) begin\n                entries[wr] <= data;\n                wr <= (wr == DEPTH-1) ? 0 : wr + 1'b1;\n            end\n            if (preparing) begin\n                limit <= (entries[rd] < measured) ? measured : entries[rd];\n                rd <= (rd == DEPTH-1) ? 0 : rd + 1'b1;\n            end\n            case ({push, preparing})\n                2'b10: queued <= queued + 1'b1;\n                2'b01: queued <= queued - 1'b1;\n                default: queued <= queued;\n            endcase\n        end\n    end\nendmodule\nmodule i2c_stretch_handler #(\n    parameter integer COUNTER_WIDTH = 32,\n    parameter [COUNTER_WIDTH-1:0] RESET_MAX_STRETCH = 32'd8,\n    parameter integer CONFIG_DEPTH = 4\n) (\n    input wire clk,\n    input wire rst_n,\n    input wire i_ce,\n    input wire request_high,\n    input wire scl_in,\n    input wire config_valid,\n    input wire [COUNTER_WIDTH-1:0] config_max_stretch,\n    output wire scl_release,\n    output wire high_phase_done,\n    output reg high_pending,\n    output reg stretching_active,\n    output reg stretch_timeout,\n    output reg [COUNTER_WIDTH-1:0] stretch_duration,\n    output reg [COUNTER_WIDTH-1:0] max_stretch,\n    output wire config_ready,\n    output wire request_ready,\n    output wire [$clog2(CONFIG_DEPTH+1)-1:0] config_queued\n);\n    localparam [COUNTER_WIDTH-1:0] COUNT_ZERO = {COUNTER_WIDTH{1'b0}};\n    localparam [COUNTER_WIDTH-1:0] COUNT_ONE = {{(COUNTER_WIDTH-1){1'b0}}, 1'b1};\n    reg past_valid;\n    wire cfg_apply, cfg_prepare;\n    wire [COUNTER_WIDTH-1:0] cfg_limit;\n    stretch_config_queue #(.WIDTH(COUNTER_WIDTH), .DEPTH(CONFIG_DEPTH)) config_queue (\n        .clk(clk), .rst_n(rst_n), .ce(i_ce), .valid(config_valid),\n        .data(config_max_stretch), .measured(stretch_duration), .ready(config_ready),\n        .preparing(cfg_prepare), .apply(cfg_apply), .limit(cfg_limit), .queued(config_queued)\n    );\n    assign request_ready = i_ce && !high_pending && !cfg_apply;\n\n    initial begin\n        high_pending = 1'b0;\n        stretching_active = 1'b0;\n        stretch_timeout = 1'b0;\n        stretch_duration = COUNT_ZERO;\n        max_stretch = RESET_MAX_STRETCH;\n        past_valid = 1'b0;\n    end\n\n    // Release the open-drain SCL output throughout the pending high phase.\n    // Even a timeout does not end that phase before the slave releases SCL.\n    assign scl_release = high_pending;\n    assign high_phase_done = high_pending && scl_in;\n\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            high_pending <= 1'b0;\n            stretching_active <= 1'b0;\n            stretch_timeout <= 1'b0;\n            stretch_duration <= COUNT_ZERO;\n            max_stretch <= RESET_MAX_STRETCH;\n            past_valid <= 1'b0;\n        end else if (i_ce) begin\n            past_valid <= 1'b1;\n            if (!high_pending) begin\n                stretching_active <= 1'b0;\n                if (cfg_apply) begin\n                    stretch_duration <= COUNT_ZERO;\n                    stretch_timeout <= 1'b0;\n                end else if (request_high) begin\n                    high_pending <= 1'b1;\n                    stretch_duration <= COUNT_ZERO;\n                    stretch_timeout <= 1'b0;\n                end\n            end else if (scl_in) begin\n                high_pending <= 1'b0;\n                stretching_active <= 1'b0;\n            end else begin\n                stretching_active <= 1'b1;\n                // Saturate the duration at the programmed stretch budget.\n                if (!cfg_prepare && !cfg_apply) begin\n                if (stretch_duration < max_stretch) begin\n                    stretch_duration <= stretch_duration + COUNT_ONE;\n                    if ((stretch_duration + COUNT_ONE) == max_stretch)\n                        stretch_timeout <= 1'b1;\n                end else begin\n                    stretch_timeout <= 1'b1;\n                end\n                end\n            end\n            if (cfg_apply) begin\n                max_stretch <= cfg_limit;\n                stretch_timeout <= high_pending && !scl_in && (stretch_duration >= cfg_limit);\n            end\n        end\n    end\n\n    always @(posedge clk)\n        if (past_valid && $rose(stretch_timeout))\n            assert (stretch_duration == max_stretch);\nendmodule\n",
+   "top_module": "i2c_stretch_handler"
+  }
+ ]
+}

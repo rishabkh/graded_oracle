@@ -1,0 +1,404 @@
+{
+ "row": {
+  "id": "2026-12-31_run1_d1_006",
+  "generation": 1,
+  "parent": "2026-12-31_run1_d0_009",
+  "parent2": null,
+  "source_extension_id": "2026-12-30_19h53m12s_t011",
+  "ext_type": "structural",
+  "move": "STORAGE",
+  "added": "Add a four-entry call-receipt FIFO containing ack_address and ack_slot, with independent wrapping ack_read and ack_write pointers. Calls still update address_stack, top, used and free_slots immediately, but their acknowledgements pass through this FIFO before entering the existing response stage.",
+  "content_hash": "0a885a3313954ecf2660caf45c46e218692324af00ec5f0b7b579a684453eea5",
+  "top_module": "stream_return_stack",
+  "clock": "clk",
+  "antecedents": [
+   "past_valid",
+   "window",
+   "$rose(push_event)"
+  ],
+  "sanity_covers": [
+   "window && past_valid && push_event && (used == 8'd1)",
+   "window && (used == DEPTH_COUNT) && (free_slots == ZERO_COUNT)"
+  ],
+  "verilog": "module stream_return_stack #(\n    parameter integer DEPTH = 16,\n    parameter integer DATA_W = 8,\n    parameter integer COUNT_W = 8,\n    parameter integer ACK_DEPTH = 4\n) (\n    input  wire                  clk,\n    input  wire                  rst_n,\n    input  wire                  i_ce,\n    input  wire                  i_scope_open,\n    input  wire                  i_scope_close,\n    input  wire                  i_cmd_valid,\n    input  wire                  i_cmd_is_return,\n    input  wire [DATA_W-1:0]     i_call_address,\n    output wire                  o_cmd_ready,\n    output wire                  o_rsp_valid,\n    input  wire                  i_rsp_ready,\n    output wire                  o_rsp_is_return,\n    output wire [DATA_W-1:0]     o_rsp_address,\n    output wire [COUNT_W-1:0]    o_rsp_slot,\n    output wire [$clog2(ACK_DEPTH):0] o_queued_calls\n);\n    localparam [COUNT_W-1:0] ZERO_COUNT = {COUNT_W{1'b0}};\n    localparam [COUNT_W-1:0] ONE_COUNT = {{(COUNT_W-1){1'b0}}, 1'b1};\n    localparam [COUNT_W-1:0] DEPTH_COUNT = DEPTH;\n    localparam [COUNT_W-1:0] LAST_COUNT = DEPTH_COUNT - ONE_COUNT;\n    localparam [COUNT_W:0] DEPTH_EXT = {1'b0, DEPTH_COUNT};\n    localparam integer ACK_AW = (ACK_DEPTH > 1) ? $clog2(ACK_DEPTH) : 1;\n    localparam integer ACK_PTR_W = ACK_AW + 1;\n    localparam integer SLOT_W = (DEPTH > 1) ? $clog2(DEPTH) : 1;\n    localparam [ACK_AW-1:0] ACK_LAST = ACK_DEPTH - 1;\n    localparam [ACK_PTR_W-1:0] ACK_CAPACITY = ACK_DEPTH;\n\n    reg [DATA_W-1:0] address_stack [0:DEPTH-1];\n    // Next-free address, wrapping at the physical storage boundary.\n    reg [COUNT_W-1:0] top;\n    reg [COUNT_W-1:0] used;\n    reg [COUNT_W-1:0] free_slots;\n    reg window;\n    reg past_valid;\n    reg push_event;\n    reg rsp_pending;\n    reg rsp_is_return;\n    reg [DATA_W-1:0] rsp_address;\n    reg [SLOT_W-1:0] rsp_slot;\n    reg [DATA_W-1:0] ack_address [0:ACK_DEPTH-1];\n    reg [SLOT_W-1:0] ack_slot [0:ACK_DEPTH-1];\n    reg [ACK_PTR_W-1:0] ack_read;\n    reg [ACK_PTR_W-1:0] ack_write;\n\n    wire [COUNT_W-1:0] pop_index;\n    wire response_space;\n    wire take_command;\n    wire take_call;\n    wire take_return;\n    wire [ACK_AW-1:0] ack_read_index;\n    wire [ACK_AW-1:0] ack_write_index;\n    wire [ACK_PTR_W-1:0] ack_count;\n    wire ack_empty;\n    wire ack_full;\n    wire ack_pop;\n    reg issue_response;\n    reg issue_is_return;\n    reg [DATA_W-1:0] issue_address;\n    reg [SLOT_W-1:0] issue_slot;\n\n    assign pop_index = (top == ZERO_COUNT) ? LAST_COUNT : (top - ONE_COUNT);\n    assign response_space = !rsp_pending || i_rsp_ready;\n\n    // Both interfaces transfer only on enabled cycles.\n    assign o_cmd_ready = i_ce &&\n                         (i_cmd_is_return ? (ack_empty && response_space &&\n                                             (used != ZERO_COUNT))\n                                          : (!ack_full && (free_slots != ZERO_COUNT)));\n    assign take_command = i_cmd_valid && o_cmd_ready;\n    assign take_call = take_command && !i_cmd_is_return;\n    assign take_return = take_command && i_cmd_is_return;\n    assign ack_read_index = ack_read[ACK_AW-1:0];\n    assign ack_write_index = ack_write[ACK_AW-1:0];\n    assign ack_empty = (ack_read == ack_write);\n    assign ack_full = (ack_read[ACK_AW] != ack_write[ACK_AW]) &&\n                      (ack_read_index == ack_write_index);\n    assign ack_count = (ack_write[ACK_AW] == ack_read[ACK_AW]) ?\n                       ({1'b0, ack_write_index} - {1'b0, ack_read_index}) :\n                       (ACK_CAPACITY - {1'b0, ack_read_index} + {1'b0, ack_write_index});\n    assign ack_pop = i_ce && !ack_empty && response_space;\n\n    assign o_rsp_valid = i_ce && rsp_pending;\n    assign o_rsp_is_return = rsp_is_return;\n    assign o_rsp_address = rsp_address;\n    assign o_rsp_slot = rsp_slot;\n    assign o_queued_calls = ack_count;\n\n    always @(*) begin\n        issue_response = 1'b0;\n        issue_is_return = 1'b0;\n        issue_address = {DATA_W{1'b0}};\n        issue_slot = {SLOT_W{1'b0}};\n        if (ack_pop) begin\n            issue_response = 1'b1;\n            issue_address = ack_address[ack_read_index];\n            issue_slot = ack_slot[ack_read_index];\n        end else if (take_return) begin\n            issue_response = 1'b1;\n            issue_is_return = 1'b1;\n            issue_address = address_stack[pop_index];\n            issue_slot = pop_index[SLOT_W-1:0];\n        end\n    end\n\n    initial begin\n        top = ZERO_COUNT;\n        used = ZERO_COUNT;\n        free_slots = DEPTH_COUNT;\n        window = 1'b0;\n        past_valid = 1'b0;\n        push_event = 1'b0;\n        rsp_pending = 1'b0;\n        rsp_is_return = 1'b0;\n        rsp_address = {DATA_W{1'b0}};\n        rsp_slot = {SLOT_W{1'b0}};\n        ack_read = {ACK_PTR_W{1'b0}};\n        ack_write = {ACK_PTR_W{1'b0}};\n        for (integer j = 0; j < ACK_DEPTH; j = j + 1) begin\n            ack_address[j] = {DATA_W{1'b0}};\n            ack_slot[j] = {SLOT_W{1'b0}};\n        end\n        for (integer j = 0; j < DEPTH; j = j + 1)\n            address_stack[j] = {DATA_W{1'b0}};\n    end\n\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            top <= ZERO_COUNT;\n            used <= ZERO_COUNT;\n            free_slots <= DEPTH_COUNT;\n            window <= 1'b0;\n            past_valid <= 1'b0;\n            push_event <= 1'b0;\n            rsp_pending <= 1'b0;\n            rsp_is_return <= 1'b0;\n            rsp_address <= {DATA_W{1'b0}};\n            rsp_slot <= {SLOT_W{1'b0}};\n            for (integer j = 0; j < DEPTH; j = j + 1)\n                address_stack[j] <= {DATA_W{1'b0}};\n        end else if (i_ce) begin\n            past_valid <= 1'b1;\n            push_event <= take_call;\n\n            if (i_scope_close)\n                window <= 1'b0;\n            else if (i_scope_open)\n                window <= 1'b1;\n\n            if (rsp_pending && i_rsp_ready)\n                rsp_pending <= 1'b0;\n\n            if (issue_response) begin\n                rsp_pending <= 1'b1;\n                rsp_is_return <= issue_is_return;\n                rsp_address <= issue_address;\n                rsp_slot <= issue_slot;\n            end\n\n            // Calls queue their acknowledgement; returns wait until\n            // earlier call receipts have reached the response stage.\n            if (take_command) begin\n                if (i_cmd_is_return) begin\n                    top <= pop_index;\n                    used <= used - ONE_COUNT;\n                    free_slots <= free_slots + ONE_COUNT;\n                end else begin\n                    address_stack[top] <= i_call_address;\n                    top <= (top == LAST_COUNT) ? ZERO_COUNT : (top + ONE_COUNT);\n                    used <= used + ONE_COUNT;\n                    free_slots <= free_slots - ONE_COUNT;\n                end\n            end\n        end\n    end\n\n    always @(posedge clk) begin\n        if (past_valid && window && $rose(push_event))\n            assert (used <= DEPTH_COUNT);\n    end\n\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            ack_read <= {ACK_PTR_W{1'b0}};\n            ack_write <= {ACK_PTR_W{1'b0}};\n            for (integer j = 0; j < ACK_DEPTH; j = j + 1) begin\n                ack_address[j] <= {DATA_W{1'b0}};\n                ack_slot[j] <= {SLOT_W{1'b0}};\n            end\n        end else if (i_ce) begin\n            if (take_call) begin\n                ack_address[ack_write_index] <= i_call_address;\n                ack_slot[ack_write_index] <= top[SLOT_W-1:0];\n                if (ack_write_index == ACK_LAST) begin\n                    ack_write[ACK_AW-1:0] <= {ACK_AW{1'b0}};\n                    ack_write[ACK_AW] <= !ack_write[ACK_AW];\n                end else\n                    ack_write <= ack_write + 1'b1;\n            end\n            if (ack_pop) begin\n                if (ack_read_index == ACK_LAST) begin\n                    ack_read[ACK_AW-1:0] <= {ACK_AW{1'b0}};\n                    ack_read[ACK_AW] <= !ack_read[ACK_AW];\n                end else\n                    ack_read <= ack_read + 1'b1;\n            end\n        end\n    end\n\n    always @(posedge clk) begin\n        if (past_valid && ack_pop)\n            assert (ack_address[ack_read_index] == address_stack[ack_slot[ack_read_index]]);\n    end\nendmodule",
+  "property": [
+   "used <= DEPTH_COUNT",
+   "ack_address[ack_read_index] == address_stack[ack_slot[ack_read_index]]"
+  ],
+  "invariants": [
+   "({1'b0, used} + {1'b0, free_slots}) == DEPTH_EXT",
+   "top < DEPTH_COUNT",
+   "top == ((used == DEPTH_COUNT) ? ZERO_COUNT : used)",
+   "ack_count <= ACK_CAPACITY",
+   "!(0 < ack_count) || (({1'b0, ack_slot[(ack_read_index + 0) % ACK_DEPTH]} + ack_count) == ({1'b0, used} + 0))",
+   "!(1 < ack_count) || (({1'b0, ack_slot[(ack_read_index + 1) % ACK_DEPTH]} + ack_count) == ({1'b0, used} + 1))",
+   "!(2 < ack_count) || (({1'b0, ack_slot[(ack_read_index + 2) % ACK_DEPTH]} + ack_count) == ({1'b0, used} + 2))",
+   "!(3 < ack_count) || (({1'b0, ack_slot[(ack_read_index + 3) % ACK_DEPTH]} + ack_count) == ({1'b0, used} + 3))",
+   "!(0 < ack_count) || (ack_address[(ack_read_index + 0) % ACK_DEPTH] == address_stack[ack_slot[(ack_read_index + 0) % ACK_DEPTH]])",
+   "!(1 < ack_count) || (ack_address[(ack_read_index + 1) % ACK_DEPTH] == address_stack[ack_slot[(ack_read_index + 1) % ACK_DEPTH]])",
+   "!(2 < ack_count) || (ack_address[(ack_read_index + 2) % ACK_DEPTH] == address_stack[ack_slot[(ack_read_index + 2) % ACK_DEPTH]])",
+   "!(3 < ack_count) || (ack_address[(ack_read_index + 3) % ACK_DEPTH] == address_stack[ack_slot[(ack_read_index + 3) % ACK_DEPTH]])"
+  ],
+  "metrics": {
+   "state_bits": 224,
+   "coi_ratio": 0.21,
+   "pdr_wall_s": null,
+   "engine_alone": "not_tried",
+   "without_main_s": 301.2117069550004,
+   "clause_count": 12,
+   "invariant_templates": [
+    "( id + id ) == id",
+    "id < id",
+    "id == ( ( id == id ) ? id : id )",
+    "id <= id",
+    "! ( N < id ) || ( ( id [ ( id + N ) % id ] + id ) == ( id + N ) )",
+    "! ( N < id ) || ( ( id [ ( id + N ) % id ] + id ) == ( id + N ) )",
+    "! ( N < id ) || ( ( id [ ( id + N ) % id ] + id ) == ( id + N ) )",
+    "! ( N < id ) || ( ( id [ ( id + N ) % id ] + id ) == ( id + N ) )",
+    "! ( N < id ) || ( id [ ( id + N ) % id ] == id [ id [ ( id + N ) % id ] ] )",
+    "! ( N < id ) || ( id [ ( id + N ) % id ] == id [ id [ ( id + N ) % id ] ] )",
+    "! ( N < id ) || ( id [ ( id + N ) % id ] == id [ id [ ( id + N ) % id ] ] )",
+    "! ( N < id ) || ( id [ ( id + N ) % id ] == id [ id [ ( id + N ) % id ] ] )"
+   ]
+  },
+  "invariants_compact": [
+   "({1'b0, used} + {1'b0, free_slots}) == DEPTH_EXT",
+   "top < DEPTH_COUNT",
+   "top == ((used == DEPTH_COUNT) ? ZERO_COUNT : used)",
+   "ack_count <= ACK_CAPACITY",
+   "forall k in 0..3: !(k < ack_count) || (({1'b0, ack_slot[(ack_read_index + k) % ACK_DEPTH]} + ack_count) == ({1'b0, used} + k))",
+   "forall k in 0..3: !(k < ack_count) || (ack_address[(ack_read_index + k) % ACK_DEPTH] == address_stack[ack_slot[(ack_read_index + k) % ACK_DEPTH]])"
+  ]
+ },
+ "record": {
+  "extension_id": "2026-12-30_19h53m12s_t011",
+  "ext_type": "structural",
+  "move": "STORAGE",
+  "k": 1,
+  "parent_id": "2026-12-31_run1_d0_009",
+  "parent2_id": null,
+  "batch_task": 11,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "42afabd74e0c",
+  "usage": {
+   "input": 6035,
+   "output": 18873
+  },
+  "new_state": "Add a four-entry call-receipt FIFO containing ack_address and ack_slot, with independent wrapping ack_read and ack_write pointers. Calls still update address_stack, top, used and free_slots immediately, but their acknowledgements pass through this FIFO before entering the existing response stage. ack_full gates call acceptance; ack_empty gates return acceptance and therefore return updates to top, used and free_slots. Returns wait until earlier queued receipts have entered the response stage, preventing their referenced stack entries from being removed or reused prematurely. The new rsp_slot register exposes each response's stack slot, and o_queued_calls exposes FIFO occupancy. The new assertion checks that a departing receipt's stored address equals address_stack at its stored slot; the part reads the existing top and occupancy-controlled stack state.",
+  "coupling": "The queued call receipts describe the contiguous stack suffix from used-ack_count through used-1, and each stored receipt address matches the stack entry named by its stored slot.",
+  "induction_gap": "At the default parameters, take used=1, free_slots=15, top=1, past_valid=1, window=1, push_event=0 and rsp_pending=0. Set ack_read=0 and ack_write=1, so ack_count=1; set ack_slot[0]=0, ack_address[0]=8'hA5 and address_stack[0]=8'h5A. Other state can be zero. This state satisfies every parent invariant, the FIFO occupancy bound and the new slot-order relation, but is unreachable because its receipt disagrees with the corresponding stack write. With i_ce=0 it remains unchanged indefinitely and neither assertion fires. After twenty disabled cycles, setting i_ce=1, i_cmd_valid=0 and i_rsp_ready=1 makes ack_pop true and immediately violates the new receipt-integrity assertion.",
+  "why_parent_insufficient": "All three parent clauses hold in the counterexample state: used+free_slots is 16, top is in range, and top equals used. None constrains FIFO contents or relates queued receipt slots to the current stack suffix. The value invariant excludes the corrupt receipt, while the slot-order coupling makes that value invariant inductive by preventing later calls from overwriting stack entries still referenced by queued receipts.",
+  "patch": "@@     parameter integer DATA_W = 8, @@\n-     parameter integer COUNT_W = 8\n+     parameter integer COUNT_W = 8,\n+     parameter integer ACK_DEPTH = 4\n@@     output wire                  o_rsp_is_return, @@\n-     output wire [DATA_W-1:0]     o_rsp_address\n+     output wire [DATA_W-1:0]     o_rsp_address,\n+     output wire [COUNT_W-1:0]    o_rsp_slot,\n+     output wire [$clog2(ACK_DEPTH):0] o_queued_calls\n@@     localparam [COUNT_W:0] DEPTH_EXT = {1'b0, DEPTH_COUNT}; @@\n+     localparam integer ACK_AW = (ACK_DEPTH > 1) ? $clog2(ACK_DEPTH) : 1;\n+     localparam integer ACK_PTR_W = ACK_AW + 1;\n+     localparam integer SLOT_W = (DEPTH > 1) ? $clog2(DEPTH) : 1;\n+     localparam [ACK_AW-1:0] ACK_LAST = ACK_DEPTH - 1;\n+     localparam [ACK_PTR_W-1:0] ACK_CAPACITY = ACK_DEPTH;\n@@     reg [DATA_W-1:0] rsp_address; @@\n+     reg [SLOT_W-1:0] rsp_slot;\n+     reg [DATA_W-1:0] ack_address [0:ACK_DEPTH-1];\n+     reg [SLOT_W-1:0] ack_slot [0:ACK_DEPTH-1];\n+     reg [ACK_PTR_W-1:0] ack_read;\n+     reg [ACK_PTR_W-1:0] ack_write;\n@@     wire take_call; @@\n+     wire take_return;\n+     wire [ACK_AW-1:0] ack_read_index;\n+     wire [ACK_AW-1:0] ack_write_index;\n+     wire [ACK_PTR_W-1:0] ack_count;\n+     wire ack_empty;\n+     wire ack_full;\n+     wire ack_pop;\n+     reg issue_response;\n+     reg issue_is_return;\n+     reg [DATA_W-1:0] issue_address;\n+     reg [SLOT_W-1:0] issue_slot;\n@@     // Both interfaces transfer only on enabled cycles. @@\n-     assign o_cmd_ready = i_ce && response_space &&\n-                          (i_cmd_is_return ? (used != ZERO_COUNT)\n-                                           : (free_slots != ZERO_COUNT));\n+     assign o_cmd_ready = i_ce &&\n+                          (i_cmd_is_return ? (ack_empty && response_space &&\n+                                              (used != ZERO_COUNT))\n+                                           : (!ack_full && (free_slots != ZERO_COUNT)));\n@@     assign take_call = take_command && !i_cmd_is_return; @@\n+     assign take_return = take_command && i_cmd_is_return;\n+     assign ack_read_index = ack_read[ACK_AW-1:0];\n+     assign ack_write_index = ack_write[ACK_AW-1:0];\n+     assign ack_empty = (ack_read == ack_write);\n+     assign ack_full = (ack_read[ACK_AW] != ack_write[ACK_AW]) &&\n+                       (ack_read_index == ack_write_index);\n+     assign ack_count = (ack_write[ACK_AW] == ack_read[ACK_AW]) ?\n+                        ({1'b0, ack_write_index} - {1'b0, ack_read_index}) :\n+                        (ACK_CAPACITY - {1'b0, ack_read_index} + {1'b0, ack_write_index});\n+     assign ack_pop = i_ce && !ack_empty && response_space;\n@@     assign o_rsp_address = rsp_address; @@\n+     assign o_rsp_slot = rsp_slot;\n+     assign o_queued_calls = ack_count;\n+\n+     always @(*) begin\n+         issue_response = 1'b0;\n+         issue_is_return = 1'b0;\n+         issue_address = {DATA_W{1'b0}};\n+         issue_slot = {SLOT_W{1'b0}};\n+         if (ack_pop) begin\n+             issue_response = 1'b1;\n+             issue_address = ack_address[ack_read_index];\n+             issue_slot = ack_slot[ack_read_index];\n+         end else if (take_return) begin\n+             issue_response = 1'b1;\n+             issue_is_return = 1'b1;\n+             issue_address = address_stack[pop_index];\n+             issue_slot = pop_index[SLOT_W-1:0];\n+         end\n+     end\n@@         rsp_address = {DATA_W{1'b0}}; @@\n+         rsp_slot = {SLOT_W{1'b0}};\n+         ack_read = {ACK_PTR_W{1'b0}};\n+         ack_write = {ACK_PTR_W{1'b0}};\n+         for (integer j = 0; j < ACK_DEPTH; j = j + 1) begin\n+             ack_address[j] = {DATA_W{1'b0}};\n+             ack_slot[j] = {SLOT_W{1'b0}};\n+         end\n@@             rsp_address <= {DATA_W{1'b0}}; @@\n+             rsp_slot <= {SLOT_W{1'b0}};\n@@             if (rsp_pending && i_rsp_ready) @@\n=                 rsp_pending <= 1'b0;\n+\n+             if (issue_response) begin\n+                 rsp_pending <= 1'b1;\n+                 rsp_is_return <= issue_is_return;\n+                 rsp_address <= issue_address;\n+                 rsp_slot <= issue_slot;\n+             end\n-             // Every accepted command immediately creates a response:\n-             // a call acknowledgment or the popped return address.\n+             // Calls queue their acknowledgement; returns wait until\n+             // earlier call receipts have reached the response stage.\n=             if (take_command) begin\n-                 rsp_pending <= 1'b1;\n-                 rsp_is_return <= i_cmd_is_return;\n=                 if (i_cmd_is_return) begin\n-                     rsp_address <= address_stack[pop_index];\n@@                 end else begin @@\n=                     address_stack[top] <= i_call_address;\n-                     rsp_address <= i_call_address;\n@@     always @(posedge clk) begin @@\n@@         if (past_valid && window && $rose(push_event)) @@\n@@             assert (used <= DEPTH_COUNT); @@\n@@     end @@\n+\n+     always @(posedge clk or negedge rst_n) begin\n+         if (!rst_n) begin\n+             ack_read <= {ACK_PTR_W{1'b0}};\n+             ack_write <= {ACK_PTR_W{1'b0}};\n+             for (integer j = 0; j < ACK_DEPTH; j = j + 1) begin\n+                 ack_address[j] <= {DATA_W{1'b0}};\n+                 ack_slot[j] <= {SLOT_W{1'b0}};\n+             end\n+         end else if (i_ce) begin\n+             if (take_call) begin\n+                 ack_address[ack_write_index] <= i_call_address;\n+                 ack_slot[ack_write_index] <= top[SLOT_W-1:0];\n+                 if (ack_write_index == ACK_LAST) begin\n+                     ack_write[ACK_AW-1:0] <= {ACK_AW{1'b0}};\n+                     ack_write[ACK_AW] <= !ack_write[ACK_AW];\n+                 end else\n+                     ack_write <= ack_write + 1'b1;\n+             end\n+             if (ack_pop) begin\n+                 if (ack_read_index == ACK_LAST) begin\n+                     ack_read[ACK_AW-1:0] <= {ACK_AW{1'b0}};\n+                     ack_read[ACK_AW] <= !ack_read[ACK_AW];\n+                 end else\n+                     ack_read <= ack_read + 1'b1;\n+             end\n+         end\n+     end\n+\n+     always @(posedge clk) begin\n+         if (past_valid && ack_pop)\n+             assert (ack_address[ack_read_index] == address_stack[ack_slot[ack_read_index]]);\n+     end",
+  "dispositions": [
+   {
+    "reason": "Stack occupancy still changes when commands are accepted; buffering their acknowledgements does not change credit accounting.",
+    "status": "kept",
+    "clause": "({1'b0, used} + {1'b0, free_slots}) == DEPTH_EXT",
+    "replaced_by": []
+   },
+   {
+    "reason": "The stack pointer retains its original update and wrap rules.",
+    "status": "kept",
+    "clause": "top < DEPTH_COUNT",
+    "replaced_by": []
+   },
+   {
+    "reason": "Receipt buffering preserves the original relationship between the next-free slot and stack occupancy.",
+    "status": "kept",
+    "clause": "top == ((used == DEPTH_COUNT) ? ZERO_COUNT : used)",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "o_rsp_valid && i_rsp_ready",
+    "held": "ack_count + rsp_pending",
+    "inputs": [
+     {
+      "offer": "i_ce && i_cmd_valid",
+      "ready": "o_cmd_ready"
+     }
+    ],
+    "flush": "",
+    "name": "commands through queued call receipts and the response stage"
+   }
+  ],
+  "invariants": [
+   "({1'b0, used} + {1'b0, free_slots}) == DEPTH_EXT",
+   "top < DEPTH_COUNT",
+   "top == ((used == DEPTH_COUNT) ? ZERO_COUNT : used)",
+   "ack_count <= ACK_CAPACITY",
+   "!(0 < ack_count) || (({1'b0, ack_slot[(ack_read_index + 0) % ACK_DEPTH]} + ack_count) == ({1'b0, used} + 0))",
+   "!(1 < ack_count) || (({1'b0, ack_slot[(ack_read_index + 1) % ACK_DEPTH]} + ack_count) == ({1'b0, used} + 1))",
+   "!(2 < ack_count) || (({1'b0, ack_slot[(ack_read_index + 2) % ACK_DEPTH]} + ack_count) == ({1'b0, used} + 2))",
+   "!(3 < ack_count) || (({1'b0, ack_slot[(ack_read_index + 3) % ACK_DEPTH]} + ack_count) == ({1'b0, used} + 3))",
+   "!(0 < ack_count) || (ack_address[(ack_read_index + 0) % ACK_DEPTH] == address_stack[ack_slot[(ack_read_index + 0) % ACK_DEPTH]])",
+   "!(1 < ack_count) || (ack_address[(ack_read_index + 1) % ACK_DEPTH] == address_stack[ack_slot[(ack_read_index + 1) % ACK_DEPTH]])",
+   "!(2 < ack_count) || (ack_address[(ack_read_index + 2) % ACK_DEPTH] == address_stack[ack_slot[(ack_read_index + 2) % ACK_DEPTH]])",
+   "!(3 < ack_count) || (ack_address[(ack_read_index + 3) % ACK_DEPTH] == address_stack[ack_slot[(ack_read_index + 3) % ACK_DEPTH]])"
+  ],
+  "invariants_compact": [
+   "({1'b0, used} + {1'b0, free_slots}) == DEPTH_EXT",
+   "top < DEPTH_COUNT",
+   "top == ((used == DEPTH_COUNT) ? ZERO_COUNT : used)",
+   "ack_count <= ACK_CAPACITY",
+   "forall k in 0..3: !(k < ack_count) || (({1'b0, ack_slot[(ack_read_index + k) % ACK_DEPTH]} + ack_count) == ({1'b0, used} + k))",
+   "forall k in 0..3: !(k < ack_count) || (ack_address[(ack_read_index + k) % ACK_DEPTH] == address_stack[ack_slot[(ack_read_index + k) % ACK_DEPTH]])"
+  ],
+  "child_verilog": "module stream_return_stack #(\n    parameter integer DEPTH = 16,\n    parameter integer DATA_W = 8,\n    parameter integer COUNT_W = 8,\n    parameter integer ACK_DEPTH = 4\n) (\n    input  wire                  clk,\n    input  wire                  rst_n,\n    input  wire                  i_ce,\n    input  wire                  i_scope_open,\n    input  wire                  i_scope_close,\n    input  wire                  i_cmd_valid,\n    input  wire                  i_cmd_is_return,\n    input  wire [DATA_W-1:0]     i_call_address,\n    output wire                  o_cmd_ready,\n    output wire                  o_rsp_valid,\n    input  wire                  i_rsp_ready,\n    output wire                  o_rsp_is_return,\n    output wire [DATA_W-1:0]     o_rsp_address,\n    output wire [COUNT_W-1:0]    o_rsp_slot,\n    output wire [$clog2(ACK_DEPTH):0] o_queued_calls\n);\n    localparam [COUNT_W-1:0] ZERO_COUNT = {COUNT_W{1'b0}};\n    localparam [COUNT_W-1:0] ONE_COUNT = {{(COUNT_W-1){1'b0}}, 1'b1};\n    localparam [COUNT_W-1:0] DEPTH_COUNT = DEPTH;\n    localparam [COUNT_W-1:0] LAST_COUNT = DEPTH_COUNT - ONE_COUNT;\n    localparam [COUNT_W:0] DEPTH_EXT = {1'b0, DEPTH_COUNT};\n    localparam integer ACK_AW = (ACK_DEPTH > 1) ? $clog2(ACK_DEPTH) : 1;\n    localparam integer ACK_PTR_W = ACK_AW + 1;\n    localparam integer SLOT_W = (DEPTH > 1) ? $clog2(DEPTH) : 1;\n    localparam [ACK_AW-1:0] ACK_LAST = ACK_DEPTH - 1;\n    localparam [ACK_PTR_W-1:0] ACK_CAPACITY = ACK_DEPTH;\n\n    reg [DATA_W-1:0] address_stack [0:DEPTH-1];\n    // Next-free address, wrapping at the physical storage boundary.\n    reg [COUNT_W-1:0] top;\n    reg [COUNT_W-1:0] used;\n    reg [COUNT_W-1:0] free_slots;\n    reg window;\n    reg past_valid;\n    reg push_event;\n    reg rsp_pending;\n    reg rsp_is_return;\n    reg [DATA_W-1:0] rsp_address;\n    reg [SLOT_W-1:0] rsp_slot;\n    reg [DATA_W-1:0] ack_address [0:ACK_DEPTH-1];\n    reg [SLOT_W-1:0] ack_slot [0:ACK_DEPTH-1];\n    reg [ACK_PTR_W-1:0] ack_read;\n    reg [ACK_PTR_W-1:0] ack_write;\n\n    wire [COUNT_W-1:0] pop_index;\n    wire response_space;\n    wire take_command;\n    wire take_call;\n    wire take_return;\n    wire [ACK_AW-1:0] ack_read_index;\n    wire [ACK_AW-1:0] ack_write_index;\n    wire [ACK_PTR_W-1:0] ack_count;\n    wire ack_empty;\n    wire ack_full;\n    wire ack_pop;\n    reg issue_response;\n    reg issue_is_return;\n    reg [DATA_W-1:0] issue_address;\n    reg [SLOT_W-1:0] issue_slot;\n\n    assign pop_index = (top == ZERO_COUNT) ? LAST_COUNT : (top - ONE_COUNT);\n    assign response_space = !rsp_pending || i_rsp_ready;\n\n    // Both interfaces transfer only on enabled cycles.\n    assign o_cmd_ready = i_ce &&\n                         (i_cmd_is_return ? (ack_empty && response_space &&\n                                             (used != ZERO_COUNT))\n                                          : (!ack_full && (free_slots != ZERO_COUNT)));\n    assign take_command = i_cmd_valid && o_cmd_ready;\n    assign take_call = take_command && !i_cmd_is_return;\n    assign take_return = take_command && i_cmd_is_return;\n    assign ack_read_index = ack_read[ACK_AW-1:0];\n    assign ack_write_index = ack_write[ACK_AW-1:0];\n    assign ack_empty = (ack_read == ack_write);\n    assign ack_full = (ack_read[ACK_AW] != ack_write[ACK_AW]) &&\n                      (ack_read_index == ack_write_index);\n    assign ack_count = (ack_write[ACK_AW] == ack_read[ACK_AW]) ?\n                       ({1'b0, ack_write_index} - {1'b0, ack_read_index}) :\n                       (ACK_CAPACITY - {1'b0, ack_read_index} + {1'b0, ack_write_index});\n    assign ack_pop = i_ce && !ack_empty && response_space;\n\n    assign o_rsp_valid = i_ce && rsp_pending;\n    assign o_rsp_is_return = rsp_is_return;\n    assign o_rsp_address = rsp_address;\n    assign o_rsp_slot = rsp_slot;\n    assign o_queued_calls = ack_count;\n\n    always @(*) begin\n        issue_response = 1'b0;\n        issue_is_return = 1'b0;\n        issue_address = {DATA_W{1'b0}};\n        issue_slot = {SLOT_W{1'b0}};\n        if (ack_pop) begin\n            issue_response = 1'b1;\n            issue_address = ack_address[ack_read_index];\n            issue_slot = ack_slot[ack_read_index];\n        end else if (take_return) begin\n            issue_response = 1'b1;\n            issue_is_return = 1'b1;\n            issue_address = address_stack[pop_index];\n            issue_slot = pop_index[SLOT_W-1:0];\n        end\n    end\n\n    initial begin\n        top = ZERO_COUNT;\n        used = ZERO_COUNT;\n        free_slots = DEPTH_COUNT;\n        window = 1'b0;\n        past_valid = 1'b0;\n        push_event = 1'b0;\n        rsp_pending = 1'b0;\n        rsp_is_return = 1'b0;\n        rsp_address = {DATA_W{1'b0}};\n        rsp_slot = {SLOT_W{1'b0}};\n        ack_read = {ACK_PTR_W{1'b0}};\n        ack_write = {ACK_PTR_W{1'b0}};\n        for (integer j = 0; j < ACK_DEPTH; j = j + 1) begin\n            ack_address[j] = {DATA_W{1'b0}};\n            ack_slot[j] = {SLOT_W{1'b0}};\n        end\n        for (integer j = 0; j < DEPTH; j = j + 1)\n            address_stack[j] = {DATA_W{1'b0}};\n    end\n\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            top <= ZERO_COUNT;\n            used <= ZERO_COUNT;\n            free_slots <= DEPTH_COUNT;\n            window <= 1'b0;\n            past_valid <= 1'b0;\n            push_event <= 1'b0;\n            rsp_pending <= 1'b0;\n            rsp_is_return <= 1'b0;\n            rsp_address <= {DATA_W{1'b0}};\n            rsp_slot <= {SLOT_W{1'b0}};\n            for (integer j = 0; j < DEPTH; j = j + 1)\n                address_stack[j] <= {DATA_W{1'b0}};\n        end else if (i_ce) begin\n            past_valid <= 1'b1;\n            push_event <= take_call;\n\n            if (i_scope_close)\n                window <= 1'b0;\n            else if (i_scope_open)\n                window <= 1'b1;\n\n            if (rsp_pending && i_rsp_ready)\n                rsp_pending <= 1'b0;\n\n            if (issue_response) begin\n                rsp_pending <= 1'b1;\n                rsp_is_return <= issue_is_return;\n                rsp_address <= issue_address;\n                rsp_slot <= issue_slot;\n            end\n\n            // Calls queue their acknowledgement; returns wait until\n            // earlier call receipts have reached the response stage.\n            if (take_command) begin\n                if (i_cmd_is_return) begin\n                    top <= pop_index;\n                    used <= used - ONE_COUNT;\n                    free_slots <= free_slots + ONE_COUNT;\n                end else begin\n                    address_stack[top] <= i_call_address;\n                    top <= (top == LAST_COUNT) ? ZERO_COUNT : (top + ONE_COUNT);\n                    used <= used + ONE_COUNT;\n                    free_slots <= free_slots - ONE_COUNT;\n                end\n            end\n        end\n    end\n\n    always @(posedge clk) begin\n        if (past_valid && window && $rose(push_event))\n            assert (used <= DEPTH_COUNT);\n    end\n\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            ack_read <= {ACK_PTR_W{1'b0}};\n            ack_write <= {ACK_PTR_W{1'b0}};\n            for (integer j = 0; j < ACK_DEPTH; j = j + 1) begin\n                ack_address[j] <= {DATA_W{1'b0}};\n                ack_slot[j] <= {SLOT_W{1'b0}};\n            end\n        end else if (i_ce) begin\n            if (take_call) begin\n                ack_address[ack_write_index] <= i_call_address;\n                ack_slot[ack_write_index] <= top[SLOT_W-1:0];\n                if (ack_write_index == ACK_LAST) begin\n                    ack_write[ACK_AW-1:0] <= {ACK_AW{1'b0}};\n                    ack_write[ACK_AW] <= !ack_write[ACK_AW];\n                end else\n                    ack_write <= ack_write + 1'b1;\n            end\n            if (ack_pop) begin\n                if (ack_read_index == ACK_LAST) begin\n                    ack_read[ACK_AW-1:0] <= {ACK_AW{1'b0}};\n                    ack_read[ACK_AW] <= !ack_read[ACK_AW];\n                end else\n                    ack_read <= ack_read + 1'b1;\n            end\n        end\n    end\n\n    always @(posedge clk) begin\n        if (past_valid && ack_pop)\n            assert (ack_address[ack_read_index] == address_stack[ack_slot[ack_read_index]]);\n    end\nendmodule",
+  "new_inputs": [],
+  "own_property": "ack_address[ack_read_index] == address_stack[ack_slot[ack_read_index]]",
+  "p2_new_ids": [
+   "ack_address",
+   "ack_read_index",
+   "ack_slot",
+   "address_stack"
+  ],
+  "parent_state_bits": 166,
+  "child_state_bits": 224,
+  "state_grew": true,
+  "new_identifiers": [
+   "ACK_AW",
+   "ACK_CAPACITY",
+   "ACK_DEPTH",
+   "ACK_LAST",
+   "ACK_PTR_W",
+   "SLOT_W",
+   "ack_address",
+   "ack_count",
+   "ack_empty",
+   "ack_full",
+   "ack_pop",
+   "ack_read",
+   "ack_read_index",
+   "ack_slot",
+   "ack_write",
+   "ack_write_index",
+   "clog2",
+   "issue_address",
+   "issue_is_return",
+   "issue_response",
+   "issue_slot",
+   "o_queued_calls",
+   "o_rsp_slot",
+   "rsp_slot",
+   "take_return"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2026-12-30_19h53m12s_t011_d0_009_e019e0",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 7.8,
+   "reset": "(!rst_n)",
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_19h53m12s_t011_d0_009_e019e0/nothing_lost/nothing_lost_bmc_5ca2e688/job"
+  },
+  "freeze_check": {
+   "result": "moves",
+   "moved": 0,
+   "still": 0,
+   "last_move": 42,
+   "quiet": {
+    "bursts": [
+     1,
+     2,
+     4
+    ],
+    "stuck": false
+   },
+   "channels": [
+    {
+     "name": "i_cmd",
+     "valid": "i_cmd_valid",
+     "ready": "o_cmd_ready",
+     "side": "in"
+    },
+    {
+     "name": "o_rsp",
+     "valid": "o_rsp_valid",
+     "ready": "i_rsp_ready",
+     "side": "out"
+    }
+   ]
+  },
+  "p2_unaided_tier": "TIMEOUT",
+  "p2_unaided_result": {
+   "tier": 1,
+   "reason": "prove run hit sby timeout (300s)",
+   "runs": [
+    {
+     "mode": "prove",
+     "rc": 8,
+     "depth": 20,
+     "engine": "smtbmc yices",
+     "duration_s": 302.0491432159997,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_19h53m12s_t011_d0_009_e019e0/p2_alone/stream_return_stack_prove_62e1a0cf/job",
+     "log_excerpt": "SBY 20:02:05 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY 20:02:05 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY 20:02:05 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY 20:02:05 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY 20:02:05 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 20:02:05 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 20:02:05 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 20:02:05 [job] engine_0.induction: ##   0:00:00  Assert failed in stream_return_stack: stream_return_stack.sv:217.13-217.92 (_witness_.check_assert_stream_return_stack_sv_217_140)\nSBY 20:02:05 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 20:02:05 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY 20:02:05 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY 20:02:05 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 20:02:05 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 20:02:05 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 20:02:05 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY 20:02:05 [job] engine_0.induction: finished (returncode=1)\nSBY 20:02:05 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 20:02:05 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY 20:02:05 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY 20:02:06 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 9..\nSBY 20:02:06 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 9..\nSBY 20:02:10 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 10..\nSBY 20:02:10 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 10..\nSBY 20:02:21 [job] engine_0.basecase: ##   0:00:17  Checking assumptions in step 11..\nSBY 20:02:21 [job] engine_0.basecase: ##   0:00:17  Checking assertions in step 11..\nSBY 20:03:21 [job] engine_0.basecase: ##   0:01:17  waiting for solver (1 minute)\nSBY 20:03:25 [job] engine_0.basecase: ##   0:01:21  Checking assumptions in step 12..\nSBY 20:03:25 [job] engine_0.basecase: ##   0:01:21  Checking assertions in step 12..\nSBY 20:04:25 [job] engine_0.basecase: ##   0:02:21  waiting for solver (1 minute)\nSBY 20:05:26 [job] engine_0.basecase: ##   0:03:21  Checking assumptions in step 13..\nSBY 20:05:26 [job] engine_0.basecase: ##   0:03:21  Checking assertions in step 13..\nSBY 20:06:26 [job] engine_0.basecase: ##   0:04:21  waiting for solver (1 minute)\nSBY 20:07:06 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY 20:07:06 [job] engine_0.basecase: terminating process\nSBY 20:07:06 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY 20:07:06 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 20:07:06 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 20:07:06 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 20:07:06 [job] summary:   failed assertion stream_return_stack._witness_.check_assert_stream_return_stack_sv_217_140 at stream_return_stack.sv:217.13-217.92\nSBY 20:07:06 [job] DONE (TIMEOUT, rc=8)",
+     "trace_paths": [
+      "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_19h53m12s_t011_d0_009_e019e0/p2_alone/stream_return_stack_prove_62e1a0cf/job/engine_0/trace_induct.vcd"
+     ],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": "sby",
+     "notes": [
+      "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)"
+     ],
+     "failed_assert_lines": [
+      217
+     ],
+     "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    ack_address<0> = 8'h00\n    ack_address<1> = 8'h00\n    ack_address<2> = 8'h00\n    ack_address<3> = 8'h00\n    ack_count = 3'h4\n    ack_empty = 0\n    ack_full = 1\n    ack_pop = 0\n    ack_read = 3'h0\n    ack_read_index = 2'h0\n    ack_slot<0> = 4'h0\n    ack_slot<1> = 4'h0\n    ack_slot<2> = 4'h0\n    ack_slot<3> = 4'h0\n    ack_write = 3'h4\n    ack_write_index = 2'h0\n    address_stack<0> = 8'h80\n    address_stack<10> = 8'h00\n    address_stack<11> = 8'h00\n    address_stack<12> = 8'h00\n    address_stack<13> = 8'h00\n    address_stack<14> = 8'h00\n    address_stack<15> = 8'h00\n    address_stack<1> = 8'h00\n    address_stack<2> = 8'h00\n    address_stack<3> = 8'h00\n    address_stack<4> = 8'h00\n    address_stack<5> = 8'h00\n    address_stack<6> = 8'h00\n    address_stack<7> = 8'h00\n    address_stack<8> = 8'h00\n    address_stack<9> = 8'h00\n    clk = 1\n    free_slots = 8'h80\n    i_call_address = 8'h00\n    i_ce = 0\n    i_cmd_is_return = 0\n    i_cmd_valid = 0\n    i_rsp_ready = 0\n    i_scope_close = 0\n    i_scope_open = 0\n    issue_address = 8'h00\n    issue_is_return = 0\n    issue_response = 0\n    issue_slot = 4'h0\n    o_cmd_ready = 0\n    o_queued_calls = 3'h4\n    o_rsp_address = 8'h00\n    o_rsp_is_return = 0\n    o_rsp_slot = 8'h00\n    o_rsp_valid = 0\n    past_valid = 1\n    pop_index = 8'h0f\n    response_space = 1\n    rsp_address = 8'h00\n    rsp_is_return = 0\n    rsp_pending = 0\n    rsp_slot = 4'h0\n    rst_n = 1\n    take_call = 0\n    take_command = 0\n    take_return = 0\n    top = 8'h00\n    used = 8'h80\n  At failure (step 21):\n    ack_address<0> = 8'h00\n    ack_address<1> = 8'h00\n    ack_address<2> = 8'h00\n    ack_address<3> = 8'h00\n    ack_count = 3'h0\n    ack_empty = 1\n    ack_full = 0\n    ack_pop = 0\n    ack_read = 3'h0\n    ack_read_index = 2'h0\n    ack_slot<0> = 4'h0\n    ack_slot<1> = 4'h0\n    ack_slot<2> = 4'h0\n    ack_slot<3> = 4'h0\n    ack_write = 3'h0\n    ack_write_index = 2'h0\n    address_stack<0> = 8'h00\n    address_stack<10> = 8'h00\n    address_stack<11> = 8'h00\n    address_stack<12> = 8'h00\n    address_stack<13> = 8'h00\n    address_stack<14> = 8'h00\n    address_stack<15> = 8'h00\n    address_stack<1> = 8'h00\n    address_stack<2> = 8'h00\n    address_stack<3> = 8'h00\n    address_stack<4> = 8'h00\n    address_stack<5> = 8'h00\n    address_stack<6> = 8'h00\n    address_stack<7> = 8'h00\n    address_stack<8> = 8'h00\n    address_stack<9> = 8'h00\n    clk = 1\n    free_slots = 8'h10\n    i_call_address = 8'h00\n    i_ce = 0\n    i_cmd_is_return = 0\n    i_cmd_valid = 0\n    i_rsp_ready = 0\n    i_scope_close = 0\n    i_scope_open = 0\n    issue_address = 8'h00\n    issue_is_return = 0\n    issue_response = 0\n    issue_slot = 4'h0\n    o_cmd_ready = 0\n    o_queued_calls = 3'h0\n    o_rsp_address = 8'h00\n    o_rsp_is_return = 0\n    o_rsp_slot = 8'h00\n    o_rsp_valid = 0\n    past_valid = 0\n    pop_index = 8'h0f\n    response_space = 1\n    rsp_address = 8'h00\n    rsp_is_return = 0\n    rsp_pending = 0\n    rsp_slot = 4'h0\n    rst_n = 0\n    take_call = 0\n    take_command = 0\n    take_return = 0\n    top = 8'h00\n    used = 8'h00",
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_19h53m12s_t011_d0_009_e019e0/p2_alone/stream_return_stack_prove_62e1a0cf/job/logfile.txt"
+    }
+   ]
+  },
+  "grade_wall_s": 494.09,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 191.3599841230007,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_19h53m12s_t011_d0_009_e019e0/with/stream_return_stack_prove_0433df70/job",
+      "log_excerpt": "SBY 20:07:08 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 7..\nSBY 20:07:08 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 7..\nSBY 20:07:11 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 8..\nSBY 20:07:11 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 8..\nSBY 20:07:16 [job] engine_0.induction: ##   0:00:09  Temporal induction successful.\nSBY 20:07:16 [job] engine_0.induction: ##   0:00:09  Status: passed\nSBY 20:07:16 [job] engine_0.induction: finished (returncode=0)\nSBY 20:07:16 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY 20:07:16 [job] engine_0.basecase: ##   0:00:09  Checking assumptions in step 9..\nSBY 20:07:16 [job] engine_0.basecase: ##   0:00:09  Checking assertions in step 9..\nSBY 20:07:21 [job] engine_0.basecase: ##   0:00:14  Checking assumptions in step 10..\nSBY 20:07:21 [job] engine_0.basecase: ##   0:00:14  Checking assertions in step 10..\nSBY 20:07:28 [job] engine_0.basecase: ##   0:00:21  Checking assumptions in step 11..\nSBY 20:07:28 [job] engine_0.basecase: ##   0:00:21  Checking assertions in step 11..\nSBY 20:07:37 [job] engine_0.basecase: ##   0:00:30  Checking assumptions in step 12..\nSBY 20:07:37 [job] engine_0.basecase: ##   0:00:30  Checking assertions in step 12..\nSBY 20:07:49 [job] engine_0.basecase: ##   0:00:42  Checking assumptions in step 13..\nSBY 20:07:49 [job] engine_0.basecase: ##   0:00:42  Checking assertions in step 13..\nSBY 20:08:02 [job] engine_0.basecase: ##   0:00:55  Checking assumptions in step 14..\nSBY 20:08:02 [job] engine_0.basecase: ##   0:00:55  Checking assertions in step 14..\nSBY 20:08:26 [job] engine_0.basecase: ##   0:01:19  Checking assumptions in step 15..\nSBY 20:08:26 [job] engine_0.basecase: ##   0:01:19  Checking assertions in step 15..\nSBY 20:08:46 [job] engine_0.basecase: ##   0:01:39  Checking assumptions in step 16..\nSBY 20:08:46 [job] engine_0.basecase: ##   0:01:39  Checking assertions in step 16..\nSBY 20:09:05 [job] engine_0.basecase: ##   0:01:58  Checking assumptions in step 17..\nSBY 20:09:05 [job] engine_0.basecase: ##   0:01:58  Checking assertions in step 17..\nSBY 20:09:34 [job] engine_0.basecase: ##   0:02:27  Checking assumptions in step 18..\nSBY 20:09:34 [job] engine_0.basecase: ##   0:02:28  Checking assertions in step 18..\nSBY 20:09:53 [job] engine_0.basecase: ##   0:02:46  Checking assumptions in step 19..\nSBY 20:09:53 [job] engine_0.basecase: ##   0:02:47  Checking assertions in step 19..\nSBY 20:10:17 [job] engine_0.basecase: ##   0:03:10  Status: passed\nSBY 20:10:17 [job] engine_0.basecase: finished (returncode=0)\nSBY 20:10:17 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 20:10:17 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:03:11 (191)\nSBY 20:10:17 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:03:07 (187)\nSBY 20:10:17 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 20:10:17 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 20:10:17 [job] summary: engine_0 did not produce any traces\nSBY 20:10:17 [job] summary: successful proof by k-induction.\nSBY 20:10:17 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_19h53m12s_t011_d0_009_e019e0/with/stream_return_stack_prove_0433df70/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 1.1628950229996917,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_19h53m12s_t011_d0_009_e019e0/with/stream_return_stack_cover_041616d5/job",
+      "log_excerpt": "SBY 20:10:18 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY 20:10:18 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY 20:10:18 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY 20:10:18 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY 20:10:18 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 20:10:18 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY 20:10:18 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY 20:10:18 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY 20:10:18 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY 20:10:18 [job] engine_0: ##   0:00:00  Checking cover reachability in step 7..\nSBY 20:10:18 [job] engine_0: ##   0:00:00  Checking cover reachability in step 8..\nSBY 20:10:18 [job] engine_0: ##   0:00:00  Checking cover reachability in step 9..\nSBY 20:10:18 [job] engine_0: ##   0:00:00  Checking cover reachability in step 10..\nSBY 20:10:18 [job] engine_0: ##   0:00:00  Checking cover reachability in step 11..\nSBY 20:10:18 [job] engine_0: ##   0:00:00  Checking cover reachability in step 12..\nSBY 20:10:18 [job] engine_0: ##   0:00:00  Checking cover reachability in step 13..\nSBY 20:10:18 [job] engine_0: ##   0:00:00  Checking cover reachability in step 14..\nSBY 20:10:18 [job] engine_0: ##   0:00:00  Checking cover reachability in step 15..\nSBY 20:10:18 [job] engine_0: ##   0:00:00  Checking cover reachability in step 16..\nSBY 20:10:18 [job] engine_0: ##   0:00:00  Checking cover reachability in step 17..\nSBY 20:10:18 [job] engine_0: ##   0:00:00  Reached cover statement in step 17 at stream_return_stack: stream_return_stack.sv:240.5-240.74 (_witness_.check_cover_stream_return_stack_sv_240_307)\nSBY 20:10:18 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY 20:10:19 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY 20:10:19 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY 20:10:19 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY 20:10:19 [job] engine_0: ##   0:00:00  Status: passed\nSBY 20:10:19 [job] engine_0: finished (returncode=0)\nSBY 20:10:19 [job] engine_0: Status returned by engine: pass\nSBY 20:10:19 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 20:10:19 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 20:10:19 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY 20:10:19 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 20:10:19 [job] summary:   reached cover statement stream_return_stack._witness_.check_cover_stream_return_stack_sv_236_295 at stream_return_stack.sv:236.5-236.23 step 2\nSBY 20:10:19 [job] summary:   reached cover statement stream_return_stack._witness_.check_cover_stream_return_stack_sv_238_297 at stream_return_stack.sv:238.5-238.30 step 2\nSBY 20:10:19 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 20:10:19 [job] summary:   reached cover statement stream_return_stack._witness_.check_cover_stream_return_stack_sv_237_296 at stream_return_stack.sv:237.5-237.19 step 2\nSBY 20:10:19 [job] summary:   reached cover statement stream_return_stack._witness_.check_cover_stream_return_stack_sv_239_302 at stream_return_stack.sv:239.5-239.65 step 2\nSBY 20:10:19 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY 20:10:19 [job] summary:   reached cover statement stream_return_stack._witness_.check_cover_stream_return_stack_sv_240_307 at stream_return_stack.sv:240.5-240.74 step 17\nSBY 20:10:19 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_19h53m12s_t011_d0_009_e019e0/with/stream_return_stack_cover_041616d5/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_19h53m12s_t011_d0_009_e019e0/with/stream_return_stack_cover_041616d5/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_19h53m12s_t011_d0_009_e019e0/with/stream_return_stack_cover_041616d5/job/engine_0/trace2.vcd"
+      ],
+      "reached_covers": [
+       "past_valid",
+       "window",
+       "$rose(push_event)",
+       "window && past_valid && push_event && (used == 8'd1)",
+       "window && (used == DEPTH_COUNT) && (free_slots == ZERO_COUNT)"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    anyinit_procdff_1148 = 0\n    ack_address<0> = 8'h00\n    ack_address<1> = 8'h00\n    ack_address<2> = 8'h00\n    ack_address<3> = 8'h00\n    ack_count = 3'h0\n    ack_empty = 1\n    ack_full = 0\n    ack_pop = 0\n    ack_read = 3'h0\n    ack_read_index = 2'h0\n    ack_slot<0> = 4'h0\n    ack_slot<1> = 4'h0\n    ack_slot<2> = 4'h0\n    ack_slot<3> = 4'h0\n    ack_write = 3'h0\n    ack_write_index = 2'h0\n    address_stack<0> = 8'h00\n    address_stack<10> = 8'h00\n    address_stack<11> = 8'h00\n    address_stack<12> = 8'h00\n    address_stack<13> = 8'h00\n    address_stack<14> = 8'h00\n    address_stack<15> = 8'h00\n    address_stack<1> = 8'h00\n    address_stack<2> = 8'h00\n    address_stack<3> = 8'h00\n    address_stack<4> = 8'h00\n    address_stack<5> = 8'h00\n    address_stack<6> = 8'h00\n    address_stack<7> = 8'h00\n    address_stack<8> = 8'h00\n    address_stack<9> = 8'h00\n    clk = 1\n    free_slots = 8'h10\n    i_call_address = 8'h00\n    i_ce = 1\n    i_cmd_is_return = 0\n    i_cmd_valid = 1\n    i_rsp_ready = 0\n    i_scope_close = 0\n    i_scope_open = 0\n    issue_address = 8'h00\n    issue_is_return = 0\n    issue_response = 0\n    issue_slot = 4'h0\n    o_cmd_ready = 1\n    o_queued_calls = 3'h0\n    o_rsp_address = 8'h00\n    o_rsp_is_return = 0\n    o_rsp_slot = 8'h00\n    o_rsp_valid = 0\n    past_valid = 0\n    pop_index = 8'h0f\n    push_event = 0\n    response_space = 1\n    rsp_address = 8'h00\n    rsp_is_return = 0\n    rsp_pending = 0\n    rsp_slot = 4'h0\n    rst_n = 1\n    take_call = 1\n    take_command = 1\n    take_return = 0\n    top = 8'h00\n    used = 8'h00\n    window = 0\n  At cover reached (step 3):\n    anyinit_procdff_1148 = 1\n    ack_address<0> = 8'h00\n    ack_address<1> = 8'h00\n    ack_address<2> = 8'h00\n    ack_address<3> = 8'h00\n    ack_count = 3'h0\n    ack_empty = 1\n    ack_full = 0\n    ack_pop = 0\n    ack_read = 3'h0\n    ack_read_index = 2'h0\n    ack_slot<0> = 4'h0\n    ack_slot<1> = 4'h0\n    ack_slot<2> = 4'h0\n    ack_slot<3> = 4'h0\n    ack_write = 3'h0\n    ack_write_index = 2'h0\n    address_stack<0> = 8'h00\n    address_stack<10> = 8'h00\n    address_stack<11> = 8'h00\n    address_stack<12> = 8'h00\n    address_stack<13> = 8'h00\n    address_stack<14> = 8'h00\n    address_stack<15> = 8'h00\n    address_stack<1> = 8'h00\n    address_stack<2> = 8'h00\n    address_stack<3> = 8'h00\n    address_stack<4> = 8'h00\n    address_stack<5> = 8'h00\n    address_stack<6> = 8'h00\n    address_stack<7> = 8'h00\n    address_stack<8> = 8'h00\n    address_stack<9> = 8'h00\n    clk = 1\n    free_slots = 8'h10\n    i_call_address = 8'h00\n    i_ce = 0\n    i_cmd_is_return = 0\n    i_cmd_valid = 0\n    i_rsp_ready = 0\n    i_scope_close = 0\n    i_scope_open = 0\n    issue_address = 8'h00\n    issue_is_return = 0\n    issue_response = 0\n    issue_slot = 4'h0\n    o_cmd_ready = 0\n    o_queued_calls = 3'h0\n    o_rsp_address = 8'h00\n    o_rsp_is_return = 0\n    o_rsp_slot = 8'h00\n    o_rsp_valid = 0\n    past_valid = 0\n    pop_index = 8'h0f\n    push_event = 0\n    response_space = 1\n    rsp_address = 8'h00\n    rsp_is_return = 0\n    rsp_pending = 0\n    rsp_slot = 4'h0\n    rst_n = 0\n    take_call = 0\n    take_command = 0\n    take_return = 0\n    top = 8'h00\n    used = 8'h00\n    window = 0",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_19h53m12s_t011_d0_009_e019e0/with/stream_return_stack_cover_041616d5/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 1,
+    "reason": "prove run hit sby timeout (300s)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 301.2117069550004,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_19h53m12s_t011_d0_009_e019e0/without/stream_return_stack_prove_3db68c7c/job",
+      "log_excerpt": "SBY 20:10:20 [job] engine_0.induction: ##   0:00:00  Trying induction in step 7..\nSBY 20:10:20 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY 20:10:20 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY 20:10:20 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY 20:10:20 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY 20:10:20 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY 20:10:20 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 20:10:20 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 20:10:20 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 20:10:20 [job] engine_0.induction: ##   0:00:00  Assert failed in stream_return_stack: stream_return_stack.sv:217.13-217.92 (_witness_.check_assert_stream_return_stack_sv_217_142)\nSBY 20:10:20 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 20:10:20 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY 20:10:20 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY 20:10:20 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 20:10:20 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 20:10:20 [job] engine_0.induction: ##   0:00:01  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 20:10:20 [job] engine_0.induction: ##   0:00:01  Status: failed\nSBY 20:10:20 [job] engine_0.induction: finished (returncode=1)\nSBY 20:10:20 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 20:10:21 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 9..\nSBY 20:10:21 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 9..\nSBY 20:10:25 [job] engine_0.basecase: ##   0:00:06  Checking assumptions in step 10..\nSBY 20:10:25 [job] engine_0.basecase: ##   0:00:06  Checking assertions in step 10..\nSBY 20:10:46 [job] engine_0.basecase: ##   0:00:26  Checking assumptions in step 11..\nSBY 20:10:46 [job] engine_0.basecase: ##   0:00:26  Checking assertions in step 11..\nSBY 20:11:46 [job] engine_0.basecase: ##   0:01:26  waiting for solver (1 minute)\nSBY 20:11:55 [job] engine_0.basecase: ##   0:01:36  Checking assumptions in step 12..\nSBY 20:11:55 [job] engine_0.basecase: ##   0:01:36  Checking assertions in step 12..\nSBY 20:12:55 [job] engine_0.basecase: ##   0:02:36  waiting for solver (1 minute)\nSBY 20:13:25 [job] engine_0.basecase: ##   0:03:05  Checking assumptions in step 13..\nSBY 20:13:25 [job] engine_0.basecase: ##   0:03:05  Checking assertions in step 13..\nSBY 20:14:25 [job] engine_0.basecase: ##   0:04:05  waiting for solver (1 minute)\nSBY 20:15:20 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY 20:15:20 [job] engine_0.basecase: terminating process\nSBY 20:15:20 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY 20:15:20 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 20:15:20 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 20:15:20 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 20:15:20 [job] summary:   failed assertion stream_return_stack._witness_.check_assert_stream_return_stack_sv_217_142 at stream_return_stack.sv:217.13-217.92\nSBY 20:15:20 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_19h53m12s_t011_d0_009_e019e0/without/stream_return_stack_prove_3db68c7c/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": "sby",
+      "notes": [
+       "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       217
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    anyinit_procdff_933 = 0\n    ack_address<0> = 8'h00\n    ack_address<1> = 8'h00\n    ack_address<2> = 8'h00\n    ack_address<3> = 8'h00\n    ack_count = 3'h4\n    ack_empty = 0\n    ack_full = 1\n    ack_pop = 0\n    ack_read = 3'h0\n    ack_read_index = 2'h0\n    ack_slot<0> = 4'h0\n    ack_slot<1> = 4'h0\n    ack_slot<2> = 4'h0\n    ack_slot<3> = 4'h0\n    ack_write = 3'h4\n    ack_write_index = 2'h0\n    address_stack<0> = 8'h80\n    address_stack<10> = 8'h00\n    address_stack<11> = 8'h00\n    address_stack<12> = 8'h00\n    address_stack<13> = 8'h00\n    address_stack<14> = 8'h00\n    address_stack<15> = 8'h00\n    address_stack<1> = 8'h00\n    address_stack<2> = 8'h00\n    address_stack<3> = 8'h00\n    address_stack<4> = 8'h00\n    address_stack<5> = 8'h00\n    address_stack<6> = 8'h00\n    address_stack<7> = 8'h00\n    address_stack<8> = 8'h00\n    address_stack<9> = 8'h00\n    clk = 1\n    free_slots = 8'h80\n    i_call_address = 8'h00\n    i_ce = 0\n    i_cmd_is_return = 0\n    i_cmd_valid = 0\n    i_rsp_ready = 0\n    i_scope_close = 0\n    i_scope_open = 0\n    issue_address = 8'h00\n    issue_is_return = 0\n    issue_response = 0\n    issue_slot = 4'h0\n    o_cmd_ready = 0\n    o_queued_calls = 3'h4\n    o_rsp_address = 8'h00\n    o_rsp_is_return = 0\n    o_rsp_slot = 8'h00\n    o_rsp_valid = 0\n    past_valid = 1\n    pop_index = 8'h0f\n    push_event = 0\n    response_space = 1\n    rsp_address = 8'h00\n    rsp_is_return = 0\n    rsp_pending = 0\n    rsp_slot = 4'h0\n    rst_n = 1\n    take_call = 0\n    take_command = 0\n    take_return = 0\n    top = 8'h00\n    used = 8'h80\n    window = 0\n  At failure (step 21):\n    anyinit_procdff_933 = 0\n    ack_address<0> = 8'h00\n    ack_address<1> = 8'h00\n    ack_address<2> = 8'h00\n    ack_address<3> = 8'h00\n    ack_count = 3'h0\n    ack_empty = 1\n    ack_full = 0\n    ack_pop = 0\n    ack_read = 3'h0\n    ack_read_index = 2'h0\n    ack_slot<0> = 4'h0\n    ack_slot<1> = 4'h0\n    ack_slot<2> = 4'h0\n    ack_slot<3> = 4'h0\n    ack_write = 3'h0\n    ack_write_index = 2'h0\n    address_stack<0> = 8'h00\n    address_stack<10> = 8'h00\n    address_stack<11> = 8'h00\n    address_stack<12> = 8'h00\n    address_stack<13> = 8'h00\n    address_stack<14> = 8'h00\n    address_stack<15> = 8'h00\n    address_stack<1> = 8'h00\n    address_stack<2> = 8'h00\n    address_stack<3> = 8'h00\n    address_stack<4> = 8'h00\n    address_stack<5> = 8'h00\n    address_stack<6> = 8'h00\n    address_stack<7> = 8'h00\n    address_stack<8> = 8'h00\n    address_stack<9> = 8'h00\n    clk = 1\n    free_slots = 8'h10\n    i_call_address = 8'h00\n    i_ce = 0\n    i_cmd_is_return = 0\n    i_cmd_valid = 0\n    i_rsp_ready = 0\n    i_scope_close = 0\n    i_scope_open = 0\n    issue_address = 8'h00\n    issue_is_return = 0\n    issue_response = 0\n    issue_slot = 4'h0\n    o_cmd_ready = 0\n    o_queued_calls = 3'h0\n    o_rsp_address = 8'h00\n    o_rsp_is_return = 0\n    o_rsp_slot = 8'h00\n    o_rsp_valid = 0\n    past_valid = 0\n    pop_index = 8'h0f\n    push_event = 0\n    response_space = 1\n    rsp_address = 8'h00\n    rsp_is_return = 0\n    rsp_pending = 0\n    rsp_slot = 4'h0\n    rst_n = 0\n    take_call = 0\n    take_command = 0\n    take_return = 0\n    top = 8'h00\n    used = 8'h00\n    window = 0",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_19h53m12s_t011_d0_009_e019e0/without/stream_return_stack_prove_3db68c7c/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "new_shapes": [
+   "! ( N < id ) || ( ( id [ ( id + N ) % id ] + id ) == ( id + N ) )",
+   "! ( N < id ) || ( id [ ( id + N ) % id ] == id [ id [ ( id + N ) % id ] ] )",
+   "id <= id"
+  ],
+  "grew_by": 0.863,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2026-12-31_run1_d1_006",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 6092,
+   "output": 469
+  },
+  "stop": "ok",
+  "parent_key": "2026-12-31_run1_d0_009",
+  "parent_label": "good",
+  "reason": "The receipt queue lets calls update the stack while responses are stalled, with meaningful facts connecting queued addresses to stack entries.",
+  "concern": "Checked that full queues stop new calls, simultaneous queue insertion and removal preserve receipts, and returns wait without blocking receipt delivery.",
+  "stored_data_facts": true,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "Return address stack: Pushes return addresses on calls and pops them on returns, keeping an address array and a top-of-stack pointer."
+ ],
+ "parents": [
+  {
+   "id": "2026-12-31_run1_d0_009",
+   "invariants": [
+    "({1'b0, used} + {1'b0, free_slots}) == DEPTH_EXT",
+    "top < DEPTH_COUNT",
+    "top == ((used == DEPTH_COUNT) ? ZERO_COUNT : used)"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2026-12-31_run1_d0_009",
+  "verilog": "module stream_return_stack #(\n    parameter integer DEPTH = 16,\n    parameter integer DATA_W = 8,\n    parameter integer COUNT_W = 8\n) (\n    input  wire                  clk,\n    input  wire                  rst_n,\n    input  wire                  i_ce,\n    input  wire                  i_scope_open,\n    input  wire                  i_scope_close,\n    input  wire                  i_cmd_valid,\n    input  wire                  i_cmd_is_return,\n    input  wire [DATA_W-1:0]     i_call_address,\n    output wire                  o_cmd_ready,\n    output wire                  o_rsp_valid,\n    input  wire                  i_rsp_ready,\n    output wire                  o_rsp_is_return,\n    output wire [DATA_W-1:0]     o_rsp_address\n);\n    localparam [COUNT_W-1:0] ZERO_COUNT = {COUNT_W{1'b0}};\n    localparam [COUNT_W-1:0] ONE_COUNT = {{(COUNT_W-1){1'b0}}, 1'b1};\n    localparam [COUNT_W-1:0] DEPTH_COUNT = DEPTH;\n    localparam [COUNT_W-1:0] LAST_COUNT = DEPTH_COUNT - ONE_COUNT;\n    localparam [COUNT_W:0] DEPTH_EXT = {1'b0, DEPTH_COUNT};\n\n    reg [DATA_W-1:0] address_stack [0:DEPTH-1];\n    // Next-free address, wrapping at the physical storage boundary.\n    reg [COUNT_W-1:0] top;\n    reg [COUNT_W-1:0] used;\n    reg [COUNT_W-1:0] free_slots;\n    reg window;\n    reg past_valid;\n    reg push_event;\n    reg rsp_pending;\n    reg rsp_is_return;\n    reg [DATA_W-1:0] rsp_address;\n\n    wire [COUNT_W-1:0] pop_index;\n    wire response_space;\n    wire take_command;\n    wire take_call;\n\n    assign pop_index = (top == ZERO_COUNT) ? LAST_COUNT : (top - ONE_COUNT);\n    assign response_space = !rsp_pending || i_rsp_ready;\n\n    // Both interfaces transfer only on enabled cycles.\n    assign o_cmd_ready = i_ce && response_space &&\n                         (i_cmd_is_return ? (used != ZERO_COUNT)\n                                          : (free_slots != ZERO_COUNT));\n    assign take_command = i_cmd_valid && o_cmd_ready;\n    assign take_call = take_command && !i_cmd_is_return;\n\n    assign o_rsp_valid = i_ce && rsp_pending;\n    assign o_rsp_is_return = rsp_is_return;\n    assign o_rsp_address = rsp_address;\n\n    initial begin\n        top = ZERO_COUNT;\n        used = ZERO_COUNT;\n        free_slots = DEPTH_COUNT;\n        window = 1'b0;\n        past_valid = 1'b0;\n        push_event = 1'b0;\n        rsp_pending = 1'b0;\n        rsp_is_return = 1'b0;\n        rsp_address = {DATA_W{1'b0}};\n        for (integer j = 0; j < DEPTH; j = j + 1)\n            address_stack[j] = {DATA_W{1'b0}};\n    end\n\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            top <= ZERO_COUNT;\n            used <= ZERO_COUNT;\n            free_slots <= DEPTH_COUNT;\n            window <= 1'b0;\n            past_valid <= 1'b0;\n            push_event <= 1'b0;\n            rsp_pending <= 1'b0;\n            rsp_is_return <= 1'b0;\n            rsp_address <= {DATA_W{1'b0}};\n            for (integer j = 0; j < DEPTH; j = j + 1)\n                address_stack[j] <= {DATA_W{1'b0}};\n        end else if (i_ce) begin\n            past_valid <= 1'b1;\n            push_event <= take_call;\n\n            if (i_scope_close)\n                window <= 1'b0;\n            else if (i_scope_open)\n                window <= 1'b1;\n\n            if (rsp_pending && i_rsp_ready)\n                rsp_pending <= 1'b0;\n\n            // Every accepted command immediately creates a response:\n            // a call acknowledgment or the popped return address.\n            if (take_command) begin\n                rsp_pending <= 1'b1;\n                rsp_is_return <= i_cmd_is_return;\n                if (i_cmd_is_return) begin\n                    rsp_address <= address_stack[pop_index];\n                    top <= pop_index;\n                    used <= used - ONE_COUNT;\n                    free_slots <= free_slots + ONE_COUNT;\n                end else begin\n                    address_stack[top] <= i_call_address;\n                    rsp_address <= i_call_address;\n                    top <= (top == LAST_COUNT) ? ZERO_COUNT : (top + ONE_COUNT);\n                    used <= used + ONE_COUNT;\n                    free_slots <= free_slots - ONE_COUNT;\n                end\n            end\n        end\n    end\n\n    always @(posedge clk) begin\n        if (past_valid && window && $rose(push_event))\n            assert (used <= DEPTH_COUNT);\n    end\nendmodule"
+ },
+ "closest_logic": [
+  {
+   "id": "2026-12-31_run1_d0_009",
+   "verilog": "module stream_return_stack #(\n    parameter integer DEPTH = 16,\n    parameter integer DATA_W = 8,\n    parameter integer COUNT_W = 8\n) (\n    input  wire                  clk,\n    input  wire                  rst_n,\n    input  wire                  i_ce,\n    input  wire                  i_scope_open,\n    input  wire                  i_scope_close,\n    input  wire                  i_cmd_valid,\n    input  wire                  i_cmd_is_return,\n    input  wire [DATA_W-1:0]     i_call_address,\n    output wire                  o_cmd_ready,\n    output wire                  o_rsp_valid,\n    input  wire                  i_rsp_ready,\n    output wire                  o_rsp_is_return,\n    output wire [DATA_W-1:0]     o_rsp_address\n);\n    localparam [COUNT_W-1:0] ZERO_COUNT = {COUNT_W{1'b0}};\n    localparam [COUNT_W-1:0] ONE_COUNT = {{(COUNT_W-1){1'b0}}, 1'b1};\n    localparam [COUNT_W-1:0] DEPTH_COUNT = DEPTH;\n    localparam [COUNT_W-1:0] LAST_COUNT = DEPTH_COUNT - ONE_COUNT;\n    localparam [COUNT_W:0] DEPTH_EXT = {1'b0, DEPTH_COUNT};\n\n    reg [DATA_W-1:0] address_stack [0:DEPTH-1];\n    // Next-free address, wrapping at the physical storage boundary.\n    reg [COUNT_W-1:0] top;\n    reg [COUNT_W-1:0] used;\n    reg [COUNT_W-1:0] free_slots;\n    reg window;\n    reg past_valid;\n    reg push_event;\n    reg rsp_pending;\n    reg rsp_is_return;\n    reg [DATA_W-1:0] rsp_address;\n\n    wire [COUNT_W-1:0] pop_index;\n    wire response_space;\n    wire take_command;\n    wire take_call;\n\n    assign pop_index = (top == ZERO_COUNT) ? LAST_COUNT : (top - ONE_COUNT);\n    assign response_space = !rsp_pending || i_rsp_ready;\n\n    // Both interfaces transfer only on enabled cycles.\n    assign o_cmd_ready = i_ce && response_space &&\n                         (i_cmd_is_return ? (used != ZERO_COUNT)\n                                          : (free_slots != ZERO_COUNT));\n    assign take_command = i_cmd_valid && o_cmd_ready;\n    assign take_call = take_command && !i_cmd_is_return;\n\n    assign o_rsp_valid = i_ce && rsp_pending;\n    assign o_rsp_is_return = rsp_is_return;\n    assign o_rsp_address = rsp_address;\n\n    initial begin\n        top = ZERO_COUNT;\n        used = ZERO_COUNT;\n        free_slots = DEPTH_COUNT;\n        window = 1'b0;\n        past_valid = 1'b0;\n        push_event = 1'b0;\n        rsp_pending = 1'b0;\n        rsp_is_return = 1'b0;\n        rsp_address = {DATA_W{1'b0}};\n        for (integer j = 0; j < DEPTH; j = j + 1)\n            address_stack[j] = {DATA_W{1'b0}};\n    end\n\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            top <= ZERO_COUNT;\n            used <= ZERO_COUNT;\n            free_slots <= DEPTH_COUNT;\n            window <= 1'b0;\n            past_valid <= 1'b0;\n            push_event <= 1'b0;\n            rsp_pending <= 1'b0;\n            rsp_is_return <= 1'b0;\n            rsp_address <= {DATA_W{1'b0}};\n            for (integer j = 0; j < DEPTH; j = j + 1)\n                address_stack[j] <= {DATA_W{1'b0}};\n        end else if (i_ce) begin\n            past_valid <= 1'b1;\n            push_event <= take_call;\n\n            if (i_scope_close)\n                window <= 1'b0;\n            else if (i_scope_open)\n                window <= 1'b1;\n\n            if (rsp_pending && i_rsp_ready)\n                rsp_pending <= 1'b0;\n\n            // Every accepted command immediately creates a response:\n            // a call acknowledgment or the popped return address.\n            if (take_command) begin\n                rsp_pending <= 1'b1;\n                rsp_is_return <= i_cmd_is_return;\n                if (i_cmd_is_return) begin\n                    rsp_address <= address_stack[pop_index];\n                    top <= pop_index;\n                    used <= used - ONE_COUNT;\n                    free_slots <= free_slots + ONE_COUNT;\n                end else begin\n                    address_stack[top] <= i_call_address;\n                    rsp_address <= i_call_address;\n                    top <= (top == LAST_COUNT) ? ZERO_COUNT : (top + ONE_COUNT);\n                    used <= used + ONE_COUNT;\n                    free_slots <= free_slots - ONE_COUNT;\n                end\n            end\n        end\n    end\n\n    always @(posedge clk) begin\n        if (past_valid && window && $rose(push_event))\n            assert (used <= DEPTH_COUNT);\n    end\nendmodule",
+   "top_module": "stream_return_stack"
+  }
+ ]
+}

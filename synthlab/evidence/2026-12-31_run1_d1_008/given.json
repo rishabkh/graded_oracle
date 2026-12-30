@@ -1,0 +1,365 @@
+{
+ "row": {
+  "id": "2026-12-31_run1_d1_008",
+  "generation": 1,
+  "parent": "2026-12-31_run1_d0_006",
+  "parent2": null,
+  "source_extension_id": "2026-12-30_20h04m03s_t014",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "added": "Add an audio_phase_trim_allocator submodule containing six 32-bit trim words and a phase cursor. It distributes each accepted recovery's extension across six divider phases and retires one phase quantum per consumed recovery period.",
+  "content_hash": "323e1aac3523c6e78700ecb9b3758cab7ed2a82d3be70858b162eeca5ebfdcb9",
+  "top_module": "audio_period_stretcher",
+  "clock": "clk",
+  "antecedents": [
+   "past_valid",
+   "window_open",
+   "$fell(stretch_active)"
+  ],
+  "sanity_covers": [
+   "window_open && stretch_active && recovery_count == RECOVERY_CYCLES",
+   "window_open && !stretch_active && period_ticks == BASE_TICKS",
+   "past_valid && !window_open && !stretch_active"
+  ],
+  "verilog": "module audio_phase_trim_allocator #(\n    parameter integer PHASES = 6,\n    parameter [31:0] RECOVERY_CYCLES = 32'd4,\n    parameter [31:0] STRETCH_QUANTA = 32'd4\n) (\n    input wire clk,\n    input wire load, step,\n    output reg [PHASES*32-1:0] words,\n    output reg [$clog2(PHASES)-1:0] phase,\n    output reg [31:0] total\n);\n    reg [31:0] trim [0:PHASES-1];\n    integer init_slot, out_slot, load_slot;\n    initial begin\n        phase = 0;\n        for (init_slot = 0; init_slot < PHASES; init_slot = init_slot + 1)\n            trim[init_slot] = 32'd0;\n    end\n    always @(*) begin\n        total = 32'd0;\n        for (out_slot = 0; out_slot < PHASES; out_slot = out_slot + 1) begin\n            words[out_slot*32 +: 32] = trim[out_slot];\n            total = total + trim[out_slot];\n        end\n    end\n    always @(posedge clk) begin\n        if (load) begin\n            for (load_slot = 0; load_slot < PHASES; load_slot = load_slot + 1)\n                trim[load_slot] <= ((RECOVERY_CYCLES / PHASES) +\n                    ((((load_slot + PHASES - phase) % PHASES) < (RECOVERY_CYCLES % PHASES)) ? 32'd1 : 32'd0)) * STRETCH_QUANTA;\n        end else if (step) begin\n            trim[phase] <= trim[phase] - STRETCH_QUANTA;\n            phase <= (phase == PHASES-1) ? 0 : phase + 1'b1;\n        end\n    end\nendmodule\n\nmodule audio_period_stretcher #(\n    parameter [31:0] BASE_TICKS      = 32'd4,\n    parameter [31:0] RECOVERY_CYCLES = 32'd4,\nparameter [31:0] STRETCH_QUANTA  = 32'd4,\nparameter integer TRIM_PHASES = 6\n) (\n    input  wire        clk,\n    input  wire        droop_valid,\n    output wire        droop_ready,\n    output wire        period_valid,\n    input  wire        period_ready,\noutput reg  [31:0] period_ticks,\noutput wire [TRIM_PHASES*32-1:0] phase_trims,\noutput wire [$clog2(TRIM_PHASES)-1:0] trim_phase\n);\n    reg        stretch_active;\n    reg [31:0] recovery_count;\n    reg [31:0] stretch_amount;\n    reg        window_open;\n    reg        past_valid;\n    wire [31:0] trim_total;\n    audio_phase_trim_allocator #(.PHASES(TRIM_PHASES),\n        .RECOVERY_CYCLES(RECOVERY_CYCLES), .STRETCH_QUANTA(STRETCH_QUANTA)) phase_allocator (\n        .clk(clk), .load(droop_valid && droop_ready),\n        .step(period_ready && stretch_active), .words(phase_trims),\n        .phase(trim_phase), .total(trim_total));\n\n    // Each accepted output programs one audio-clock period in a divider.\n    // Normal periods are available continuously; a droop request stretches\n    // the following periods, tapering the extension during recovery.\n    assign period_valid = 1'b1;\n    assign droop_ready = period_ready && !stretch_active &&\n                         (RECOVERY_CYCLES != 32'd0);\n\n    initial begin\n        stretch_active = 1'b0;\n        recovery_count = 32'd0;\n        stretch_amount = 32'd0;\n        period_ticks   = BASE_TICKS;\n        window_open    = 1'b0;\n        past_valid     = 1'b0;\n    end\n\n    always @(posedge clk) begin\n        // Because period_valid is continuously high, period_ready is\n        // also the global state enable. Back-pressure freezes every register.\n        if (period_ready) begin\n            past_valid <= 1'b1;\n\n            if (droop_valid && droop_ready) begin\n                stretch_active <= 1'b1;\n                recovery_count <= RECOVERY_CYCLES;\n                stretch_amount <= RECOVERY_CYCLES * STRETCH_QUANTA;\n                period_ticks   <= BASE_TICKS +\n                                  RECOVERY_CYCLES * STRETCH_QUANTA;\n                // Q: an accepted supply-droop notification opens the scope.\n                window_open <= 1'b1;\n            end else if (stretch_active) begin\n                recovery_count <= recovery_count - 32'd1;\n                stretch_amount <= stretch_amount - STRETCH_QUANTA;\nperiod_ticks   <= BASE_TICKS + trim_total - STRETCH_QUANTA;\n                if (recovery_count == 32'd1)\n                    stretch_active <= 1'b0;\n                // Keep the scope open through the recovery-completion edge.\n            end else begin\n                // Scope-closing event: consume a normal period after recovery.\n                window_open <= 1'b0;\n            end\n        end\n    end\n\n    always @(posedge clk) begin\n        if (past_valid && window_open && $fell(stretch_active))\n            assert ((period_ticks == BASE_TICKS) &&\n                    (recovery_count == 32'd0));\n    end\nendmodule\n",
+  "property": [
+   "(period_ticks == BASE_TICKS) &&\n                    (recovery_count == 32'd0)"
+  ],
+  "invariants": [
+   "recovery_count <= RECOVERY_CYCLES",
+   "stretch_active == (recovery_count != 32'd0)",
+   "stretch_amount == (recovery_count * STRETCH_QUANTA)",
+   "period_ticks == (BASE_TICKS + stretch_amount)",
+   "trim_phase < TRIM_PHASES",
+   "phase_trims[32*0 +: 32] == (((recovery_count / TRIM_PHASES) + ((((0 + TRIM_PHASES - trim_phase) % TRIM_PHASES) < (recovery_count % TRIM_PHASES)) ? 32'd1 : 32'd0)) * STRETCH_QUANTA)",
+   "phase_trims[32*1 +: 32] == (((recovery_count / TRIM_PHASES) + ((((1 + TRIM_PHASES - trim_phase) % TRIM_PHASES) < (recovery_count % TRIM_PHASES)) ? 32'd1 : 32'd0)) * STRETCH_QUANTA)",
+   "phase_trims[32*2 +: 32] == (((recovery_count / TRIM_PHASES) + ((((2 + TRIM_PHASES - trim_phase) % TRIM_PHASES) < (recovery_count % TRIM_PHASES)) ? 32'd1 : 32'd0)) * STRETCH_QUANTA)",
+   "phase_trims[32*3 +: 32] == (((recovery_count / TRIM_PHASES) + ((((3 + TRIM_PHASES - trim_phase) % TRIM_PHASES) < (recovery_count % TRIM_PHASES)) ? 32'd1 : 32'd0)) * STRETCH_QUANTA)",
+   "phase_trims[32*4 +: 32] == (((recovery_count / TRIM_PHASES) + ((((4 + TRIM_PHASES - trim_phase) % TRIM_PHASES) < (recovery_count % TRIM_PHASES)) ? 32'd1 : 32'd0)) * STRETCH_QUANTA)",
+   "phase_trims[32*5 +: 32] == (((recovery_count / TRIM_PHASES) + ((((5 + TRIM_PHASES - trim_phase) % TRIM_PHASES) < (recovery_count % TRIM_PHASES)) ? 32'd1 : 32'd0)) * STRETCH_QUANTA)"
+  ],
+  "metrics": {
+   "state_bits": 327,
+   "coi_ratio": 0.114,
+   "pdr_wall_s": null,
+   "engine_alone": "not_tried",
+   "without_main_s": 301.3198384569996,
+   "clause_count": 11,
+   "invariant_templates": [
+    "id <= id",
+    "id == ( id != N )",
+    "id == ( id * id )",
+    "id == ( id + id )",
+    "id < id",
+    "id [ N * N + : N ] == ( ( ( id / id ) + ( ( ( ( N + id - id ) % id ) < ( id % id ) ) ? N : N ) ) * id )",
+    "id [ N * N + : N ] == ( ( ( id / id ) + ( ( ( ( N + id - id ) % id ) < ( id % id ) ) ? N : N ) ) * id )",
+    "id [ N * N + : N ] == ( ( ( id / id ) + ( ( ( ( N + id - id ) % id ) < ( id % id ) ) ? N : N ) ) * id )",
+    "id [ N * N + : N ] == ( ( ( id / id ) + ( ( ( ( N + id - id ) % id ) < ( id % id ) ) ? N : N ) ) * id )",
+    "id [ N * N + : N ] == ( ( ( id / id ) + ( ( ( ( N + id - id ) % id ) < ( id % id ) ) ? N : N ) ) * id )",
+    "id [ N * N + : N ] == ( ( ( id / id ) + ( ( ( ( N + id - id ) % id ) < ( id % id ) ) ? N : N ) ) * id )"
+   ]
+  },
+  "invariants_compact": [
+   "recovery_count <= RECOVERY_CYCLES",
+   "stretch_active == (recovery_count != 32'd0)",
+   "stretch_amount == (recovery_count * STRETCH_QUANTA)",
+   "period_ticks == (BASE_TICKS + stretch_amount)",
+   "trim_phase < TRIM_PHASES",
+   "forall k in 0..5: phase_trims[32*k +: 32] == (((recovery_count / TRIM_PHASES) + ((((k + TRIM_PHASES - trim_phase) % TRIM_PHASES) < (recovery_count % TRIM_PHASES)) ? 32'd1 : 32'd0)) * STRETCH_QUANTA)"
+  ]
+ },
+ "record": {
+  "extension_id": "2026-12-30_20h04m03s_t014",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "k": 1,
+  "parent_id": "2026-12-31_run1_d0_006",
+  "parent2_id": null,
+  "batch_task": 14,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "42afabd74e0c",
+  "usage": {
+   "input": 5868,
+   "output": 9575
+  },
+  "new_state": "Add an audio_phase_trim_allocator submodule containing six 32-bit trim words and a phase cursor. It distributes each accepted recovery's extension across six divider phases and retires one phase quantum per consumed recovery period. The cursor persists between requests, spreading slew work fairly across phases rather than always starting at phase zero. Every trim word is exported through phase_trims, and the cursor is exported through trim_phase. Their combinational sum directly determines the recovery write to period_ticks. No additional assertion is needed because the new unit changes state read by the existing assertion.",
+  "coupling": "The six phase-trim words must partition the extension represented by recovery_count, starting at trim_phase, so their sum equals stretch_amount and each consumed recovery period removes exactly one STRETCH_QUANTA from that sum.",
+  "induction_gap": "With the default parameters, take recovery_count=1, stretch_active=1, stretch_amount=4, period_ticks=8, window_open=1, past_valid=1, trim_phase=0, and all six phase_trims words equal to zero. Let the preceding stretch_active sample also be one. Every parent invariant holds. With period_ready=0, all sequential state can remain here indefinitely, including throughout a twenty-step induction window. One enabled recovery edge then clears stretch_active and recovery_count but writes period_ticks=4+0-4=0. The unchanged assertion observes the falling stretch_active with period_ticks unequal to BASE_TICKS. This state is unreachable because one outstanding recovery quantum requires one phase word to hold that quantum.",
+  "why_parent_insufficient": "All four parent clauses hold in the proposed unreachable state: recovery_count is bounded, stretch_active matches its nonzero value, stretch_amount is its scaled value, and period_ticks includes that amount. None constrains the new trim words or their cursor. Consequently, those clauses cannot establish that the allocator total used by the next period_ticks write matches the extension being retired.",
+  "patch": "+ module audio_phase_trim_allocator #(\n+     parameter integer PHASES = 6,\n+     parameter [31:0] RECOVERY_CYCLES = 32'd4,\n+     parameter [31:0] STRETCH_QUANTA = 32'd4\n+ ) (\n+     input wire clk,\n+     input wire load, step,\n+     output reg [PHASES*32-1:0] words,\n+     output reg [$clog2(PHASES)-1:0] phase,\n+     output reg [31:0] total\n+ );\n+     reg [31:0] trim [0:PHASES-1];\n+     integer init_slot, out_slot, load_slot;\n+     initial begin\n+         phase = 0;\n+         for (init_slot = 0; init_slot < PHASES; init_slot = init_slot + 1)\n+             trim[init_slot] = 32'd0;\n+     end\n+     always @(*) begin\n+         total = 32'd0;\n+         for (out_slot = 0; out_slot < PHASES; out_slot = out_slot + 1) begin\n+             words[out_slot*32 +: 32] = trim[out_slot];\n+             total = total + trim[out_slot];\n+         end\n+     end\n+     always @(posedge clk) begin\n+         if (load) begin\n+             for (load_slot = 0; load_slot < PHASES; load_slot = load_slot + 1)\n+                 trim[load_slot] <= ((RECOVERY_CYCLES / PHASES) +\n+                     ((((load_slot + PHASES - phase) % PHASES) < (RECOVERY_CYCLES % PHASES)) ? 32'd1 : 32'd0)) * STRETCH_QUANTA;\n+         end else if (step) begin\n+             trim[phase] <= trim[phase] - STRETCH_QUANTA;\n+             phase <= (phase == PHASES-1) ? 0 : phase + 1'b1;\n+         end\n+     end\n+ endmodule\n+\n@@ parameter [31:0] RECOVERY_CYCLES = 32'd4, @@\n- parameter [31:0] STRETCH_QUANTA  = 32'd4\n+ parameter [31:0] STRETCH_QUANTA  = 32'd4,\n+ parameter integer TRIM_PHASES = 6\n@@ input  wire        period_ready, @@\n- output reg  [31:0] period_ticks\n+ output reg  [31:0] period_ticks,\n+ output wire [TRIM_PHASES*32-1:0] phase_trims,\n+ output wire [$clog2(TRIM_PHASES)-1:0] trim_phase\n@@ reg        past_valid; @@\n+     wire [31:0] trim_total;\n+     audio_phase_trim_allocator #(.PHASES(TRIM_PHASES),\n+         .RECOVERY_CYCLES(RECOVERY_CYCLES), .STRETCH_QUANTA(STRETCH_QUANTA)) phase_allocator (\n+         .clk(clk), .load(droop_valid && droop_ready),\n+         .step(period_ready && stretch_active), .words(phase_trims),\n+         .phase(trim_phase), .total(trim_total));\n@@ stretch_amount <= stretch_amount - STRETCH_QUANTA; @@\n- period_ticks   <= period_ticks - STRETCH_QUANTA;\n+ period_ticks   <= BASE_TICKS + trim_total - STRETCH_QUANTA;",
+  "dispositions": [
+   {
+    "reason": "The recovery duration and its decrement are unchanged.",
+    "status": "kept",
+    "clause": "recovery_count <= RECOVERY_CYCLES",
+    "replaced_by": []
+   },
+   {
+    "reason": "The existing recovery controller still owns transaction completion.",
+    "status": "kept",
+    "clause": "stretch_active == (recovery_count != 32'd0)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Each recovery period still removes one extension quantum.",
+    "status": "kept",
+    "clause": "stretch_amount == (recovery_count * STRETCH_QUANTA)",
+    "replaced_by": []
+   },
+   {
+    "reason": "The allocator partitions the same extension, although period_ticks now uses the allocator's total during recovery.",
+    "status": "kept",
+    "clause": "period_ticks == (BASE_TICKS + stretch_amount)",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "period_ready && stretch_active && (recovery_count == 32'd1)",
+    "held": "stretch_active",
+    "inputs": [
+     {
+      "offer": "droop_valid",
+      "ready": "droop_ready"
+     }
+    ],
+    "flush": "",
+    "name": "droop recoveries distributed across divider phases"
+   }
+  ],
+  "invariants": [
+   "recovery_count <= RECOVERY_CYCLES",
+   "stretch_active == (recovery_count != 32'd0)",
+   "stretch_amount == (recovery_count * STRETCH_QUANTA)",
+   "period_ticks == (BASE_TICKS + stretch_amount)",
+   "trim_phase < TRIM_PHASES",
+   "phase_trims[32*0 +: 32] == (((recovery_count / TRIM_PHASES) + ((((0 + TRIM_PHASES - trim_phase) % TRIM_PHASES) < (recovery_count % TRIM_PHASES)) ? 32'd1 : 32'd0)) * STRETCH_QUANTA)",
+   "phase_trims[32*1 +: 32] == (((recovery_count / TRIM_PHASES) + ((((1 + TRIM_PHASES - trim_phase) % TRIM_PHASES) < (recovery_count % TRIM_PHASES)) ? 32'd1 : 32'd0)) * STRETCH_QUANTA)",
+   "phase_trims[32*2 +: 32] == (((recovery_count / TRIM_PHASES) + ((((2 + TRIM_PHASES - trim_phase) % TRIM_PHASES) < (recovery_count % TRIM_PHASES)) ? 32'd1 : 32'd0)) * STRETCH_QUANTA)",
+   "phase_trims[32*3 +: 32] == (((recovery_count / TRIM_PHASES) + ((((3 + TRIM_PHASES - trim_phase) % TRIM_PHASES) < (recovery_count % TRIM_PHASES)) ? 32'd1 : 32'd0)) * STRETCH_QUANTA)",
+   "phase_trims[32*4 +: 32] == (((recovery_count / TRIM_PHASES) + ((((4 + TRIM_PHASES - trim_phase) % TRIM_PHASES) < (recovery_count % TRIM_PHASES)) ? 32'd1 : 32'd0)) * STRETCH_QUANTA)",
+   "phase_trims[32*5 +: 32] == (((recovery_count / TRIM_PHASES) + ((((5 + TRIM_PHASES - trim_phase) % TRIM_PHASES) < (recovery_count % TRIM_PHASES)) ? 32'd1 : 32'd0)) * STRETCH_QUANTA)"
+  ],
+  "invariants_compact": [
+   "recovery_count <= RECOVERY_CYCLES",
+   "stretch_active == (recovery_count != 32'd0)",
+   "stretch_amount == (recovery_count * STRETCH_QUANTA)",
+   "period_ticks == (BASE_TICKS + stretch_amount)",
+   "trim_phase < TRIM_PHASES",
+   "forall k in 0..5: phase_trims[32*k +: 32] == (((recovery_count / TRIM_PHASES) + ((((k + TRIM_PHASES - trim_phase) % TRIM_PHASES) < (recovery_count % TRIM_PHASES)) ? 32'd1 : 32'd0)) * STRETCH_QUANTA)"
+  ],
+  "child_verilog": "module audio_phase_trim_allocator #(\n    parameter integer PHASES = 6,\n    parameter [31:0] RECOVERY_CYCLES = 32'd4,\n    parameter [31:0] STRETCH_QUANTA = 32'd4\n) (\n    input wire clk,\n    input wire load, step,\n    output reg [PHASES*32-1:0] words,\n    output reg [$clog2(PHASES)-1:0] phase,\n    output reg [31:0] total\n);\n    reg [31:0] trim [0:PHASES-1];\n    integer init_slot, out_slot, load_slot;\n    initial begin\n        phase = 0;\n        for (init_slot = 0; init_slot < PHASES; init_slot = init_slot + 1)\n            trim[init_slot] = 32'd0;\n    end\n    always @(*) begin\n        total = 32'd0;\n        for (out_slot = 0; out_slot < PHASES; out_slot = out_slot + 1) begin\n            words[out_slot*32 +: 32] = trim[out_slot];\n            total = total + trim[out_slot];\n        end\n    end\n    always @(posedge clk) begin\n        if (load) begin\n            for (load_slot = 0; load_slot < PHASES; load_slot = load_slot + 1)\n                trim[load_slot] <= ((RECOVERY_CYCLES / PHASES) +\n                    ((((load_slot + PHASES - phase) % PHASES) < (RECOVERY_CYCLES % PHASES)) ? 32'd1 : 32'd0)) * STRETCH_QUANTA;\n        end else if (step) begin\n            trim[phase] <= trim[phase] - STRETCH_QUANTA;\n            phase <= (phase == PHASES-1) ? 0 : phase + 1'b1;\n        end\n    end\nendmodule\n\nmodule audio_period_stretcher #(\n    parameter [31:0] BASE_TICKS      = 32'd4,\n    parameter [31:0] RECOVERY_CYCLES = 32'd4,\nparameter [31:0] STRETCH_QUANTA  = 32'd4,\nparameter integer TRIM_PHASES = 6\n) (\n    input  wire        clk,\n    input  wire        droop_valid,\n    output wire        droop_ready,\n    output wire        period_valid,\n    input  wire        period_ready,\noutput reg  [31:0] period_ticks,\noutput wire [TRIM_PHASES*32-1:0] phase_trims,\noutput wire [$clog2(TRIM_PHASES)-1:0] trim_phase\n);\n    reg        stretch_active;\n    reg [31:0] recovery_count;\n    reg [31:0] stretch_amount;\n    reg        window_open;\n    reg        past_valid;\n    wire [31:0] trim_total;\n    audio_phase_trim_allocator #(.PHASES(TRIM_PHASES),\n        .RECOVERY_CYCLES(RECOVERY_CYCLES), .STRETCH_QUANTA(STRETCH_QUANTA)) phase_allocator (\n        .clk(clk), .load(droop_valid && droop_ready),\n        .step(period_ready && stretch_active), .words(phase_trims),\n        .phase(trim_phase), .total(trim_total));\n\n    // Each accepted output programs one audio-clock period in a divider.\n    // Normal periods are available continuously; a droop request stretches\n    // the following periods, tapering the extension during recovery.\n    assign period_valid = 1'b1;\n    assign droop_ready = period_ready && !stretch_active &&\n                         (RECOVERY_CYCLES != 32'd0);\n\n    initial begin\n        stretch_active = 1'b0;\n        recovery_count = 32'd0;\n        stretch_amount = 32'd0;\n        period_ticks   = BASE_TICKS;\n        window_open    = 1'b0;\n        past_valid     = 1'b0;\n    end\n\n    always @(posedge clk) begin\n        // Because period_valid is continuously high, period_ready is\n        // also the global state enable. Back-pressure freezes every register.\n        if (period_ready) begin\n            past_valid <= 1'b1;\n\n            if (droop_valid && droop_ready) begin\n                stretch_active <= 1'b1;\n                recovery_count <= RECOVERY_CYCLES;\n                stretch_amount <= RECOVERY_CYCLES * STRETCH_QUANTA;\n                period_ticks   <= BASE_TICKS +\n                                  RECOVERY_CYCLES * STRETCH_QUANTA;\n                // Q: an accepted supply-droop notification opens the scope.\n                window_open <= 1'b1;\n            end else if (stretch_active) begin\n                recovery_count <= recovery_count - 32'd1;\n                stretch_amount <= stretch_amount - STRETCH_QUANTA;\nperiod_ticks   <= BASE_TICKS + trim_total - STRETCH_QUANTA;\n                if (recovery_count == 32'd1)\n                    stretch_active <= 1'b0;\n                // Keep the scope open through the recovery-completion edge.\n            end else begin\n                // Scope-closing event: consume a normal period after recovery.\n                window_open <= 1'b0;\n            end\n        end\n    end\n\n    always @(posedge clk) begin\n        if (past_valid && window_open && $fell(stretch_active))\n            assert ((period_ticks == BASE_TICKS) &&\n                    (recovery_count == 32'd0));\n    end\nendmodule\n",
+  "new_inputs": [],
+  "parent_state_bits": 68,
+  "child_state_bits": 327,
+  "state_grew": true,
+  "new_identifiers": [
+   "PHASES",
+   "TRIM_PHASES",
+   "audio_phase_trim_allocator",
+   "clog2",
+   "for",
+   "init_slot",
+   "load",
+   "load_slot",
+   "out_slot",
+   "phase",
+   "phase_allocator",
+   "phase_trims",
+   "step",
+   "total",
+   "trim",
+   "trim_phase",
+   "trim_total",
+   "words"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2026-12-30_20h04m03s_t014_d0_006_d7c1c0",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 0.9,
+   "reset": null,
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_20h04m03s_t014_d0_006_d7c1c0/nothing_lost/nothing_lost_bmc_95ca4806/job"
+  },
+  "freeze_check": {
+   "result": "moves",
+   "moved": 1997,
+   "still": 0,
+   "last_move": 1999,
+   "quiet": {
+    "bursts": [
+     1,
+     2,
+     4
+    ],
+    "stuck": false
+   },
+   "channels": [
+    {
+     "name": "droop",
+     "valid": "droop_valid",
+     "ready": "droop_ready",
+     "side": "in"
+    },
+    {
+     "name": "period",
+     "valid": "period_valid",
+     "ready": "period_ready",
+     "side": "out"
+    }
+   ]
+  },
+  "grade_wall_s": 344.88,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 42.65117456000007,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_20h04m03s_t014_d0_006_d7c1c0/with/audio_period_stretcher_prove_97c2e51a/job",
+      "log_excerpt": "SBY 20:16:54 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 5..\nSBY 20:16:54 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 5..\nSBY 20:16:55 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 6..\nSBY 20:16:55 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 6..\nSBY 20:16:55 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 7..\nSBY 20:16:55 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 7..\nSBY 20:16:56 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 8..\nSBY 20:16:56 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 8..\nSBY 20:16:56 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 9..\nSBY 20:16:56 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 9..\nSBY 20:16:57 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 10..\nSBY 20:16:58 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 10..\nSBY 20:16:58 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 11..\nSBY 20:16:59 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 11..\nSBY 20:17:00 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 12..\nSBY 20:17:00 [job] engine_0.basecase: ##   0:00:06  Checking assertions in step 12..\nSBY 20:17:01 [job] engine_0.basecase: ##   0:00:07  Checking assumptions in step 13..\nSBY 20:17:02 [job] engine_0.basecase: ##   0:00:08  Checking assertions in step 13..\nSBY 20:17:03 [job] engine_0.basecase: ##   0:00:09  Checking assumptions in step 14..\nSBY 20:17:03 [job] engine_0.basecase: ##   0:00:09  Checking assertions in step 14..\nSBY 20:17:03 [job] engine_0.basecase: ##   0:00:09  Checking assumptions in step 15..\nSBY 20:17:04 [job] engine_0.basecase: ##   0:00:10  Checking assertions in step 15..\nSBY 20:17:07 [job] engine_0.basecase: ##   0:00:13  Checking assumptions in step 16..\nSBY 20:17:09 [job] engine_0.basecase: ##   0:00:15  Checking assertions in step 16..\nSBY 20:17:11 [job] engine_0.basecase: ##   0:00:17  Checking assumptions in step 17..\nSBY 20:17:15 [job] engine_0.basecase: ##   0:00:21  Checking assertions in step 17..\nSBY 20:17:20 [job] engine_0.basecase: ##   0:00:26  Checking assumptions in step 18..\nSBY 20:17:22 [job] engine_0.basecase: ##   0:00:28  Checking assertions in step 18..\nSBY 20:17:25 [job] engine_0.basecase: ##   0:00:31  Checking assumptions in step 19..\nSBY 20:17:31 [job] engine_0.basecase: ##   0:00:37  Checking assertions in step 19..\nSBY 20:17:36 [job] engine_0.basecase: ##   0:00:42  Status: passed\nSBY 20:17:36 [job] engine_0.basecase: finished (returncode=0)\nSBY 20:17:36 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 20:17:36 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:42 (42)\nSBY 20:17:36 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:42 (42)\nSBY 20:17:36 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 20:17:36 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 20:17:36 [job] summary: engine_0 did not produce any traces\nSBY 20:17:36 [job] summary: successful proof by k-induction.\nSBY 20:17:36 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_20h04m03s_t014_d0_006_d7c1c0/with/audio_period_stretcher_prove_97c2e51a/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.7133225070001572,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_20h04m03s_t014_d0_006_d7c1c0/with/audio_period_stretcher_cover_64f28806/job",
+      "log_excerpt": "SBY 20:17:36 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at audio_period_stretcher: audio_period_stretcher.sv:130.5-130.23 (_witness_.check_cover_audio_period_stretcher_sv_130_106)\nSBY 20:17:36 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at audio_period_stretcher: audio_period_stretcher.sv:135.5-135.58 (_witness_.check_cover_audio_period_stretcher_sv_135_122)\nSBY 20:17:36 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY 20:17:36 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY 20:17:36 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY 20:17:36 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY 20:17:36 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 20:17:36 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at audio_period_stretcher: audio_period_stretcher.sv:131.5-131.24 (_witness_.check_cover_audio_period_stretcher_sv_131_107)\nSBY 20:17:36 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at audio_period_stretcher: audio_period_stretcher.sv:133.5-133.79 (_witness_.check_cover_audio_period_stretcher_sv_133_113)\nSBY 20:17:36 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY 20:17:36 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY 20:17:36 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY 20:17:36 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY 20:17:36 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 20:17:36 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY 20:17:36 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY 20:17:36 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY 20:17:36 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY 20:17:37 [job] engine_0: ##   0:00:00  Reached cover statement in step 6 at audio_period_stretcher: audio_period_stretcher.sv:134.5-134.73 (_witness_.check_cover_audio_period_stretcher_sv_134_117)\nSBY 20:17:37 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace3.vcd\nSBY 20:17:37 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace3_tb.v\nSBY 20:17:37 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace3.smtc\nSBY 20:17:37 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace3.yw\nSBY 20:17:37 [job] engine_0: ##   0:00:00  Status: passed\nSBY 20:17:37 [job] engine_0: finished (returncode=0)\nSBY 20:17:37 [job] engine_0: Status returned by engine: pass\nSBY 20:17:37 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 20:17:37 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 20:17:37 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY 20:17:37 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 20:17:37 [job] summary:   reached cover statement audio_period_stretcher._witness_.check_cover_audio_period_stretcher_sv_132_108 at audio_period_stretcher.sv:132.5-132.34 step 1\nSBY 20:17:37 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 20:17:37 [job] summary:   reached cover statement audio_period_stretcher._witness_.check_cover_audio_period_stretcher_sv_130_106 at audio_period_stretcher.sv:130.5-130.23 step 2\nSBY 20:17:37 [job] summary:   reached cover statement audio_period_stretcher._witness_.check_cover_audio_period_stretcher_sv_135_122 at audio_period_stretcher.sv:135.5-135.58 step 2\nSBY 20:17:37 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY 20:17:37 [job] summary:   reached cover statement audio_period_stretcher._witness_.check_cover_audio_period_stretcher_sv_131_107 at audio_period_stretcher.sv:131.5-131.24 step 2\nSBY 20:17:37 [job] summary:   reached cover statement audio_period_stretcher._witness_.check_cover_audio_period_stretcher_sv_133_113 at audio_period_stretcher.sv:133.5-133.79 step 2\nSBY 20:17:37 [job] summary: cover trace: job/engine_0/trace3.vcd\nSBY 20:17:37 [job] summary:   reached cover statement audio_period_stretcher._witness_.check_cover_audio_period_stretcher_sv_134_117 at audio_period_stretcher.sv:134.5-134.73 step 6\nSBY 20:17:37 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_20h04m03s_t014_d0_006_d7c1c0/with/audio_period_stretcher_cover_64f28806/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_20h04m03s_t014_d0_006_d7c1c0/with/audio_period_stretcher_cover_64f28806/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_20h04m03s_t014_d0_006_d7c1c0/with/audio_period_stretcher_cover_64f28806/job/engine_0/trace2.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_20h04m03s_t014_d0_006_d7c1c0/with/audio_period_stretcher_cover_64f28806/job/engine_0/trace3.vcd"
+      ],
+      "reached_covers": [
+       "past_valid",
+       "window_open",
+       "$fell(stretch_active)",
+       "window_open && stretch_active && recovery_count == RECOVERY_CYCLES",
+       "window_open && !stretch_active && period_ticks == BASE_TICKS",
+       "past_valid && !window_open && !stretch_active"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    anyinit_procdff_383 = 1\n    clk = 1\n    droop_ready = 0\n    droop_valid = 0\n    past_valid = 0\n    period_ready = 0\n    period_ticks = 32'h00000004\n    period_valid = 1\n    clk = 1\n    init_slot = 32'h00000006\n    load = 0\n    out_slot = 32'h00000006\n    phase = 3'h0\n    step = 0\n    total = 32'h00000000\n    trim<0> = 32'h00000000\n    trim<1> = 32'h00000000\n    trim<2> = 32'h00000000\n    trim<3> = 32'h00000000\n    trim<4> = 32'h00000000\n    trim<5> = 32'h00000000\n    words = 192'h000000000000000000000000000000000000000000000000\n    phase_trims = 192'h000000000000000000000000000000000000000000000000\n    recovery_count = 32'h00000000\n    stretch_active = 0\n    trim_phase = 3'h0\n    trim_total = 32'h00000000\n    window_open = 0\n  At cover reached (step 2):\n    anyinit_procdff_383 = 0\n    clk = 1\n    droop_ready = 0\n    droop_valid = 0\n    past_valid = 0\n    period_ready = 0\n    period_ticks = 32'h00000004\n    period_valid = 1\n    clk = 1\n    init_slot = 32'h00000006\n    load = 0\n    out_slot = 32'h00000006\n    phase = 3'h0\n    step = 0\n    total = 32'h00000000\n    trim<0> = 32'h00000000\n    trim<1> = 32'h00000000\n    trim<2> = 32'h00000000\n    trim<3> = 32'h00000000\n    trim<4> = 32'h00000000\n    trim<5> = 32'h00000000\n    words = 192'h000000000000000000000000000000000000000000000000\n    phase_trims = 192'h000000000000000000000000000000000000000000000000\n    recovery_count = 32'h00000000\n    stretch_active = 0\n    trim_phase = 3'h0\n    trim_total = 32'h00000000\n    window_open = 0",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_20h04m03s_t014_d0_006_d7c1c0/with/audio_period_stretcher_cover_64f28806/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 1,
+    "reason": "prove run hit sby timeout (300s)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 301.3198384569996,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_20h04m03s_t014_d0_006_d7c1c0/without/audio_period_stretcher_prove_bca4ad35/job",
+      "log_excerpt": "SBY 20:17:39 [job] engine_0.induction: ##   0:00:02  Trying induction in step 3..\nSBY 20:17:39 [job] engine_0.induction: ##   0:00:02  Trying induction in step 2..\nSBY 20:17:40 [job] engine_0.induction: ##   0:00:02  Trying induction in step 1..\nSBY 20:17:40 [job] engine_0.induction: ##   0:00:02  Trying induction in step 0..\nSBY 20:17:40 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 9..\nSBY 20:17:40 [job] engine_0.induction: ##   0:00:02  Temporal induction failed!\nSBY 20:17:40 [job] engine_0.induction: ##   0:00:02  Assert failed in audio_period_stretcher: audio_period_stretcher.sv:111.13-112.47 (_witness_.check_assert_audio_period_stretcher_sv_111_25)\nSBY 20:17:40 [job] engine_0.induction: ##   0:00:02  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 20:17:40 [job] engine_0.induction: ##   0:00:02  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 20:17:40 [job] engine_0.induction: ##   0:00:02  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 20:17:40 [job] engine_0.induction: ##   0:00:02  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 20:17:40 [job] engine_0.induction: ##   0:00:02  Status: failed\nSBY 20:17:40 [job] engine_0.induction: finished (returncode=1)\nSBY 20:17:40 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 20:17:41 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 10..\nSBY 20:17:42 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 10..\nSBY 20:17:47 [job] engine_0.basecase: ##   0:00:10  Checking assumptions in step 11..\nSBY 20:17:48 [job] engine_0.basecase: ##   0:00:11  Checking assertions in step 11..\nSBY 20:17:58 [job] engine_0.basecase: ##   0:00:21  Checking assumptions in step 12..\nSBY 20:17:59 [job] engine_0.basecase: ##   0:00:22  Checking assertions in step 12..\nSBY 20:18:20 [job] engine_0.basecase: ##   0:00:42  Checking assumptions in step 13..\nSBY 20:18:21 [job] engine_0.basecase: ##   0:00:43  Checking assertions in step 13..\nSBY 20:18:45 [job] engine_0.basecase: ##   0:01:07  Checking assumptions in step 14..\nSBY 20:18:46 [job] engine_0.basecase: ##   0:01:08  Checking assertions in step 14..\nSBY 20:19:29 [job] engine_0.basecase: ##   0:01:52  Checking assumptions in step 15..\nSBY 20:19:33 [job] engine_0.basecase: ##   0:01:55  Checking assertions in step 15..\nSBY 20:20:33 [job] engine_0.basecase: ##   0:02:55  waiting for solver (1 minute)\nSBY 20:20:38 [job] engine_0.basecase: ##   0:03:00  Checking assumptions in step 16..\nSBY 20:20:38 [job] engine_0.basecase: ##   0:03:01  Checking assertions in step 16..\nSBY 20:21:38 [job] engine_0.basecase: ##   0:04:01  waiting for solver (1 minute)\nSBY 20:22:03 [job] engine_0.basecase: ##   0:04:25  Checking assumptions in step 17..\nSBY 20:22:07 [job] engine_0.basecase: ##   0:04:29  Checking assertions in step 17..\nSBY 20:22:38 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY 20:22:38 [job] engine_0.basecase: terminating process\nSBY 20:22:38 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY 20:22:38 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:02 (2)\nSBY 20:22:38 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 20:22:38 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 20:22:38 [job] summary:   failed assertion audio_period_stretcher._witness_.check_assert_audio_period_stretcher_sv_111_25 at audio_period_stretcher.sv:111.13-112.47\nSBY 20:22:38 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_20h04m03s_t014_d0_006_d7c1c0/without/audio_period_stretcher_prove_bca4ad35/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": "sby",
+      "notes": [
+       "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       111
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    anyinit_procdff_285 = 0\n    clk = 1\n    droop_ready = 0\n    droop_valid = 0\n    past_valid = 0\n    period_ready = 0\n    period_ticks = 32'h00000000\n    period_valid = 1\n    clk = 1\n    init_slot = 32'h00000006\n    load = 0\n    out_slot = 32'h00000006\n    phase = 3'h1\n    step = 0\n    total = 32'h5fffff56\n    trim<0> = 32'h0fffffdf\n    trim<1> = 32'h0fffffe7\n    trim<2> = 32'h0fffffe3\n    trim<3> = 32'h0fffffe7\n    trim<4> = 32'h0fffffdf\n    trim<5> = 32'h0fffffe7\n    words = 192'h0fffffe70fffffdf0fffffe70fffffe30fffffe70fffffdf\n    phase_trims = 192'h0fffffe70fffffdf0fffffe70fffffe30fffffe70fffffdf\n    recovery_count = 32'h00000004\n    stretch_active = 1\n    trim_phase = 3'h1\n    trim_total = 32'h5fffff56\n    window_open = 1\n  At failure (step 21):\n    anyinit_procdff_285 = 0\n    clk = 1\n    droop_ready = 0\n    droop_valid = 0\n    past_valid = 1\n    period_ready = 0\n    period_ticks = 32'h5fffff4a\n    period_valid = 1\n    clk = 1\n    init_slot = 32'h00000006\n    load = 0\n    out_slot = 32'h00000006\n    phase = 3'h5\n    step = 0\n    total = 32'h5fffff46\n    trim<0> = 32'h0fffffdf\n    trim<1> = 32'h0fffffe3\n    trim<2> = 32'h0fffffdf\n    trim<3> = 32'h0fffffe3\n    trim<4> = 32'h0fffffdb\n    trim<5> = 32'h0fffffe7\n    words = 192'h0fffffe70fffffdb0fffffe30fffffdf0fffffe30fffffdf\n    phase_trims = 192'h0fffffe70fffffdb0fffffe30fffffdf0fffffe30fffffdf\n    recovery_count = 32'h00000000\n    stretch_active = 0\n    trim_phase = 3'h5\n    trim_total = 32'h5fffff46\n    window_open = 1",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_20h04m03s_t014_d0_006_d7c1c0/without/audio_period_stretcher_prove_bca4ad35/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "new_shapes": [
+   "id < id",
+   "id [ N * N + : N ] == ( ( ( id / id ) + ( ( ( ( N + id - id ) % id ) < ( id % id ) ) ? N : N ) ) * id )"
+  ],
+  "grew_by": 3.809,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2026-12-31_run1_d1_008",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 4168,
+   "output": 215
+  },
+  "stop": "ok",
+  "parent_key": "2026-12-31_run1_d0_006",
+  "parent_label": "good",
+  "reason": "The added allocator sensibly distributes recovery extension across divider phases, with facts linking each stored trim to the remaining recovery and phase cursor.",
+  "concern": "Checked that loading and retiring phase trims preserve the original period sequence, and that back-pressure freezes both the allocator and controller.",
+  "stored_data_facts": true,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "Adaptive clock stretcher: Lengthens the next clock cycles when a supply-droop detector fires and restores normal period afterward, keeping a stretch-active flag, a recovery counter and a stretch-amount register."
+ ],
+ "parents": [
+  {
+   "id": "2026-12-31_run1_d0_006",
+   "invariants": [
+    "recovery_count <= RECOVERY_CYCLES",
+    "stretch_active == (recovery_count != 32'd0)",
+    "stretch_amount == (recovery_count * STRETCH_QUANTA)",
+    "period_ticks == (BASE_TICKS + stretch_amount)"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2026-12-31_run1_d1_001",
+  "verilog": "module audio_period_lookahead #(\n    parameter DEPTH = 6,\n    parameter [31:0] BASE_TICKS = 32'd4,\n    parameter [31:0] RECOVERY_CYCLES = 32'd4,\n    parameter [31:0] STRETCH_QUANTA = 32'd4\n) (\n    input wire clk, reload, advance,\n    input wire [31:0] remaining_count,\n    output reg [DEPTH*32-1:0] preview_ticks\n);\n    reg [31:0] future_ticks [0:DEPTH-1];\n    integer j;\n    initial begin\n        for (j = 0; j < DEPTH; j = j + 1)\n            future_ticks[j] = BASE_TICKS;\n    end\n    always @(posedge clk) begin\n        if (reload) begin\n            for (j = 0; j < DEPTH; j = j + 1)\n                future_ticks[j] <= BASE_TICKS + ((RECOVERY_CYCLES > j + 1) ?\n                    (RECOVERY_CYCLES - j - 1) * STRETCH_QUANTA : 32'd0);\n        end else if (advance) begin\n            for (j = 0; j < DEPTH - 1; j = j + 1)\n                future_ticks[j] <= future_ticks[j+1];\n            future_ticks[DEPTH-1] <= BASE_TICKS + ((remaining_count > DEPTH + 1) ?\n                (remaining_count - DEPTH - 1) * STRETCH_QUANTA : 32'd0);\n        end\n    end\n    integer p;\n    always @(*) begin\n        for (p = 0; p < DEPTH; p = p + 1)\n            preview_ticks[p*32 +: 32] = future_ticks[p];\n    end\nendmodule\nmodule audio_period_stretcher #(\n    parameter [31:0] BASE_TICKS      = 32'd4,\n    parameter [31:0] RECOVERY_CYCLES = 32'd4,\n    parameter [31:0] STRETCH_QUANTA  = 32'd4,\n    parameter LOOKAHEAD_DEPTH = 6\n) (\n    input  wire        clk,\n    input  wire        droop_valid,\n    output wire        droop_ready,\n    output wire        period_valid,\n    input  wire        period_ready,\n    output reg  [31:0] period_ticks,\n    output wire [LOOKAHEAD_DEPTH*32-1:0] period_lookahead\n);\n    reg        stretch_active;\n    reg [31:0] recovery_count;\n    reg [31:0] stretch_amount;\n    reg        window_open;\n    reg        past_valid;\n    // Preview upcoming divider reloads for batch programming.\n    // Word zero is the period following the currently presented period.\n    wire preview_reload = droop_valid && droop_ready;\n    wire preview_advance = period_ready && stretch_active;\n    audio_period_lookahead #(\n        .DEPTH(LOOKAHEAD_DEPTH), .BASE_TICKS(BASE_TICKS),\n        .RECOVERY_CYCLES(RECOVERY_CYCLES), .STRETCH_QUANTA(STRETCH_QUANTA)\n    ) recovery_preview (\n        .clk(clk), .reload(preview_reload), .advance(preview_advance),\n        .remaining_count(recovery_count), .preview_ticks(period_lookahead)\n    );\n\n    // Each accepted output programs one audio-clock period in a divider.\n    // Normal periods are available continuously; a droop request stretches\n    // the following periods, tapering the extension during recovery.\n    assign period_valid = 1'b1;\n    assign droop_ready = period_ready && !stretch_active &&\n                         (RECOVERY_CYCLES != 32'd0);\n\n    initial begin\n        stretch_active = 1'b0;\n        recovery_count = 32'd0;\n        stretch_amount = 32'd0;\n        period_ticks   = BASE_TICKS;\n        window_open    = 1'b0;\n        past_valid     = 1'b0;\n    end\n\n    always @(posedge clk) begin\n        // Because period_valid is continuously high, period_ready is\n        // also the global state enable. Back-pressure freezes every register.\n        if (period_ready) begin\n            past_valid <= 1'b1;\n\n            if (droop_valid && droop_ready) begin\n                stretch_active <= 1'b1;\n                recovery_count <= RECOVERY_CYCLES;\n                stretch_amount <= RECOVERY_CYCLES * STRETCH_QUANTA;\n                period_ticks   <= BASE_TICKS +\n                                  RECOVERY_CYCLES * STRETCH_QUANTA;\n                // Q: an accepted supply-droop notification opens the scope.\n                window_open <= 1'b1;\n            end else if (stretch_active) begin\n                recovery_count <= recovery_count - 32'd1;\n                stretch_amount <= stretch_amount - STRETCH_QUANTA;\n                period_ticks   <= period_lookahead[31:0];\n                if (recovery_count == 32'd1)\n                    stretch_active <= 1'b0;\n                // Keep the scope open through the recovery-completion edge.\n            end else begin\n                // Scope-closing event: consume a normal period after recovery.\n                window_open <= 1'b0;\n            end\n        end\n    end\n\n    always @(posedge clk) begin\n        if (past_valid && window_open && $fell(stretch_active))\n            assert ((period_ticks == BASE_TICKS) &&\n                    (recovery_count == 32'd0));\n    end\nendmodule\n"
+ },
+ "closest_logic": [
+  {
+   "id": "2026-12-31_run1_d0_006",
+   "verilog": "module audio_period_stretcher #(\n    parameter [31:0] BASE_TICKS      = 32'd4,\n    parameter [31:0] RECOVERY_CYCLES = 32'd4,\n    parameter [31:0] STRETCH_QUANTA  = 32'd4\n) (\n    input  wire        clk,\n    input  wire        droop_valid,\n    output wire        droop_ready,\n    output wire        period_valid,\n    input  wire        period_ready,\n    output reg  [31:0] period_ticks\n);\n    reg        stretch_active;\n    reg [31:0] recovery_count;\n    reg [31:0] stretch_amount;\n    reg        window_open;\n    reg        past_valid;\n\n    // Each accepted output programs one audio-clock period in a divider.\n    // Normal periods are available continuously; a droop request stretches\n    // the following periods, tapering the extension during recovery.\n    assign period_valid = 1'b1;\n    assign droop_ready = period_ready && !stretch_active &&\n                         (RECOVERY_CYCLES != 32'd0);\n\n    initial begin\n        stretch_active = 1'b0;\n        recovery_count = 32'd0;\n        stretch_amount = 32'd0;\n        period_ticks   = BASE_TICKS;\n        window_open    = 1'b0;\n        past_valid     = 1'b0;\n    end\n\n    always @(posedge clk) begin\n        // Because period_valid is continuously high, period_ready is\n        // also the global state enable. Back-pressure freezes every register.\n        if (period_ready) begin\n            past_valid <= 1'b1;\n\n            if (droop_valid && droop_ready) begin\n                stretch_active <= 1'b1;\n                recovery_count <= RECOVERY_CYCLES;\n                stretch_amount <= RECOVERY_CYCLES * STRETCH_QUANTA;\n                period_ticks   <= BASE_TICKS +\n                                  RECOVERY_CYCLES * STRETCH_QUANTA;\n                // Q: an accepted supply-droop notification opens the scope.\n                window_open <= 1'b1;\n            end else if (stretch_active) begin\n                recovery_count <= recovery_count - 32'd1;\n                stretch_amount <= stretch_amount - STRETCH_QUANTA;\n                period_ticks   <= period_ticks - STRETCH_QUANTA;\n                if (recovery_count == 32'd1)\n                    stretch_active <= 1'b0;\n                // Keep the scope open through the recovery-completion edge.\n            end else begin\n                // Scope-closing event: consume a normal period after recovery.\n                window_open <= 1'b0;\n            end\n        end\n    end\n\n    always @(posedge clk) begin\n        if (past_valid && window_open && $fell(stretch_active))\n            assert ((period_ticks == BASE_TICKS) &&\n                    (recovery_count == 32'd0));\n    end\nendmodule\n",
+   "top_module": "audio_period_stretcher"
+  }
+ ]
+}

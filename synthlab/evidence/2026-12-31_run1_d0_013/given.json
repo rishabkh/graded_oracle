@@ -1,0 +1,450 @@
+{
+ "row": {
+  "id": "2026-12-31_run1_d0_013",
+  "generation": 0,
+  "parent": null,
+  "source_run_id": "2026-12-30_18h40m58s",
+  "source_attempt": 5,
+  "prompt_version": "nocap+size-params+plain-facts+no-async-reset-reads+explanation-after-design+senders-told-to-wait+items-delivered-unaided",
+  "readme_id": "ekb0412/100DaysofRTL",
+  "construct": "Memory-map address decoder: Compares an incoming address against programmed region descriptors and selects a target slave.",
+  "style": "give the module TWO assertions that both need the same relation R: neither is inductive alone, and R closes both",
+  "pattern": "Precedence: if something is observed now, something else must have happened earlier - keep a shadow register recording the earlier event or value, and assert the relation between the shadow and the present state",
+  "scope": "after Q until R: keep a window register set by Q and cleared by R, where R may never arrive, so the property must hold from Q onwards whether or not the window ever closes. List the window register in antecedents.",
+  "top_module": "scoped_region_router",
+  "clock": "clk",
+  "antecedents": [
+   "window_active",
+   "o_valid",
+   "!o_is_program"
+  ],
+  "sanity_covers": [
+   "window_active && o_valid && !o_is_program && !o_fault && o_target == 32'd1",
+   "window_active && o_valid && !o_is_program && o_fault"
+  ],
+  "verilog": "module scoped_region_router #(\n    parameter integer WORD_W = 32,\n    parameter integer REGIONS = 3\n) (\n    input  wire                  clk,\n    input  wire                  i_valid,\n    output wire                  o_ready,\n    input  wire                  i_program,\n    input  wire [WORD_W-1:0]     i_addr,\n    input  wire [WORD_W-1:0]     i_cfg_index,\n    input  wire [WORD_W-1:0]     i_cfg_base,\n    input  wire [WORD_W-1:0]     i_cfg_limit,\n    input  wire                  i_begin_window,\n    input  wire                  i_end_window,\n    output reg                   o_valid,\n    input  wire                  i_ready,\n    output reg                   o_is_program,\n    output reg  [WORD_W-1:0]     o_addr,\n    output reg  [WORD_W-1:0]     o_target,\n    output reg                   o_fault\n);\n    localparam [WORD_W-1:0] NO_TARGET = {WORD_W{1'b1}};\n    localparam [WORD_W-1:0] REGION_COUNT = WORD_W'(REGIONS);\n    localparam [WORD_W-1:0] DEFAULT_STRIDE = WORD_W'(32'h00001000);\n    localparam [WORD_W-1:0] DEFAULT_SPAN = WORD_W'(32'h00000fff);\n\n    // Inclusive programmed descriptors and their cached comparison spans.\n    reg [WORD_W-1:0] region_base  [0:REGIONS-1];\n    reg [WORD_W-1:0] region_limit [0:REGIONS-1];\n    reg [WORD_W-1:0] region_span  [0:REGIONS-1];\n\n    reg window_active;\n    reg [REGIONS-1:0] accepted_hits;\n\n    reg [REGIONS-1:0] decode_hits;\n    reg [REGIONS-1:0] canonical_hits;\n    reg [WORD_W-1:0] decoded_target;\n    reg [WORD_W-1:0] shadow_target;\n\n    wire config_legal;\n    assign config_legal = (i_cfg_index < REGION_COUNT)\n                       && (i_cfg_base <= i_cfg_limit);\n\n    // One response slot, with simultaneous consumption and replacement.\n    // Illegal programming commands are refused, rather than discarded.\n    assign o_ready = (!o_valid || i_ready)\n                  && (!i_program || config_legal);\n\n    initial begin\n        for (integer n = 0; n < REGIONS; n = n + 1) begin\n            region_base[n] = WORD_W'(n) * DEFAULT_STRIDE;\n            region_limit[n] = WORD_W'(n) * DEFAULT_STRIDE + DEFAULT_SPAN;\n            region_span[n] = DEFAULT_SPAN;\n        end\n        window_active = 1'b0;\n        accepted_hits = {REGIONS{1'b0}};\n        o_valid = 1'b0;\n        o_is_program = 1'b0;\n        o_addr = {WORD_W{1'b0}};\n        o_target = NO_TARGET;\n        o_fault = 1'b0;\n    end\n\n    always @(*) begin\n        decode_hits = {REGIONS{1'b0}};\n        canonical_hits = {REGIONS{1'b0}};\n        decoded_target = NO_TARGET;\n\n        for (integer n = 0; n < REGIONS; n = n + 1) begin\n            // Routing datapath: subtract the programmed base and use its cache.\n            decode_hits[n] = (i_addr >= region_base[n])\n                          && ((i_addr - region_base[n]) <= region_span[n]);\n            // Acceptance history records the original descriptor comparison.\n            canonical_hits[n] = (i_addr >= region_base[n])\n                             && (i_addr <= region_limit[n]);\n        end\n\n        // Overlapping regions select the lowest-numbered slave.\n        for (integer n = REGIONS - 1; n >= 0; n = n - 1)\n            if (decode_hits[n])\n                decoded_target = WORD_W'(n);\n    end\n\n    always @(*) begin\n        shadow_target = NO_TARGET;\n        for (integer n = REGIONS - 1; n >= 0; n = n - 1)\n            if (accepted_hits[n])\n                shadow_target = WORD_W'(n);\n    end\n\n    // With i_valid and i_ready both low, every state register holds.\n    // Every accepted command immediately creates a registered response;\n    // programming commands receive acknowledgments through the same slot.\n    always @(posedge clk) begin\n        if (o_valid && i_ready)\n            o_valid <= 1'b0;\n\n        if (i_valid && o_ready) begin\n            o_valid <= 1'b1;\n            o_is_program <= i_program;\n            o_addr <= i_addr;\n\n            if (i_program) begin\n                region_base[i_cfg_index] <= i_cfg_base;\n                region_limit[i_cfg_index] <= i_cfg_limit;\n                region_span[i_cfg_index] <= i_cfg_limit - i_cfg_base;\n                o_target <= NO_TARGET;\n                o_fault <= 1'b0;\n            end else begin\n                o_target <= decoded_target;\n                o_fault <= (decode_hits == {REGIONS{1'b0}});\n                accepted_hits <= canonical_hits;\n\n                // Q: accepted begin-tagged decode request.\n                // R: accepted end-tagged decode request; closing wins ties.\n                if (i_end_window)\n                    window_active <= 1'b0;\n                else if (i_begin_window)\n                    window_active <= 1'b1;\n            end\n        end\n    end\n\n    // A response must reflect the descriptor events recorded at acceptance.\n    always @(*) begin\n        if (window_active && o_valid && !o_is_program) begin\n            assert (o_fault == (accepted_hits == {REGIONS{1'b0}}));\n            assert (o_target == shadow_target);\n        end\n    end\nendmodule\n",
+  "property": [
+   "o_fault == (accepted_hits == {REGIONS{1'b0}})",
+   "o_target == shadow_target"
+  ],
+  "invariants": [
+   "region_base[0] <= region_limit[0]",
+   "region_base[1] <= region_limit[1]",
+   "region_base[2] <= region_limit[2]",
+   "region_span[0] == (region_limit[0] - region_base[0])",
+   "region_span[1] == (region_limit[1] - region_base[1])",
+   "region_span[2] == (region_limit[2] - region_base[2])",
+   "(o_target == NO_TARGET) || (o_target < REGION_COUNT)"
+  ],
+  "metrics": {
+   "state_bits": 330,
+   "coi_ratio": 0.153,
+   "pdr_wall_s": null,
+   "engine_alone": "not_tried",
+   "clause_count": 7,
+   "invariant_templates": [
+    "id [ N ] <= id [ N ]",
+    "id [ N ] <= id [ N ]",
+    "id [ N ] <= id [ N ]",
+    "id [ N ] == ( id [ N ] - id [ N ] )",
+    "id [ N ] == ( id [ N ] - id [ N ] )",
+    "id [ N ] == ( id [ N ] - id [ N ] )",
+    "( id == id ) || ( id < id )"
+   ]
+  },
+  "constructs_file": "kinds_after_0.txt",
+  "scale": "Make the design's counters and data words 32-bit (wider only where a count needs more); if it stores several items, give that storage 3 entries.",
+  "seed_weights": "even",
+  "model": "openai:gpt-6.1-sol",
+  "trait": "valid/ready handshake: give the main input or the main output a valid/ready handshake with back-pressure: an item moves only on a cycle when valid and ready are both high; as the sender, the design holds valid and its data steady until the item moves; as the receiver, it lowers ready when it cannot take more instead of dropping data. With the incoming valid and ready held low nothing moves: that is the idle condition.",
+  "parent2": null
+ },
+ "record": {
+  "run_id": "2026-12-30_18h40m58s",
+  "cmd": "pilot",
+  "attempt": 5,
+  "graded": true,
+  "timestamp": "2026-12-30T18:40:58.385454+00:00",
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "served_model": null,
+  "temperature": "n/a: removed from the API on this model; effort + seed rotation are the diversity knobs",
+  "prompt_version": "nocap+size-params+plain-facts+no-async-reset-reads+explanation-after-design+senders-told-to-wait+items-delivered-unaided",
+  "readme_id": "ekb0412/100DaysofRTL",
+  "construct": "Memory-map address decoder: Compares an incoming address against programmed region descriptors and selects a target slave.",
+  "style": "give the module TWO assertions that both need the same relation R: neither is inductive alone, and R closes both",
+  "pattern": "Precedence: if something is observed now, something else must have happened earlier - keep a shadow register recording the earlier event or value, and assert the relation between the shadow and the present state",
+  "scope": "after Q until R: keep a window register set by Q and cleared by R, where R may never arrive, so the property must hold from Q onwards whether or not the window ever closes. List the window register in antecedents.",
+  "trait": "valid/ready handshake: give the main input or the main output a valid/ready handshake with back-pressure: an item moves only on a cycle when valid and ready are both high; as the sender, the design holds valid and its data steady until the item moves; as the receiver, it lowers ready when it cannot take more instead of dropping data. With the incoming valid and ready held low nothing moves: that is the idle condition.",
+  "exemplar_id": "C_kitest",
+  "seed": 1545472693,
+  "patterns_file": "patterns.txt",
+  "exemplars_file": "exemplars.json",
+  "traits_file": "design_traits.txt",
+  "scales_file": "scales_real_hardware.txt",
+  "question_sha": "72e8faee657c",
+  "asking": "42afabd74e0c",
+  "constructs_file": "kinds_after_0.txt",
+  "scale": "Make the design's counters and data words 32-bit (wider only where a count needs more); if it stores several items, give that storage 3 entries.",
+  "seed_weights": "even",
+  "repairs_allowed": 2,
+  "mode": "initiate",
+  "usage": {
+   "input": 3569,
+   "output": 14039
+  },
+  "proof_dir": "initiator_proofs/2026-12-30_18h40m58s_a005",
+  "history": [
+   {
+    "verdict": "NECESSARY",
+    "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+    "result": {
+     "verdict": "NecessityVerdict.NECESSARY",
+     "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+     "with_invariants": {
+      "tier": 6,
+      "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+      "runs": [
+       {
+        "mode": "prove",
+        "rc": 0,
+        "depth": 20,
+        "engine": "smtbmc yices",
+        "duration_s": 467.618861572,
+        "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/initiator_proofs/2026-12-30_18h40m58s_a005/r0/recheck/with/scoped_region_router_prove_e91f7b3c/job",
+        "log_excerpt": "SBY 18:58:46 [job] engine_0.basecase: ##   0:00:10  Checking assertions in step 6..\nSBY 18:58:47 [job] engine_0.basecase: ##   0:00:11  Checking assumptions in step 7..\nSBY 18:58:47 [job] engine_0.basecase: ##   0:00:11  Checking assertions in step 7..\nSBY 18:58:49 [job] engine_0.basecase: ##   0:00:13  Checking assumptions in step 8..\nSBY 18:58:49 [job] engine_0.basecase: ##   0:00:14  Checking assertions in step 8..\nSBY 18:58:51 [job] engine_0.basecase: ##   0:00:15  Checking assumptions in step 9..\nSBY 18:58:51 [job] engine_0.basecase: ##   0:00:15  Checking assertions in step 9..\nSBY 18:58:53 [job] engine_0.basecase: ##   0:00:18  Checking assumptions in step 10..\nSBY 18:58:54 [job] engine_0.basecase: ##   0:00:18  Checking assertions in step 10..\nSBY 18:59:54 [job] engine_0.basecase: ##   0:01:18  waiting for solver (1 minute)\nSBY 19:03:54 [job] engine_0.basecase: ##   0:05:18  waiting for solver (5 minutes)\nSBY 19:04:52 [job] engine_0.basecase: ##   0:06:16  Checking assumptions in step 11..\nSBY 19:04:52 [job] engine_0.basecase: ##   0:06:16  Checking assertions in step 11..\nSBY 19:04:54 [job] engine_0.basecase: ##   0:06:18  Checking assumptions in step 12..\nSBY 19:04:54 [job] engine_0.basecase: ##   0:06:19  Checking assertions in step 12..\nSBY 19:04:57 [job] engine_0.basecase: ##   0:06:21  Checking assumptions in step 13..\nSBY 19:04:57 [job] engine_0.basecase: ##   0:06:21  Checking assertions in step 13..\nSBY 19:05:00 [job] engine_0.basecase: ##   0:06:24  Checking assumptions in step 14..\nSBY 19:05:01 [job] engine_0.basecase: ##   0:06:25  Checking assertions in step 14..\nSBY 19:05:02 [job] engine_0.basecase: ##   0:06:26  Checking assumptions in step 15..\nSBY 19:05:03 [job] engine_0.basecase: ##   0:06:27  Checking assertions in step 15..\nSBY 19:05:05 [job] engine_0.basecase: ##   0:06:29  Checking assumptions in step 16..\nSBY 19:05:05 [job] engine_0.basecase: ##   0:06:29  Checking assertions in step 16..\nSBY 19:05:07 [job] engine_0.basecase: ##   0:06:31  Checking assumptions in step 17..\nSBY 19:05:07 [job] engine_0.basecase: ##   0:06:31  Checking assertions in step 17..\nSBY 19:05:13 [job] engine_0.basecase: ##   0:06:37  Checking assumptions in step 18..\nSBY 19:05:13 [job] engine_0.basecase: ##   0:06:37  Checking assertions in step 18..\nSBY 19:05:17 [job] engine_0.basecase: ##   0:06:41  Checking assumptions in step 19..\nSBY 19:05:18 [job] engine_0.basecase: ##   0:06:42  Checking assertions in step 19..\nSBY 19:06:18 [job] engine_0.basecase: ##   0:07:42  waiting for solver (1 minute)\nSBY 19:06:22 [job] engine_0.basecase: ##   0:07:46  Status: passed\nSBY 19:06:22 [job] engine_0.basecase: finished (returncode=0)\nSBY 19:06:22 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 19:06:22 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:07:47 (467)\nSBY 19:06:22 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:05:19 (319)\nSBY 19:06:22 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 19:06:22 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 19:06:22 [job] summary: engine_0 did not produce any traces\nSBY 19:06:22 [job] summary: successful proof by k-induction.\nSBY 19:06:22 [job] DONE (PASS, rc=0)",
+        "trace_paths": [],
+        "reached_covers": [],
+        "unreached_covers": [],
+        "timeout_source": null,
+        "notes": [],
+        "failed_assert_lines": [],
+        "trace_text": null,
+        "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/initiator_proofs/2026-12-30_18h40m58s_a005/r0/recheck/with/scoped_region_router_prove_e91f7b3c/job/logfile.txt"
+       },
+       {
+        "mode": "cover",
+        "rc": 0,
+        "depth": 20,
+        "engine": "smtbmc yices",
+        "duration_s": 0.9136375000000498,
+        "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/initiator_proofs/2026-12-30_18h40m58s_a005/r0/recheck/with/scoped_region_router_cover_b2cf0877/job",
+        "log_excerpt": "SBY 19:06:23 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace0.vcd\nSBY 19:06:23 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace0_tb.v\nSBY 19:06:23 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace0.smtc\nSBY 19:06:23 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace0.yw\nSBY 19:06:23 [job] engine_0: ##   0:00:00  Checking cover reachability in step 1..\nSBY 19:06:23 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 19:06:23 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at scoped_region_router: scoped_region_router.sv:144.5-144.20 (_witness_.check_cover_scoped_region_router_sv_144_148)\nSBY 19:06:23 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY 19:06:23 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY 19:06:23 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY 19:06:23 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY 19:06:23 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 19:06:23 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at scoped_region_router: scoped_region_router.sv:143.5-143.26 (_witness_.check_cover_scoped_region_router_sv_143_147)\nSBY 19:06:23 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at scoped_region_router: scoped_region_router.sv:146.5-146.87 (_witness_.check_cover_scoped_region_router_sv_146_151)\nSBY 19:06:23 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY 19:06:23 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY 19:06:23 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY 19:06:23 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY 19:06:23 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 19:06:23 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at scoped_region_router: scoped_region_router.sv:147.5-147.65 (_witness_.check_cover_scoped_region_router_sv_147_159)\nSBY 19:06:23 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace3.vcd\nSBY 19:06:23 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace3_tb.v\nSBY 19:06:23 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace3.smtc\nSBY 19:06:23 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace3.yw\nSBY 19:06:23 [job] engine_0: ##   0:00:00  Status: passed\nSBY 19:06:23 [job] engine_0: finished (returncode=0)\nSBY 19:06:23 [job] engine_0: Status returned by engine: pass\nSBY 19:06:23 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 19:06:23 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 19:06:23 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY 19:06:23 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 19:06:23 [job] summary:   reached cover statement scoped_region_router._witness_.check_cover_scoped_region_router_sv_145_149 at scoped_region_router.sv:145.5-145.26 step 1\nSBY 19:06:23 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 19:06:23 [job] summary:   reached cover statement scoped_region_router._witness_.check_cover_scoped_region_router_sv_144_148 at scoped_region_router.sv:144.5-144.20 step 2\nSBY 19:06:23 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY 19:06:23 [job] summary:   reached cover statement scoped_region_router._witness_.check_cover_scoped_region_router_sv_143_147 at scoped_region_router.sv:143.5-143.26 step 2\nSBY 19:06:23 [job] summary:   reached cover statement scoped_region_router._witness_.check_cover_scoped_region_router_sv_146_151 at scoped_region_router.sv:146.5-146.87 step 2\nSBY 19:06:23 [job] summary: cover trace: job/engine_0/trace3.vcd\nSBY 19:06:23 [job] summary:   reached cover statement scoped_region_router._witness_.check_cover_scoped_region_router_sv_147_159 at scoped_region_router.sv:147.5-147.65 step 2\nSBY 19:06:23 [job] DONE (PASS, rc=0)",
+        "trace_paths": [
+         "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/initiator_proofs/2026-12-30_18h40m58s_a005/r0/recheck/with/scoped_region_router_cover_b2cf0877/job/engine_0/trace0.vcd",
+         "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/initiator_proofs/2026-12-30_18h40m58s_a005/r0/recheck/with/scoped_region_router_cover_b2cf0877/job/engine_0/trace1.vcd",
+         "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/initiator_proofs/2026-12-30_18h40m58s_a005/r0/recheck/with/scoped_region_router_cover_b2cf0877/job/engine_0/trace2.vcd",
+         "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/initiator_proofs/2026-12-30_18h40m58s_a005/r0/recheck/with/scoped_region_router_cover_b2cf0877/job/engine_0/trace3.vcd"
+        ],
+        "reached_covers": [
+         "window_active",
+         "o_valid",
+         "!o_is_program",
+         "window_active && o_valid && !o_is_program && !o_fault && o_target == 32'd1",
+         "window_active && o_valid && !o_is_program && o_fault"
+        ],
+        "unreached_covers": [],
+        "timeout_source": null,
+        "notes": [],
+        "failed_assert_lines": [],
+        "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    clk = 1\n    config_legal = 1\n    decode_hits = 3'h1\n    decoded_target = 32'h00000000\n    i_addr = 32'h00000000\n    i_begin_window = 0\n    i_cfg_base = 32'h00000000\n    i_cfg_index = 32'h00000000\n    i_cfg_limit = 32'h00000000\n    i_end_window = 0\n    i_program = 0\n    i_ready = 0\n    i_valid = 0\n    o_addr = 32'h00000000\n    o_fault = 0\n    o_is_program = 0\n    o_ready = 1\n    o_target = 32'hffffffff\n    o_valid = 0\n    region_base<0> = 32'h00000000\n    region_base<1> = 32'h00001000\n    region_base<2> = 32'h00002000\n    region_span<0> = 32'h00000fff\n    region_span<1> = 32'h00000fff\n    region_span<2> = 32'h00000fff\n    window_active = 0\n  At cover reached (step 2):\n    clk = 1\n    config_legal = 1\n    decode_hits = 3'h1\n    decoded_target = 32'h00000000\n    i_addr = 32'h00000000\n    i_begin_window = 0\n    i_cfg_base = 32'h00000000\n    i_cfg_index = 32'h00000000\n    i_cfg_limit = 32'h00000000\n    i_end_window = 0\n    i_program = 0\n    i_ready = 0\n    i_valid = 0\n    o_addr = 32'h00000000\n    o_fault = 0\n    o_is_program = 0\n    o_ready = 1\n    o_target = 32'hffffffff\n    o_valid = 0\n    region_base<0> = 32'h00000000\n    region_base<1> = 32'h00001000\n    region_base<2> = 32'h00002000\n    region_span<0> = 32'h00000fff\n    region_span<1> = 32'h00000fff\n    region_span<2> = 32'h00000fff\n    window_active = 0",
+        "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/initiator_proofs/2026-12-30_18h40m58s_a005/r0/recheck/with/scoped_region_router_cover_b2cf0877/job/logfile.txt"
+       }
+      ]
+     },
+     "without_invariants": {
+      "tier": 1,
+      "reason": "prove run hit sby timeout (900s)",
+      "runs": [
+       {
+        "mode": "prove",
+        "rc": 8,
+        "depth": 20,
+        "engine": "smtbmc yices",
+        "duration_s": 901.375889417,
+        "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/initiator_proofs/2026-12-30_18h40m58s_a005/r0/recheck/without/scoped_region_router_prove_19833323/job",
+        "log_excerpt": "SBY 19:06:24 [job] engine_0.induction: ##   0:00:00  Trying induction in step 9..\nSBY 19:06:24 [job] engine_0.induction: ##   0:00:00  Trying induction in step 8..\nSBY 19:06:24 [job] engine_0.induction: ##   0:00:00  Trying induction in step 7..\nSBY 19:06:24 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY 19:06:24 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY 19:06:24 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY 19:06:24 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY 19:06:24 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY 19:06:24 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 19:06:24 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 19:06:24 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 19:06:24 [job] engine_0.induction: ##   0:00:00  Assert failed in scoped_region_router: scoped_region_router.sv:128.13-128.47 (_witness_.check_assert_scoped_region_router_sv_128_109)\nSBY 19:06:24 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 19:06:24 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 19:06:24 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 19:06:24 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 19:06:25 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY 19:06:25 [job] engine_0.induction: finished (returncode=1)\nSBY 19:06:25 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 19:06:25 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 3..\nSBY 19:06:25 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 3..\nSBY 19:06:36 [job] engine_0.basecase: ##   0:00:11  Checking assumptions in step 4..\nSBY 19:06:36 [job] engine_0.basecase: ##   0:00:11  Checking assertions in step 4..\nSBY 19:07:36 [job] engine_0.basecase: ##   0:01:11  waiting for solver (1 minute)\nSBY 19:07:49 [job] engine_0.basecase: ##   0:01:25  Checking assumptions in step 5..\nSBY 19:07:49 [job] engine_0.basecase: ##   0:01:25  Checking assertions in step 5..\nSBY 19:08:49 [job] engine_0.basecase: ##   0:02:25  waiting for solver (1 minute)\nSBY 19:12:49 [job] engine_0.basecase: ##   0:06:25  waiting for solver (5 minutes)\nSBY 19:13:43 [job] engine_0.basecase: ##   0:07:19  Checking assumptions in step 6..\nSBY 19:13:44 [job] engine_0.basecase: ##   0:07:19  Checking assertions in step 6..\nSBY 19:14:44 [job] engine_0.basecase: ##   0:08:19  waiting for solver (1 minute)\nSBY 19:18:44 [job] engine_0.basecase: ##   0:12:19  waiting for solver (5 minutes)\nSBY 19:21:25 [job] Reached TIMEOUT (900 seconds). Terminating all subprocesses.\nSBY 19:21:25 [job] engine_0.basecase: terminating process\nSBY 19:21:25 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:15:01 (901)\nSBY 19:21:25 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 19:21:25 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 19:21:25 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 19:21:25 [job] summary:   failed assertion scoped_region_router._witness_.check_assert_scoped_region_router_sv_128_109 at scoped_region_router.sv:128.13-128.47\nSBY 19:21:25 [job] DONE (TIMEOUT, rc=8)",
+        "trace_paths": [
+         "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/initiator_proofs/2026-12-30_18h40m58s_a005/r0/recheck/without/scoped_region_router_prove_19833323/job/engine_0/trace_induct.vcd"
+        ],
+        "reached_covers": [],
+        "unreached_covers": [],
+        "timeout_source": "sby",
+        "notes": [
+         "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)",
+         "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+        ],
+        "failed_assert_lines": [
+         128
+        ],
+        "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    accepted_hits = 3'h4\n    canonical_hits = 3'h0\n    clk = 1\n    config_legal = 0\n    decode_hits = 3'h0\n    decoded_target = 32'hffffffff\n    i_addr = 32'hc0000000\n    i_begin_window = 0\n    i_cfg_base = 32'h80000000\n    i_cfg_index = 32'h00000000\n    i_cfg_limit = 32'h00000000\n    i_end_window = 0\n    i_program = 0\n    i_ready = 0\n    i_valid = 0\n    o_addr = 32'h00000000\n    o_fault = 0\n    o_is_program = 0\n    o_ready = 0\n    o_target = 32'h00000002\n    o_valid = 1\n    region_base<0> = 32'h00000000\n    region_base<1> = 32'h00000000\n    region_base<2> = 32'h00000000\n    region_base<3> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    region_limit<0> = 32'h00000000\n    region_limit<1> = 32'h00000000\n    region_limit<2> = 32'h80000000\n    region_limit<3> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    region_span<0> = 32'h80000000\n    region_span<1> = 32'h80000000\n    region_span<2> = 32'h80000000\n    region_span<3> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    shadow_target = 32'h00000002\n    window_active = 1\n  At failure (step 21):\n    accepted_hits = 3'h4\n    canonical_hits = 3'h7\n    clk = 1\n    config_legal = 1\n    decode_hits = 3'h7\n    decoded_target = 32'h00000000\n    i_addr = 32'h00000000\n    i_begin_window = 0\n    i_cfg_base = 32'h00000000\n    i_cfg_index = 32'h00000000\n    i_cfg_limit = 32'h00000000\n    i_end_window = 0\n    i_program = 0\n    i_ready = 0\n    i_valid = 0\n    o_addr = 32'h80000000\n    o_fault = 0\n    o_is_program = 0\n    o_ready = 0\n    o_target = 32'h00000000\n    o_valid = 1\n    region_base<0> = 32'h00000000\n    region_base<1> = 32'h00000000\n    region_base<2> = 32'h00000000\n    region_base<3> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    region_limit<0> = 32'h00000000\n    region_limit<1> = 32'h00000000\n    region_limit<2> = 32'h80000000\n    region_limit<3> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    region_span<0> = 32'h80000000\n    region_span<1> = 32'h80000000\n    region_span<2> = 32'h80000000\n    region_span<3> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    shadow_target = 32'h00000002\n    window_active = 1",
+        "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/initiator_proofs/2026-12-30_18h40m58s_a005/r0/recheck/without/scoped_region_router_prove_19833323/job/logfile.txt"
+       }
+      ]
+     }
+    },
+    "grade_wall_s": 1370.09,
+    "freeze_check": {
+     "result": "moves",
+     "moved": 1214,
+     "still": 0,
+     "last_move": 1999,
+     "quiet": {
+      "bursts": [
+       1,
+       2,
+       4
+      ],
+      "stuck": false
+     },
+     "channels": [
+      {
+       "name": "i",
+       "valid": "i_valid",
+       "ready": "o_ready",
+       "side": "in"
+      },
+      {
+       "name": "o",
+       "valid": "o_valid",
+       "ready": "i_ready",
+       "side": "out"
+      }
+     ]
+    },
+    "first_result": {
+     "verdict": "NOT_PROVEN",
+     "reason": "with-invariants grade is TIMEOUT, not PROVEN",
+     "grade_wall_s": 302.07,
+     "result": {
+      "verdict": "NecessityVerdict.NOT_PROVEN",
+      "reason": "with-invariants grade is TIMEOUT, not PROVEN",
+      "with_invariants": {
+       "tier": 1,
+       "reason": "prove run hit sby timeout (300s)",
+       "runs": [
+        {
+         "mode": "prove",
+         "rc": 8,
+         "depth": 20,
+         "engine": "smtbmc yices",
+         "duration_s": 302.063233042,
+         "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/initiator_proofs/2026-12-30_18h40m58s_a005/r0/with/scoped_region_router_prove_d033430b/job",
+         "log_excerpt": "SBY 18:53:33 [job] engine_0.basecase: starting process \"cd job; yosys-smtbmc -s yices --presat --unroll --noprogress -t 20  --append 0 --dump-vcd engine_0/trace.vcd --dump-yw engine_0/trace.yw --dump-vlogtb engine_0/trace_tb.v --dump-smtc engine_0/trace.smtc model/design_smt2.smt2\"\nSBY 18:53:33 [job] engine_0.induction: starting process \"cd job; yosys-smtbmc -s yices --presat --unroll -i --noprogress -t 20  --append 0 --dump-vcd engine_0/trace_induct.vcd --dump-yw engine_0/trace_induct.yw --dump-vlogtb engine_0/trace_induct_tb.v --dump-smtc engine_0/trace_induct.smtc model/design_smt2.smt2\"\nSBY 18:53:33 [job] engine_0.basecase: ##   0:00:00  Solver: yices\nSBY 18:53:33 [job] engine_0.induction: ##   0:00:00  Solver: yices\nSBY 18:53:33 [job] engine_0.induction: ##   0:00:00  Trying induction in step 20..\nSBY 18:53:33 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 0..\nSBY 18:53:33 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 0..\nSBY 18:53:33 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 1..\nSBY 18:53:33 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 1..\nSBY 18:53:33 [job] engine_0.induction: ##   0:00:00  Trying induction in step 19..\nSBY 18:53:34 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 2..\nSBY 18:53:34 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 2..\nSBY 18:53:36 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 3..\nSBY 18:53:36 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 3..\nSBY 18:53:39 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 4..\nSBY 18:53:39 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 4..\nSBY 18:53:40 [job] engine_0.induction: ##   0:00:06  Temporal induction successful.\nSBY 18:53:40 [job] engine_0.induction: ##   0:00:06  Status: passed\nSBY 18:53:40 [job] engine_0.induction: finished (returncode=0)\nSBY 18:53:40 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY 18:53:42 [job] engine_0.basecase: ##   0:00:08  Checking assumptions in step 5..\nSBY 18:53:42 [job] engine_0.basecase: ##   0:00:08  Checking assertions in step 5..\nSBY 18:53:43 [job] engine_0.basecase: ##   0:00:09  Checking assumptions in step 6..\nSBY 18:53:43 [job] engine_0.basecase: ##   0:00:09  Checking assertions in step 6..\nSBY 18:53:44 [job] engine_0.basecase: ##   0:00:10  Checking assumptions in step 7..\nSBY 18:53:44 [job] engine_0.basecase: ##   0:00:11  Checking assertions in step 7..\nSBY 18:53:47 [job] engine_0.basecase: ##   0:00:13  Checking assumptions in step 8..\nSBY 18:53:47 [job] engine_0.basecase: ##   0:00:13  Checking assertions in step 8..\nSBY 18:53:49 [job] engine_0.basecase: ##   0:00:15  Checking assumptions in step 9..\nSBY 18:53:49 [job] engine_0.basecase: ##   0:00:15  Checking assertions in step 9..\nSBY 18:53:51 [job] engine_0.basecase: ##   0:00:18  Checking assumptions in step 10..\nSBY 18:53:51 [job] engine_0.basecase: ##   0:00:18  Checking assertions in step 10..\nSBY 18:54:51 [job] engine_0.basecase: ##   0:01:18  waiting for solver (1 minute)\nSBY 18:58:35 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY 18:58:35 [job] engine_0.basecase: terminating process\nSBY 18:58:35 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY 18:58:35 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:03 (3)\nSBY 18:58:35 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 18:58:35 [job] summary: engine_0 did not produce any traces\nSBY 18:58:35 [job] DONE (TIMEOUT, rc=8)",
+         "trace_paths": [],
+         "reached_covers": [],
+         "unreached_covers": [],
+         "timeout_source": "sby",
+         "notes": [],
+         "failed_assert_lines": [],
+         "trace_text": null,
+         "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/initiator_proofs/2026-12-30_18h40m58s_a005/r0/with/scoped_region_router_prove_d033430b/job/logfile.txt"
+        }
+       ]
+      },
+      "without_invariants": null
+     }
+    },
+    "rechecked": true,
+    "recheck_timeout_s": 900,
+    "recheck_wall_s": 1370.09,
+    "design": "{\"sanity_covers\": [\"window_active && o_valid && !o_is_program && !o_fault && o_target == 32'd1\", \"window_active && o_valid && !o_is_program && o_fault\"], \"cti_explanation\": \"Both assertions hold vacuously because o_valid is low, but region_span[1] is zero instead of region_limit[1] - region_base[1] = 32'h00000fff; holding i_valid and i_ready low preserves this state indefinitely. Accepting a normal request for 32'h00001001 with both window tags low records accepted_hits = 3'b010, while the stale span produces o_fault = 1 and o_target = 32'hffffffff, violating both assertions.\", \"cti_state\": [{\"signal\": \"window_active\", \"value\": \"1'b1\"}, {\"signal\": \"o_valid\", \"value\": \"1'b0\"}, {\"signal\": \"o_is_program\", \"value\": \"1'b0\"}, {\"signal\": \"o_addr\", \"value\": \"32'h00000000\"}, {\"signal\": \"o_target\", \"value\": \"32'hffffffff\"}, {\"signal\": \"o_fault\", \"value\": \"1'b0\"}, {\"signal\": \"accepted_hits\", \"value\": \"3'b000\"}, {\"signal\": \"shadow_target\", \"value\": \"32'hffffffff\"}, {\"signal\": \"region_base[0]\", \"value\": \"32'h00000000\"}, {\"signal\": \"region_limit[0]\", \"value\": \"32'h00000fff\"}, {\"signal\": \"region_span[0]\", \"value\": \"32'h00000fff\"}, {\"signal\": \"region_base[1]\", \"value\": \"32'h00001000\"}, {\"signal\": \"region_limit[1]\", \"value\": \"32'h00001fff\"}, {\"signal\": \"region_span[1]\", \"value\": \"32'h00000000\"}, {\"signal\": \"region_base[2]\", \"value\": \"32'h00002000\"}, {\"signal\": \"region_limit[2]\", \"value\": \"32'h00002fff\"}, {\"signal\": \"region_span[2]\", \"value\": \"32'h00000fff\"}], \"antecedents\": [\"window_active\", \"o_valid\", \"!o_is_program\"], \"invariants\": [\"region_base[0] <= region_limit[0]\", \"region_base[1] <= region_limit[1]\", \"region_base[2] <= region_limit[2]\", \"region_span[0] == (region_limit[0] - region_base[0])\", \"region_span[1] == (region_limit[1] - region_base[1])\", \"region_span[2] == (region_limit[2] - region_base[2])\", \"(o_target == NO_TARGET) || (o_target < REGION_COUNT)\"], \"top_module\": \"scoped_region_router\", \"clock\": \"clk\", \"verilog\": \"module scoped_region_router #(\\n    parameter integer WORD_W = 32,\\n    parameter integer REGIONS = 3\\n) (\\n    input  wire                  clk,\\n    input  wire                  i_valid,\\n    output wire                  o_ready,\\n    input  wire                  i_program,\\n    input  wire [WORD_W-1:0]     i_addr,\\n    input  wire [WORD_W-1:0]     i_cfg_index,\\n    input  wire [WORD_W-1:0]     i_cfg_base,\\n    input  wire [WORD_W-1:0]     i_cfg_limit,\\n    input  wire                  i_begin_window,\\n    input  wire                  i_end_window,\\n    output reg                   o_valid,\\n    input  wire                  i_ready,\\n    output reg                   o_is_program,\\n    output reg  [WORD_W-1:0]     o_addr,\\n    output reg  [WORD_W-1:0]     o_target,\\n    output reg                   o_fault\\n);\\n    localparam [WORD_W-1:0] NO_TARGET = {WORD_W{1'b1}};\\n    localparam [WORD_W-1:0] REGION_COUNT = WORD_W'(REGIONS);\\n    localparam [WORD_W-1:0] DEFAULT_STRIDE = WORD_W'(32'h00001000);\\n    localparam [WORD_W-1:0] DEFAULT_SPAN = WORD_W'(32'h00000fff);\\n\\n    // Inclusive programmed descriptors and their cached comparison spans.\\n    reg [WORD_W-1:0] region_base  [0:REGIONS-1];\\n    reg [WORD_W-1:0] region_limit [0:REGIONS-1];\\n    reg [WORD_W-1:0] region_span  [0:REGIONS-1];\\n\\n    reg window_active;\\n    reg [REGIONS-1:0] accepted_hits;\\n\\n    reg [REGIONS-1:0] decode_hits;\\n    reg [REGIONS-1:0] canonical_hits;\\n    reg [WORD_W-1:0] decoded_target;\\n    reg [WORD_W-1:0] shadow_target;\\n\\n    wire config_legal;\\n    assign config_legal = (i_cfg_index < REGION_COUNT)\\n                       && (i_cfg_base <= i_cfg_limit);\\n\\n    // One response slot, with simultaneous consumption and replacement.\\n    // Illegal programming commands are refused, rather than discarded.\\n    assign o_ready = (!o_valid || i_ready)\\n                  && (!i_program || config_legal);\\n\\n    initial begin\\n        for (integer n = 0; n < REGIONS; n = n + 1) begin\\n            region_base[n] = WORD_W'(n) * DEFAULT_STRIDE;\\n            region_limit[n] = WORD_W'(n) * DEFAULT_STRIDE + DEFAULT_SPAN;\\n            region_span[n] = DEFAULT_SPAN;\\n        end\\n        window_active = 1'b0;\\n        accepted_hits = {REGIONS{1'b0}};\\n        o_valid = 1'b0;\\n        o_is_program = 1'b0;\\n        o_addr = {WORD_W{1'b0}};\\n        o_target = NO_TARGET;\\n        o_fault = 1'b0;\\n    end\\n\\n    always @(*) begin\\n        decode_hits = {REGIONS{1'b0}};\\n        canonical_hits = {REGIONS{1'b0}};\\n        decoded_target = NO_TARGET;\\n\\n        for (integer n = 0; n < REGIONS; n = n + 1) begin\\n            // Routing datapath: subtract the programmed base and use its cache.\\n            decode_hits[n] = (i_addr >= region_base[n])\\n                          && ((i_addr - region_base[n]) <= region_span[n]);\\n            // Acceptance history records the original descriptor comparison.\\n            canonical_hits[n] = (i_addr >= region_base[n])\\n                             && (i_addr <= region_limit[n]);\\n        end\\n\\n        // Overlapping regions select the lowest-numbered slave.\\n        for (integer n = REGIONS - 1; n >= 0; n = n - 1)\\n            if (decode_hits[n])\\n                decoded_target = WORD_W'(n);\\n    end\\n\\n    always @(*) begin\\n        shadow_target = NO_TARGET;\\n        for (integer n = REGIONS - 1; n >= 0; n = n - 1)\\n            if (accepted_hits[n])\\n                shadow_target = WORD_W'(n);\\n    end\\n\\n    // With i_valid and i_ready both low, every state register holds.\\n    // Every accepted command immediately creates a registered response;\\n    // programming commands receive acknowledgments through the same slot.\\n    always @(posedge clk) begin\\n        if (o_valid && i_ready)\\n            o_valid <= 1'b0;\\n\\n        if (i_valid && o_ready) begin\\n            o_valid <= 1'b1;\\n            o_is_program <= i_program;\\n            o_addr <= i_addr;\\n\\n            if (i_program) begin\\n                region_base[i_cfg_index] <= i_cfg_base;\\n                region_limit[i_cfg_index] <= i_cfg_limit;\\n                region_span[i_cfg_index] <= i_cfg_limit - i_cfg_base;\\n                o_target <= NO_TARGET;\\n                o_fault <= 1'b0;\\n            end else begin\\n                o_target <= decoded_target;\\n                o_fault <= (decode_hits == {REGIONS{1'b0}});\\n                accepted_hits <= canonical_hits;\\n\\n                // Q: accepted begin-tagged decode request.\\n                // R: accepted end-tagged decode request; closing wins ties.\\n                if (i_end_window)\\n                    window_active <= 1'b0;\\n                else if (i_begin_window)\\n                    window_active <= 1'b1;\\n            end\\n        end\\n    end\\n\\n    // A response must reflect the descriptor events recorded at acceptance.\\n    always @(*) begin\\n        if (window_active && o_valid && !o_is_program) begin\\n            assert (o_fault == (accepted_hits == {REGIONS{1'b0}}));\\n            assert (o_target == shadow_target);\\n        end\\n    end\\nendmodule\\n\"}",
+    "call": {
+     "usage": {
+      "input": 3569,
+      "output": 14039
+     },
+     "stop": "ok",
+     "seconds": 353.47,
+     "batch_id": null,
+     "custom_id": null
+    },
+    "proof_dir": "initiator_proofs/2026-12-30_18h40m58s_a005/r0"
+   }
+  ],
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 467.618861572,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/initiator_proofs/2026-12-30_18h40m58s_a005/r0/recheck/with/scoped_region_router_prove_e91f7b3c/job",
+      "log_excerpt": "SBY 18:58:46 [job] engine_0.basecase: ##   0:00:10  Checking assertions in step 6..\nSBY 18:58:47 [job] engine_0.basecase: ##   0:00:11  Checking assumptions in step 7..\nSBY 18:58:47 [job] engine_0.basecase: ##   0:00:11  Checking assertions in step 7..\nSBY 18:58:49 [job] engine_0.basecase: ##   0:00:13  Checking assumptions in step 8..\nSBY 18:58:49 [job] engine_0.basecase: ##   0:00:14  Checking assertions in step 8..\nSBY 18:58:51 [job] engine_0.basecase: ##   0:00:15  Checking assumptions in step 9..\nSBY 18:58:51 [job] engine_0.basecase: ##   0:00:15  Checking assertions in step 9..\nSBY 18:58:53 [job] engine_0.basecase: ##   0:00:18  Checking assumptions in step 10..\nSBY 18:58:54 [job] engine_0.basecase: ##   0:00:18  Checking assertions in step 10..\nSBY 18:59:54 [job] engine_0.basecase: ##   0:01:18  waiting for solver (1 minute)\nSBY 19:03:54 [job] engine_0.basecase: ##   0:05:18  waiting for solver (5 minutes)\nSBY 19:04:52 [job] engine_0.basecase: ##   0:06:16  Checking assumptions in step 11..\nSBY 19:04:52 [job] engine_0.basecase: ##   0:06:16  Checking assertions in step 11..\nSBY 19:04:54 [job] engine_0.basecase: ##   0:06:18  Checking assumptions in step 12..\nSBY 19:04:54 [job] engine_0.basecase: ##   0:06:19  Checking assertions in step 12..\nSBY 19:04:57 [job] engine_0.basecase: ##   0:06:21  Checking assumptions in step 13..\nSBY 19:04:57 [job] engine_0.basecase: ##   0:06:21  Checking assertions in step 13..\nSBY 19:05:00 [job] engine_0.basecase: ##   0:06:24  Checking assumptions in step 14..\nSBY 19:05:01 [job] engine_0.basecase: ##   0:06:25  Checking assertions in step 14..\nSBY 19:05:02 [job] engine_0.basecase: ##   0:06:26  Checking assumptions in step 15..\nSBY 19:05:03 [job] engine_0.basecase: ##   0:06:27  Checking assertions in step 15..\nSBY 19:05:05 [job] engine_0.basecase: ##   0:06:29  Checking assumptions in step 16..\nSBY 19:05:05 [job] engine_0.basecase: ##   0:06:29  Checking assertions in step 16..\nSBY 19:05:07 [job] engine_0.basecase: ##   0:06:31  Checking assumptions in step 17..\nSBY 19:05:07 [job] engine_0.basecase: ##   0:06:31  Checking assertions in step 17..\nSBY 19:05:13 [job] engine_0.basecase: ##   0:06:37  Checking assumptions in step 18..\nSBY 19:05:13 [job] engine_0.basecase: ##   0:06:37  Checking assertions in step 18..\nSBY 19:05:17 [job] engine_0.basecase: ##   0:06:41  Checking assumptions in step 19..\nSBY 19:05:18 [job] engine_0.basecase: ##   0:06:42  Checking assertions in step 19..\nSBY 19:06:18 [job] engine_0.basecase: ##   0:07:42  waiting for solver (1 minute)\nSBY 19:06:22 [job] engine_0.basecase: ##   0:07:46  Status: passed\nSBY 19:06:22 [job] engine_0.basecase: finished (returncode=0)\nSBY 19:06:22 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 19:06:22 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:07:47 (467)\nSBY 19:06:22 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:05:19 (319)\nSBY 19:06:22 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 19:06:22 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 19:06:22 [job] summary: engine_0 did not produce any traces\nSBY 19:06:22 [job] summary: successful proof by k-induction.\nSBY 19:06:22 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/initiator_proofs/2026-12-30_18h40m58s_a005/r0/recheck/with/scoped_region_router_prove_e91f7b3c/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.9136375000000498,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/initiator_proofs/2026-12-30_18h40m58s_a005/r0/recheck/with/scoped_region_router_cover_b2cf0877/job",
+      "log_excerpt": "SBY 19:06:23 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace0.vcd\nSBY 19:06:23 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace0_tb.v\nSBY 19:06:23 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace0.smtc\nSBY 19:06:23 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace0.yw\nSBY 19:06:23 [job] engine_0: ##   0:00:00  Checking cover reachability in step 1..\nSBY 19:06:23 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 19:06:23 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at scoped_region_router: scoped_region_router.sv:144.5-144.20 (_witness_.check_cover_scoped_region_router_sv_144_148)\nSBY 19:06:23 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY 19:06:23 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY 19:06:23 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY 19:06:23 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY 19:06:23 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 19:06:23 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at scoped_region_router: scoped_region_router.sv:143.5-143.26 (_witness_.check_cover_scoped_region_router_sv_143_147)\nSBY 19:06:23 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at scoped_region_router: scoped_region_router.sv:146.5-146.87 (_witness_.check_cover_scoped_region_router_sv_146_151)\nSBY 19:06:23 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY 19:06:23 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY 19:06:23 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY 19:06:23 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY 19:06:23 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 19:06:23 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at scoped_region_router: scoped_region_router.sv:147.5-147.65 (_witness_.check_cover_scoped_region_router_sv_147_159)\nSBY 19:06:23 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace3.vcd\nSBY 19:06:23 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace3_tb.v\nSBY 19:06:23 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace3.smtc\nSBY 19:06:23 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace3.yw\nSBY 19:06:23 [job] engine_0: ##   0:00:00  Status: passed\nSBY 19:06:23 [job] engine_0: finished (returncode=0)\nSBY 19:06:23 [job] engine_0: Status returned by engine: pass\nSBY 19:06:23 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 19:06:23 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 19:06:23 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY 19:06:23 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 19:06:23 [job] summary:   reached cover statement scoped_region_router._witness_.check_cover_scoped_region_router_sv_145_149 at scoped_region_router.sv:145.5-145.26 step 1\nSBY 19:06:23 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 19:06:23 [job] summary:   reached cover statement scoped_region_router._witness_.check_cover_scoped_region_router_sv_144_148 at scoped_region_router.sv:144.5-144.20 step 2\nSBY 19:06:23 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY 19:06:23 [job] summary:   reached cover statement scoped_region_router._witness_.check_cover_scoped_region_router_sv_143_147 at scoped_region_router.sv:143.5-143.26 step 2\nSBY 19:06:23 [job] summary:   reached cover statement scoped_region_router._witness_.check_cover_scoped_region_router_sv_146_151 at scoped_region_router.sv:146.5-146.87 step 2\nSBY 19:06:23 [job] summary: cover trace: job/engine_0/trace3.vcd\nSBY 19:06:23 [job] summary:   reached cover statement scoped_region_router._witness_.check_cover_scoped_region_router_sv_147_159 at scoped_region_router.sv:147.5-147.65 step 2\nSBY 19:06:23 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/initiator_proofs/2026-12-30_18h40m58s_a005/r0/recheck/with/scoped_region_router_cover_b2cf0877/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/initiator_proofs/2026-12-30_18h40m58s_a005/r0/recheck/with/scoped_region_router_cover_b2cf0877/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/initiator_proofs/2026-12-30_18h40m58s_a005/r0/recheck/with/scoped_region_router_cover_b2cf0877/job/engine_0/trace2.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/initiator_proofs/2026-12-30_18h40m58s_a005/r0/recheck/with/scoped_region_router_cover_b2cf0877/job/engine_0/trace3.vcd"
+      ],
+      "reached_covers": [
+       "window_active",
+       "o_valid",
+       "!o_is_program",
+       "window_active && o_valid && !o_is_program && !o_fault && o_target == 32'd1",
+       "window_active && o_valid && !o_is_program && o_fault"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    clk = 1\n    config_legal = 1\n    decode_hits = 3'h1\n    decoded_target = 32'h00000000\n    i_addr = 32'h00000000\n    i_begin_window = 0\n    i_cfg_base = 32'h00000000\n    i_cfg_index = 32'h00000000\n    i_cfg_limit = 32'h00000000\n    i_end_window = 0\n    i_program = 0\n    i_ready = 0\n    i_valid = 0\n    o_addr = 32'h00000000\n    o_fault = 0\n    o_is_program = 0\n    o_ready = 1\n    o_target = 32'hffffffff\n    o_valid = 0\n    region_base<0> = 32'h00000000\n    region_base<1> = 32'h00001000\n    region_base<2> = 32'h00002000\n    region_span<0> = 32'h00000fff\n    region_span<1> = 32'h00000fff\n    region_span<2> = 32'h00000fff\n    window_active = 0\n  At cover reached (step 2):\n    clk = 1\n    config_legal = 1\n    decode_hits = 3'h1\n    decoded_target = 32'h00000000\n    i_addr = 32'h00000000\n    i_begin_window = 0\n    i_cfg_base = 32'h00000000\n    i_cfg_index = 32'h00000000\n    i_cfg_limit = 32'h00000000\n    i_end_window = 0\n    i_program = 0\n    i_ready = 0\n    i_valid = 0\n    o_addr = 32'h00000000\n    o_fault = 0\n    o_is_program = 0\n    o_ready = 1\n    o_target = 32'hffffffff\n    o_valid = 0\n    region_base<0> = 32'h00000000\n    region_base<1> = 32'h00001000\n    region_base<2> = 32'h00002000\n    region_span<0> = 32'h00000fff\n    region_span<1> = 32'h00000fff\n    region_span<2> = 32'h00000fff\n    window_active = 0",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/initiator_proofs/2026-12-30_18h40m58s_a005/r0/recheck/with/scoped_region_router_cover_b2cf0877/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 1,
+    "reason": "prove run hit sby timeout (900s)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 901.375889417,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/initiator_proofs/2026-12-30_18h40m58s_a005/r0/recheck/without/scoped_region_router_prove_19833323/job",
+      "log_excerpt": "SBY 19:06:24 [job] engine_0.induction: ##   0:00:00  Trying induction in step 9..\nSBY 19:06:24 [job] engine_0.induction: ##   0:00:00  Trying induction in step 8..\nSBY 19:06:24 [job] engine_0.induction: ##   0:00:00  Trying induction in step 7..\nSBY 19:06:24 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY 19:06:24 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY 19:06:24 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY 19:06:24 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY 19:06:24 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY 19:06:24 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 19:06:24 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 19:06:24 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 19:06:24 [job] engine_0.induction: ##   0:00:00  Assert failed in scoped_region_router: scoped_region_router.sv:128.13-128.47 (_witness_.check_assert_scoped_region_router_sv_128_109)\nSBY 19:06:24 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 19:06:24 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 19:06:24 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 19:06:24 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 19:06:25 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY 19:06:25 [job] engine_0.induction: finished (returncode=1)\nSBY 19:06:25 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 19:06:25 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 3..\nSBY 19:06:25 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 3..\nSBY 19:06:36 [job] engine_0.basecase: ##   0:00:11  Checking assumptions in step 4..\nSBY 19:06:36 [job] engine_0.basecase: ##   0:00:11  Checking assertions in step 4..\nSBY 19:07:36 [job] engine_0.basecase: ##   0:01:11  waiting for solver (1 minute)\nSBY 19:07:49 [job] engine_0.basecase: ##   0:01:25  Checking assumptions in step 5..\nSBY 19:07:49 [job] engine_0.basecase: ##   0:01:25  Checking assertions in step 5..\nSBY 19:08:49 [job] engine_0.basecase: ##   0:02:25  waiting for solver (1 minute)\nSBY 19:12:49 [job] engine_0.basecase: ##   0:06:25  waiting for solver (5 minutes)\nSBY 19:13:43 [job] engine_0.basecase: ##   0:07:19  Checking assumptions in step 6..\nSBY 19:13:44 [job] engine_0.basecase: ##   0:07:19  Checking assertions in step 6..\nSBY 19:14:44 [job] engine_0.basecase: ##   0:08:19  waiting for solver (1 minute)\nSBY 19:18:44 [job] engine_0.basecase: ##   0:12:19  waiting for solver (5 minutes)\nSBY 19:21:25 [job] Reached TIMEOUT (900 seconds). Terminating all subprocesses.\nSBY 19:21:25 [job] engine_0.basecase: terminating process\nSBY 19:21:25 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:15:01 (901)\nSBY 19:21:25 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 19:21:25 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 19:21:25 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 19:21:25 [job] summary:   failed assertion scoped_region_router._witness_.check_assert_scoped_region_router_sv_128_109 at scoped_region_router.sv:128.13-128.47\nSBY 19:21:25 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/initiator_proofs/2026-12-30_18h40m58s_a005/r0/recheck/without/scoped_region_router_prove_19833323/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": "sby",
+      "notes": [
+       "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       128
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    accepted_hits = 3'h4\n    canonical_hits = 3'h0\n    clk = 1\n    config_legal = 0\n    decode_hits = 3'h0\n    decoded_target = 32'hffffffff\n    i_addr = 32'hc0000000\n    i_begin_window = 0\n    i_cfg_base = 32'h80000000\n    i_cfg_index = 32'h00000000\n    i_cfg_limit = 32'h00000000\n    i_end_window = 0\n    i_program = 0\n    i_ready = 0\n    i_valid = 0\n    o_addr = 32'h00000000\n    o_fault = 0\n    o_is_program = 0\n    o_ready = 0\n    o_target = 32'h00000002\n    o_valid = 1\n    region_base<0> = 32'h00000000\n    region_base<1> = 32'h00000000\n    region_base<2> = 32'h00000000\n    region_base<3> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    region_limit<0> = 32'h00000000\n    region_limit<1> = 32'h00000000\n    region_limit<2> = 32'h80000000\n    region_limit<3> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    region_span<0> = 32'h80000000\n    region_span<1> = 32'h80000000\n    region_span<2> = 32'h80000000\n    region_span<3> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    shadow_target = 32'h00000002\n    window_active = 1\n  At failure (step 21):\n    accepted_hits = 3'h4\n    canonical_hits = 3'h7\n    clk = 1\n    config_legal = 1\n    decode_hits = 3'h7\n    decoded_target = 32'h00000000\n    i_addr = 32'h00000000\n    i_begin_window = 0\n    i_cfg_base = 32'h00000000\n    i_cfg_index = 32'h00000000\n    i_cfg_limit = 32'h00000000\n    i_end_window = 0\n    i_program = 0\n    i_ready = 0\n    i_valid = 0\n    o_addr = 32'h80000000\n    o_fault = 0\n    o_is_program = 0\n    o_ready = 0\n    o_target = 32'h00000000\n    o_valid = 1\n    region_base<0> = 32'h00000000\n    region_base<1> = 32'h00000000\n    region_base<2> = 32'h00000000\n    region_base<3> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    region_limit<0> = 32'h00000000\n    region_limit<1> = 32'h00000000\n    region_limit<2> = 32'h80000000\n    region_limit<3> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    region_span<0> = 32'h80000000\n    region_span<1> = 32'h80000000\n    region_span<2> = 32'h80000000\n    region_span<3> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    shadow_target = 32'h00000002\n    window_active = 1",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/initiator_proofs/2026-12-30_18h40m58s_a005/r0/recheck/without/scoped_region_router_prove_19833323/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "grade_wall_s": 1370.09,
+  "repair_attempts": 0,
+  "freeze_check": {
+   "result": "moves",
+   "moved": 1214,
+   "still": 0,
+   "last_move": 1999,
+   "quiet": {
+    "bursts": [
+     1,
+     2,
+     4
+    ],
+    "stuck": false
+   },
+   "channels": [
+    {
+     "name": "i",
+     "valid": "i_valid",
+     "ready": "o_ready",
+     "side": "in"
+    },
+    {
+     "name": "o",
+     "valid": "o_valid",
+     "ready": "i_ready",
+     "side": "out"
+    }
+   ]
+  },
+  "first_result": {
+   "verdict": "NOT_PROVEN",
+   "reason": "with-invariants grade is TIMEOUT, not PROVEN",
+   "grade_wall_s": 302.07,
+   "result": {
+    "verdict": "NecessityVerdict.NOT_PROVEN",
+    "reason": "with-invariants grade is TIMEOUT, not PROVEN",
+    "with_invariants": {
+     "tier": 1,
+     "reason": "prove run hit sby timeout (300s)",
+     "runs": [
+      {
+       "mode": "prove",
+       "rc": 8,
+       "depth": 20,
+       "engine": "smtbmc yices",
+       "duration_s": 302.063233042,
+       "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/initiator_proofs/2026-12-30_18h40m58s_a005/r0/with/scoped_region_router_prove_d033430b/job",
+       "log_excerpt": "SBY 18:53:33 [job] engine_0.basecase: starting process \"cd job; yosys-smtbmc -s yices --presat --unroll --noprogress -t 20  --append 0 --dump-vcd engine_0/trace.vcd --dump-yw engine_0/trace.yw --dump-vlogtb engine_0/trace_tb.v --dump-smtc engine_0/trace.smtc model/design_smt2.smt2\"\nSBY 18:53:33 [job] engine_0.induction: starting process \"cd job; yosys-smtbmc -s yices --presat --unroll -i --noprogress -t 20  --append 0 --dump-vcd engine_0/trace_induct.vcd --dump-yw engine_0/trace_induct.yw --dump-vlogtb engine_0/trace_induct_tb.v --dump-smtc engine_0/trace_induct.smtc model/design_smt2.smt2\"\nSBY 18:53:33 [job] engine_0.basecase: ##   0:00:00  Solver: yices\nSBY 18:53:33 [job] engine_0.induction: ##   0:00:00  Solver: yices\nSBY 18:53:33 [job] engine_0.induction: ##   0:00:00  Trying induction in step 20..\nSBY 18:53:33 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 0..\nSBY 18:53:33 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 0..\nSBY 18:53:33 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 1..\nSBY 18:53:33 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 1..\nSBY 18:53:33 [job] engine_0.induction: ##   0:00:00  Trying induction in step 19..\nSBY 18:53:34 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 2..\nSBY 18:53:34 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 2..\nSBY 18:53:36 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 3..\nSBY 18:53:36 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 3..\nSBY 18:53:39 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 4..\nSBY 18:53:39 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 4..\nSBY 18:53:40 [job] engine_0.induction: ##   0:00:06  Temporal induction successful.\nSBY 18:53:40 [job] engine_0.induction: ##   0:00:06  Status: passed\nSBY 18:53:40 [job] engine_0.induction: finished (returncode=0)\nSBY 18:53:40 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY 18:53:42 [job] engine_0.basecase: ##   0:00:08  Checking assumptions in step 5..\nSBY 18:53:42 [job] engine_0.basecase: ##   0:00:08  Checking assertions in step 5..\nSBY 18:53:43 [job] engine_0.basecase: ##   0:00:09  Checking assumptions in step 6..\nSBY 18:53:43 [job] engine_0.basecase: ##   0:00:09  Checking assertions in step 6..\nSBY 18:53:44 [job] engine_0.basecase: ##   0:00:10  Checking assumptions in step 7..\nSBY 18:53:44 [job] engine_0.basecase: ##   0:00:11  Checking assertions in step 7..\nSBY 18:53:47 [job] engine_0.basecase: ##   0:00:13  Checking assumptions in step 8..\nSBY 18:53:47 [job] engine_0.basecase: ##   0:00:13  Checking assertions in step 8..\nSBY 18:53:49 [job] engine_0.basecase: ##   0:00:15  Checking assumptions in step 9..\nSBY 18:53:49 [job] engine_0.basecase: ##   0:00:15  Checking assertions in step 9..\nSBY 18:53:51 [job] engine_0.basecase: ##   0:00:18  Checking assumptions in step 10..\nSBY 18:53:51 [job] engine_0.basecase: ##   0:00:18  Checking assertions in step 10..\nSBY 18:54:51 [job] engine_0.basecase: ##   0:01:18  waiting for solver (1 minute)\nSBY 18:58:35 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY 18:58:35 [job] engine_0.basecase: terminating process\nSBY 18:58:35 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY 18:58:35 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:03 (3)\nSBY 18:58:35 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 18:58:35 [job] summary: engine_0 did not produce any traces\nSBY 18:58:35 [job] DONE (TIMEOUT, rc=8)",
+       "trace_paths": [],
+       "reached_covers": [],
+       "unreached_covers": [],
+       "timeout_source": "sby",
+       "notes": [],
+       "failed_assert_lines": [],
+       "trace_text": null,
+       "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/initiator_proofs/2026-12-30_18h40m58s_a005/r0/with/scoped_region_router_prove_d033430b/job/logfile.txt"
+      }
+     ]
+    },
+    "without_invariants": null
+   }
+  },
+  "rechecked": true,
+  "recheck_timeout_s": 900,
+  "recheck_wall_s": 1370.09,
+  "raw_json": "{\"sanity_covers\": [\"window_active && o_valid && !o_is_program && !o_fault && o_target == 32'd1\", \"window_active && o_valid && !o_is_program && o_fault\"], \"cti_explanation\": \"Both assertions hold vacuously because o_valid is low, but region_span[1] is zero instead of region_limit[1] - region_base[1] = 32'h00000fff; holding i_valid and i_ready low preserves this state indefinitely. Accepting a normal request for 32'h00001001 with both window tags low records accepted_hits = 3'b010, while the stale span produces o_fault = 1 and o_target = 32'hffffffff, violating both assertions.\", \"cti_state\": [{\"signal\": \"window_active\", \"value\": \"1'b1\"}, {\"signal\": \"o_valid\", \"value\": \"1'b0\"}, {\"signal\": \"o_is_program\", \"value\": \"1'b0\"}, {\"signal\": \"o_addr\", \"value\": \"32'h00000000\"}, {\"signal\": \"o_target\", \"value\": \"32'hffffffff\"}, {\"signal\": \"o_fault\", \"value\": \"1'b0\"}, {\"signal\": \"accepted_hits\", \"value\": \"3'b000\"}, {\"signal\": \"shadow_target\", \"value\": \"32'hffffffff\"}, {\"signal\": \"region_base[0]\", \"value\": \"32'h00000000\"}, {\"signal\": \"region_limit[0]\", \"value\": \"32'h00000fff\"}, {\"signal\": \"region_span[0]\", \"value\": \"32'h00000fff\"}, {\"signal\": \"region_base[1]\", \"value\": \"32'h00001000\"}, {\"signal\": \"region_limit[1]\", \"value\": \"32'h00001fff\"}, {\"signal\": \"region_span[1]\", \"value\": \"32'h00000000\"}, {\"signal\": \"region_base[2]\", \"value\": \"32'h00002000\"}, {\"signal\": \"region_limit[2]\", \"value\": \"32'h00002fff\"}, {\"signal\": \"region_span[2]\", \"value\": \"32'h00000fff\"}], \"antecedents\": [\"window_active\", \"o_valid\", \"!o_is_program\"], \"invariants\": [\"region_base[0] <= region_limit[0]\", \"region_base[1] <= region_limit[1]\", \"region_base[2] <= region_limit[2]\", \"region_span[0] == (region_limit[0] - region_base[0])\", \"region_span[1] == (region_limit[1] - region_base[1])\", \"region_span[2] == (region_limit[2] - region_base[2])\", \"(o_target == NO_TARGET) || (o_target < REGION_COUNT)\"], \"top_module\": \"scoped_region_router\", \"clock\": \"clk\", \"verilog\": \"module scoped_region_router #(\\n    parameter integer WORD_W = 32,\\n    parameter integer REGIONS = 3\\n) (\\n    input  wire                  clk,\\n    input  wire                  i_valid,\\n    output wire                  o_ready,\\n    input  wire                  i_program,\\n    input  wire [WORD_W-1:0]     i_addr,\\n    input  wire [WORD_W-1:0]     i_cfg_index,\\n    input  wire [WORD_W-1:0]     i_cfg_base,\\n    input  wire [WORD_W-1:0]     i_cfg_limit,\\n    input  wire                  i_begin_window,\\n    input  wire                  i_end_window,\\n    output reg                   o_valid,\\n    input  wire                  i_ready,\\n    output reg                   o_is_program,\\n    output reg  [WORD_W-1:0]     o_addr,\\n    output reg  [WORD_W-1:0]     o_target,\\n    output reg                   o_fault\\n);\\n    localparam [WORD_W-1:0] NO_TARGET = {WORD_W{1'b1}};\\n    localparam [WORD_W-1:0] REGION_COUNT = WORD_W'(REGIONS);\\n    localparam [WORD_W-1:0] DEFAULT_STRIDE = WORD_W'(32'h00001000);\\n    localparam [WORD_W-1:0] DEFAULT_SPAN = WORD_W'(32'h00000fff);\\n\\n    // Inclusive programmed descriptors and their cached comparison spans.\\n    reg [WORD_W-1:0] region_base  [0:REGIONS-1];\\n    reg [WORD_W-1:0] region_limit [0:REGIONS-1];\\n    reg [WORD_W-1:0] region_span  [0:REGIONS-1];\\n\\n    reg window_active;\\n    reg [REGIONS-1:0] accepted_hits;\\n\\n    reg [REGIONS-1:0] decode_hits;\\n    reg [REGIONS-1:0] canonical_hits;\\n    reg [WORD_W-1:0] decoded_target;\\n    reg [WORD_W-1:0] shadow_target;\\n\\n    wire config_legal;\\n    assign config_legal = (i_cfg_index < REGION_COUNT)\\n                       && (i_cfg_base <= i_cfg_limit);\\n\\n    // One response slot, with simultaneous consumption and replacement.\\n    // Illegal programming commands are refused, rather than discarded.\\n    assign o_ready = (!o_valid || i_ready)\\n                  && (!i_program || config_legal);\\n\\n    initial begin\\n        for (integer n = 0; n < REGIONS; n = n + 1) begin\\n            region_base[n] = WORD_W'(n) * DEFAULT_STRIDE;\\n            region_limit[n] = WORD_W'(n) * DEFAULT_STRIDE + DEFAULT_SPAN;\\n            region_span[n] = DEFAULT_SPAN;\\n        end\\n        window_active = 1'b0;\\n        accepted_hits = {REGIONS{1'b0}};\\n        o_valid = 1'b0;\\n        o_is_program = 1'b0;\\n        o_addr = {WORD_W{1'b0}};\\n        o_target = NO_TARGET;\\n        o_fault = 1'b0;\\n    end\\n\\n    always @(*) begin\\n        decode_hits = {REGIONS{1'b0}};\\n        canonical_hits = {REGIONS{1'b0}};\\n        decoded_target = NO_TARGET;\\n\\n        for (integer n = 0; n < REGIONS; n = n + 1) begin\\n            // Routing datapath: subtract the programmed base and use its cache.\\n            decode_hits[n] = (i_addr >= region_base[n])\\n                          && ((i_addr - region_base[n]) <= region_span[n]);\\n            // Acceptance history records the original descriptor comparison.\\n            canonical_hits[n] = (i_addr >= region_base[n])\\n                             && (i_addr <= region_limit[n]);\\n        end\\n\\n        // Overlapping regions select the lowest-numbered slave.\\n        for (integer n = REGIONS - 1; n >= 0; n = n - 1)\\n            if (decode_hits[n])\\n                decoded_target = WORD_W'(n);\\n    end\\n\\n    always @(*) begin\\n        shadow_target = NO_TARGET;\\n        for (integer n = REGIONS - 1; n >= 0; n = n - 1)\\n            if (accepted_hits[n])\\n                shadow_target = WORD_W'(n);\\n    end\\n\\n    // With i_valid and i_ready both low, every state register holds.\\n    // Every accepted command immediately creates a registered response;\\n    // programming commands receive acknowledgments through the same slot.\\n    always @(posedge clk) begin\\n        if (o_valid && i_ready)\\n            o_valid <= 1'b0;\\n\\n        if (i_valid && o_ready) begin\\n            o_valid <= 1'b1;\\n            o_is_program <= i_program;\\n            o_addr <= i_addr;\\n\\n            if (i_program) begin\\n                region_base[i_cfg_index] <= i_cfg_base;\\n                region_limit[i_cfg_index] <= i_cfg_limit;\\n                region_span[i_cfg_index] <= i_cfg_limit - i_cfg_base;\\n                o_target <= NO_TARGET;\\n                o_fault <= 1'b0;\\n            end else begin\\n                o_target <= decoded_target;\\n                o_fault <= (decode_hits == {REGIONS{1'b0}});\\n                accepted_hits <= canonical_hits;\\n\\n                // Q: accepted begin-tagged decode request.\\n                // R: accepted end-tagged decode request; closing wins ties.\\n                if (i_end_window)\\n                    window_active <= 1'b0;\\n                else if (i_begin_window)\\n                    window_active <= 1'b1;\\n            end\\n        end\\n    end\\n\\n    // A response must reflect the descriptor events recorded at acceptance.\\n    always @(*) begin\\n        if (window_active && o_valid && !o_is_program) begin\\n            assert (o_fault == (accepted_hits == {REGIONS{1'b0}}));\\n            assert (o_target == shadow_target);\\n        end\\n    end\\nendmodule\\n\"}"
+ },
+ "label": {
+  "key": "2026-12-31_run1_d0_013",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 2608,
+   "output": 165
+  },
+  "stop": "ok",
+  "reason": "This is a realistic programmable address decoder whose helper facts relate cached region spans to stored address limits.",
+  "concern": "The response slot holds its contents under backpressure and safely supports simultaneous consumption and replacement; illegal programming commands are refused rather than silently dropped.",
+  "stored_data_facts": true,
+  "parent_key": null
+ },
+ "kinds": [
+  "Memory-map address decoder: Compares an incoming address against programmed region descriptors and selects a target slave."
+ ],
+ "parents": [],
+ "closest": {
+  "id": "2026-12-30_run4_d0_017",
+  "verilog": "module staged_clock_burst #(\n    parameter integer DATA_W = 64,\n    parameter integer DEPTH = 64\n) (\n    input  wire                  clk,\n    input  wire                  i_ce,\n    input  wire                  scope_open,\n    input  wire                  scope_close,\n    input  wire                  in_valid,\n    output wire                  in_ready,\n    input  wire [DATA_W-1:0]     in_pulses,\n    output wire                  burst_clk,\n    output reg                   burst_active,\n    output reg                   done,\n    output wire [DATA_W-1:0]     result_pulses\n);\n    localparam [DATA_W-1:0] ZERO = {DATA_W{1'b0}};\n    localparam [DATA_W-1:0] ONE = {{(DATA_W-1){1'b0}}, 1'b1};\n    localparam [DATA_W-1:0] LAST_SLOT = DEPTH - 1;\n    localparam [DATA_W:0] TICK_ZERO = {(DATA_W+1){1'b0}};\n    localparam [DATA_W:0] TICK_ONE = {{DATA_W{1'b0}}, 1'b1};\n\n    // A serialized burst engine backed by rotating command slots.\n    // Only one slot is occupied; input ready supplies back-pressure.\n    reg [DATA_W-1:0] slot_data [0:DEPTH-1];\n    reg [DEPTH-1:0] slot_valid;\n    reg [DATA_W-1:0] slot_index;\n    reg [DATA_W-1:0] occupied;\n    reg [DATA_W-1:0] requested_count;\n    reg [DATA_W-1:0] remaining;\n    reg [DATA_W-1:0] retired_count;\n    reg [DATA_W:0] countdown;\n    reg launch_pending;\n    reg pulse_level;\n    reg scope_window;\n    integer init_index;\n\n    assign in_ready = i_ce && (occupied == ZERO);\n    assign burst_clk = pulse_level;\n    assign result_pulses = retired_count;\n\n    initial begin\n        slot_index = ZERO;\n        occupied = ZERO;\n        requested_count = ZERO;\n        remaining = ZERO;\n        retired_count = ZERO;\n        countdown = TICK_ZERO;\n        launch_pending = 1'b0;\n        pulse_level = 1'b0;\n        burst_active = 1'b0;\n        done = 1'b0;\n        scope_window = 1'b0;\n        slot_valid = {DEPTH{1'b0}};\n        for (init_index = 0; init_index < DEPTH; init_index = init_index + 1)\n            slot_data[init_index] = ZERO;\n    end\n\n    // All state, including the scope latch and array, freezes when i_ce=0.\n    // Bounds are measured in enabled cycles: one launch cycle plus 2*N\n    // cycles for N complete low/high/low pulses. The extra countdown bit\n    // accommodates 2*N+1 for every DATA_W-bit request.\n    always @(posedge clk) begin\n        if (i_ce) begin\n            if (scope_close)\n                scope_window <= 1'b0;\n            else if (scope_open)\n                scope_window <= 1'b1;\n\n            if (in_valid && in_ready) begin\n                slot_data[slot_index] <= in_pulses;\n                slot_valid[slot_index] <= 1'b1;\n                occupied <= occupied + ONE;\n                requested_count <= in_pulses;\n                remaining <= ZERO;\n                retired_count <= ZERO;\n                countdown <= {in_pulses, 1'b0} + TICK_ONE;\n                launch_pending <= 1'b1;\n                burst_active <= 1'b0;\n                pulse_level <= 1'b0;\n                done <= 1'b0;\n            end else if (launch_pending) begin\n                // Read the accepted command from its occupied array slot.\n                launch_pending <= 1'b0;\n                remaining <= slot_data[slot_index];\n                countdown <= countdown - TICK_ONE;\n                if (slot_data[slot_index] != ZERO) begin\n                    burst_active <= 1'b1;\n                end else begin\n                    // A zero-pulse request completes without an output edge.\n                    burst_active <= 1'b0;\n                    occupied <= occupied - ONE;\n                    slot_valid[slot_index] <= 1'b0;\n                    done <= 1'b1;\n                    if (slot_index == LAST_SLOT)\n                        slot_index <= ZERO;\n                    else\n                        slot_index <= slot_index + ONE;\n                end\n            end else if (burst_active) begin\n                // Progress does not depend on another input request.\n                countdown <= countdown - TICK_ONE;\n                if (!pulse_level) begin\n                    pulse_level <= 1'b1;\n                end else begin\n                    pulse_level <= 1'b0;\n                    remaining <= remaining - ONE;\n                    retired_count <= retired_count + ONE;\n                    if (remaining == ONE) begin\n                        burst_active <= 1'b0;\n                        occupied <= occupied - ONE;\n                        slot_valid[slot_index] <= 1'b0;\n                        done <= 1'b1;\n                        if (slot_index == LAST_SLOT)\n                            slot_index <= ZERO;\n                        else\n                            slot_index <= slot_index + ONE;\n                    end\n                end\n            end\n        end\n    end\n\n    // After scope_open until scope_close, an outstanding accepted command\n    // must never exhaust its completion countdown.\n    always @(*) begin\n        if (scope_window && (occupied != ZERO))\n            assert (countdown != TICK_ZERO);\n    end\nendmodule\n"
+ },
+ "closest_logic": [
+  {
+   "id": "before_1984_p0_182",
+   "verilog": "module loop_trip_predictor #(\n    parameter integer ENTRIES = 32,\n    parameter integer WORD_W = 64,\n    parameter integer INDEX_W = (ENTRIES > 1) ? $clog2(ENTRIES) : 1\n) (\n    input  wire clk,\n    input  wire i_branch_valid,\n    output wire o_branch_ready,\n    input  wire [INDEX_W-1:0] i_index,\n    input  wire [WORD_W-1:0] i_branch_tag,\n    input  wire i_backedge_taken,\n    input  wire i_monitor_begin,\n    input  wire i_monitor_end,\n\n    output reg  o_pred_valid,\n    input  wire i_pred_ready,\n    output reg  [WORD_W-1:0] o_pred_tag,\n    output reg  o_pred_confident,\n    output reg  o_pred_exit,\n    output reg  [WORD_W-1:0] resident_count\n);\n    localparam [WORD_W-1:0] ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] ONE = {{(WORD_W-1){1'b0}}, 1'b1};\n    localparam [WORD_W-1:0] WORD_MAX = {WORD_W{1'b1}};\n    localparam [WORD_W-1:0] CONF_THRESHOLD = 64'd3;\n    localparam [WORD_W-1:0] TABLE_CAPACITY = ENTRIES;\n\n    reg [ENTRIES-1:0] entry_valid;\n    reg [WORD_W-1:0] entry_tag [0:ENTRIES-1];\n    reg [WORD_W-1:0] learned_trip [0:ENTRIES-1];\n    reg [WORD_W-1:0] current_iter [0:ENTRIES-1];\n    reg [WORD_W-1:0] confidence [0:ENTRIES-1];\n    reg monitor_window;\n\n    // A one-entry prediction buffer propagates downstream back-pressure.\n    assign o_branch_ready = (!o_pred_valid || i_pred_ready)\n                          && (i_index < ENTRIES);\n    wire accept_branch = i_branch_valid && o_branch_ready;\n    wire lookup_hit = entry_valid[i_index]\n                   && (entry_tag[i_index] == i_branch_tag);\n    wire prediction_known = lookup_hit\n                          && (confidence[i_index] >= CONF_THRESHOLD)\n                          && (learned_trip[i_index] != ZERO);\n    wire [WORD_W-1:0] observed_trip =\n        (current_iter[i_index] == WORD_MAX)\n        ? WORD_MAX : current_iter[i_index] + ONE;\n\n    // Combinational population of the resident-entry bitmap.\n    wire [WORD_W-1:0] tally_chain [0:ENTRIES];\n    wire [WORD_W-1:0] resident_tally;\n    assign tally_chain[0] = ZERO;\n    genvar g;\n    generate\n        for (g = 0; g < ENTRIES; g = g + 1) begin : make_tally\n            assign tally_chain[g+1] = tally_chain[g]\n                + {{(WORD_W-1){1'b0}}, entry_valid[g]};\n        end\n    endgenerate\n    assign resident_tally = tally_chain[ENTRIES];\n\n    integer init_i;\n    initial begin\n        entry_valid = {ENTRIES{1'b0}};\n        resident_count = ZERO;\n        monitor_window = 1'b0;\n        o_pred_valid = 1'b0;\n        o_pred_tag = ZERO;\n        o_pred_confident = 1'b0;\n        o_pred_exit = 1'b0;\n        for (init_i = 0; init_i < ENTRIES; init_i = init_i + 1) begin\n            entry_tag[init_i] = ZERO;\n            learned_trip[init_i] = ZERO;\n            current_iter[init_i] = ZERO;\n            confidence[init_i] = ZERO;\n        end\n    end\n\n    always @(posedge clk) begin\n        if (o_pred_valid && i_pred_ready)\n            o_pred_valid <= 1'b0;\n\n        if (accept_branch) begin\n            // Predictions use the history preceding this observation.\n            o_pred_valid <= 1'b1;\n            o_pred_tag <= i_branch_tag;\n            o_pred_confident <= prediction_known;\n            o_pred_exit <= prediction_known\n                        && (current_iter[i_index]\n                            == learned_trip[i_index] - ONE);\n\n            // Q opens the monitoring interval; R closes it.\n            if (i_monitor_end)\n                monitor_window <= 1'b0;\n            else if (i_monitor_begin)\n                monitor_window <= 1'b1;\n\n            if (!lookup_hit) begin\n                // A tag collision replaces a resident entry, not its occupancy.\n                if (!entry_valid[i_index])\n                    resident_count <= resident_count + ONE;\n                entry_valid[i_index] <= 1'b1;\n                entry_tag[i_index] <= i_branch_tag;\n                confidence[i_index] <= ZERO;\n                if (i_backedge_taken) begin\n                    current_iter[i_index] <= ONE;\n                    learned_trip[i_index] <= ZERO;\n                end else begin\n                    current_iter[i_index] <= ZERO;\n                    learned_trip[i_index] <= ONE;\n                end\n            end else if (i_backedge_taken) begin\n                current_iter[i_index] <= observed_trip;\n            end else begin\n                // An exiting branch completes one measured loop execution.\n                current_iter[i_index] <= ZERO;\n                learned_trip[i_index] <= observed_trip;\n                if ((learned_trip[i_index] == observed_trip)\n                    && (learned_trip[i_index] != ZERO)) begin\n                    if (confidence[i_index] != WORD_MAX)\n                        confidence[i_index] <= confidence[i_index] + ONE;\n                end else begin\n                    confidence[i_index] <= ZERO;\n                end\n            end\n        end\n    end\n\n    assert property (!monitor_window\n                     || (resident_count <= TABLE_CAPACITY));\nendmodule",
+   "top_module": "loop_trip_predictor"
+  }
+ ]
+}

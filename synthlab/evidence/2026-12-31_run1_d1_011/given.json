@@ -1,0 +1,522 @@
+{
+ "row": {
+  "id": "2026-12-31_run1_d1_011",
+  "generation": 1,
+  "parent": "2026-12-31_run1_d0_007",
+  "parent2": null,
+  "source_extension_id": "2026-12-30_19h46m59s_t008",
+  "ext_type": "structural",
+  "move": "STORAGE",
+  "added": "Add a four-entry paired-record FIFO using parallel WORD_W-wide record_raw and record_feature arrays, wrap-bit read/write pointers, and a registered three-beat packet serializer. ARM reserves the raw half of record_waddr; FINISH stores head_result and advances the committed write pointer.",
+  "content_hash": "ae0b6c952729e4d398fb9b68fb160e15ab75f8dd4a0f926999c374e0cfc75c86",
+  "top_module": "frame_token_hybrid_fifo",
+  "clock": "clk",
+  "antecedents": [
+   "pv && ($stable(head_phase) || ($past(head_phase) != PH_STARTED))"
+  ],
+  "sanity_covers": [
+   "pv && head_phase == PH_ARMED",
+   "pv && head_phase == PH_STARTED",
+   "sram_count == 32'd2",
+   "pv && head_phase == PH_EMPTY && finish_count == 32'd1"
+  ],
+  "verilog": "module frame_token_hybrid_fifo #(\n    parameter integer WORD_W = 32'd32,\n    parameter integer SRAM_DEPTH = 32'd32\n) (\n    input  wire                  clk,\n    input  wire                  i_ce,\n    input  wire                  capture,\n    input  wire [WORD_W-1:0]     frame_word,\n    output wire                  full,\n    output wire                  feature_valid,\n    output wire [WORD_W-1:0]     feature_word,\noutput reg  [31:0]           finish_count,\noutput wire                  record_valid,\noutput reg  [WORD_W-1:0]     record_word,\noutput wire [1:0]            record_kind,\noutput wire                  record_last\n);\n    localparam [31:0] SRAM_LIMIT = SRAM_DEPTH;\n    localparam [1:0] PH_EMPTY   = 2'd0;\n    localparam [1:0] PH_ARMED   = 2'd1;\n    localparam [1:0] PH_STARTED = 2'd2;\n\n    // Front flop FIFO, central synchronous SRAM, and rear flop FIFO.\n    reg [WORD_W-1:0] tail_data;\n    reg tail_valid;\n    reg [WORD_W-1:0] sram [0:SRAM_DEPTH-1];\n    reg [31:0] sram_rptr, sram_wptr, sram_count;\n\n    // Separate registered RAM and bypass lanes feed the rear-stage mux.\n    reg [WORD_W-1:0] head_ram_data, head_bypass_data;\n    reg bypass_select;\n    reg head_valid, head_started;\n    reg [WORD_W-1:0] head_result;\n    reg [1:0] head_phase;\n    reg pv;\n    integer init_index;\n    localparam integer RECORD_DEPTH = 4;\n    localparam integer RECORD_AW = $clog2(RECORD_DEPTH);\n    localparam integer RECORD_PW = RECORD_AW + 1;\n    localparam [1:0] PK_IDLE    = 2'd0;\n    localparam [1:0] PK_RAW     = 2'd1;\n    localparam [1:0] PK_FEATURE = 2'd2;\n    localparam [1:0] PK_CHECK   = 2'd3;\n    reg [WORD_W-1:0] record_raw [0:RECORD_DEPTH-1];\n    reg [WORD_W-1:0] record_feature [0:RECORD_DEPTH-1];\n    reg [RECORD_PW-1:0] record_rptr, record_wptr;\n    reg [WORD_W-1:0] packet_raw, packet_feature, packet_check;\n    reg [1:0] packet_phase;\n    integer record_init_index;\n    wire [RECORD_AW-1:0] record_raddr =\n                                 record_rptr[RECORD_AW-1:0];\n    wire [RECORD_AW-1:0] record_waddr =\n                                 record_wptr[RECORD_AW-1:0];\n    wire [RECORD_PW-1:0] record_used =\n                                 record_wptr - record_rptr;\n    wire record_empty = (record_rptr == record_wptr);\n    wire record_full = (record_rptr[RECORD_AW] != record_wptr[RECORD_AW])\n                    && (record_raddr == record_waddr);\n    wire release_record = (packet_phase == PK_CHECK);\n\n    wire [WORD_W-1:0] head_word = bypass_select\n                                              ? head_bypass_data\n                                              : head_ram_data;\n\n    // Pulse interface: capture counts only when full is low.\n    // No receiver handshake is needed; results retire automatically.\n    assign full = !i_ce || tail_valid;\n    wire take_input = capture && !full;\nwire read_sram = !head_valid && !record_full\n                           && (sram_count != 32'd0);\nwire take_bypass = !head_valid && !record_full\n                             && (sram_count == 32'd0)\n                                  && tail_valid;\n    wire load_head = read_sram || take_bypass;\n    wire write_sram = tail_valid && !take_bypass\n                                 && (sram_count < SRAM_LIMIT);\n    wire retire_head = head_valid && head_started;\n\n    // feature_valid denotes a result on an enabled rising edge.\n    assign feature_valid = i_ce && retire_head;\n    assign feature_word = head_result;\n    assign record_valid = i_ce && (packet_phase != PK_IDLE);\n    assign record_kind = packet_phase;\n    assign record_last = record_valid && release_record;\n    always @(*) begin\n        case (packet_phase)\n            PK_RAW: record_word = packet_raw;\n            PK_FEATURE: record_word = packet_feature;\n            PK_CHECK: record_word = packet_check;\n            default: record_word = {WORD_W{1'b0}};\n        endcase\n    end\n    initial begin\n        record_rptr = {RECORD_PW{1'b0}};\n        record_wptr = {RECORD_PW{1'b0}};\n        packet_raw = {WORD_W{1'b0}};\n        packet_feature = {WORD_W{1'b0}};\n        packet_check = {WORD_W{1'b0}};\n        packet_phase = PK_IDLE;\n        for (record_init_index = 32'd0;\n             record_init_index < RECORD_DEPTH;\n             record_init_index = record_init_index + 32'd1) begin\n            record_raw[record_init_index] = {WORD_W{1'b0}};\n            record_feature[record_init_index] = {WORD_W{1'b0}};\n        end\n    end\n    // Reserve the raw half on ARM; publish the pair only on FINISH.\n    always @(posedge clk) begin\n        if (i_ce) begin\n            if (load_head) begin\n                if (read_sram)\n                    record_raw[record_waddr] <= sram[sram_rptr];\n                else\n                    record_raw[record_waddr] <= tail_data;\n            end\n            if (retire_head) begin\n                record_feature[record_waddr] <= head_result;\n                record_wptr <= record_wptr + 1'b1;\n            end\n            if (release_record)\n                record_rptr <= record_rptr + 1'b1;\n        end\n    end\n    // Keep ownership of the RAM slot through the packet's check beat.\n    always @(posedge clk) begin\n        if (i_ce) begin\n            case (packet_phase)\n                PK_IDLE: begin\n                    if (!record_empty) begin\n                        packet_raw <= record_raw[record_raddr];\n                        packet_feature <= record_feature[record_raddr];\n                        packet_phase <= PK_RAW;\n                    end\n                end\n                PK_RAW: begin\n                    packet_check <= packet_raw;\n                    packet_phase <= PK_FEATURE;\n                end\n                PK_FEATURE: begin\n                    packet_check <= packet_check ^ packet_feature;\n                    packet_phase <= PK_CHECK;\n                end\n                PK_CHECK: packet_phase <= PK_IDLE;\n                default: packet_phase <= PK_IDLE;\n            endcase\n        end\n    end\n    always @(posedge clk) begin\n        if (pv && record_valid && ((packet_phase == PK_FEATURE) ||\n                                   (packet_phase == PK_CHECK)))\n            assert (record_word == ((packet_phase == PK_FEATURE)\n                    ? (packet_raw ^ (packet_raw >> 32'd8))\n                    : (packet_raw >> 32'd8)));\n    end\n\n    initial begin\n        tail_data = {WORD_W{1'b0}};\n        tail_valid = 1'b0;\n        sram_rptr = 32'd0;\n        sram_wptr = 32'd0;\n        sram_count = 32'd0;\n        head_ram_data = {WORD_W{1'b0}};\n        head_bypass_data = {WORD_W{1'b0}};\n        bypass_select = 1'b0;\n        head_valid = 1'b0;\n        head_started = 1'b0;\n        head_result = {WORD_W{1'b0}};\n        head_phase = PH_EMPTY;\n        finish_count = 32'd0;\n        pv = 1'b0;\n        for (init_index = 32'd0; init_index < SRAM_DEPTH;\n             init_index = init_index + 32'd1)\n            sram[init_index] = {WORD_W{1'b0}};\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            pv <= 1'b1;\n\n            if (take_input) begin\n                tail_data <= frame_word;\n                tail_valid <= 1'b1;\n            end else if (write_sram || take_bypass) begin\n                tail_valid <= 1'b0;\n            end\n\n            if (write_sram) begin\n                sram[sram_wptr] <= tail_data;\n                sram_wptr <= (sram_wptr == SRAM_LIMIT - 32'd1)\n                           ? 32'd0 : sram_wptr + 32'd1;\n            end\n            if (read_sram) begin\n                sram_rptr <= (sram_rptr == SRAM_LIMIT - 32'd1)\n                           ? 32'd0 : sram_rptr + 32'd1;\n            end\n            case ({write_sram, read_sram})\n                2'b10: sram_count <= sram_count + 32'd1;\n                2'b01: sram_count <= sram_count - 32'd1;\n                default: sram_count <= sram_count;\n            endcase\n\n            // ARM: register a queued word in the rear stage.\n            if (read_sram) begin\n                head_ram_data <= sram[sram_rptr];\n                bypass_select <= 1'b0;\n                head_valid <= 1'b1;\n                head_started <= 1'b0;\n            end else if (take_bypass) begin\n                head_bypass_data <= tail_data;\n                bypass_select <= 1'b1;\n                head_valid <= 1'b1;\n                head_started <= 1'b0;\n            end else if (retire_head) begin\n                head_valid <= 1'b0;\n                head_started <= 1'b0;\n                bypass_select <= 1'b0;\n            end\n\n            // START: execute the registered feature operation.\n            if (head_phase == PH_ARMED) begin\n                head_result <= head_word ^ (head_word >> 32'd8);\n                head_started <= 1'b1;\n            end\n\n            // FINISH: retire the datapath's completed rear-stage item.\n            if (retire_head)\n                finish_count <= finish_count + 32'd1;\n\n            case (head_phase)\n                PH_EMPTY: begin\n                    if (load_head)\n                        head_phase <= PH_ARMED;\n                end\n                PH_ARMED: head_phase <= PH_STARTED;\n                PH_STARTED: head_phase <= PH_EMPTY;\n                default: head_phase <= PH_EMPTY;\n            endcase\n        end\n    end\n\n    // Global chain precedence: completion cannot change without a\n    // controller transition whose preceding state records START.\n    // START itself is reached only through the ARM state.\n    always @(posedge clk) begin\n        if (pv && ($stable(head_phase) ||\n                   ($past(head_phase) != PH_STARTED)))\n            assert ($stable(finish_count));\n    end\nendmodule",
+  "property": [
+   "record_word == ((packet_phase == PK_FEATURE)\n                    ? (packet_raw ^ (packet_raw >> 32'd8))\n                    : (packet_raw >> 32'd8))",
+   "$stable(finish_count)"
+  ],
+  "invariants": [
+   "head_phase <= PH_STARTED",
+   "head_valid == (head_phase != PH_EMPTY)",
+   "head_started == (head_phase == PH_STARTED)",
+   "!bypass_select || head_valid",
+   "sram_count <= SRAM_LIMIT",
+   "sram_rptr < SRAM_LIMIT",
+   "sram_wptr < SRAM_LIMIT",
+   "sram_wptr == (((sram_rptr + sram_count) >= SRAM_LIMIT) ? (sram_rptr + sram_count - SRAM_LIMIT) : (sram_rptr + sram_count))",
+   "record_used <= RECORD_DEPTH",
+   "!head_valid || (record_used < RECORD_DEPTH)",
+   "!head_valid || (record_raw[record_waddr] == head_word)",
+   "!head_started || (head_result == (record_raw[record_waddr] ^ (record_raw[record_waddr] >> 32'd8)))",
+   "!(((0 - record_raddr) & (RECORD_DEPTH - 1)) < record_used) || (record_feature[0] == (record_raw[0] ^ (record_raw[0] >> 32'd8)))",
+   "!(((1 - record_raddr) & (RECORD_DEPTH - 1)) < record_used) || (record_feature[1] == (record_raw[1] ^ (record_raw[1] >> 32'd8)))",
+   "!(((2 - record_raddr) & (RECORD_DEPTH - 1)) < record_used) || (record_feature[2] == (record_raw[2] ^ (record_raw[2] >> 32'd8)))",
+   "!(((3 - record_raddr) & (RECORD_DEPTH - 1)) < record_used) || (record_feature[3] == (record_raw[3] ^ (record_raw[3] >> 32'd8)))",
+   "(packet_phase == PK_IDLE) || (record_used != 0)",
+   "(packet_phase == PK_IDLE) || (packet_raw == record_raw[record_raddr])",
+   "(packet_phase == PK_IDLE) || (packet_feature == record_feature[record_raddr])",
+   "(packet_phase != PK_FEATURE) || (packet_check == packet_raw)",
+   "(packet_phase != PK_CHECK) || (packet_check == (packet_raw ^ packet_feature))"
+  ],
+  "metrics": {
+   "state_bits": 1681,
+   "coi_ratio": 0.233,
+   "pdr_wall_s": null,
+   "engine_alone": "not_tried",
+   "without_main_s": 901.9253088309997,
+   "clause_count": 21,
+   "invariant_templates": [
+    "id <= id",
+    "id == ( id != id )",
+    "id == ( id == id )",
+    "! id || id",
+    "id <= id",
+    "id < id",
+    "id < id",
+    "id == ( ( ( id + id ) >= id ) ? ( id + id - id ) : ( id + id ) )",
+    "id <= id",
+    "! id || ( id < id )",
+    "! id || ( id [ id ] == id )",
+    "! id || ( id == ( id [ id ] ^ ( id [ id ] >> N ) ) )",
+    "! ( ( ( N - id ) & ( id - N ) ) < id ) || ( id [ N ] == ( id [ N ] ^ ( id [ N ] >> N ) ) )",
+    "! ( ( ( N - id ) & ( id - N ) ) < id ) || ( id [ N ] == ( id [ N ] ^ ( id [ N ] >> N ) ) )",
+    "! ( ( ( N - id ) & ( id - N ) ) < id ) || ( id [ N ] == ( id [ N ] ^ ( id [ N ] >> N ) ) )",
+    "! ( ( ( N - id ) & ( id - N ) ) < id ) || ( id [ N ] == ( id [ N ] ^ ( id [ N ] >> N ) ) )",
+    "( id == id ) || ( id != N )",
+    "( id == id ) || ( id == id [ id ] )",
+    "( id == id ) || ( id == id [ id ] )",
+    "( id != id ) || ( id == id )",
+    "( id != id ) || ( id == ( id ^ id ) )"
+   ]
+  },
+  "invariants_compact": [
+   "head_phase <= PH_STARTED",
+   "head_valid == (head_phase != PH_EMPTY)",
+   "head_started == (head_phase == PH_STARTED)",
+   "!bypass_select || head_valid",
+   "sram_count <= SRAM_LIMIT",
+   "sram_rptr < SRAM_LIMIT",
+   "sram_wptr < SRAM_LIMIT",
+   "sram_wptr == (((sram_rptr + sram_count) >= SRAM_LIMIT) ? (sram_rptr + sram_count - SRAM_LIMIT) : (sram_rptr + sram_count))",
+   "record_used <= RECORD_DEPTH",
+   "!head_valid || (record_used < RECORD_DEPTH)",
+   "!head_valid || (record_raw[record_waddr] == head_word)",
+   "!head_started || (head_result == (record_raw[record_waddr] ^ (record_raw[record_waddr] >> 32'd8)))",
+   "forall k in 0..3: !(((k - record_raddr) & (RECORD_DEPTH - 1)) < record_used) || (record_feature[k] == (record_raw[k] ^ (record_raw[k] >> 32'd8)))",
+   "(packet_phase == PK_IDLE) || (record_used != 0)",
+   "(packet_phase == PK_IDLE) || (packet_raw == record_raw[record_raddr])",
+   "(packet_phase == PK_IDLE) || (packet_feature == record_feature[record_raddr])",
+   "(packet_phase != PK_FEATURE) || (packet_check == packet_raw)",
+   "(packet_phase != PK_CHECK) || (packet_check == (packet_raw ^ packet_feature))"
+  ]
+ },
+ "record": {
+  "extension_id": "2026-12-30_19h46m59s_t008",
+  "ext_type": "structural",
+  "move": "STORAGE",
+  "k": 1,
+  "parent_id": "2026-12-31_run1_d0_007",
+  "parent2_id": null,
+  "batch_task": 8,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "42afabd74e0c",
+  "usage": {
+   "input": 6463,
+   "output": 15794
+  },
+  "new_state": "Add a four-entry paired-record FIFO using parallel WORD_W-wide record_raw and record_feature arrays, wrap-bit read/write pointers, and a registered three-beat packet serializer. ARM reserves the raw half of record_waddr; FINISH stores head_result and advances the committed write pointer. record_full gates the existing read_sram and take_bypass signals, so an active head always has reserved storage and backpressure reaches capture through the existing full output. The serializer emits raw, feature, and raw-XOR-feature check words, releasing its FIFO slot only after the check beat. Its packet_raw, packet_feature, packet_check, and packet_phase registers advance only on i_ce. The added assertion checks that the feature and check beats have the expected values for the captured raw word. It reads new packet state; establishing it requires facts coupling stored operands to head_word and head_result.",
+  "coupling": "An active head owns the uncommitted slot at record_waddr, whose raw word matches head_word; retirement publishes head_result into that slot only after the result matches the stored raw word's feature transform.",
+  "induction_gap": "Use pv=1, head_phase=PH_EMPTY, head_valid=0, head_started=0, bypass_select=0, tail_valid=0, sram_count=sram_rptr=sram_wptr=0, and finish_count=0. Set record_rptr=0, record_wptr=1, record_raw[0]=0, record_feature[0]=1, packet_phase=PK_FEATURE, packet_raw=0, packet_feature=1, and packet_check=0; initialize other data to zero. Every parent invariant holds. With i_ce=0 this state persists indefinitely and both assertion guards remain inactive, allowing an arbitrarily long induction history. At the first edge with i_ce=1, record_word is 1 but its required feature value is 0, so the new assertion fails immediately. The state is unreachable because a committed record cannot acquire that mismatched raw/feature pair.",
+  "why_parent_insufficient": "All eight parent clauses constrain controller state or SRAM accounting, and all remain true in the counterexample. None constrains record pointers, the relationship between a reserved raw word and head_word, the feature value committed from head_result, or the serializer's cached data. Thus they still establish the original finish_count property, but cannot establish the added packet-value assertion.",
+  "patch": "@@ output wire [WORD_W-1:0]     feature_word, @@\n- output reg  [31:0]           finish_count\n+ output reg  [31:0]           finish_count,\n+ output wire                  record_valid,\n+ output reg  [WORD_W-1:0]     record_word,\n+ output wire [1:0]            record_kind,\n+ output wire                  record_last\n@@ integer init_index; @@\n+     localparam integer RECORD_DEPTH = 4;\n+     localparam integer RECORD_AW = $clog2(RECORD_DEPTH);\n+     localparam integer RECORD_PW = RECORD_AW + 1;\n+     localparam [1:0] PK_IDLE    = 2'd0;\n+     localparam [1:0] PK_RAW     = 2'd1;\n+     localparam [1:0] PK_FEATURE = 2'd2;\n+     localparam [1:0] PK_CHECK   = 2'd3;\n+     reg [WORD_W-1:0] record_raw [0:RECORD_DEPTH-1];\n+     reg [WORD_W-1:0] record_feature [0:RECORD_DEPTH-1];\n+     reg [RECORD_PW-1:0] record_rptr, record_wptr;\n+     reg [WORD_W-1:0] packet_raw, packet_feature, packet_check;\n+     reg [1:0] packet_phase;\n+     integer record_init_index;\n+     wire [RECORD_AW-1:0] record_raddr =\n+                                  record_rptr[RECORD_AW-1:0];\n+     wire [RECORD_AW-1:0] record_waddr =\n+                                  record_wptr[RECORD_AW-1:0];\n+     wire [RECORD_PW-1:0] record_used =\n+                                  record_wptr - record_rptr;\n+     wire record_empty = (record_rptr == record_wptr);\n+     wire record_full = (record_rptr[RECORD_AW] != record_wptr[RECORD_AW])\n+                     && (record_raddr == record_waddr);\n+     wire release_record = (packet_phase == PK_CHECK);\n@@ wire take_input = capture && !full; @@\n- wire read_sram = !head_valid && (sram_count != 32'd0);\n+ wire read_sram = !head_valid && !record_full\n+                            && (sram_count != 32'd0);\n- wire take_bypass = !head_valid && (sram_count == 32'd0)\n+ wire take_bypass = !head_valid && !record_full\n+                              && (sram_count == 32'd0)\n=                                   && tail_valid;\n@@ assign feature_word = head_result; @@\n+     assign record_valid = i_ce && (packet_phase != PK_IDLE);\n+     assign record_kind = packet_phase;\n+     assign record_last = record_valid && release_record;\n+     always @(*) begin\n+         case (packet_phase)\n+             PK_RAW: record_word = packet_raw;\n+             PK_FEATURE: record_word = packet_feature;\n+             PK_CHECK: record_word = packet_check;\n+             default: record_word = {WORD_W{1'b0}};\n+         endcase\n+     end\n+     initial begin\n+         record_rptr = {RECORD_PW{1'b0}};\n+         record_wptr = {RECORD_PW{1'b0}};\n+         packet_raw = {WORD_W{1'b0}};\n+         packet_feature = {WORD_W{1'b0}};\n+         packet_check = {WORD_W{1'b0}};\n+         packet_phase = PK_IDLE;\n+         for (record_init_index = 32'd0;\n+              record_init_index < RECORD_DEPTH;\n+              record_init_index = record_init_index + 32'd1) begin\n+             record_raw[record_init_index] = {WORD_W{1'b0}};\n+             record_feature[record_init_index] = {WORD_W{1'b0}};\n+         end\n+     end\n+     // Reserve the raw half on ARM; publish the pair only on FINISH.\n+     always @(posedge clk) begin\n+         if (i_ce) begin\n+             if (load_head) begin\n+                 if (read_sram)\n+                     record_raw[record_waddr] <= sram[sram_rptr];\n+                 else\n+                     record_raw[record_waddr] <= tail_data;\n+             end\n+             if (retire_head) begin\n+                 record_feature[record_waddr] <= head_result;\n+                 record_wptr <= record_wptr + 1'b1;\n+             end\n+             if (release_record)\n+                 record_rptr <= record_rptr + 1'b1;\n+         end\n+     end\n+     // Keep ownership of the RAM slot through the packet's check beat.\n+     always @(posedge clk) begin\n+         if (i_ce) begin\n+             case (packet_phase)\n+                 PK_IDLE: begin\n+                     if (!record_empty) begin\n+                         packet_raw <= record_raw[record_raddr];\n+                         packet_feature <= record_feature[record_raddr];\n+                         packet_phase <= PK_RAW;\n+                     end\n+                 end\n+                 PK_RAW: begin\n+                     packet_check <= packet_raw;\n+                     packet_phase <= PK_FEATURE;\n+                 end\n+                 PK_FEATURE: begin\n+                     packet_check <= packet_check ^ packet_feature;\n+                     packet_phase <= PK_CHECK;\n+                 end\n+                 PK_CHECK: packet_phase <= PK_IDLE;\n+                 default: packet_phase <= PK_IDLE;\n+             endcase\n+         end\n+     end\n+     always @(posedge clk) begin\n+         if (pv && record_valid && ((packet_phase == PK_FEATURE) ||\n+                                    (packet_phase == PK_CHECK)))\n+             assert (record_word == ((packet_phase == PK_FEATURE)\n+                     ? (packet_raw ^ (packet_raw >> 32'd8))\n+                     : (packet_raw >> 32'd8)));\n+     end",
+  "dispositions": [
+   {
+    "reason": "The existing controller retains its three legal phases.",
+    "status": "kept",
+    "clause": "head_phase <= PH_STARTED",
+    "replaced_by": []
+   },
+   {
+    "reason": "Storage backpressure delays ARM but does not change head validity within a phase.",
+    "status": "kept",
+    "clause": "head_valid == (head_phase != PH_EMPTY)",
+    "replaced_by": []
+   },
+   {
+    "reason": "START and retirement retain their existing relationship.",
+    "status": "kept",
+    "clause": "head_started == (head_phase == PH_STARTED)",
+    "replaced_by": []
+   },
+   {
+    "reason": "The bypass selection is still cleared on retirement.",
+    "status": "kept",
+    "clause": "!bypass_select || head_valid",
+    "replaced_by": []
+   },
+   {
+    "reason": "The SRAM capacity and write condition are unchanged.",
+    "status": "kept",
+    "clause": "sram_count <= SRAM_LIMIT",
+    "replaced_by": []
+   },
+   {
+    "reason": "The SRAM read pointer retains its existing wrap logic.",
+    "status": "kept",
+    "clause": "sram_rptr < SRAM_LIMIT",
+    "replaced_by": []
+   },
+   {
+    "reason": "The SRAM write pointer retains its existing wrap logic.",
+    "status": "kept",
+    "clause": "sram_wptr < SRAM_LIMIT",
+    "replaced_by": []
+   },
+   {
+    "reason": "Delaying SRAM reads preserves the existing pointer/count accounting.",
+    "status": "kept",
+    "clause": "sram_wptr == (((sram_rptr + sram_count) >= SRAM_LIMIT) ? (sram_rptr + sram_count - SRAM_LIMIT) : (sram_rptr + sram_count))",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "record_valid && record_last",
+    "held": "sram_count + tail_valid + head_valid + record_used",
+    "inputs": [
+     {
+      "offer": "i_ce && capture",
+      "ready": "!full"
+     }
+    ],
+    "flush": "",
+    "name": "captured frames through paired-record storage"
+   },
+   {
+    "delivered": "feature_valid",
+    "held": "sram_count + tail_valid + head_valid",
+    "inputs": [
+     {
+      "offer": "i_ce && capture",
+      "ready": "!full"
+     }
+    ],
+    "flush": "",
+    "name": "captured frames through the feature core"
+   }
+  ],
+  "invariants": [
+   "head_phase <= PH_STARTED",
+   "head_valid == (head_phase != PH_EMPTY)",
+   "head_started == (head_phase == PH_STARTED)",
+   "!bypass_select || head_valid",
+   "sram_count <= SRAM_LIMIT",
+   "sram_rptr < SRAM_LIMIT",
+   "sram_wptr < SRAM_LIMIT",
+   "sram_wptr == (((sram_rptr + sram_count) >= SRAM_LIMIT) ? (sram_rptr + sram_count - SRAM_LIMIT) : (sram_rptr + sram_count))",
+   "record_used <= RECORD_DEPTH",
+   "!head_valid || (record_used < RECORD_DEPTH)",
+   "!head_valid || (record_raw[record_waddr] == head_word)",
+   "!head_started || (head_result == (record_raw[record_waddr] ^ (record_raw[record_waddr] >> 32'd8)))",
+   "!(((0 - record_raddr) & (RECORD_DEPTH - 1)) < record_used) || (record_feature[0] == (record_raw[0] ^ (record_raw[0] >> 32'd8)))",
+   "!(((1 - record_raddr) & (RECORD_DEPTH - 1)) < record_used) || (record_feature[1] == (record_raw[1] ^ (record_raw[1] >> 32'd8)))",
+   "!(((2 - record_raddr) & (RECORD_DEPTH - 1)) < record_used) || (record_feature[2] == (record_raw[2] ^ (record_raw[2] >> 32'd8)))",
+   "!(((3 - record_raddr) & (RECORD_DEPTH - 1)) < record_used) || (record_feature[3] == (record_raw[3] ^ (record_raw[3] >> 32'd8)))",
+   "(packet_phase == PK_IDLE) || (record_used != 0)",
+   "(packet_phase == PK_IDLE) || (packet_raw == record_raw[record_raddr])",
+   "(packet_phase == PK_IDLE) || (packet_feature == record_feature[record_raddr])",
+   "(packet_phase != PK_FEATURE) || (packet_check == packet_raw)",
+   "(packet_phase != PK_CHECK) || (packet_check == (packet_raw ^ packet_feature))"
+  ],
+  "invariants_compact": [
+   "head_phase <= PH_STARTED",
+   "head_valid == (head_phase != PH_EMPTY)",
+   "head_started == (head_phase == PH_STARTED)",
+   "!bypass_select || head_valid",
+   "sram_count <= SRAM_LIMIT",
+   "sram_rptr < SRAM_LIMIT",
+   "sram_wptr < SRAM_LIMIT",
+   "sram_wptr == (((sram_rptr + sram_count) >= SRAM_LIMIT) ? (sram_rptr + sram_count - SRAM_LIMIT) : (sram_rptr + sram_count))",
+   "record_used <= RECORD_DEPTH",
+   "!head_valid || (record_used < RECORD_DEPTH)",
+   "!head_valid || (record_raw[record_waddr] == head_word)",
+   "!head_started || (head_result == (record_raw[record_waddr] ^ (record_raw[record_waddr] >> 32'd8)))",
+   "forall k in 0..3: !(((k - record_raddr) & (RECORD_DEPTH - 1)) < record_used) || (record_feature[k] == (record_raw[k] ^ (record_raw[k] >> 32'd8)))",
+   "(packet_phase == PK_IDLE) || (record_used != 0)",
+   "(packet_phase == PK_IDLE) || (packet_raw == record_raw[record_raddr])",
+   "(packet_phase == PK_IDLE) || (packet_feature == record_feature[record_raddr])",
+   "(packet_phase != PK_FEATURE) || (packet_check == packet_raw)",
+   "(packet_phase != PK_CHECK) || (packet_check == (packet_raw ^ packet_feature))"
+  ],
+  "child_verilog": "module frame_token_hybrid_fifo #(\n    parameter integer WORD_W = 32'd32,\n    parameter integer SRAM_DEPTH = 32'd32\n) (\n    input  wire                  clk,\n    input  wire                  i_ce,\n    input  wire                  capture,\n    input  wire [WORD_W-1:0]     frame_word,\n    output wire                  full,\n    output wire                  feature_valid,\n    output wire [WORD_W-1:0]     feature_word,\noutput reg  [31:0]           finish_count,\noutput wire                  record_valid,\noutput reg  [WORD_W-1:0]     record_word,\noutput wire [1:0]            record_kind,\noutput wire                  record_last\n);\n    localparam [31:0] SRAM_LIMIT = SRAM_DEPTH;\n    localparam [1:0] PH_EMPTY   = 2'd0;\n    localparam [1:0] PH_ARMED   = 2'd1;\n    localparam [1:0] PH_STARTED = 2'd2;\n\n    // Front flop FIFO, central synchronous SRAM, and rear flop FIFO.\n    reg [WORD_W-1:0] tail_data;\n    reg tail_valid;\n    reg [WORD_W-1:0] sram [0:SRAM_DEPTH-1];\n    reg [31:0] sram_rptr, sram_wptr, sram_count;\n\n    // Separate registered RAM and bypass lanes feed the rear-stage mux.\n    reg [WORD_W-1:0] head_ram_data, head_bypass_data;\n    reg bypass_select;\n    reg head_valid, head_started;\n    reg [WORD_W-1:0] head_result;\n    reg [1:0] head_phase;\n    reg pv;\n    integer init_index;\n    localparam integer RECORD_DEPTH = 4;\n    localparam integer RECORD_AW = $clog2(RECORD_DEPTH);\n    localparam integer RECORD_PW = RECORD_AW + 1;\n    localparam [1:0] PK_IDLE    = 2'd0;\n    localparam [1:0] PK_RAW     = 2'd1;\n    localparam [1:0] PK_FEATURE = 2'd2;\n    localparam [1:0] PK_CHECK   = 2'd3;\n    reg [WORD_W-1:0] record_raw [0:RECORD_DEPTH-1];\n    reg [WORD_W-1:0] record_feature [0:RECORD_DEPTH-1];\n    reg [RECORD_PW-1:0] record_rptr, record_wptr;\n    reg [WORD_W-1:0] packet_raw, packet_feature, packet_check;\n    reg [1:0] packet_phase;\n    integer record_init_index;\n    wire [RECORD_AW-1:0] record_raddr =\n                                 record_rptr[RECORD_AW-1:0];\n    wire [RECORD_AW-1:0] record_waddr =\n                                 record_wptr[RECORD_AW-1:0];\n    wire [RECORD_PW-1:0] record_used =\n                                 record_wptr - record_rptr;\n    wire record_empty = (record_rptr == record_wptr);\n    wire record_full = (record_rptr[RECORD_AW] != record_wptr[RECORD_AW])\n                    && (record_raddr == record_waddr);\n    wire release_record = (packet_phase == PK_CHECK);\n\n    wire [WORD_W-1:0] head_word = bypass_select\n                                              ? head_bypass_data\n                                              : head_ram_data;\n\n    // Pulse interface: capture counts only when full is low.\n    // No receiver handshake is needed; results retire automatically.\n    assign full = !i_ce || tail_valid;\n    wire take_input = capture && !full;\nwire read_sram = !head_valid && !record_full\n                           && (sram_count != 32'd0);\nwire take_bypass = !head_valid && !record_full\n                             && (sram_count == 32'd0)\n                                  && tail_valid;\n    wire load_head = read_sram || take_bypass;\n    wire write_sram = tail_valid && !take_bypass\n                                 && (sram_count < SRAM_LIMIT);\n    wire retire_head = head_valid && head_started;\n\n    // feature_valid denotes a result on an enabled rising edge.\n    assign feature_valid = i_ce && retire_head;\n    assign feature_word = head_result;\n    assign record_valid = i_ce && (packet_phase != PK_IDLE);\n    assign record_kind = packet_phase;\n    assign record_last = record_valid && release_record;\n    always @(*) begin\n        case (packet_phase)\n            PK_RAW: record_word = packet_raw;\n            PK_FEATURE: record_word = packet_feature;\n            PK_CHECK: record_word = packet_check;\n            default: record_word = {WORD_W{1'b0}};\n        endcase\n    end\n    initial begin\n        record_rptr = {RECORD_PW{1'b0}};\n        record_wptr = {RECORD_PW{1'b0}};\n        packet_raw = {WORD_W{1'b0}};\n        packet_feature = {WORD_W{1'b0}};\n        packet_check = {WORD_W{1'b0}};\n        packet_phase = PK_IDLE;\n        for (record_init_index = 32'd0;\n             record_init_index < RECORD_DEPTH;\n             record_init_index = record_init_index + 32'd1) begin\n            record_raw[record_init_index] = {WORD_W{1'b0}};\n            record_feature[record_init_index] = {WORD_W{1'b0}};\n        end\n    end\n    // Reserve the raw half on ARM; publish the pair only on FINISH.\n    always @(posedge clk) begin\n        if (i_ce) begin\n            if (load_head) begin\n                if (read_sram)\n                    record_raw[record_waddr] <= sram[sram_rptr];\n                else\n                    record_raw[record_waddr] <= tail_data;\n            end\n            if (retire_head) begin\n                record_feature[record_waddr] <= head_result;\n                record_wptr <= record_wptr + 1'b1;\n            end\n            if (release_record)\n                record_rptr <= record_rptr + 1'b1;\n        end\n    end\n    // Keep ownership of the RAM slot through the packet's check beat.\n    always @(posedge clk) begin\n        if (i_ce) begin\n            case (packet_phase)\n                PK_IDLE: begin\n                    if (!record_empty) begin\n                        packet_raw <= record_raw[record_raddr];\n                        packet_feature <= record_feature[record_raddr];\n                        packet_phase <= PK_RAW;\n                    end\n                end\n                PK_RAW: begin\n                    packet_check <= packet_raw;\n                    packet_phase <= PK_FEATURE;\n                end\n                PK_FEATURE: begin\n                    packet_check <= packet_check ^ packet_feature;\n                    packet_phase <= PK_CHECK;\n                end\n                PK_CHECK: packet_phase <= PK_IDLE;\n                default: packet_phase <= PK_IDLE;\n            endcase\n        end\n    end\n    always @(posedge clk) begin\n        if (pv && record_valid && ((packet_phase == PK_FEATURE) ||\n                                   (packet_phase == PK_CHECK)))\n            assert (record_word == ((packet_phase == PK_FEATURE)\n                    ? (packet_raw ^ (packet_raw >> 32'd8))\n                    : (packet_raw >> 32'd8)));\n    end\n\n    initial begin\n        tail_data = {WORD_W{1'b0}};\n        tail_valid = 1'b0;\n        sram_rptr = 32'd0;\n        sram_wptr = 32'd0;\n        sram_count = 32'd0;\n        head_ram_data = {WORD_W{1'b0}};\n        head_bypass_data = {WORD_W{1'b0}};\n        bypass_select = 1'b0;\n        head_valid = 1'b0;\n        head_started = 1'b0;\n        head_result = {WORD_W{1'b0}};\n        head_phase = PH_EMPTY;\n        finish_count = 32'd0;\n        pv = 1'b0;\n        for (init_index = 32'd0; init_index < SRAM_DEPTH;\n             init_index = init_index + 32'd1)\n            sram[init_index] = {WORD_W{1'b0}};\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            pv <= 1'b1;\n\n            if (take_input) begin\n                tail_data <= frame_word;\n                tail_valid <= 1'b1;\n            end else if (write_sram || take_bypass) begin\n                tail_valid <= 1'b0;\n            end\n\n            if (write_sram) begin\n                sram[sram_wptr] <= tail_data;\n                sram_wptr <= (sram_wptr == SRAM_LIMIT - 32'd1)\n                           ? 32'd0 : sram_wptr + 32'd1;\n            end\n            if (read_sram) begin\n                sram_rptr <= (sram_rptr == SRAM_LIMIT - 32'd1)\n                           ? 32'd0 : sram_rptr + 32'd1;\n            end\n            case ({write_sram, read_sram})\n                2'b10: sram_count <= sram_count + 32'd1;\n                2'b01: sram_count <= sram_count - 32'd1;\n                default: sram_count <= sram_count;\n            endcase\n\n            // ARM: register a queued word in the rear stage.\n            if (read_sram) begin\n                head_ram_data <= sram[sram_rptr];\n                bypass_select <= 1'b0;\n                head_valid <= 1'b1;\n                head_started <= 1'b0;\n            end else if (take_bypass) begin\n                head_bypass_data <= tail_data;\n                bypass_select <= 1'b1;\n                head_valid <= 1'b1;\n                head_started <= 1'b0;\n            end else if (retire_head) begin\n                head_valid <= 1'b0;\n                head_started <= 1'b0;\n                bypass_select <= 1'b0;\n            end\n\n            // START: execute the registered feature operation.\n            if (head_phase == PH_ARMED) begin\n                head_result <= head_word ^ (head_word >> 32'd8);\n                head_started <= 1'b1;\n            end\n\n            // FINISH: retire the datapath's completed rear-stage item.\n            if (retire_head)\n                finish_count <= finish_count + 32'd1;\n\n            case (head_phase)\n                PH_EMPTY: begin\n                    if (load_head)\n                        head_phase <= PH_ARMED;\n                end\n                PH_ARMED: head_phase <= PH_STARTED;\n                PH_STARTED: head_phase <= PH_EMPTY;\n                default: head_phase <= PH_EMPTY;\n            endcase\n        end\n    end\n\n    // Global chain precedence: completion cannot change without a\n    // controller transition whose preceding state records START.\n    // START itself is reached only through the ARM state.\n    always @(posedge clk) begin\n        if (pv && ($stable(head_phase) ||\n                   ($past(head_phase) != PH_STARTED)))\n            assert ($stable(finish_count));\n    end\nendmodule",
+  "new_inputs": [],
+  "own_property": "record_word == ((packet_phase == PK_FEATURE)\n                    ? (packet_raw ^ (packet_raw >> 32'd8))\n                    : (packet_raw >> 32'd8))",
+  "p2_new_ids": [
+   "packet_phase",
+   "packet_raw",
+   "record_word"
+  ],
+  "parent_state_bits": 1321,
+  "child_state_bits": 1681,
+  "state_grew": true,
+  "new_identifiers": [
+   "PK_CHECK",
+   "PK_FEATURE",
+   "PK_IDLE",
+   "PK_RAW",
+   "RECORD_AW",
+   "RECORD_DEPTH",
+   "RECORD_PW",
+   "clog2",
+   "packet_check",
+   "packet_feature",
+   "packet_phase",
+   "packet_raw",
+   "record_empty",
+   "record_feature",
+   "record_full",
+   "record_init_index",
+   "record_kind",
+   "record_last",
+   "record_raddr",
+   "record_raw",
+   "record_rptr",
+   "record_used",
+   "record_valid",
+   "record_waddr",
+   "record_word",
+   "record_wptr",
+   "release_record"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2026-12-30_19h46m59s_t008_d0_007_7ad949",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 97.7,
+   "reset": null,
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_19h46m59s_t008_d0_007_7ad949/nothing_lost/nothing_lost_bmc_a87ce6b6/job"
+  },
+  "freeze_check": {
+   "result": "not_checked",
+   "why": "no valid/ready pair"
+  },
+  "p2_unaided_tier": "TIMEOUT",
+  "p2_unaided_result": {
+   "tier": 1,
+   "reason": "prove run hit sby timeout (300s)",
+   "runs": [
+    {
+     "mode": "prove",
+     "rc": 8,
+     "depth": 20,
+     "engine": "smtbmc yices",
+     "duration_s": 301.14753216400004,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_19h46m59s_t008_d0_007_7ad949/p2_alone/frame_token_hybrid_fifo_prove_0bbceb41/job",
+     "log_excerpt": "SBY 19:55:18 [job] engine_0.induction: ##   0:00:00  Trying induction in step 7..\nSBY 19:55:18 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY 19:55:18 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY 19:55:18 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY 19:55:18 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY 19:55:18 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY 19:55:18 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY 19:55:18 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY 19:55:18 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 19:55:18 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 19:55:18 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 19:55:18 [job] engine_0.induction: ##   0:00:00  Assert failed in frame_token_hybrid_fifo: frame_token_hybrid_fifo.sv:151.13-153.46 (_witness_.check_assert_frame_token_hybrid_fifo_sv_151_130)\nSBY 19:55:18 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 19:55:19 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 19:55:19 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 19:55:19 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 19:55:19 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY 19:55:19 [job] engine_0.induction: finished (returncode=1)\nSBY 19:55:19 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 19:55:19 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 9..\nSBY 19:55:20 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 10..\nSBY 19:55:20 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 10..\nSBY 19:55:21 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 11..\nSBY 19:55:21 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 11..\nSBY 19:55:30 [job] engine_0.basecase: ##   0:00:11  Checking assumptions in step 12..\nSBY 19:55:31 [job] engine_0.basecase: ##   0:00:12  Checking assertions in step 12..\nSBY 19:56:02 [job] engine_0.basecase: ##   0:00:43  Checking assumptions in step 13..\nSBY 19:56:03 [job] engine_0.basecase: ##   0:00:45  Checking assertions in step 13..\nSBY 19:57:03 [job] engine_0.basecase: ##   0:01:45  waiting for solver (1 minute)\nSBY 19:57:38 [job] engine_0.basecase: ##   0:02:20  Checking assumptions in step 14..\nSBY 19:57:39 [job] engine_0.basecase: ##   0:02:20  Checking assertions in step 14..\nSBY 19:58:39 [job] engine_0.basecase: ##   0:03:20  waiting for solver (1 minute)\nSBY 20:00:19 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY 20:00:19 [job] engine_0.basecase: terminating process\nSBY 20:00:19 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY 20:00:19 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 20:00:19 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 20:00:19 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 20:00:19 [job] summary:   failed assertion frame_token_hybrid_fifo._witness_.check_assert_frame_token_hybrid_fifo_sv_151_130 at frame_token_hybrid_fifo.sv:151.13-153.46\nSBY 20:00:19 [job] DONE (TIMEOUT, rc=8)",
+     "trace_paths": [
+      "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_19h46m59s_t008_d0_007_7ad949/p2_alone/frame_token_hybrid_fifo_prove_0bbceb41/job/engine_0/trace_induct.vcd"
+     ],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": "sby",
+     "notes": [
+      "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)"
+     ],
+     "failed_assert_lines": [
+      151
+     ],
+     "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    bypass_select = 0\n    capture = 0\n    clk = 1\n    feature_valid = 0\n    feature_word = 32'h00000000\n    finish_count = 32'h00000000\n    frame_word = 32'h00000000\n    full = 1\n    head_bypass_data = 32'h00000000\n    head_phase = 2'h0\n    head_ram_data = 32'h00000000\n    head_result = 32'h00000000\n    head_started = 0\n    head_valid = 1\n    head_word = 32'h00000000\n    i_ce = 0\n    init_index = 32'h00000020\n    load_head = 0\n    packet_check = 32'h80000000\n    packet_feature = 32'h00000000\n    packet_phase = 2'h3\n    packet_raw = 32'h00000000\n    pv = 1\n    read_sram = 0\n    record_empty = 0\n    record_feature<0> = 32'h00000000\n    record_feature<1> = 32'h00000000\n    record_feature<2> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    record_full = 1\n    record_init_index = 32'h00000004\n    record_kind = 2'h3\n    record_last = 0\n    record_raddr = 2'h0\n    record_raw<0> = 32'h00000000\n    record_raw<1> = 32'h00000000\n    record_raw<2> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    record_rptr = 3'h0\n    record_valid = 0\n    record_waddr = 2'h0\n    record_word = 32'h80000000\n    record_wptr = 3'h4\n    release_record = 1\n    retire_head = 0\n    sram<00> = 32'h00000000\n    sram_count = 32'h00000000\n    sram_rptr = 32'h00000000\n    sram_wptr = 32'h00000000\n    tail_data = 32'h00000000\n    tail_valid = 0\n    take_bypass = 0\n    take_input = 0\n    write_sram = 0\n  At failure (step 21):\n    bypass_select = 0\n    capture = 0\n    clk = 1\n    feature_valid = 0\n    feature_word = 32'h00000000\n    finish_count = 32'h00000000\n    frame_word = 32'h00000000\n    full = 1\n    head_bypass_data = 32'h00000000\n    head_phase = 2'h0\n    head_ram_data = 32'h00000000\n    head_result = 32'h00000000\n    head_started = 0\n    head_valid = 1\n    head_word = 32'h00000000\n    i_ce = 0\n    init_index = 32'h00000020\n    load_head = 0\n    packet_check = 32'h80000000\n    packet_feature = 32'h00000000\n    packet_phase = 2'h0\n    packet_raw = 32'h00000000\n    pv = 1\n    read_sram = 0\n    record_empty = 0\n    record_feature<0> = 32'h00000000\n    record_feature<1> = 32'h00000000\n    record_feature<2> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    record_full = 0\n    record_init_index = 32'h00000004\n    record_kind = 2'h0\n    record_last = 0\n    record_raddr = 2'h1\n    record_raw<0> = 32'h00000000\n    record_raw<1> = 32'h00000000\n    record_raw<2> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    record_rptr = 3'h1\n    record_valid = 0\n    record_waddr = 2'h0\n    record_word = 32'h00000000\n    record_wptr = 3'h4\n    release_record = 0\n    retire_head = 0\n    sram<00> = 32'h00000000\n    sram_count = 32'h00000000\n    sram_rptr = 32'h00000000\n    sram_wptr = 32'h00000000\n    tail_data = 32'h00000000\n    tail_valid = 0\n    take_bypass = 0\n    take_input = 0\n    write_sram = 0",
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_19h46m59s_t008_d0_007_7ad949/p2_alone/frame_token_hybrid_fifo_prove_0bbceb41/job/logfile.txt"
+    }
+   ]
+  },
+  "grade_wall_s": 1368.82,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 465.6482841019997,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_19h46m59s_t008_d0_007_7ad949/recheck/with/frame_token_hybrid_fifo_prove_23ca0ff9/job",
+      "log_excerpt": "SBY 20:05:23 [job] engine_0.induction: ##   0:00:01  Status: passed\nSBY 20:05:23 [job] engine_0.induction: finished (returncode=0)\nSBY 20:05:23 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY 20:05:24 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 8..\nSBY 20:05:24 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 8..\nSBY 20:05:26 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 9..\nSBY 20:05:26 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 9..\nSBY 20:05:31 [job] engine_0.basecase: ##   0:00:09  Checking assumptions in step 10..\nSBY 20:05:31 [job] engine_0.basecase: ##   0:00:10  Checking assertions in step 10..\nSBY 20:05:37 [job] engine_0.basecase: ##   0:00:15  Checking assumptions in step 11..\nSBY 20:05:38 [job] engine_0.basecase: ##   0:00:16  Checking assertions in step 11..\nSBY 20:05:46 [job] engine_0.basecase: ##   0:00:25  Checking assumptions in step 12..\nSBY 20:05:48 [job] engine_0.basecase: ##   0:00:26  Checking assertions in step 12..\nSBY 20:06:13 [job] engine_0.basecase: ##   0:00:51  Checking assumptions in step 13..\nSBY 20:06:15 [job] engine_0.basecase: ##   0:00:54  Checking assertions in step 13..\nSBY 20:06:43 [job] engine_0.basecase: ##   0:01:21  Checking assumptions in step 14..\nSBY 20:06:45 [job] engine_0.basecase: ##   0:01:23  Checking assertions in step 14..\nSBY 20:07:19 [job] engine_0.basecase: ##   0:01:57  Checking assumptions in step 15..\nSBY 20:07:24 [job] engine_0.basecase: ##   0:02:03  Checking assertions in step 15..\nSBY 20:08:02 [job] engine_0.basecase: ##   0:02:40  Checking assumptions in step 16..\nSBY 20:08:09 [job] engine_0.basecase: ##   0:02:48  Checking assertions in step 16..\nSBY 20:09:09 [job] engine_0.basecase: ##   0:03:48  waiting for solver (1 minute)\nSBY 20:09:13 [job] engine_0.basecase: ##   0:03:52  Checking assumptions in step 17..\nSBY 20:09:17 [job] engine_0.basecase: ##   0:03:55  Checking assertions in step 17..\nSBY 20:10:09 [job] engine_0.basecase: ##   0:04:47  Checking assumptions in step 18..\nSBY 20:10:15 [job] engine_0.basecase: ##   0:04:53  Checking assertions in step 18..\nSBY 20:11:15 [job] engine_0.basecase: ##   0:05:53  waiting for solver (1 minute)\nSBY 20:11:54 [job] engine_0.basecase: ##   0:06:32  Checking assumptions in step 19..\nSBY 20:11:55 [job] engine_0.basecase: ##   0:06:33  Checking assertions in step 19..\nSBY 20:12:55 [job] engine_0.basecase: ##   0:07:33  waiting for solver (1 minute)\nSBY 20:13:06 [job] engine_0.basecase: ##   0:07:45  Status: passed\nSBY 20:13:06 [job] engine_0.basecase: finished (returncode=0)\nSBY 20:13:06 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 20:13:06 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:07:45 (465)\nSBY 20:13:06 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:07:12 (432)\nSBY 20:13:06 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 20:13:06 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 20:13:06 [job] summary: engine_0 did not produce any traces\nSBY 20:13:06 [job] summary: successful proof by k-induction.\nSBY 20:13:06 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_19h46m59s_t008_d0_007_7ad949/recheck/with/frame_token_hybrid_fifo_prove_23ca0ff9/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 1.015435114999491,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_19h46m59s_t008_d0_007_7ad949/recheck/with/frame_token_hybrid_fifo_cover_a357ed88/job",
+      "log_excerpt": "SBY 20:13:07 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY 20:13:07 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY 20:13:07 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY 20:13:07 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY 20:13:07 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY 20:13:07 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY 20:13:07 [job] engine_0: ##   0:00:00  Reached cover statement in step 5 at frame_token_hybrid_fifo: frame_token_hybrid_fifo.sv:279.5-279.66 (_witness_.check_cover_frame_token_hybrid_fifo_sv_279_306)\nSBY 20:13:07 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace3.vcd\nSBY 20:13:07 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace3_tb.v\nSBY 20:13:07 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace3.smtc\nSBY 20:13:07 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace3.yw\nSBY 20:13:07 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY 20:13:07 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY 20:13:07 [job] engine_0: ##   0:00:00  Checking cover reachability in step 7..\nSBY 20:13:07 [job] engine_0: ##   0:00:00  Checking cover reachability in step 8..\nSBY 20:13:07 [job] engine_0: ##   0:00:00  Checking cover reachability in step 9..\nSBY 20:13:07 [job] engine_0: ##   0:00:00  Checking cover reachability in step 10..\nSBY 20:13:08 [job] engine_0: ##   0:00:00  Checking cover reachability in step 11..\nSBY 20:13:08 [job] engine_0: ##   0:00:00  Reached cover statement in step 11 at frame_token_hybrid_fifo: frame_token_hybrid_fifo.sv:278.5-278.32 (_witness_.check_cover_frame_token_hybrid_fifo_sv_278_304)\nSBY 20:13:08 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace4.vcd\nSBY 20:13:08 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace4_tb.v\nSBY 20:13:08 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace4.smtc\nSBY 20:13:08 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace4.yw\nSBY 20:13:08 [job] engine_0: ##   0:00:00  Status: passed\nSBY 20:13:08 [job] engine_0: finished (returncode=0)\nSBY 20:13:08 [job] engine_0: Status returned by engine: pass\nSBY 20:13:08 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 20:13:08 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 20:13:08 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY 20:13:08 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 20:13:08 [job] summary:   reached cover statement frame_token_hybrid_fifo._witness_.check_cover_frame_token_hybrid_fifo_sv_275_293 at frame_token_hybrid_fifo.sv:275.5-275.77 step 2\nSBY 20:13:08 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 20:13:08 [job] summary:   reached cover statement frame_token_hybrid_fifo._witness_.check_cover_frame_token_hybrid_fifo_sv_276_298 at frame_token_hybrid_fifo.sv:276.5-276.41 step 3\nSBY 20:13:08 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY 20:13:08 [job] summary:   reached cover statement frame_token_hybrid_fifo._witness_.check_cover_frame_token_hybrid_fifo_sv_277_301 at frame_token_hybrid_fifo.sv:277.5-277.43 step 4\nSBY 20:13:08 [job] summary: cover trace: job/engine_0/trace3.vcd\nSBY 20:13:08 [job] summary:   reached cover statement frame_token_hybrid_fifo._witness_.check_cover_frame_token_hybrid_fifo_sv_279_306 at frame_token_hybrid_fifo.sv:279.5-279.66 step 5\nSBY 20:13:08 [job] summary: cover trace: job/engine_0/trace4.vcd\nSBY 20:13:08 [job] summary:   reached cover statement frame_token_hybrid_fifo._witness_.check_cover_frame_token_hybrid_fifo_sv_278_304 at frame_token_hybrid_fifo.sv:278.5-278.32 step 11\nSBY 20:13:08 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_19h46m59s_t008_d0_007_7ad949/recheck/with/frame_token_hybrid_fifo_cover_a357ed88/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_19h46m59s_t008_d0_007_7ad949/recheck/with/frame_token_hybrid_fifo_cover_a357ed88/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_19h46m59s_t008_d0_007_7ad949/recheck/with/frame_token_hybrid_fifo_cover_a357ed88/job/engine_0/trace2.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_19h46m59s_t008_d0_007_7ad949/recheck/with/frame_token_hybrid_fifo_cover_a357ed88/job/engine_0/trace3.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_19h46m59s_t008_d0_007_7ad949/recheck/with/frame_token_hybrid_fifo_cover_a357ed88/job/engine_0/trace4.vcd"
+      ],
+      "reached_covers": [
+       "pv && ($stable(head_phase) || ($past(head_phase) != PH_STARTED))",
+       "pv && head_phase == PH_ARMED",
+       "pv && head_phase == PH_STARTED",
+       "sram_count == 32'd2",
+       "pv && head_phase == PH_EMPTY && finish_count == 32'd1"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    anyinit_procdff_713 = 2'h0\n    anyinit_procdff_714 = 2'h0\n    bypass_select = 0\n    capture = 0\n    clk = 1\n    feature_valid = 0\n    feature_word = 32'h00000000\n    finish_count = 32'h00000000\n    frame_word = 32'h00000000\n    full = 0\n    head_bypass_data = 32'h00000000\n    head_phase = 2'h0\n    head_ram_data = 32'h00000000\n    head_result = 32'h00000000\n    head_started = 0\n    head_valid = 0\n    head_word = 32'h00000000\n    i_ce = 1\n    init_index = 32'h00000020\n    load_head = 0\n    packet_check = 32'h00000000\n    packet_feature = 32'h00000000\n    packet_phase = 2'h0\n    packet_raw = 32'h00000000\n    pv = 0\n    read_sram = 0\n    record_empty = 1\n    record_feature<0> = 32'h00000000\n    record_feature<1> = 32'h00000000\n    record_feature<2> = 32'h00000000\n    record_feature<3> = 32'h00000000\n    record_full = 0\n    record_init_index = 32'h00000004\n    record_kind = 2'h0\n    record_last = 0\n    record_raddr = 2'h0\n    record_raw<0> = 32'h00000000\n    record_raw<1> = 32'h00000000\n    record_raw<2> = 32'h00000000\n    record_raw<3> = 32'h00000000\n    record_rptr = 3'h0\n    record_valid = 0\n    record_waddr = 2'h0\n    record_word = 32'h00000000\n    record_wptr = 3'h0\n    release_record = 0\n    retire_head = 0\n    sram<00> = 32'h00000000\n    sram_count = 32'h00000000\n    sram_rptr = 32'h00000000\n    sram_wptr = 32'h00000000\n    tail_data = 32'h00000000\n    tail_valid = 0\n    take_bypass = 0\n    take_input = 0\n    write_sram = 0\n  At cover reached (step 3):\n    anyinit_procdff_713 = 2'h0\n    anyinit_procdff_714 = 2'h0\n    bypass_select = 0\n    capture = 0\n    clk = 1\n    feature_valid = 0\n    feature_word = 32'h00000000\n    finish_count = 32'h00000000\n    frame_word = 32'h00000000\n    full = 1\n    head_bypass_data = 32'h00000000\n    head_phase = 2'h0\n    head_ram_data = 32'h00000000\n    head_result = 32'h00000000\n    head_started = 0\n    head_valid = 0\n    head_word = 32'h00000000\n    i_ce = 0\n    init_index = 32'h00000020\n    load_head = 0\n    packet_check = 32'h00000000\n    packet_feature = 32'h00000000\n    packet_phase = 2'h0\n    packet_raw = 32'h00000000\n    pv = 1\n    read_sram = 0\n    record_empty = 1\n    record_feature<0> = 32'h00000000\n    record_feature<1> = 32'h00000000\n    record_feature<2> = 32'h00000000\n    record_feature<3> = 32'h00000000\n    record_full = 0\n    record_init_index = 32'h00000004\n    record_kind = 2'h0\n    record_last = 0\n    record_raddr = 2'h0\n    record_raw<0> = 32'h00000000\n    record_raw<1> = 32'h00000000\n    record_raw<2> = 32'h00000000\n    record_raw<3> = 32'h00000000\n    record_rptr = 3'h0\n    record_valid = 0\n    record_waddr = 2'h0\n    record_word = 32'h00000000\n    record_wptr = 3'h0\n    release_record = 0\n    retire_head = 0\n    sram<00> = 32'h00000000\n    sram_count = 32'h00000000\n    sram_rptr = 32'h00000000\n    sram_wptr = 32'h00000000\n    tail_data = 32'h00000000\n    tail_valid = 0\n    take_bypass = 0\n    take_input = 0\n    write_sram = 0",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_19h46m59s_t008_d0_007_7ad949/recheck/with/frame_token_hybrid_fifo_cover_a357ed88/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 1,
+    "reason": "prove run hit sby timeout (900s)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 901.9253088309997,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_19h46m59s_t008_d0_007_7ad949/recheck/without/frame_token_hybrid_fifo_prove_6e0c71ba/job",
+      "log_excerpt": "SBY 20:13:09 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY 20:13:09 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY 20:13:09 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY 20:13:09 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY 20:13:09 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY 20:13:09 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 20:13:09 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 20:13:09 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 20:13:09 [job] engine_0.induction: ##   0:00:00  Assert failed in frame_token_hybrid_fifo: frame_token_hybrid_fifo.sv:247.13-247.43 (_witness_.check_assert_frame_token_hybrid_fifo_sv_247_170)\nSBY 20:13:09 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 20:13:09 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 20:13:09 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 20:13:09 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 20:13:09 [job] engine_0.induction: ##   0:00:01  Status: failed\nSBY 20:13:09 [job] engine_0.induction: finished (returncode=1)\nSBY 20:13:09 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 20:13:09 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 10..\nSBY 20:13:09 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 10..\nSBY 20:13:11 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 11..\nSBY 20:13:12 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 11..\nSBY 20:13:19 [job] engine_0.basecase: ##   0:00:10  Checking assumptions in step 12..\nSBY 20:13:20 [job] engine_0.basecase: ##   0:00:11  Checking assertions in step 12..\nSBY 20:13:54 [job] engine_0.basecase: ##   0:00:46  Checking assumptions in step 13..\nSBY 20:13:55 [job] engine_0.basecase: ##   0:00:46  Checking assertions in step 13..\nSBY 20:14:55 [job] engine_0.basecase: ##   0:01:46  waiting for solver (1 minute)\nSBY 20:17:05 [job] engine_0.basecase: ##   0:03:57  Checking assumptions in step 14..\nSBY 20:17:09 [job] engine_0.basecase: ##   0:04:00  Checking assertions in step 14..\nSBY 20:18:09 [job] engine_0.basecase: ##   0:05:00  waiting for solver (1 minute)\nSBY 20:22:09 [job] engine_0.basecase: ##   0:09:00  waiting for solver (5 minutes)\nSBY 20:26:51 [job] engine_0.basecase: ##   0:13:43  Checking assumptions in step 15..\nSBY 20:26:55 [job] engine_0.basecase: ##   0:13:46  Checking assertions in step 15..\nSBY 20:27:55 [job] engine_0.basecase: ##   0:14:46  waiting for solver (1 minute)\nSBY 20:28:10 [job] Reached TIMEOUT (900 seconds). Terminating all subprocesses.\nSBY 20:28:10 [job] engine_0.basecase: terminating process\nSBY 20:28:10 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:15:01 (901)\nSBY 20:28:10 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 20:28:10 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 20:28:10 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 20:28:10 [job] summary:   failed assertion frame_token_hybrid_fifo._witness_.check_assert_frame_token_hybrid_fifo_sv_247_170 at frame_token_hybrid_fifo.sv:247.13-247.43\nSBY 20:28:10 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_19h46m59s_t008_d0_007_7ad949/recheck/without/frame_token_hybrid_fifo_prove_6e0c71ba/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": "sby",
+      "notes": [
+       "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       247
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    anyinit_procdff_574 = 2'h0\n    anyinit_procdff_575 = 2'h0\n    anyinit_procdff_576 = 32'h00000000\n    bypass_select = 0\n    capture = 0\n    clk = 1\n    feature_valid = 0\n    feature_word = 32'h00000000\n    finish_count = 32'hffffffff\n    frame_word = 32'h00000000\n    full = 1\n    head_bypass_data = 32'h00000000\n    head_phase = 2'h3\n    head_ram_data = 32'h00000000\n    head_result = 32'h00000000\n    head_started = 1\n    head_valid = 1\n    head_word = 32'h00000000\n    i_ce = 0\n    init_index = 32'h00000020\n    load_head = 0\n    packet_check = 32'h00000000\n    packet_feature = 32'h00000000\n    packet_phase = 2'h0\n    packet_raw = 32'h80000000\n    pv = 0\n    read_sram = 0\n    record_empty = 1\n    record_feature<0> = 32'h00000000\n    record_feature<2> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    record_full = 0\n    record_init_index = 32'h00000004\n    record_kind = 2'h0\n    record_last = 0\n    record_raddr = 2'h0\n    record_raw<0> = 32'h00000000\n    record_raw<1> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    record_raw<2> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    record_raw<3> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    record_rptr = 3'h0\n    record_valid = 0\n    record_waddr = 2'h0\n    record_word = 32'h00000000\n    record_wptr = 3'h0\n    release_record = 0\n    retire_head = 1\n    sram<00> = 32'h00000000\n    sram_count = 32'h00000000\n    sram_rptr = 32'h00000000\n    sram_wptr = 32'h00000000\n    tail_data = 32'h00000000\n    tail_valid = 0\n    take_bypass = 0\n    take_input = 0\n    write_sram = 0\n  At failure (step 21):\n    anyinit_procdff_574 = 2'h0\n    anyinit_procdff_575 = 2'h0\n    anyinit_procdff_576 = 32'h00000000\n    bypass_select = 0\n    capture = 0\n    clk = 1\n    feature_valid = 0\n    feature_word = 32'h00000000\n    finish_count = 32'h00000000\n    frame_word = 32'h00000000\n    full = 1\n    head_bypass_data = 32'h00000000\n    head_phase = 2'h0\n    head_ram_data = 32'h00000000\n    head_result = 32'h00000000\n    head_started = 0\n    head_valid = 0\n    head_word = 32'h00000000\n    i_ce = 0\n    init_index = 32'h00000020\n    load_head = 0\n    packet_check = 32'h00000000\n    packet_feature = 32'h00000000\n    packet_phase = 2'h0\n    packet_raw = 32'h80000000\n    pv = 1\n    read_sram = 0\n    record_empty = 0\n    record_feature<0> = 32'h00000000\n    record_feature<2> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    record_full = 0\n    record_init_index = 32'h00000004\n    record_kind = 2'h0\n    record_last = 0\n    record_raddr = 2'h0\n    record_raw<0> = 32'h00000000\n    record_raw<1> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    record_raw<2> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    record_raw<3> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    record_rptr = 3'h0\n    record_valid = 0\n    record_waddr = 2'h1\n    record_word = 32'h00000000\n    record_wptr = 3'h1\n    release_record = 0\n    retire_head = 0\n    sram<00> = 32'h00000000\n    sram_count = 32'h00000000\n    sram_rptr = 32'h00000000\n    sram_wptr = 32'h00000000\n    tail_data = 32'h00000000\n    tail_valid = 0\n    take_bypass = 0\n    take_input = 0\n    write_sram = 0",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_19h46m59s_t008_d0_007_7ad949/recheck/without/frame_token_hybrid_fifo_prove_6e0c71ba/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "first_result": {
+   "verdict": "NOT_PROVEN",
+   "reason": "with-invariants grade is TIMEOUT, not PROVEN",
+   "grade_wall_s": 302.12,
+   "result": {
+    "verdict": "NecessityVerdict.NOT_PROVEN",
+    "reason": "with-invariants grade is TIMEOUT, not PROVEN",
+    "with_invariants": {
+     "tier": 1,
+     "reason": "prove run hit sby timeout (300s)",
+     "runs": [
+      {
+       "mode": "prove",
+       "rc": 8,
+       "depth": 20,
+       "engine": "smtbmc yices",
+       "duration_s": 302.11797224899965,
+       "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_19h46m59s_t008_d0_007_7ad949/with/frame_token_hybrid_fifo_prove_6c8073e9/job",
+       "log_excerpt": "SBY 20:00:19 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 4..\nSBY 20:00:19 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 4..\nSBY 20:00:19 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 5..\nSBY 20:00:19 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 5..\nSBY 20:00:20 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 6..\nSBY 20:00:20 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 6..\nSBY 20:00:20 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 7..\nSBY 20:00:20 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 7..\nSBY 20:00:21 [job] engine_0.induction: ##   0:00:02  Temporal induction successful.\nSBY 20:00:21 [job] engine_0.induction: ##   0:00:02  Status: passed\nSBY 20:00:21 [job] engine_0.induction: finished (returncode=0)\nSBY 20:00:21 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY 20:00:22 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 8..\nSBY 20:00:23 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 8..\nSBY 20:00:25 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 9..\nSBY 20:00:25 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 9..\nSBY 20:00:31 [job] engine_0.basecase: ##   0:00:11  Checking assumptions in step 10..\nSBY 20:00:31 [job] engine_0.basecase: ##   0:00:11  Checking assertions in step 10..\nSBY 20:00:36 [job] engine_0.basecase: ##   0:00:16  Checking assumptions in step 11..\nSBY 20:00:36 [job] engine_0.basecase: ##   0:00:17  Checking assertions in step 11..\nSBY 20:00:44 [job] engine_0.basecase: ##   0:00:24  Checking assumptions in step 12..\nSBY 20:00:45 [job] engine_0.basecase: ##   0:00:25  Checking assertions in step 12..\nSBY 20:01:08 [job] engine_0.basecase: ##   0:00:48  Checking assumptions in step 13..\nSBY 20:01:10 [job] engine_0.basecase: ##   0:00:50  Checking assertions in step 13..\nSBY 20:01:33 [job] engine_0.basecase: ##   0:01:14  Checking assumptions in step 14..\nSBY 20:01:36 [job] engine_0.basecase: ##   0:01:16  Checking assertions in step 14..\nSBY 20:02:10 [job] engine_0.basecase: ##   0:01:50  Checking assumptions in step 15..\nSBY 20:02:17 [job] engine_0.basecase: ##   0:01:58  Checking assertions in step 15..\nSBY 20:03:06 [job] engine_0.basecase: ##   0:02:46  Checking assumptions in step 16..\nSBY 20:03:16 [job] engine_0.basecase: ##   0:02:57  Checking assertions in step 16..\nSBY 20:04:16 [job] engine_0.basecase: ##   0:03:57  waiting for solver (1 minute)\nSBY 20:04:37 [job] engine_0.basecase: ##   0:04:18  Checking assumptions in step 17..\nSBY 20:04:41 [job] engine_0.basecase: ##   0:04:21  Checking assertions in step 17..\nSBY 20:05:21 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY 20:05:21 [job] engine_0.basecase: terminating process\nSBY 20:05:21 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY 20:05:21 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:02 (2)\nSBY 20:05:21 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 20:05:21 [job] summary: engine_0 did not produce any traces\nSBY 20:05:21 [job] DONE (TIMEOUT, rc=8)",
+       "trace_paths": [],
+       "reached_covers": [],
+       "unreached_covers": [],
+       "timeout_source": "sby",
+       "notes": [],
+       "failed_assert_lines": [],
+       "trace_text": null,
+       "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run1/grow/proofs/2026-12-30_19h46m59s_t008_d0_007_7ad949/with/frame_token_hybrid_fifo_prove_6c8073e9/job/logfile.txt"
+      }
+     ]
+    },
+    "without_invariants": null
+   }
+  },
+  "rechecked": true,
+  "recheck_timeout_s": 900,
+  "recheck_wall_s": 1368.82,
+  "new_shapes": [
+   "! ( ( ( N - id ) & ( id - N ) ) < id ) || ( id [ N ] == ( id [ N ] ^ ( id [ N ] >> N ) ) )",
+   "! id || ( id < id )",
+   "! id || ( id == ( id [ id ] ^ ( id [ id ] >> N ) ) )",
+   "! id || ( id [ id ] == id )",
+   "( id != id ) || ( id == ( id ^ id ) )",
+   "( id != id ) || ( id == id )",
+   "( id == id ) || ( id != N )",
+   "( id == id ) || ( id == id [ id ] )"
+  ],
+  "grew_by": 0.731,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.024
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2026-12-31_run1_d1_011",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 6812,
+   "output": 209
+  },
+  "stop": "ok",
+  "parent_key": "2026-12-31_run1_d0_007",
+  "parent_label": "good",
+  "reason": "The added queue stores matched input/result pairs and emits ordered three-word packets, with meaningful facts tying stored contents to their inputs.",
+  "concern": "Checked full-queue handling: loading a head reserves a free slot, and the serializer releases committed slots automatically without waiting on another output.",
+  "stored_data_facts": true,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "Hybrid flop-SRAM cascaded FIFO: Combines a small register FIFO in front of and behind a large SRAM FIFO to hide RAM latency, keeping the head and tail flop stages, the SRAM pointers and a bypass-select state."
+ ],
+ "parents": [
+  {
+   "id": "2026-12-31_run1_d0_007",
+   "invariants": [
+    "head_phase <= PH_STARTED",
+    "head_valid == (head_phase != PH_EMPTY)",
+    "head_started == (head_phase == PH_STARTED)",
+    "!bypass_select || head_valid",
+    "sram_count <= SRAM_LIMIT",
+    "sram_rptr < SRAM_LIMIT",
+    "sram_wptr < SRAM_LIMIT",
+    "sram_wptr == (((sram_rptr + sram_count) >= SRAM_LIMIT) ? (sram_rptr + sram_count - SRAM_LIMIT) : (sram_rptr + sram_count))"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2026-12-31_run1_d0_007",
+  "verilog": "module frame_token_hybrid_fifo #(\n    parameter integer WORD_W = 32'd32,\n    parameter integer SRAM_DEPTH = 32'd32\n) (\n    input  wire                  clk,\n    input  wire                  i_ce,\n    input  wire                  capture,\n    input  wire [WORD_W-1:0]     frame_word,\n    output wire                  full,\n    output wire                  feature_valid,\n    output wire [WORD_W-1:0]     feature_word,\n    output reg  [31:0]           finish_count\n);\n    localparam [31:0] SRAM_LIMIT = SRAM_DEPTH;\n    localparam [1:0] PH_EMPTY   = 2'd0;\n    localparam [1:0] PH_ARMED   = 2'd1;\n    localparam [1:0] PH_STARTED = 2'd2;\n\n    // Front flop FIFO, central synchronous SRAM, and rear flop FIFO.\n    reg [WORD_W-1:0] tail_data;\n    reg tail_valid;\n    reg [WORD_W-1:0] sram [0:SRAM_DEPTH-1];\n    reg [31:0] sram_rptr, sram_wptr, sram_count;\n\n    // Separate registered RAM and bypass lanes feed the rear-stage mux.\n    reg [WORD_W-1:0] head_ram_data, head_bypass_data;\n    reg bypass_select;\n    reg head_valid, head_started;\n    reg [WORD_W-1:0] head_result;\n    reg [1:0] head_phase;\n    reg pv;\n    integer init_index;\n\n    wire [WORD_W-1:0] head_word = bypass_select\n                                              ? head_bypass_data\n                                              : head_ram_data;\n\n    // Pulse interface: capture counts only when full is low.\n    // No receiver handshake is needed; results retire automatically.\n    assign full = !i_ce || tail_valid;\n    wire take_input = capture && !full;\n    wire read_sram = !head_valid && (sram_count != 32'd0);\n    wire take_bypass = !head_valid && (sram_count == 32'd0)\n                                  && tail_valid;\n    wire load_head = read_sram || take_bypass;\n    wire write_sram = tail_valid && !take_bypass\n                                 && (sram_count < SRAM_LIMIT);\n    wire retire_head = head_valid && head_started;\n\n    // feature_valid denotes a result on an enabled rising edge.\n    assign feature_valid = i_ce && retire_head;\n    assign feature_word = head_result;\n\n    initial begin\n        tail_data = {WORD_W{1'b0}};\n        tail_valid = 1'b0;\n        sram_rptr = 32'd0;\n        sram_wptr = 32'd0;\n        sram_count = 32'd0;\n        head_ram_data = {WORD_W{1'b0}};\n        head_bypass_data = {WORD_W{1'b0}};\n        bypass_select = 1'b0;\n        head_valid = 1'b0;\n        head_started = 1'b0;\n        head_result = {WORD_W{1'b0}};\n        head_phase = PH_EMPTY;\n        finish_count = 32'd0;\n        pv = 1'b0;\n        for (init_index = 32'd0; init_index < SRAM_DEPTH;\n             init_index = init_index + 32'd1)\n            sram[init_index] = {WORD_W{1'b0}};\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            pv <= 1'b1;\n\n            if (take_input) begin\n                tail_data <= frame_word;\n                tail_valid <= 1'b1;\n            end else if (write_sram || take_bypass) begin\n                tail_valid <= 1'b0;\n            end\n\n            if (write_sram) begin\n                sram[sram_wptr] <= tail_data;\n                sram_wptr <= (sram_wptr == SRAM_LIMIT - 32'd1)\n                           ? 32'd0 : sram_wptr + 32'd1;\n            end\n            if (read_sram) begin\n                sram_rptr <= (sram_rptr == SRAM_LIMIT - 32'd1)\n                           ? 32'd0 : sram_rptr + 32'd1;\n            end\n            case ({write_sram, read_sram})\n                2'b10: sram_count <= sram_count + 32'd1;\n                2'b01: sram_count <= sram_count - 32'd1;\n                default: sram_count <= sram_count;\n            endcase\n\n            // ARM: register a queued word in the rear stage.\n            if (read_sram) begin\n                head_ram_data <= sram[sram_rptr];\n                bypass_select <= 1'b0;\n                head_valid <= 1'b1;\n                head_started <= 1'b0;\n            end else if (take_bypass) begin\n                head_bypass_data <= tail_data;\n                bypass_select <= 1'b1;\n                head_valid <= 1'b1;\n                head_started <= 1'b0;\n            end else if (retire_head) begin\n                head_valid <= 1'b0;\n                head_started <= 1'b0;\n                bypass_select <= 1'b0;\n            end\n\n            // START: execute the registered feature operation.\n            if (head_phase == PH_ARMED) begin\n                head_result <= head_word ^ (head_word >> 32'd8);\n                head_started <= 1'b1;\n            end\n\n            // FINISH: retire the datapath's completed rear-stage item.\n            if (retire_head)\n                finish_count <= finish_count + 32'd1;\n\n            case (head_phase)\n                PH_EMPTY: begin\n                    if (load_head)\n                        head_phase <= PH_ARMED;\n                end\n                PH_ARMED: head_phase <= PH_STARTED;\n                PH_STARTED: head_phase <= PH_EMPTY;\n                default: head_phase <= PH_EMPTY;\n            endcase\n        end\n    end\n\n    // Global chain precedence: completion cannot change without a\n    // controller transition whose preceding state records START.\n    // START itself is reached only through the ARM state.\n    always @(posedge clk) begin\n        if (pv && ($stable(head_phase) ||\n                   ($past(head_phase) != PH_STARTED)))\n            assert ($stable(finish_count));\n    end\nendmodule"
+ },
+ "closest_logic": [
+  {
+   "id": "2026-12-31_run1_d0_007",
+   "verilog": "module frame_token_hybrid_fifo #(\n    parameter integer WORD_W = 32'd32,\n    parameter integer SRAM_DEPTH = 32'd32\n) (\n    input  wire                  clk,\n    input  wire                  i_ce,\n    input  wire                  capture,\n    input  wire [WORD_W-1:0]     frame_word,\n    output wire                  full,\n    output wire                  feature_valid,\n    output wire [WORD_W-1:0]     feature_word,\n    output reg  [31:0]           finish_count\n);\n    localparam [31:0] SRAM_LIMIT = SRAM_DEPTH;\n    localparam [1:0] PH_EMPTY   = 2'd0;\n    localparam [1:0] PH_ARMED   = 2'd1;\n    localparam [1:0] PH_STARTED = 2'd2;\n\n    // Front flop FIFO, central synchronous SRAM, and rear flop FIFO.\n    reg [WORD_W-1:0] tail_data;\n    reg tail_valid;\n    reg [WORD_W-1:0] sram [0:SRAM_DEPTH-1];\n    reg [31:0] sram_rptr, sram_wptr, sram_count;\n\n    // Separate registered RAM and bypass lanes feed the rear-stage mux.\n    reg [WORD_W-1:0] head_ram_data, head_bypass_data;\n    reg bypass_select;\n    reg head_valid, head_started;\n    reg [WORD_W-1:0] head_result;\n    reg [1:0] head_phase;\n    reg pv;\n    integer init_index;\n\n    wire [WORD_W-1:0] head_word = bypass_select\n                                              ? head_bypass_data\n                                              : head_ram_data;\n\n    // Pulse interface: capture counts only when full is low.\n    // No receiver handshake is needed; results retire automatically.\n    assign full = !i_ce || tail_valid;\n    wire take_input = capture && !full;\n    wire read_sram = !head_valid && (sram_count != 32'd0);\n    wire take_bypass = !head_valid && (sram_count == 32'd0)\n                                  && tail_valid;\n    wire load_head = read_sram || take_bypass;\n    wire write_sram = tail_valid && !take_bypass\n                                 && (sram_count < SRAM_LIMIT);\n    wire retire_head = head_valid && head_started;\n\n    // feature_valid denotes a result on an enabled rising edge.\n    assign feature_valid = i_ce && retire_head;\n    assign feature_word = head_result;\n\n    initial begin\n        tail_data = {WORD_W{1'b0}};\n        tail_valid = 1'b0;\n        sram_rptr = 32'd0;\n        sram_wptr = 32'd0;\n        sram_count = 32'd0;\n        head_ram_data = {WORD_W{1'b0}};\n        head_bypass_data = {WORD_W{1'b0}};\n        bypass_select = 1'b0;\n        head_valid = 1'b0;\n        head_started = 1'b0;\n        head_result = {WORD_W{1'b0}};\n        head_phase = PH_EMPTY;\n        finish_count = 32'd0;\n        pv = 1'b0;\n        for (init_index = 32'd0; init_index < SRAM_DEPTH;\n             init_index = init_index + 32'd1)\n            sram[init_index] = {WORD_W{1'b0}};\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            pv <= 1'b1;\n\n            if (take_input) begin\n                tail_data <= frame_word;\n                tail_valid <= 1'b1;\n            end else if (write_sram || take_bypass) begin\n                tail_valid <= 1'b0;\n            end\n\n            if (write_sram) begin\n                sram[sram_wptr] <= tail_data;\n                sram_wptr <= (sram_wptr == SRAM_LIMIT - 32'd1)\n                           ? 32'd0 : sram_wptr + 32'd1;\n            end\n            if (read_sram) begin\n                sram_rptr <= (sram_rptr == SRAM_LIMIT - 32'd1)\n                           ? 32'd0 : sram_rptr + 32'd1;\n            end\n            case ({write_sram, read_sram})\n                2'b10: sram_count <= sram_count + 32'd1;\n                2'b01: sram_count <= sram_count - 32'd1;\n                default: sram_count <= sram_count;\n            endcase\n\n            // ARM: register a queued word in the rear stage.\n            if (read_sram) begin\n                head_ram_data <= sram[sram_rptr];\n                bypass_select <= 1'b0;\n                head_valid <= 1'b1;\n                head_started <= 1'b0;\n            end else if (take_bypass) begin\n                head_bypass_data <= tail_data;\n                bypass_select <= 1'b1;\n                head_valid <= 1'b1;\n                head_started <= 1'b0;\n            end else if (retire_head) begin\n                head_valid <= 1'b0;\n                head_started <= 1'b0;\n                bypass_select <= 1'b0;\n            end\n\n            // START: execute the registered feature operation.\n            if (head_phase == PH_ARMED) begin\n                head_result <= head_word ^ (head_word >> 32'd8);\n                head_started <= 1'b1;\n            end\n\n            // FINISH: retire the datapath's completed rear-stage item.\n            if (retire_head)\n                finish_count <= finish_count + 32'd1;\n\n            case (head_phase)\n                PH_EMPTY: begin\n                    if (load_head)\n                        head_phase <= PH_ARMED;\n                end\n                PH_ARMED: head_phase <= PH_STARTED;\n                PH_STARTED: head_phase <= PH_EMPTY;\n                default: head_phase <= PH_EMPTY;\n            endcase\n        end\n    end\n\n    // Global chain precedence: completion cannot change without a\n    // controller transition whose preceding state records START.\n    // START itself is reached only through the ARM state.\n    always @(posedge clk) begin\n        if (pv && ($stable(head_phase) ||\n                   ($past(head_phase) != PH_STARTED)))\n            assert ($stable(finish_count));\n    end\nendmodule",
+   "top_module": "frame_token_hybrid_fifo"
+  }
+ ]
+}
