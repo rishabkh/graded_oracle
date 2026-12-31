@@ -22,9 +22,9 @@ the repo stays on its own branch. A design is trained on only if:
   that ran out of time is no pass; run this again to ask those once more.
 
 Of the designs that are left, 30 to 40% are memory designs, and 30 to 40% of
-the HARD ones (31 Dec 2026, Rishab). A design is one when its proof mainly
-leans on stored entries or on a queue's pointers and counts, which GPT was
-asked (synthlab/done/leans_on.py). Where there are too many of one sort, those
+the HARD ones (31 Dec 2026, Rishab). A design is one only when its property
+rests most directly on stored entries or a queue's pointers and counts, which
+GPT was asked (synthlab/done/leans_on.py). Where there are too many of one sort, those
 taken are of as many kinds as there are, and the rest are kept aside in a file
 of their own. The best set's own designs are not counted.
 

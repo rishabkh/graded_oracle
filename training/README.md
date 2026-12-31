@@ -130,7 +130,7 @@ For when the sprint has about 1,000 kept designs. Two steps, both free.
    ```
 
    Of the designs it adds, and of the HARD ones, 30 to 40% are memory designs: those
-   whose proof mainly leans on stored data (`synthlab/done/leans_on.py`). What is too
+   whose property rests most directly on stored data (`synthlab/done/leans_on.py`). What is too
    many of either sort is kept aside in a second file, which is not trained on.
 
    Commit the file it names, so that Cannon can pull it.

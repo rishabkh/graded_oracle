@@ -61,11 +61,13 @@ Leave out what you don't use. One change does one thing. It can:
 
 Mind the mix. Rishab wants memory designs to be 30 to 40% of the HARD designs and of the
 kept ones, not more and not fewer, and the others to be of many different kinds. A
-design is a memory design when its proof mainly leans on stored entries or on a queue's
-pointers and counts, not whenever it holds a memory. `status` shows the mix. Reach it by
-making other kinds come out HARD more often, never by making fewer HARD memory designs.
-A change whose two batches together move the mix away from that range, to either side,
-is not kept.
+design is a memory design only when its property rests most directly on stored entries or
+a queue's pointers and counts, not whenever it holds a memory. `status` shows the mix.
+Reach it by making other kinds come out HARD more often, never by making fewer HARD memory
+designs. A change whose two batches together move the mix away from that range, to either
+side, is not kept. And one that does not get HARD up by 5 points is still kept when, on its
+two batches together, HARD is not lower than before and the memory share of the HARD
+designs is at least 15 points closer to that range.
 
 Then test that it fits, and take it as this run's job:
 
@@ -86,7 +88,7 @@ and half. (One that broke off with less than 40% of either, or with
 fewer than 60 tries, can't judge a change; `status` says so. After two runs that
 gave nothing to judge it by, a change is set aside.) The extender grows no design
 that was labeled wrong or that stands still (rule 5a). Then the script labels the
-tries, scores them, asks what each proof mainly leans on, saves the evidence and
+tries, scores them, asks what each property rests most directly on, saves the evidence and
 judges the change. If an earlier run
 had no time to check its HARD designs a second time, it does that beside the making
 and says what came of it: name it in your entry. It takes 3 to 5 hours. Each call

@@ -56,6 +56,12 @@ GONE_AFTER = timedelta(hours=7)     # its machine is surely gone by then
 # version it was added to, and at most this far below the starting setup in
 # the other two, so that small drops cannot add up over several kept changes
 HARD_UP, KEPT_DOWN, VARIETY_DOWN = 0.05, 0.05, 0.05
+# A change that is under the bar on HARD alone can still be kept for the mix
+# (31 Dec 2026, Rishab): when HARD on its two batches together is not lower than
+# in the version it was added to, and memory designs are at least mix.CLOSER
+# nearer to 30 to 40% of the HARD ones. A first batch further down than this
+# ends it all the same.
+HARD_DOWN = 0.05
 BASELINES = 2
 FEWEST_TRIES = 60               # a smaller batch says too little to judge by
 # a batch is half starts and half steps, which come out HARD three times as
@@ -73,6 +79,8 @@ APPROVED = "synthlab/done/approved_changes.txt"
 NAME, EMAIL = "synthlab run", "synthlab@localhost"
 TOOLS = spend_guard.TOOLS
 WAITS_FOR_OK = "waits for Rishab's OK: it lifts or rewords the assume ban"
+WAITS_FOR_THE_MIX = "under the bar on HARD; it waits because the mix is not " \
+    "known yet, and only the mix could keep it"
 
 
 def _json(path):
@@ -129,7 +137,12 @@ class State:
 
     def in_line(self, r):
         """A change's results; one that was set aside for batches the old
-        scripts cut short is back in line. `judge` puts its file right."""
+        scripts cut short is back in line, and so is one they dropped before
+        a change could be kept for the mix. `judge` puts its file right."""
+        if r["kept"] is False and len(r["batches"]) == 1 and open_for_the_mix(
+                r["batches"]) and not {"aside", "cannot",
+                                       "why_not_the_mix"} & set(r):
+            return {**r, "kept": None}
         cut = [run for run in r.get("aside", ()) if run in self.scores
                and not says_nothing(self.scores[run])]
         if not cut:
@@ -265,7 +278,7 @@ def next_job(state, now):
     busy = {c["change"] for c in live}
 
     def waiting(n):
-        """Batches of a change that may still be made, or None."""
+        """Batches a change has that may have its next one now, or None."""
         r = state.results.get(n)
         if n in busy or r and r["kept"] is not None or \
                 len(state.in_vain(n, now)) >= CHANCES:
@@ -274,15 +287,20 @@ def next_job(state, now):
                     and c["run"] in state.scores and c["run"] not in
                     {b["run"] for b in (r or {"batches": []})["batches"]}
                     and can_be_judged(state.scores[c["run"]])]
-        return None if unjudged else len(r["batches"]) if r else 0
+        if unjudged or r and (len(r["batches"]) >= 2 or not cleared(
+                r["batches"]) and not for_the_mix(state, r)[0]):
+            return None
+        return len(r["batches"]) if r else 0
     names = sorted(state.changes, key=lambda n: (
         state.changes[n].get("order", 10), n))
     first = next((n for n in names if waiting(n) == 0
                   and can_learn(state, n)), None)
     second = next((n for n in names if waiting(n)), None)
     if second and not (day == 1 and first):     # day 1 is for first tries
-        return _job("second try", best + [second], "its first batch cleared "
-                                                   "the bar", second)
+        return _job("second try", best + [second], "its first batch " + (
+            "cleared the bar" if cleared(state.results[second]["batches"])
+            else "is under the bar on HARD, but the change may still be kept "
+                 "for the mix"), second)
     if day == LEARNING_DAYS and \
             len(state.today(now)) >= FIRST_TRIES_ON_LAST_DAY:
         return _job("best", best, "too late in the learning days for a "
@@ -296,14 +314,14 @@ def next_job(state, now):
 
 # --- judging ---------------------------------------------------------------
 
-def compare(scores, base, start):
+def compare(scores, base, start, up=HARD_UP):
     """Does one batch clear the bar? `base` is the version the change was
     added to, `start` the starting setup. (yes or no, why not)"""
     now = {"hard_share": scores["hard"] / scores["tries"],
            "kept_share": scores["kept"] / scores["tries"],
            "variety": scores["variety"] or 0}
     tiny, why = 1e-9, []
-    if now["hard_share"] < base["hard_share"] + HARD_UP - tiny:
+    if now["hard_share"] < base["hard_share"] + up - tiny:
         why.append(f"hard share {base['hard_share']:.1%} -> "
                    f"{now['hard_share']:.1%}, less than 5 points up")
     if now["kept_share"] < start["kept_share"] - KEPT_DOWN - tiny:
@@ -315,11 +333,67 @@ def compare(scores, base, start):
     return not why, why
 
 
+def cleared(batches):
+    return all(b["passed"] for b in batches)
+
+
+def open_for_the_mix(batches):
+    """May these batches still lead to a change kept for the mix? The first
+    is at most HARD_DOWN under in HARD; the second is held against it only
+    together with the first. Each keeps enough designs, of enough kinds."""
+    return all(compare(b, b["compared_with"], b["starting_setup"],
+                       -HARD_DOWN if n == 0 else -1)[0]
+               for n, b in enumerate(batches))
+
+
+def closer(batches, was, now):
+    """Is the change kept for the mix? was, now: the memory share of the HARD
+    designs, of the version it was added to and of its two batches together.
+    (yes or no, why not)"""
+    before, after, tiny = mix.outside(was), mix.outside(now), 1e-9
+    tries = sum(b["tries"] for b in batches)
+    hard = sum(b["hard"] for b in batches) / tries
+    base = sum(b["tries"] * b["compared_with"]["hard_share"]
+               for b in batches) / tries
+    why = []
+    if hard < base - tiny:
+        why.append(f"hard share of both batches together {base:.1%} -> "
+                   f"{hard:.1%}, lower")
+    if before - after < mix.CLOSER - tiny:
+        why.append(f"memory designs {was:.0%} -> {now:.0%} of the HARD ones, "
+                   f"less than {100 * mix.CLOSER:.0f} points closer to 30 to "
+                   "40%")
+    return not why, why
+
+
+def for_the_mix(state, r):
+    """Can a change under the bar on HARD be kept for the mix? With one batch:
+    is a second worth its money? (True, False or None when the mix is not
+    known yet; why not; the two memory shares)"""
+    runs = sorted({x for b in r["batches"]
+                   for x in b["compared_with"]["runs"]})
+    was, now, start = (mix.of(state.root, x, state.scores) for x in (
+        runs, [b["run"] for b in r["batches"]], pool(state, [])["runs"]))
+    two = len(r["batches"]) >= 2
+    if not all(map(mix.known, (was, start, *([now] if two else [])))):
+        return None, [], None
+    was, now = was["hard"]["share"], now["hard"]["share"]
+    if two:
+        return *closer(r["batches"], was, now), [was, now]
+    if mix.outside(was) < mix.CLOSER - 1e-9:
+        return False, [f"memory designs were {was:.0%} of the HARD ones "
+                       f"before it, less than {100 * mix.CLOSER:.0f} points "
+                       "outside 30 to 40%, so the mix cannot keep it"], None
+    return True, [], None
+
+
 def judge(state, now):
-    """{change: its results} for every change with a batch not judged yet.
-    One batch under the bar ends a change; two over it keep it, unless both
-    together move the mix of kinds away from what Rishab wants (mix.py). One
-    that has not cleared it twice is set aside after two runs in vain."""
+    """{change: its results} for every change whose results are not what the
+    branch says of it. Two batches over the bar keep a change, and one under
+    it ends it, unless it is under on HARD alone and may be kept for the mix
+    (for_the_mix). None is kept whose batches together move the mix of kinds
+    away from what Rishab wants (mix.py). One without two batches to judge by
+    is set aside after two runs in vain."""
     out = {}
     for name in state.changes:
         r = state.results.get(name) or {"kept": None, "batches": []}
@@ -328,7 +402,7 @@ def judge(state, now):
         r = {**r, "batches": list(r["batches"])}
         done = {b["run"] for b in r["batches"]}
         path = state.root / f"synthlab/changes/{name}/results.json"
-        new = "back_in_line" in r and "aside" in _json(path)
+        was = _json(path) if path.exists() else {"kept": None, "batches": []}
         for c in state.claims:
             run = c["run"]
             if c["change"] != name or run in done or run not in state.scores:
@@ -349,16 +423,23 @@ def judge(state, now):
                 "tries": s["tries"], "kept": s["kept"], "hard": s["hard"],
                 "variety": s["variety"], "compared_with": base,
                 "starting_setup": start})
-            new = True
-            if not passed:
+            if not passed and not open_for_the_mix(r["batches"]):
                 r["kept"] = False
         in_vain = state.in_vain(name, now)
-        over = sum(b["passed"] for b in r["batches"])
-        if r["kept"] is None and over < 2 and len(in_vain) >= CHANCES:
-            r["kept"], r["aside"], new = False, in_vain, True
-        if not new:
-            continue
-        if r["kept"] is None and over >= 2:
+        if r["kept"] is None and len(r["batches"]) < 2 and \
+                len(in_vain) >= CHANCES:
+            r["kept"], r["aside"] = False, in_vain
+        r.pop("waits", None)
+        if r["kept"] is None and not cleared(r["batches"]):
+            can, why, shares = for_the_mix(state, r)
+            if can is None:
+                r["waits"] = WAITS_FOR_THE_MIX
+            elif not can:
+                r["kept"], r["why_not_the_mix"] = False, why
+            elif shares:
+                r["memory_of_hard"] = shares
+        if r["kept"] is None and len(r["batches"]) >= 2 and \
+                "waits" not in r:
             why, r["mix"] = mix.verdict(*(
                 mix.of(state.root, runs, state.scores) for runs in (
                     [b["run"] for b in r["batches"]], pool(state, [])["runs"])))
@@ -370,6 +451,8 @@ def judge(state, now):
                 r["kept"], r["place"] = True, 1 + max(
                     (x.get("place", 0) for x in [*state.results.values(),
                                                  *out.values()]), default=0)
+        if r == was:
+            continue
         r["judged"] = now.isoformat(timespec="seconds")
         out[name] = r
     return out
@@ -657,7 +740,7 @@ def settle(root=ROOT, clock=lambda: datetime.now(timezone.utc)):
 
 def verdict(r):
     if r["kept"] is True:
-        return "kept"
+        return "kept" if cleared(r["batches"]) else "kept for the mix"
     if r.get("aside"):
         return "set aside: no batch to judge from " + ", ".join(r["aside"])
     if r["kept"] is False:
@@ -665,7 +748,11 @@ def verdict(r):
     if not r["batches"]:
         return "back in line: its batches were cut short by the clock" \
             if r.get("back_in_line") else "waiting"
-    return r.get("waits") or f"cleared {len(r['batches'])} batch of 2"
+    if r.get("waits"):
+        return r["waits"]
+    return f"cleared {len(r['batches'])} batch of 2" \
+        if cleared(r["batches"]) else \
+        "1 batch of 2, under the bar on HARD; may still be kept for the mix"
 
 
 # --- a change --------------------------------------------------------------
@@ -789,7 +876,7 @@ def status(state, now):
         out += [f"    {w}" for w in (r or {}).get("cannot", [])]
         for b in (r or {"batches": []})["batches"]:
             out += [f"    {b['run']}: {w}" for w in b["why_not"]]
-        out += [f"    both batches: {w}"
+        out += [f"    the mix: {w}"
                 for w in (r or {}).get("why_not_the_mix", [])]
     return "\n".join(out)
 

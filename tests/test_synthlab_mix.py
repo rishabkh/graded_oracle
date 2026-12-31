@@ -9,6 +9,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT / "synthlab" / "done"), str(ROOT / "tests")]
+import gate                                                      # noqa: E402
 import leans_on                                                  # noqa: E402
 import mix                                                       # noqa: E402
 import sprint                                                    # noqa: E402
@@ -168,3 +169,195 @@ def test_the_status_tells_the_mix_of_each_batch_and_of_all(lab):
     assert "memory 4 of 10 HARD (40%), 20 of 50 kept (40%)" in text
     assert "all batches: memory 12 of 20 HARD (60%), 30 of 100 kept (30%)" \
         in text
+
+
+# --- kept for the mix (31 Dec 2026, Rishab) ----------------------------------
+# A change that does not get HARD up by 5 points is still kept when HARD on
+# its two batches together is not lower than before, and the memory share of
+# the HARD designs is at least 15 points closer to 30 to 40%.
+
+def baselines(lab, hard=(15, 20), answered=1.0):
+    """20% HARD, 75% of it memory: 35 points over the range."""
+    for _ in range(2):
+        batch(lab, lab.claim(at(), "baseline", scores=(100, 50, 20, 1)),
+              hard, (18, 50), answered=answered)
+
+
+def tried(lab, day, hard, kept=50, answered=1.0, variety=1):
+    """A batch of the change "c": hard = (memory ones, all of 100 tries)."""
+    run = lab.claim(at(day, 8), "first try", "c", ["c"],
+                    scores=(100, kept, hard[1], variety))
+    batch(lab, run, hard, (max(18, hard[0]), kept), answered=answered)
+    return run
+
+
+def judged(lab, when):
+    got = sprint.judge(lab.state, when)
+    if "c" in got:
+        lab.result("c", **got["c"])
+        assert sprint.judge(lab.state, when) == {}      # settled once
+    return lab.state.results["c"]
+
+
+@pytest.mark.parametrize("first, second, kept, why", [
+    ((8, 20), (8, 20), True, None),         # HARD the same, memory 40%
+    ((8, 16), (10, 24), True, None),        # 4 under, then 4 over
+    ((8, 22), (6, 19), True, None),         # a little up, not 5 points
+    ((8, 20), (8, 19), False, "lower"),     # HARD a little lower
+    ((12, 20), (12, 20), True, None),       # memory 60%: 15 points closer
+    ((12, 20), (13, 20), False, "closer"),  # 62.5%: 12.5 points closer
+    ((3, 20), (3, 20), False, "under 30%")])    # far out on the other side
+def test_a_change_that_brings_the_mix_closer_is_kept(
+        lab, first, second, kept, why):
+    lab.change("c")
+    baselines(lab)
+    tried(lab, 1, first)
+    r = judged(lab, at(1, 14))
+    assert r["kept"] is None and not r["batches"][0]["passed"]
+    assert "may still be kept for the mix" in sprint.verdict(r)
+    assert lab.job(at(2, 1))[0] == "best"
+    lab.claim(at(2, 1), scores=(100, 50, 20, 1))
+    batch(lab, lab.state.claims[-1]["run"], (15, 20), (18, 50))
+    assert lab.job(at(2, 2)) == ("second try", "c", ["c"])
+    assert "for the mix" in sprint.next_job(lab.state, at(2, 2))["why"]
+    tried(lab, 2, second)
+    r = judged(lab, at(2, 14))
+    assert r["kept"] is kept
+    if kept:
+        assert sprint.verdict(r) == "kept for the mix"
+        assert lab.state.best() == ["c"]
+        assert r["memory_of_hard"][0] == 0.75
+    else:
+        assert any(why in w for w in r["why_not_the_mix"])
+        assert why in sprint.status(lab.state, at(2, 15))
+        assert lab.state.best() == []
+
+
+@pytest.mark.parametrize("batch_", [
+    {"hard": (4, 14)},                      # HARD 6 points under
+    {"hard": (8, 20), "kept": 44},          # kept share 6 points under
+    {"hard": (8, 20), "variety": 0.9}])     # variety 10 points under
+def test_a_first_batch_too_far_down_ends_a_change_as_before(lab, batch_):
+    lab.change("c")
+    baselines(lab)
+    tried(lab, 1, **batch_)
+    assert judged(lab, at(1, 14))["kept"] is False
+
+
+def test_a_second_batch_must_keep_enough_designs_as_well(lab):
+    lab.change("c")
+    baselines(lab)
+    tried(lab, 1, (8, 20))
+    judged(lab, at(1, 14))
+    tried(lab, 2, (8, 20), kept=44)
+    assert judged(lab, at(2, 14))["kept"] is False
+
+
+def test_where_the_mix_is_nearly_right_nothing_is_kept_for_it(lab):
+    """No second batch is paid for that could not keep the change."""
+    lab.change("c")
+    baselines(lab, hard=(10, 20))           # 50%: 10 points over
+    tried(lab, 1, (8, 20))
+    r = judged(lab, at(1, 14))
+    assert r["kept"] is False
+    assert "less than 15 points" in r["why_not_the_mix"][0]
+
+
+def test_two_batches_over_the_bar_need_no_better_mix(lab):
+    lab.change("c")
+    baselines(lab)
+    for d in (1, 2):
+        tried(lab, d, (19, 25))
+        r = judged(lab, at(d, 14))
+    assert r["kept"] is True and sprint.verdict(r) == "kept"
+
+
+def test_while_the_mix_is_not_known_such_a_change_waits(lab):
+    """Before the question has passed its check: no second batch is paid for,
+    the changes after it go on, and its turn comes once the mix is known."""
+    lab.change("c", order=1)
+    lab.change("d", order=2)
+    baselines(lab, answered=0)
+    run = tried(lab, 1, (8, 20), answered=0)
+    r = judged(lab, at(1, 14))
+    assert r["kept"] is None and "not known yet" in sprint.verdict(r)
+    assert lab.job(at(1, 15))[1] == "d"
+    for c in lab.state.claims:
+        hard = (8, 20) if c["run"] == run else (15, 20)
+        batch(lab, c["run"], hard, (18, 50))
+    assert lab.job(at(1, 15))[1] == "d"         # day 1: first tries first
+    lab.result("d", kept=False)
+    assert lab.job(at(1, 15)) == ("second try", "c", ["c"])
+
+
+def test_two_batches_wait_for_the_mix_and_get_no_third(lab):
+    lab.change("c")
+    baselines(lab)
+    tried(lab, 1, (8, 20))
+    judged(lab, at(1, 14))
+    run = tried(lab, 1, (8, 20), answered=0)
+    r = judged(lab, at(1, 20))
+    assert r["kept"] is None and "not known yet" in sprint.verdict(r)
+    assert lab.job(at(1, 21))[1] is None
+    batch(lab, run, (8, 20), (18, 50))          # a later run asked for it
+    assert judged(lab, at(2, 1))["kept"] is True
+
+
+def test_a_change_the_old_rule_dropped_for_this_gets_its_chance(lab):
+    """The run of 20:10 on 31 Dec 2026 judged with the scripts it began
+    with."""
+    lab.change("c")
+    baselines(lab)
+    tried(lab, 1, (8, 20))
+    r = sprint.judge(lab.state, at(1, 14))["c"]
+    r.pop("why_not_the_mix", None)
+    lab.result("c", **{**r, "kept": False})
+    assert lab.job(at(1, 15)) == ("second try", "c", ["c"])
+    assert judged(lab, at(1, 15))["kept"] is None
+    # but not one that was dropped for good
+    lab.result("c", **{**r, "kept": False, "why_not_the_mix": ["x"]})
+    assert sprint.judge(lab.state, at(1, 16)) == {}
+    lab.result("c", **{**r, "kept": False, "cannot": ["x"]})
+    assert sprint.judge(lab.state, at(1, 16)) == {}
+
+
+def test_a_change_to_the_assume_ban_kept_for_the_mix_still_waits(lab):
+    lab.change("c", initiator={"rewords": [
+        {"in": "SYSTEM_PROMPT", "old": "Never write `assume`.", "new": ""}]})
+    baselines(lab)
+    for d in (1, 2):
+        tried(lab, d, (8, 20))
+        r = judged(lab, at(d, 14))
+    assert r["kept"] is None and "Rishab" in sprint.verdict(r)
+
+
+@pytest.mark.parametrize("wrong, seen", [
+    ({}, False),
+    ({"memory_of_hard": None}, True),           # no reason is given
+    ({"memory_of_hard": [0.75, 0.61]}, True),   # not 15 points closer
+    ({"memory_of_hard": [0.95, 0.75]}, True),   # not what its batches say
+    ({"batches": 1}, True)])                    # one batch is not enough
+def test_the_gate_sees_whether_it_was_rightly_kept_for_the_mix(
+        lab, wrong, seen):
+    lab.change("c")
+    baselines(lab)
+    for d in (1, 2):
+        tried(lab, d, (8, 20))
+        r = judged(lab, at(d, 14))
+    assert r["kept"] is True
+    if "batches" in wrong:
+        wrong = {"batches": r["batches"][:1]}
+    lab.result("c", **{**r, **wrong})
+    out = gate.rule_problems(lab.state, lab.state.claims[-1], at(2, 14))
+    assert any("not for the mix either" in w for w in out) is seen
+
+
+def test_a_few_answers_that_come_in_later_change_nothing(lab):
+    lab.change("c")
+    baselines(lab)
+    for d in (1, 2):
+        run = tried(lab, d, (8, 20), answered=0.96)
+        judged(lab, at(d, 14))
+    batch(lab, run, (9, 20), (18, 50))
+    assert gate.rule_problems(lab.state, lab.state.claims[-1],
+                              at(2, 14)) == []
