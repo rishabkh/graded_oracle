@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -65,7 +66,7 @@ def lab(tmp_path, monkeypatch):
     make_batch._put(out / "extender_log.jsonl.gz", [{}])
     make_batch._put(out / "designs.jsonl", [{"id": i} for i in names])
     sprint._write(out / "scores.json", {
-        "tries": 4, "kept": 3, "hard": 2, "variety": 1.0,
+        "tries": 4, "kept": 3, "hard": 2, "variety": 1.0, sprint.SIZED: True,
         "designs": {i: {"hard": i != names[2]} for i in names}})
     for i in names[:2]:
         sprint._write(root / f"synthlab/evidence/{i}/summary.json", {"id": i})
@@ -206,6 +207,53 @@ def test_past_six_hours_the_rechecks_are_left_to_the_next_run(
     assert "2 HARD designs were not checked again" in text
 
 
+def took(root, **seconds):
+    """How long the scorer needed for each of these designs."""
+    make_batch._put(root / "runs/synthlab" / run_of(root) /
+                    "score/results.jsonl", [
+        {"id": f"{run_of(root)}_{i}", "rule": rule, "seconds": s / 2}
+        for i, s in seconds.items() for rule in ("proven",
+                                                 "each_fact_needed")])
+
+
+def test_a_check_that_cannot_end_in_the_runs_time_is_left_to_the_next_run(
+        lab, monkeypatch):
+    """A design with 138 facts needs an hour and a half for it, and a run
+    that began it went 20 minutes over its 6 hours (31 Dec 2026)."""
+    asked = []
+    monkeypatch.setattr(score, "recheck",
+                        lambda f, w, h: asked.append(f.name[-6:]) or [])
+    took(lab, d0_000=5400, d0_001=200)
+    text, code = said(lab, NOW + timedelta(hours=4, minutes=40))
+    assert asked == ["d0_001"] and code == 0
+    assert text.startswith("BUDGET") and "1 HARD design" in text
+    assert sprint.State(lab).unchecked(run_of(lab)) == [
+        f"{run_of(lab)}_d0_000"]
+    sprint.fetch(lab)
+    assert not gate.push_problems(lab)
+    again = said(lab, NOW + timedelta(hours=4, minutes=50))
+    assert again == (text, 0) and asked == ["d0_001"]
+
+
+def test_with_time_for_it_the_slow_one_is_checked_first(lab, monkeypatch):
+    asked = []
+    monkeypatch.setattr(score, "workers", lambda n: 1)
+    monkeypatch.setattr(score, "recheck",
+                        lambda f, w, h: asked.append(f.name[-6:]) or [])
+    took(lab, d0_000=200, d0_001=5400)
+    assert said(lab, NOW + timedelta(hours=4)) == ("DONE", 0)
+    assert asked == ["d0_001", "d0_000"]
+
+
+def test_what_else_is_missing_comes_before_letting_go(lab):
+    took(lab, d0_000=5400, d0_001=200)
+    f = lab / "synthlab/NOTES.md"
+    f.write_text("# Notes\n")
+    save(lab)
+    text, code = said(lab, NOW + timedelta(hours=5))
+    assert code == 2 and "NOTES.md has no entry" in text
+
+
 @pytest.fixture
 def next_run(lab, tmp_path):
     """The run of `lab` ended with its 2 HARD designs not checked again; the
@@ -232,6 +280,22 @@ def test_the_next_run_checks_them_again(lab, next_run, monkeypatch):
     assert not gate.push_problems(next_run)
     gate.check_left_over(next_run, sprint.current(next_run))
     assert len(asked) == 2
+
+
+def test_beside_the_making_they_are_checked_one_at_a_time(
+        lab, next_run, monkeypatch):
+    inside, most = [], []
+
+    def recheck(*a):
+        inside.append(1)
+        most.append(len(inside))
+        time.sleep(0.05)
+        inside.pop()
+        return []
+    monkeypatch.setattr(score, "recheck", recheck)
+    monkeypatch.setattr(score, "workers", lambda n: n or 4)
+    gate.check_left_over(next_run, sprint.current(next_run), at_once=1)
+    assert most == [1, 1]
 
 
 def test_a_run_still_in_its_time_does_its_own(lab, tmp_path):

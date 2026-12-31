@@ -5,6 +5,7 @@ import os
 import subprocess
 import threading
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -30,7 +31,7 @@ class Lab:
         self.n = 0
 
     def claim(self, when, job="best", change=None, version=(), scores=None,
-              money=10.0, spent=None, mix=None):
+              money=10.0, spent=None, mix=None, old=False):
         date = str(when.astimezone(sprint.INDIA).date())
         self.n += 1
         c = {"run": f"{date}_run{self.n}", "date": date, "job": job,
@@ -48,7 +49,8 @@ class Lab:
                 self.root / f"synthlab/batches/{c['run']}/scores.json",
                 {"tries": tries, "kept": kept, "hard": hard,
                  "variety": variety, **(dict(zip(("starts", "steps"), mix))
-                                        if mix else {})})
+                                        if mix else {}),
+                 **({} if old else {sprint.SIZED: True})})
         return c["run"]
 
     def change(self, name, **more):
@@ -445,6 +447,89 @@ def test_a_change_that_cleared_the_bar_twice_is_not_set_aside(lab):
         lab.claim(at(1, h), "first try", "c", ["c"], scores=(100, 70, 20, 1))
     r = sprint.judge(lab.state, at(hour=20))["c"]
     assert r["kept"] is True and "aside" not in r
+
+
+# --- batches cut short by the old scripts (31 Dec 2026) ----------------------
+# Until then a run began its second half only if a whole one still fitted, so
+# batches ended at 42 tries. They say nothing against the change they tested.
+
+def cut_short(lab, name, first=8, n=2):
+    return [lab.claim(at(1, first + 2 * i), "first try", name, [name],
+                      scores=(42, 23, 12, 1), mix=(21, 21), old=True)
+            for i in range(n)]
+
+
+def test_batches_cut_short_by_the_old_scripts_set_no_change_aside(lab):
+    two_baselines(lab)
+    lab.change("c", order=1)
+    cut_short(lab, "c", n=3)
+    assert sprint.judge(lab.state, at(hour=16)) == {}
+    assert lab.job(at(hour=16)) == ("first try", "c", ["c"])
+
+
+def test_a_change_set_aside_for_such_batches_goes_back_in_line(lab):
+    two_baselines(lab)
+    lab.change("c", order=1)
+    lab.change("d", order=2)
+    runs = cut_short(lab, "c")
+    lab.result("c", kept=False, batches=[], aside=runs, judged="x")
+    assert lab.job(at(hour=16)) == ("first try", "c", ["c"])
+    assert "change c: back in line" in sprint.status(lab.state, at(hour=16))
+    r = sprint.judge(lab.state, at(hour=16))["c"]       # puts the file right
+    assert r["kept"] is None and "aside" not in r
+    lab.result("c", **r)
+    assert sprint.judge(lab.state, at(hour=17)) == {}
+    assert lab.job(at(hour=17)) == ("first try", "c", ["c"])
+
+
+def test_back_in_line_it_keeps_the_batch_it_cleared(lab):
+    two_baselines(lab)
+    lab.change("c")
+    good = lab.claim(at(hour=5), "first try", "c", ["c"],
+                     scores=(100, 70, 20, 1))
+    batches = sprint.judge(lab.state, at(hour=6))["c"]["batches"]
+    lab.result("c", kept=False, batches=batches, aside=cut_short(lab, "c"))
+    assert lab.job(at(hour=16)) == ("second try", "c", ["c"])
+    r = sprint.judge(lab.state, at(hour=16))["c"]
+    assert [b["run"] for b in r["batches"]] == [good] and r["kept"] is None
+
+
+def test_two_batches_of_the_new_scripts_still_set_it_aside(lab):
+    two_baselines(lab)
+    lab.change("c")
+    lab.result("c", kept=False, batches=[], aside=cut_short(lab, "c", 5))
+    new = two_that_say_nothing(lab, "c", first=10)
+    assert sprint.judge(lab.state, at(hour=18))["c"]["aside"] == new
+    assert lab.job(at(hour=18))[1] is None
+
+
+def test_a_change_that_failed_the_bar_does_not_come_back(lab):
+    two_baselines(lab)
+    lab.change("c")
+    lab.claim(at(hour=5), "first try", "c", ["c"], scores=(100, 70, 7, 1))
+    lab.result("c", **sprint.judge(lab.state, at(hour=6))["c"])
+    cut_short(lab, "c")
+    assert sprint.judge(lab.state, at(hour=16)) == {}
+    assert lab.job(at(hour=16))[1] is None
+
+
+def test_git_is_used_by_one_thread_at_a_time(lab, monkeypatch):
+    """The spend log and an earlier run's second check are saved beside the
+    making, each from a thread of its own."""
+    inside, most = [], []
+    monkeypatch.setattr(sprint, "_only_in_the_lab", lambda root: None)
+
+    def commit(*a):
+        inside.append(1)
+        most.append(len(inside))
+        time.sleep(0.02)
+        inside.pop()
+        return False
+    monkeypatch.setattr(sprint, "_commit", commit)
+    monkeypatch.setattr(sprint, "_push", lambda root: True)
+    with ThreadPoolExecutor(4) as ex:
+        list(ex.map(lambda i: sprint.save(lab.root, ["x"], "w"), range(4)))
+    assert most == [1] * 4
 
 
 def test_a_change_to_the_assume_ban_waits_for_rishab(lab):

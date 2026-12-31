@@ -69,14 +69,15 @@ tested, but it is kept only once Rishab says so. The script sees to that.
 
     bash synthlab/done/make_batch.sh
 
-It makes about 84 tries: 42 starts by the initiator, and a step by the extender for
-every start. If the money buys fewer, it asks for fewer of both, so a batch is
-always half and half. (One that broke off with less than 40% of either, or with
+It makes 60 to 84 tries: 32 starts by the initiator and a step by the extender for
+every start, then as many more of both as the money and the run's 6 hours have room
+for. If the money buys fewer, it asks for fewer of both, so a batch is always half
+and half. (One that broke off with less than 40% of either, or with
 fewer than 60 tries, can't judge a change; `status` says so. After two runs that
 gave nothing to judge it by, a change is set aside.) The extender grows no design
 that was labeled wrong or that stands still (rule 5a). Then the script labels the
-tries, scores them, saves the evidence and judges the change. If an earlier run's
-time was over before its HARD designs were checked a second time, it does that first
+tries, scores them, saves the evidence and judges the change. If an earlier run
+had no time to check its HARD designs a second time, it does that beside the making
 and says what came of it: name it in your entry. It takes 3 to 5 hours. Each call
 waits 9 minutes at most: call it again until it prints `BATCH DONE`. Don't do other work
 meanwhile, and don't read its log unless it stops with an error. If the money runs
@@ -124,7 +125,8 @@ says `STILL GOING`. The run is done when it prints `DONE`.
 If the prover solves a claimed design when the gate asks it again, the script takes
 that claim back and tells you which lines of your entry to correct.
 If it prints a list, fix what is on it and call it again. `BUDGET` means the 6
-hours are over: end here.
+hours are over, or that a slow check no longer fits in them and is left to the next
+run: end here.
 
 ## Rules
 
