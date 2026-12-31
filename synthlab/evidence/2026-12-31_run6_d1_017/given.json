@@ -1,0 +1,404 @@
+{
+ "row": {
+  "id": "2026-12-31_run6_d1_017",
+  "generation": 1,
+  "parent": "2026-12-31_run6_d0_031",
+  "parent2": null,
+  "source_extension_id": "2026-12-31_17h32m26s_t002",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "added": "A six-entry command-queue submodule stores configuration writes and RGB triplets in three 32-bit payload arrays plus command-kind bits. Its count and round-robin preference drive cfg_ready/in_ready; its head drives gamma_lut writes or the intensity, pending and deadline loads.",
+  "content_hash": "582eae67c6f1d19a6e413741ac9f93ab717bffa9743a0271a6a22e70e8f67f6a",
+  "top_module": "gamma_triplet_deadline",
+  "clock": "clk",
+  "antecedents": [
+   "pv && $rose(deadline_expired)"
+  ],
+  "sanity_covers": [
+   "pv && pending && deadline == 32'd3",
+   "pv && pending && deadline == 32'd1",
+   "pv && deadline_expired && out_valid && !pending"
+  ],
+  "verilog": "module gamma_command_queue #(\n    parameter integer DEPTH = 6,\n    parameter [31:0] STEP = 32'd4,\n    parameter integer CW = $clog2(DEPTH+1)\n) (\n    input wire clk, i_ce,\n    input wire cfg_valid, in_valid,\n    input wire [31:0] cfg_index, cfg_value,\n    input wire [31:0] in_red, in_green, in_blue,\n    output wire cfg_ready, in_ready,\n    output wire head_valid, head_cfg,\n    input wire head_ready,\n    output wire [31:0] head_red, head_green, head_blue,\n    output reg [CW-1:0] count, triplets,\n    output reg [31:0] reservation_tail\n);\n    reg [31:0] red_fifo [0:DEPTH-1];\n    reg [31:0] green_fifo [0:DEPTH-1];\n    reg [31:0] blue_fifo [0:DEPTH-1];\n    reg [DEPTH-1:0] is_cfg;\n    reg prefer_cfg;\n    wire pop = i_ce && head_valid && head_ready;\n    wire room = (count < DEPTH) || pop;\n    wire push_cfg = cfg_valid && cfg_ready;\n    wire push_rgb = in_valid && in_ready;\n    wire push = push_cfg || push_rgb;\n    wire [CW-1:0] wr_slot = count - pop;\n    assign cfg_ready = i_ce && room && (!in_valid || prefer_cfg);\n    assign in_ready = i_ce && room && (!cfg_valid || !prefer_cfg);\n    assign head_valid = (count != 0);\n    assign head_cfg = is_cfg[0];\n    assign head_red = red_fifo[0];\n    assign head_green = green_fifo[0];\n    assign head_blue = blue_fifo[0];\n    integer j, k;\n    initial begin\n        count = {CW{1'b0}};\n        reservation_tail = 32'd0;\n        prefer_cfg = 1'b1;\n        is_cfg = {DEPTH{1'b1}};\n        for (j = 32'd0; j < DEPTH; j = j + 32'd1) begin\n            red_fifo[j] = 32'd0;\n            green_fifo[j] = 32'd0;\n            blue_fifo[j] = 32'd0;\n        end\n    end\n    always @(*) begin\n        triplets = {CW{1'b0}};\n        for (k = 32'd0; k < DEPTH; k = k + 32'd1)\n            if (k < count && !is_cfg[k])\n                triplets = triplets + 1'b1;\n    end\n    always @(posedge clk) begin\n        if (i_ce) begin\n            case ({push, pop})\n                2'b10: count <= count + 1'b1;\n                2'b01: count <= count - 1'b1;\n            endcase\n            if (pop) begin\n                for (j = 32'd0; j < DEPTH-1; j = j + 32'd1) begin\n                    red_fifo[j] <= red_fifo[j+1];\n                    green_fifo[j] <= green_fifo[j+1];\n                    blue_fifo[j] <= blue_fifo[j+1];\n                    is_cfg[j] <= is_cfg[j+1];\n                end\n            end\n            if (push) begin\n                red_fifo[wr_slot] <= push_cfg ? cfg_index : in_red;\n                green_fifo[wr_slot] <= push_cfg ? cfg_value : in_green;\n                blue_fifo[wr_slot] <= push_cfg ? 32'd0 : in_blue;\n                is_cfg[wr_slot] <= push_cfg;\n                prefer_cfg <= !push_cfg;\n            end\n            if (push_rgb)\n                reservation_tail <= reservation_tail + STEP;\n        end\n    end\nendmodule\n\nmodule gamma_triplet_deadline #(\n    parameter integer ENTRIES = 16,\n    parameter [31:0] LATENCY = 32'd4,\n    parameter integer QUEUE_DEPTH = 6\n) (\n    input  wire        clk,\n    input  wire        i_ce,\n\n    input  wire        cfg_valid,\n    output wire        cfg_ready,\n    input  wire [31:0] cfg_index,\n    input  wire [31:0] cfg_value,\n\n    input  wire        in_valid,\n    output wire        in_ready,\n    input  wire [31:0] in_red,\n    input  wire [31:0] in_green,\n    input  wire [31:0] in_blue,\n\n    output reg         out_valid,\n    input  wire        out_ready,\n    output reg  [31:0] out_red,\n    output reg  [31:0] out_green,\n    output reg  [31:0] out_blue,\n    output wire [$clog2(QUEUE_DEPTH+1)-1:0] queued_commands,\n    output wire [31:0] queued_goal_tail\n);\n\n    // LATENCY must be at least two. All transfers and latency accounting\n    // use enabled clock edges: i_ce && valid && ready.\n    // Deasserting i_ce freezes every register, including output valid/data.\n    reg [31:0] gamma_lut [0:ENTRIES-1];\n    reg [31:0] red_intensity, green_intensity, blue_intensity;\n    reg [31:0] red_sample, green_sample, blue_sample;\n\n    // Independent lane scheduling cursors use native strides of 1, 3, 5.\n    // Goals reserve the completion position for the accepted triplet.\n    reg [31:0] red_cursor, green_cursor, blue_cursor;\n    reg [31:0] red_goal, green_goal, blue_goal;\n    reg [31:0] deadline;\n    reg pending;\n    reg pv;\n\n    wire deadline_expired = (deadline == 32'd0);\n    wire available = !pending && !out_valid && deadline_expired;\n    wire [$clog2(QUEUE_DEPTH+1)-1:0] q_triplets;\n    wire q_valid, q_cfg;\n    wire [31:0] q_red, q_green, q_blue;\n    wire q_pop = i_ce && available && q_valid;\n    wire [31:0] q_issue_goal = queued_goal_tail - (q_triplets * LATENCY) + LATENCY;\n    gamma_command_queue #(.DEPTH(QUEUE_DEPTH), .STEP(LATENCY)) commands (\n        .clk(clk), .i_ce(i_ce), .cfg_valid(cfg_valid), .in_valid(in_valid),\n        .cfg_index(cfg_index), .cfg_value(cfg_value),\n        .in_red(in_red), .in_green(in_green), .in_blue(in_blue),\n        .cfg_ready(cfg_ready), .in_ready(in_ready),\n        .head_valid(q_valid), .head_ready(available), .head_cfg(q_cfg),\n        .head_red(q_red), .head_green(q_green), .head_blue(q_blue),\n        .count(queued_commands), .triplets(q_triplets), .reservation_tail(queued_goal_tail)\n    );\n\n    wire red_last = (red_goal == red_cursor + 32'd1);\n    wire green_last = (green_goal == green_cursor + 32'd3);\n    wire blue_last = (blue_goal == blue_cursor + 32'd5);\n\n    integer n;\n    initial begin\n        for (n = 32'd0; n < ENTRIES; n = n + 32'd1)\n            gamma_lut[n] = n;\n        red_intensity = 32'd0;\n        green_intensity = 32'd0;\n        blue_intensity = 32'd0;\n        red_sample = 32'd0;\n        green_sample = 32'd0;\n        blue_sample = 32'd0;\n        red_cursor = 32'd0;\n        green_cursor = 32'd0;\n        blue_cursor = 32'd0;\n        red_goal = 32'd0;\n        green_goal = 32'd0;\n        blue_goal = 32'd0;\n        deadline = 32'd0;\n        pending = 1'b0;\n        pv = 1'b0;\n        out_valid = 1'b0;\n        out_red = 32'd0;\n        out_green = 32'd0;\n        out_blue = 32'd0;\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            pv <= 1'b1;\n\n            if (out_valid && out_ready)\n                out_valid <= 1'b0;\n\n            // FIFO order keeps writes ahead of the samples that use them.\n            if (q_pop && q_cfg)\n                gamma_lut[q_red % ENTRIES] <= q_green;\n\n            if (q_pop && !q_cfg) begin\n                red_intensity <= q_red;\n                green_intensity <= q_green;\n                blue_intensity <= q_blue;\n                red_goal <= q_issue_goal;\n                green_goal <= q_issue_goal + (q_issue_goal << 32'd1);\n                blue_goal <= q_issue_goal + (q_issue_goal << 32'd2);\n                deadline <= LATENCY;\n                pending <= 1'b1;\n            end else begin\n                if (deadline != 32'd0)\n                    deadline <= deadline - 32'd1;\n\n                if (red_cursor != red_goal)\n                    red_cursor <= red_cursor + 32'd1;\n                if (green_cursor != green_goal)\n                    green_cursor <= green_cursor + 32'd3;\n                if (blue_cursor != blue_goal)\n                    blue_cursor <= blue_cursor + 32'd5;\n\n                if (pending) begin\n                    // Each lane reads the shared writable gamma table on\n                    // its penultimate scheduling position.\n                    if (red_goal == red_cursor + 32'd2)\n                        red_sample <= gamma_lut[red_intensity % ENTRIES];\n                    if (green_goal == green_cursor + 32'd6)\n                        green_sample <= gamma_lut[green_intensity % ENTRIES];\n                    if (blue_goal == blue_cursor + 32'd10)\n                        blue_sample <= gamma_lut[blue_intensity % ENTRIES];\n\n                    // Publish only a complete triplet. Receiver readiness\n                    // never controls lookup progress or publication.\n                    if (red_last && green_last && blue_last) begin\n                        out_red <= red_sample;\n                        out_green <= green_sample;\n                        out_blue <= blue_sample;\n                        out_valid <= 1'b1;\n                        pending <= 1'b0;\n                    end\n                end\n            end\n        end\n    end\n\n    always @(posedge clk) begin\n        if (pv && q_pop && !q_cfg)\n            assert ((q_issue_goal == red_cursor + LATENCY)\n                && (q_issue_goal + (q_issue_goal << 32'd1) == green_cursor + LATENCY + (LATENCY << 32'd1))\n                && (q_issue_goal + (q_issue_goal << 32'd2) == blue_cursor + LATENCY + (LATENCY << 32'd2)));\n    end\n\n    // Global bounded response: expiration must find the request completed.\n    always @(posedge clk) begin\n        if (pv && $rose(deadline_expired))\n            assert (!pending);\n    end\nendmodule",
+  "property": [
+   "(q_issue_goal == red_cursor + LATENCY)\n                && (q_issue_goal + (q_issue_goal << 32'd1) == green_cursor + LATENCY + (LATENCY << 32'd1))\n                && (q_issue_goal + (q_issue_goal << 32'd2) == blue_cursor + LATENCY + (LATENCY << 32'd2))",
+   "!pending"
+  ],
+  "invariants": [
+   "red_goal == (red_cursor + deadline)",
+   "green_goal == (green_cursor + deadline + (deadline << 32'd1))",
+   "blue_goal == (blue_cursor + deadline + (deadline << 32'd2))",
+   "deadline <= LATENCY",
+   "queued_commands <= QUEUE_DEPTH",
+   "queued_goal_tail == (red_cursor + deadline + (q_triplets * LATENCY))",
+   "green_cursor == (red_cursor + (red_cursor << 32'd1))",
+   "blue_cursor == (red_cursor + (red_cursor << 32'd2))"
+  ],
+  "metrics": {
+   "state_bits": 1215,
+   "coi_ratio": 0.22,
+   "pdr_wall_s": null,
+   "engine_alone": "not_tried",
+   "without_main_s": 302.03181813899937,
+   "clause_count": 8,
+   "invariant_templates": [
+    "id == ( id + id )",
+    "id == ( id + id + ( id << N ) )",
+    "id == ( id + id + ( id << N ) )",
+    "id <= id",
+    "id <= id",
+    "id == ( id + id + ( id * id ) )",
+    "id == ( id + ( id << N ) )",
+    "id == ( id + ( id << N ) )"
+   ]
+  }
+ },
+ "record": {
+  "extension_id": "2026-12-31_17h32m26s_t002",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "k": 1,
+  "parent_id": "2026-12-31_run6_d0_031",
+  "parent2_id": null,
+  "batch_task": 2,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "a12f1998b7ca",
+  "usage": {
+   "input": 6845,
+   "output": 16192
+  },
+  "new_state": "A six-entry command-queue submodule stores configuration writes and RGB triplets in three 32-bit payload arrays plus command-kind bits. Its count and round-robin preference drive cfg_ready/in_ready; its head drives gamma_lut writes or the intensity, pending and deadline loads. A 32-bit reservation_tail advances for every accepted triplet. Together with a combinational count of queued triplets, it supplies the three completion goals. Queue count and reservation tail are top-level outputs. The added top-level assertion reads the existing lane cursors and checks that every dispatched triplet receives the immediately following completion position in all three lanes. Configuration commands and triplets share FIFO ordering, with alternating admission when both senders are waiting.",
+  "coupling": "The queue's reservation tail equals the core's current red scheduling position plus its remaining deadline and the latency reserved by queued triplets; the other lane cursors remain the corresponding stride-scaled positions.",
+  "induction_gap": "At the default parameters, take pv=1, pending=0, out_valid=0, deadline=0, and all three cursors and goals zero. Let queued_commands=1, with an RGB command at the head, so q_triplets=1, but let queued_goal_tail=8. This satisfies every parent invariant and the queue-count bound, yet is unreachable: one queued triplet with no completed or active work must have tail 4. Holding i_ce=0 freezes this state indefinitely and suppresses dispatch. On the first enabled edge, q_pop is true and q_issue_goal is 8 rather than 4, immediately violating the new three-lane issue assertion.",
+  "why_parent_insufficient": "All four parent clauses hold in the stated counterexample: every old cursor, goal and deadline is zero. They neither constrain the queue's reservation tail against queued work nor relate the three cursors to the single reservation coordinate used by the queue. The new coupling equation excludes the bad tail, while the two cursor-scaling equations justify deriving all three lane goals from one issued ticket.",
+  "patch": "+ module gamma_command_queue #(\n+     parameter integer DEPTH = 6,\n+     parameter [31:0] STEP = 32'd4,\n+     parameter integer CW = $clog2(DEPTH+1)\n+ ) (\n+     input wire clk, i_ce,\n+     input wire cfg_valid, in_valid,\n+     input wire [31:0] cfg_index, cfg_value,\n+     input wire [31:0] in_red, in_green, in_blue,\n+     output wire cfg_ready, in_ready,\n+     output wire head_valid, head_cfg,\n+     input wire head_ready,\n+     output wire [31:0] head_red, head_green, head_blue,\n+     output reg [CW-1:0] count, triplets,\n+     output reg [31:0] reservation_tail\n+ );\n+     reg [31:0] red_fifo [0:DEPTH-1];\n+     reg [31:0] green_fifo [0:DEPTH-1];\n+     reg [31:0] blue_fifo [0:DEPTH-1];\n+     reg [DEPTH-1:0] is_cfg;\n+     reg prefer_cfg;\n+     wire pop = i_ce && head_valid && head_ready;\n+     wire room = (count < DEPTH) || pop;\n+     wire push_cfg = cfg_valid && cfg_ready;\n+     wire push_rgb = in_valid && in_ready;\n+     wire push = push_cfg || push_rgb;\n+     wire [CW-1:0] wr_slot = count - pop;\n+     assign cfg_ready = i_ce && room && (!in_valid || prefer_cfg);\n+     assign in_ready = i_ce && room && (!cfg_valid || !prefer_cfg);\n+     assign head_valid = (count != 0);\n+     assign head_cfg = is_cfg[0];\n+     assign head_red = red_fifo[0];\n+     assign head_green = green_fifo[0];\n+     assign head_blue = blue_fifo[0];\n+     integer j, k;\n+     initial begin\n+         count = {CW{1'b0}};\n+         reservation_tail = 32'd0;\n+         prefer_cfg = 1'b1;\n+         is_cfg = {DEPTH{1'b1}};\n+         for (j = 32'd0; j < DEPTH; j = j + 32'd1) begin\n+             red_fifo[j] = 32'd0;\n+             green_fifo[j] = 32'd0;\n+             blue_fifo[j] = 32'd0;\n+         end\n+     end\n+     always @(*) begin\n+         triplets = {CW{1'b0}};\n+         for (k = 32'd0; k < DEPTH; k = k + 32'd1)\n+             if (k < count && !is_cfg[k])\n+                 triplets = triplets + 1'b1;\n+     end\n+     always @(posedge clk) begin\n+         if (i_ce) begin\n+             case ({push, pop})\n+                 2'b10: count <= count + 1'b1;\n+                 2'b01: count <= count - 1'b1;\n+             endcase\n+             if (pop) begin\n+                 for (j = 32'd0; j < DEPTH-1; j = j + 32'd1) begin\n+                     red_fifo[j] <= red_fifo[j+1];\n+                     green_fifo[j] <= green_fifo[j+1];\n+                     blue_fifo[j] <= blue_fifo[j+1];\n+                     is_cfg[j] <= is_cfg[j+1];\n+                 end\n+             end\n+             if (push) begin\n+                 red_fifo[wr_slot] <= push_cfg ? cfg_index : in_red;\n+                 green_fifo[wr_slot] <= push_cfg ? cfg_value : in_green;\n+                 blue_fifo[wr_slot] <= push_cfg ? 32'd0 : in_blue;\n+                 is_cfg[wr_slot] <= push_cfg;\n+                 prefer_cfg <= !push_cfg;\n+             end\n+             if (push_rgb)\n+                 reservation_tail <= reservation_tail + STEP;\n+         end\n+     end\n+ endmodule\n+\n@@     parameter integer ENTRIES = 16, @@\n-     parameter [31:0] LATENCY = 32'd4\n+     parameter [31:0] LATENCY = 32'd4,\n+     parameter integer QUEUE_DEPTH = 6\n@@     output reg  [31:0] out_green, @@\n-     output reg  [31:0] out_blue\n+     output reg  [31:0] out_blue,\n+     output wire [$clog2(QUEUE_DEPTH+1)-1:0] queued_commands,\n+     output wire [31:0] queued_goal_tail\n@@     wire available = !pending && !out_valid && deadline_expired; @@\n-     assign cfg_ready = i_ce && available;\n-     assign in_ready = i_ce && available && !cfg_valid;\n+     wire [$clog2(QUEUE_DEPTH+1)-1:0] q_triplets;\n+     wire q_valid, q_cfg;\n+     wire [31:0] q_red, q_green, q_blue;\n+     wire q_pop = i_ce && available && q_valid;\n+     wire [31:0] q_issue_goal = queued_goal_tail - (q_triplets * LATENCY) + LATENCY;\n+     gamma_command_queue #(.DEPTH(QUEUE_DEPTH), .STEP(LATENCY)) commands (\n+         .clk(clk), .i_ce(i_ce), .cfg_valid(cfg_valid), .in_valid(in_valid),\n+         .cfg_index(cfg_index), .cfg_value(cfg_value),\n+         .in_red(in_red), .in_green(in_green), .in_blue(in_blue),\n+         .cfg_ready(cfg_ready), .in_ready(in_ready),\n+         .head_valid(q_valid), .head_ready(available), .head_cfg(q_cfg),\n+         .head_red(q_red), .head_green(q_green), .head_blue(q_blue),\n+         .count(queued_commands), .triplets(q_triplets), .reservation_tail(queued_goal_tail)\n+     );\n@@                 out_valid <= 1'b0; @@\n-             // Configuration has priority over a new intensity triplet.\n-             // Writes are refused while a triplet or its output occupies us.\n+             // FIFO order keeps writes ahead of the samples that use them.\n-             if (cfg_valid && cfg_ready)\n-                 gamma_lut[cfg_index % ENTRIES] <= cfg_value;\n+             if (q_pop && q_cfg)\n+                 gamma_lut[q_red % ENTRIES] <= q_green;\n-             if (in_valid && in_ready) begin\n-                 red_intensity <= in_red;\n-                 green_intensity <= in_green;\n-                 blue_intensity <= in_blue;\n-                 red_goal <= red_cursor + LATENCY;\n-                 green_goal <= green_cursor + LATENCY\n-                               + (LATENCY << 32'd1);\n-                 blue_goal <= blue_cursor + LATENCY\n-                              + (LATENCY << 32'd2);\n+             if (q_pop && !q_cfg) begin\n+                 red_intensity <= q_red;\n+                 green_intensity <= q_green;\n+                 blue_intensity <= q_blue;\n+                 red_goal <= q_issue_goal;\n+                 green_goal <= q_issue_goal + (q_issue_goal << 32'd1);\n+                 blue_goal <= q_issue_goal + (q_issue_goal << 32'd2);\n@@                         pending <= 1'b0; @@\n=                     end\n=                 end\n=             end\n=         end\n=     end\n+\n+     always @(posedge clk) begin\n+         if (pv && q_pop && !q_cfg)\n+             assert ((q_issue_goal == red_cursor + LATENCY)\n+                 && (q_issue_goal + (q_issue_goal << 32'd1) == green_cursor + LATENCY + (LATENCY << 32'd1))\n+                 && (q_issue_goal + (q_issue_goal << 32'd2) == blue_cursor + LATENCY + (LATENCY << 32'd2)));\n+     end",
+  "dispositions": [
+   {
+    "reason": "The core still maintains the same red deadline relation, including when it loads a queue-issued goal.",
+    "status": "kept",
+    "clause": "red_goal == (red_cursor + deadline)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Queue-issued green goals preserve the existing stride-three deadline relation.",
+    "status": "kept",
+    "clause": "green_goal == (green_cursor + deadline + (deadline << 32'd1))",
+    "replaced_by": []
+   },
+   {
+    "reason": "Queue-issued blue goals preserve the existing stride-five deadline relation.",
+    "status": "kept",
+    "clause": "blue_goal == (blue_cursor + deadline + (deadline << 32'd2))",
+    "replaced_by": []
+   },
+   {
+    "reason": "Dispatch still loads LATENCY and subsequent enabled edges only decrement the deadline.",
+    "status": "kept",
+    "clause": "deadline <= LATENCY",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "(q_pop && q_cfg) || (i_ce && out_valid && out_ready)",
+    "held": "queued_commands + pending + out_valid",
+    "inputs": [
+     {
+      "offer": "i_ce && cfg_valid",
+      "ready": "cfg_ready"
+     },
+     {
+      "offer": "i_ce && in_valid",
+      "ready": "in_ready"
+     }
+    ],
+    "flush": "",
+    "name": "ordered configuration and triplet commands"
+   }
+  ],
+  "invariants": [
+   "red_goal == (red_cursor + deadline)",
+   "green_goal == (green_cursor + deadline + (deadline << 32'd1))",
+   "blue_goal == (blue_cursor + deadline + (deadline << 32'd2))",
+   "deadline <= LATENCY",
+   "queued_commands <= QUEUE_DEPTH",
+   "queued_goal_tail == (red_cursor + deadline + (q_triplets * LATENCY))",
+   "green_cursor == (red_cursor + (red_cursor << 32'd1))",
+   "blue_cursor == (red_cursor + (red_cursor << 32'd2))"
+  ],
+  "child_verilog": "module gamma_command_queue #(\n    parameter integer DEPTH = 6,\n    parameter [31:0] STEP = 32'd4,\n    parameter integer CW = $clog2(DEPTH+1)\n) (\n    input wire clk, i_ce,\n    input wire cfg_valid, in_valid,\n    input wire [31:0] cfg_index, cfg_value,\n    input wire [31:0] in_red, in_green, in_blue,\n    output wire cfg_ready, in_ready,\n    output wire head_valid, head_cfg,\n    input wire head_ready,\n    output wire [31:0] head_red, head_green, head_blue,\n    output reg [CW-1:0] count, triplets,\n    output reg [31:0] reservation_tail\n);\n    reg [31:0] red_fifo [0:DEPTH-1];\n    reg [31:0] green_fifo [0:DEPTH-1];\n    reg [31:0] blue_fifo [0:DEPTH-1];\n    reg [DEPTH-1:0] is_cfg;\n    reg prefer_cfg;\n    wire pop = i_ce && head_valid && head_ready;\n    wire room = (count < DEPTH) || pop;\n    wire push_cfg = cfg_valid && cfg_ready;\n    wire push_rgb = in_valid && in_ready;\n    wire push = push_cfg || push_rgb;\n    wire [CW-1:0] wr_slot = count - pop;\n    assign cfg_ready = i_ce && room && (!in_valid || prefer_cfg);\n    assign in_ready = i_ce && room && (!cfg_valid || !prefer_cfg);\n    assign head_valid = (count != 0);\n    assign head_cfg = is_cfg[0];\n    assign head_red = red_fifo[0];\n    assign head_green = green_fifo[0];\n    assign head_blue = blue_fifo[0];\n    integer j, k;\n    initial begin\n        count = {CW{1'b0}};\n        reservation_tail = 32'd0;\n        prefer_cfg = 1'b1;\n        is_cfg = {DEPTH{1'b1}};\n        for (j = 32'd0; j < DEPTH; j = j + 32'd1) begin\n            red_fifo[j] = 32'd0;\n            green_fifo[j] = 32'd0;\n            blue_fifo[j] = 32'd0;\n        end\n    end\n    always @(*) begin\n        triplets = {CW{1'b0}};\n        for (k = 32'd0; k < DEPTH; k = k + 32'd1)\n            if (k < count && !is_cfg[k])\n                triplets = triplets + 1'b1;\n    end\n    always @(posedge clk) begin\n        if (i_ce) begin\n            case ({push, pop})\n                2'b10: count <= count + 1'b1;\n                2'b01: count <= count - 1'b1;\n            endcase\n            if (pop) begin\n                for (j = 32'd0; j < DEPTH-1; j = j + 32'd1) begin\n                    red_fifo[j] <= red_fifo[j+1];\n                    green_fifo[j] <= green_fifo[j+1];\n                    blue_fifo[j] <= blue_fifo[j+1];\n                    is_cfg[j] <= is_cfg[j+1];\n                end\n            end\n            if (push) begin\n                red_fifo[wr_slot] <= push_cfg ? cfg_index : in_red;\n                green_fifo[wr_slot] <= push_cfg ? cfg_value : in_green;\n                blue_fifo[wr_slot] <= push_cfg ? 32'd0 : in_blue;\n                is_cfg[wr_slot] <= push_cfg;\n                prefer_cfg <= !push_cfg;\n            end\n            if (push_rgb)\n                reservation_tail <= reservation_tail + STEP;\n        end\n    end\nendmodule\n\nmodule gamma_triplet_deadline #(\n    parameter integer ENTRIES = 16,\n    parameter [31:0] LATENCY = 32'd4,\n    parameter integer QUEUE_DEPTH = 6\n) (\n    input  wire        clk,\n    input  wire        i_ce,\n\n    input  wire        cfg_valid,\n    output wire        cfg_ready,\n    input  wire [31:0] cfg_index,\n    input  wire [31:0] cfg_value,\n\n    input  wire        in_valid,\n    output wire        in_ready,\n    input  wire [31:0] in_red,\n    input  wire [31:0] in_green,\n    input  wire [31:0] in_blue,\n\n    output reg         out_valid,\n    input  wire        out_ready,\n    output reg  [31:0] out_red,\n    output reg  [31:0] out_green,\n    output reg  [31:0] out_blue,\n    output wire [$clog2(QUEUE_DEPTH+1)-1:0] queued_commands,\n    output wire [31:0] queued_goal_tail\n);\n\n    // LATENCY must be at least two. All transfers and latency accounting\n    // use enabled clock edges: i_ce && valid && ready.\n    // Deasserting i_ce freezes every register, including output valid/data.\n    reg [31:0] gamma_lut [0:ENTRIES-1];\n    reg [31:0] red_intensity, green_intensity, blue_intensity;\n    reg [31:0] red_sample, green_sample, blue_sample;\n\n    // Independent lane scheduling cursors use native strides of 1, 3, 5.\n    // Goals reserve the completion position for the accepted triplet.\n    reg [31:0] red_cursor, green_cursor, blue_cursor;\n    reg [31:0] red_goal, green_goal, blue_goal;\n    reg [31:0] deadline;\n    reg pending;\n    reg pv;\n\n    wire deadline_expired = (deadline == 32'd0);\n    wire available = !pending && !out_valid && deadline_expired;\n    wire [$clog2(QUEUE_DEPTH+1)-1:0] q_triplets;\n    wire q_valid, q_cfg;\n    wire [31:0] q_red, q_green, q_blue;\n    wire q_pop = i_ce && available && q_valid;\n    wire [31:0] q_issue_goal = queued_goal_tail - (q_triplets * LATENCY) + LATENCY;\n    gamma_command_queue #(.DEPTH(QUEUE_DEPTH), .STEP(LATENCY)) commands (\n        .clk(clk), .i_ce(i_ce), .cfg_valid(cfg_valid), .in_valid(in_valid),\n        .cfg_index(cfg_index), .cfg_value(cfg_value),\n        .in_red(in_red), .in_green(in_green), .in_blue(in_blue),\n        .cfg_ready(cfg_ready), .in_ready(in_ready),\n        .head_valid(q_valid), .head_ready(available), .head_cfg(q_cfg),\n        .head_red(q_red), .head_green(q_green), .head_blue(q_blue),\n        .count(queued_commands), .triplets(q_triplets), .reservation_tail(queued_goal_tail)\n    );\n\n    wire red_last = (red_goal == red_cursor + 32'd1);\n    wire green_last = (green_goal == green_cursor + 32'd3);\n    wire blue_last = (blue_goal == blue_cursor + 32'd5);\n\n    integer n;\n    initial begin\n        for (n = 32'd0; n < ENTRIES; n = n + 32'd1)\n            gamma_lut[n] = n;\n        red_intensity = 32'd0;\n        green_intensity = 32'd0;\n        blue_intensity = 32'd0;\n        red_sample = 32'd0;\n        green_sample = 32'd0;\n        blue_sample = 32'd0;\n        red_cursor = 32'd0;\n        green_cursor = 32'd0;\n        blue_cursor = 32'd0;\n        red_goal = 32'd0;\n        green_goal = 32'd0;\n        blue_goal = 32'd0;\n        deadline = 32'd0;\n        pending = 1'b0;\n        pv = 1'b0;\n        out_valid = 1'b0;\n        out_red = 32'd0;\n        out_green = 32'd0;\n        out_blue = 32'd0;\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            pv <= 1'b1;\n\n            if (out_valid && out_ready)\n                out_valid <= 1'b0;\n\n            // FIFO order keeps writes ahead of the samples that use them.\n            if (q_pop && q_cfg)\n                gamma_lut[q_red % ENTRIES] <= q_green;\n\n            if (q_pop && !q_cfg) begin\n                red_intensity <= q_red;\n                green_intensity <= q_green;\n                blue_intensity <= q_blue;\n                red_goal <= q_issue_goal;\n                green_goal <= q_issue_goal + (q_issue_goal << 32'd1);\n                blue_goal <= q_issue_goal + (q_issue_goal << 32'd2);\n                deadline <= LATENCY;\n                pending <= 1'b1;\n            end else begin\n                if (deadline != 32'd0)\n                    deadline <= deadline - 32'd1;\n\n                if (red_cursor != red_goal)\n                    red_cursor <= red_cursor + 32'd1;\n                if (green_cursor != green_goal)\n                    green_cursor <= green_cursor + 32'd3;\n                if (blue_cursor != blue_goal)\n                    blue_cursor <= blue_cursor + 32'd5;\n\n                if (pending) begin\n                    // Each lane reads the shared writable gamma table on\n                    // its penultimate scheduling position.\n                    if (red_goal == red_cursor + 32'd2)\n                        red_sample <= gamma_lut[red_intensity % ENTRIES];\n                    if (green_goal == green_cursor + 32'd6)\n                        green_sample <= gamma_lut[green_intensity % ENTRIES];\n                    if (blue_goal == blue_cursor + 32'd10)\n                        blue_sample <= gamma_lut[blue_intensity % ENTRIES];\n\n                    // Publish only a complete triplet. Receiver readiness\n                    // never controls lookup progress or publication.\n                    if (red_last && green_last && blue_last) begin\n                        out_red <= red_sample;\n                        out_green <= green_sample;\n                        out_blue <= blue_sample;\n                        out_valid <= 1'b1;\n                        pending <= 1'b0;\n                    end\n                end\n            end\n        end\n    end\n\n    always @(posedge clk) begin\n        if (pv && q_pop && !q_cfg)\n            assert ((q_issue_goal == red_cursor + LATENCY)\n                && (q_issue_goal + (q_issue_goal << 32'd1) == green_cursor + LATENCY + (LATENCY << 32'd1))\n                && (q_issue_goal + (q_issue_goal << 32'd2) == blue_cursor + LATENCY + (LATENCY << 32'd2)));\n    end\n\n    // Global bounded response: expiration must find the request completed.\n    always @(posedge clk) begin\n        if (pv && $rose(deadline_expired))\n            assert (!pending);\n    end\nendmodule",
+  "new_inputs": [],
+  "own_property": "(q_issue_goal == red_cursor + LATENCY)\n                && (q_issue_goal + (q_issue_goal << 32'd1) == green_cursor + LATENCY + (LATENCY << 32'd1))\n                && (q_issue_goal + (q_issue_goal << 32'd2) == blue_cursor + LATENCY + (LATENCY << 32'd2))",
+  "p2_new_ids": [
+   "blue_cursor",
+   "green_cursor",
+   "q_issue_goal",
+   "red_cursor"
+  ],
+  "parent_state_bits": 944,
+  "child_state_bits": 1215,
+  "state_grew": true,
+  "new_identifiers": [
+   "CW",
+   "DEPTH",
+   "QUEUE_DEPTH",
+   "STEP",
+   "blue_fifo",
+   "clog2",
+   "commands",
+   "count",
+   "gamma_command_queue",
+   "green_fifo",
+   "head_blue",
+   "head_cfg",
+   "head_green",
+   "head_ready",
+   "head_red",
+   "head_valid",
+   "is_cfg",
+   "j",
+   "k",
+   "pop",
+   "prefer_cfg",
+   "push",
+   "push_cfg",
+   "push_rgb",
+   "q_blue",
+   "q_cfg",
+   "q_green",
+   "q_issue_goal",
+   "q_pop",
+   "q_red",
+   "q_triplets",
+   "q_valid",
+   "queued_commands",
+   "queued_goal_tail",
+   "red_fifo",
+   "reservation_tail",
+   "room",
+   "triplets",
+   "wr_slot"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2026-12-31_17h32m26s_t002_d0_031_d9534a",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 3.1,
+   "reset": null,
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/grow/proofs/2026-12-31_17h32m26s_t002_d0_031_d9534a/nothing_lost/nothing_lost_bmc_dfe36835/job"
+  },
+  "freeze_check": {
+   "result": "moves",
+   "moved": 562,
+   "still": 2,
+   "last_move": 1997,
+   "quiet": {
+    "bursts": [
+     1,
+     2,
+     4
+    ],
+    "stuck": false
+   },
+   "channels": [
+    {
+     "name": "cfg",
+     "valid": "cfg_valid",
+     "ready": "cfg_ready",
+     "side": "in"
+    },
+    {
+     "name": "in",
+     "valid": "in_valid",
+     "ready": "in_ready",
+     "side": "in"
+    },
+    {
+     "name": "out",
+     "valid": "out_valid",
+     "ready": "out_ready",
+     "side": "out"
+    }
+   ]
+  },
+  "p2_unaided_tier": "TIMEOUT",
+  "p2_unaided_result": {
+   "tier": 1,
+   "reason": "prove run hit sby timeout (300s)",
+   "runs": [
+    {
+     "mode": "prove",
+     "rc": 8,
+     "depth": 20,
+     "engine": "smtbmc yices",
+     "duration_s": 301.7551574019999,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/grow/proofs/2026-12-31_17h32m26s_t002_d0_031_d9534a/p2_alone/gamma_triplet_deadline_prove_b21ffeb6/job",
+     "log_excerpt": "SBY 17:38:16 [job] engine_0.induction: ##   0:00:00  Trying induction in step 7..\nSBY 17:38:16 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY 17:38:16 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY 17:38:16 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY 17:38:16 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY 17:38:16 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY 17:38:16 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 17:38:16 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 17:38:16 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 17:38:16 [job] engine_0.induction: ##   0:00:00  Assert failed in gamma_triplet_deadline: gamma_triplet_deadline.sv:226.13-228.107 (_witness_.check_assert_gamma_triplet_deadline_sv_226_84)\nSBY 17:38:16 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 17:38:16 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 17:38:16 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 17:38:16 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 17:38:16 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY 17:38:16 [job] engine_0.induction: finished (returncode=1)\nSBY 17:38:16 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 17:38:16 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 10..\nSBY 17:38:16 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 10..\nSBY 17:38:19 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 11..\nSBY 17:38:19 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 11..\nSBY 17:38:27 [job] engine_0.basecase: ##   0:00:11  Checking assumptions in step 12..\nSBY 17:38:27 [job] engine_0.basecase: ##   0:00:11  Checking assertions in step 12..\nSBY 17:38:35 [job] engine_0.basecase: ##   0:00:19  Checking assumptions in step 13..\nSBY 17:38:35 [job] engine_0.basecase: ##   0:00:19  Checking assertions in step 13..\nSBY 17:39:14 [job] engine_0.basecase: ##   0:00:58  Checking assumptions in step 14..\nSBY 17:39:14 [job] engine_0.basecase: ##   0:00:58  Checking assertions in step 14..\nSBY 17:40:04 [job] engine_0.basecase: ##   0:01:49  Checking assumptions in step 15..\nSBY 17:40:04 [job] engine_0.basecase: ##   0:01:49  Checking assertions in step 15..\nSBY 17:41:05 [job] engine_0.basecase: ##   0:02:49  waiting for solver (1 minute)\nSBY 17:42:18 [job] engine_0.basecase: ##   0:04:03  Checking assumptions in step 16..\nSBY 17:42:18 [job] engine_0.basecase: ##   0:04:03  Checking assertions in step 16..\nSBY 17:43:17 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY 17:43:17 [job] engine_0.basecase: terminating process\nSBY 17:43:17 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY 17:43:17 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 17:43:17 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 17:43:17 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 17:43:17 [job] summary:   failed assertion gamma_triplet_deadline._witness_.check_assert_gamma_triplet_deadline_sv_226_84 at gamma_triplet_deadline.sv:226.13-228.107\nSBY 17:43:17 [job] DONE (TIMEOUT, rc=8)",
+     "trace_paths": [
+      "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/grow/proofs/2026-12-31_17h32m26s_t002_d0_031_d9534a/p2_alone/gamma_triplet_deadline_prove_b21ffeb6/job/engine_0/trace_induct.vcd"
+     ],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": "sby",
+     "notes": [
+      "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)"
+     ],
+     "failed_assert_lines": [
+      226
+     ],
+     "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    available = 1\n    blue_cursor = 32'h00000000\n    blue_goal = 32'h80000000\n    blue_intensity = 32'h00000000\n    blue_last = 0\n    blue_sample = 32'h00000000\n    cfg_index = 32'h00000000\n    cfg_ready = 0\n    cfg_valid = 0\n    cfg_value = 32'h00000000\n    clk = 1\n    blue_fifo<0> = 32'h00000000\n    blue_fifo<1> = 32'h00000000\n    blue_fifo<2> = 32'h00000000\n    blue_fifo<3> = 32'h00000000\n    blue_fifo<4> = 32'h00000000\n    blue_fifo<5> = 32'h00000000\n    cfg_index = 32'h00000000\n    cfg_ready = 0\n    cfg_valid = 0\n    cfg_value = 32'h00000000\n    clk = 1\n    count = 3'h6\n    green_fifo<0> = 32'h00000000\n    green_fifo<1> = 32'h00000000\n    green_fifo<2> = 32'h00000000\n    green_fifo<3> = 32'h00000000\n    green_fifo<4> = 32'h00000000\n    green_fifo<5> = 32'h00000000\n    head_blue = 32'h00000000\n    head_cfg = 0\n    head_green = 32'h00000000\n    head_ready = 1\n    head_red = 32'h00000000\n    head_valid = 1\n    i_ce = 0\n    in_blue = 32'h00000000\n    in_green = 32'h00000000\n    in_ready = 0\n    in_red = 32'h00000000\n    in_valid = 0\n    is_cfg = 6'h00\n    k = 32'h00000006\n    pop = 0\n    prefer_cfg = 0\n    push = 0\n    push_cfg = 0\n    push_rgb = 0\n    red_fifo<0> = 32'h00000000\n    red_fifo<1> = 32'h00000000\n    red_fifo<2> = 32'h00000000\n    red_fifo<3> = 32'h00000000\n    red_fifo<4> = 32'h00000000\n    red_fifo<5> = 32'h00000000\n    reservation_tail = 32'h00000014\n    room = 0\n    triplets = 3'h6\n    wr_slot = 3'h6\n    deadline = 32'h00000000\n    deadline_expired = 1\n    gamma_lut<0> = 32'h00000000\n    green_cursor = 32'h00000000\n    green_goal = 32'h80000000\n    green_intensity = 32'h00000000\n    green_last = 0\n    green_sample = 32'h00000000\n    i_ce = 0\n    in_blue = 32'h00000000\n    in_green = 32'h00000000\n    in_ready = 0\n    in_red = 32'h00000000\n    in_valid = 0\n    n = 32'h00000010\n    out_blue = 32'h00000000\n    out_green = 32'h00000000\n    out_ready = 0\n    out_red = 32'h00000000\n    out_valid = 0\n    pending = 0\n    pv = 1\n    q_blue = 32'h00000000\n    q_cfg = 0\n    q_green = 32'h00000000\n    q_issue_goal = 32'h00000000\n    q_pop = 0\n    q_red = 32'h00000000\n    q_triplets = 3'h6\n    q_valid = 1\n    queued_commands = 3'h6\n    queued_goal_tail = 32'h00000014\n    red_cursor = 32'h00000000\n    red_goal = 32'h80000000\n    red_intensity = 32'h00000000\n    red_last = 0\n    red_sample = 32'h00000000\n  At failure (step 21):\n    available = 0\n    blue_cursor = 32'h00000000\n    blue_goal = 32'h00000000\n    blue_intensity = 32'h00000000\n    blue_last = 0\n    blue_sample = 32'h00000000\n    cfg_index = 32'h00000000\n    cfg_ready = 0\n    cfg_valid = 0\n    cfg_value = 32'h00000000\n    clk = 1\n    blue_fifo<0> = 32'h00000000\n    blue_fifo<1> = 32'h00000000\n    blue_fifo<2> = 32'h00000000\n    blue_fifo<3> = 32'h00000000\n    blue_fifo<4> = 32'h00000000\n    blue_fifo<5> = 32'h00000000\n    cfg_index = 32'h00000000\n    cfg_ready = 0\n    cfg_valid = 0\n    cfg_value = 32'h00000000\n    clk = 1\n    count = 3'h5\n    green_fifo<0> = 32'h00000000\n    green_fifo<1> = 32'h00000000\n    green_fifo<2> = 32'h00000000\n    green_fifo<3> = 32'h00000000\n    green_fifo<4> = 32'h00000000\n    green_fifo<5> = 32'h00000000\n    head_blue = 32'h00000000\n    head_cfg = 0\n    head_green = 32'h00000000\n    head_ready = 0\n    head_red = 32'h00000000\n    head_valid = 1\n    i_ce = 0\n    in_blue = 32'h00000000\n    in_green = 32'h00000000\n    in_ready = 0\n    in_red = 32'h00000000\n    in_valid = 0\n    is_cfg = 6'h00\n    k = 32'h00000006\n    pop = 0\n    prefer_cfg = 0\n    push = 0\n    push_cfg = 0\n    push_rgb = 0\n    red_fifo<0> = 32'h00000000\n    red_fifo<1> = 32'h00000000\n    red_fifo<2> = 32'h00000000\n    red_fifo<3> = 32'h00000000\n    red_fifo<4> = 32'h00000000\n    red_fifo<5> = 32'h00000000\n    reservation_tail = 32'h00000014\n    room = 1\n    triplets = 3'h5\n    wr_slot = 3'h5\n    deadline = 32'h00000004\n    deadline_expired = 0\n    gamma_lut<0> = 32'h00000000\n    green_cursor = 32'h00000000\n    green_goal = 32'h00000000\n    green_intensity = 32'h00000000\n    green_last = 0\n    green_sample = 32'h00000000\n    i_ce = 0\n    in_blue = 32'h00000000\n    in_green = 32'h00000000\n    in_ready = 0\n    in_red = 32'h00000000\n    in_valid = 0\n    n = 32'h00000010\n    out_blue = 32'h00000000\n    out_green = 32'h00000000\n    out_ready = 0\n    out_red = 32'h00000000\n    out_valid = 0\n    pending = 1\n    pv = 1\n    q_blue = 32'h00000000\n    q_cfg = 0\n    q_green = 32'h00000000\n    q_issue_goal = 32'h00000004\n    q_pop = 0\n    q_red = 32'h00000000\n    q_triplets = 3'h5\n    q_valid = 1\n    queued_commands = 3'h5\n    queued_goal_tail = 32'h00000014\n    red_cursor = 32'h00000000\n    red_goal = 32'h00000000\n    red_intensity = 32'h00000000\n    red_last = 0\n    red_sample = 32'h00000000",
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/grow/proofs/2026-12-31_17h32m26s_t002_d0_031_d9534a/p2_alone/gamma_triplet_deadline_prove_b21ffeb6/job/logfile.txt"
+    }
+   ]
+  },
+  "grade_wall_s": 309.8,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 6.03368083299938,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/grow/proofs/2026-12-31_17h32m26s_t002_d0_031_d9534a/with/gamma_triplet_deadline_prove_0ff0925b/job",
+      "log_excerpt": "SBY 17:43:18 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY 17:43:18 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY 17:43:18 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY 17:43:18 [job] engine_0.induction: ##   0:00:00  Trying induction in step 18..\nSBY 17:43:18 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY 17:43:18 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 9..\nSBY 17:43:18 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 10..\nSBY 17:43:18 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 10..\nSBY 17:43:18 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 11..\nSBY 17:43:18 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 11..\nSBY 17:43:18 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 12..\nSBY 17:43:18 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 12..\nSBY 17:43:18 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 13..\nSBY 17:43:18 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 13..\nSBY 17:43:18 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 14..\nSBY 17:43:18 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 14..\nSBY 17:43:19 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 15..\nSBY 17:43:19 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 15..\nSBY 17:43:19 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 16..\nSBY 17:43:19 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 16..\nSBY 17:43:19 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 17..\nSBY 17:43:19 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 17..\nSBY 17:43:20 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 18..\nSBY 17:43:20 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 18..\nSBY 17:43:20 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 19..\nSBY 17:43:20 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 19..\nSBY 17:43:20 [job] engine_0.basecase: ##   0:00:02  Status: passed\nSBY 17:43:20 [job] engine_0.basecase: finished (returncode=0)\nSBY 17:43:20 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 17:43:23 [job] engine_0.induction: ##   0:00:05  Temporal induction successful.\nSBY 17:43:23 [job] engine_0.induction: ##   0:00:05  Status: passed\nSBY 17:43:23 [job] engine_0.induction: finished (returncode=0)\nSBY 17:43:23 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY 17:43:23 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:05 (5)\nSBY 17:43:23 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:05 (5)\nSBY 17:43:23 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 17:43:23 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 17:43:23 [job] summary: engine_0 did not produce any traces\nSBY 17:43:23 [job] summary: successful proof by k-induction.\nSBY 17:43:23 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/grow/proofs/2026-12-31_17h32m26s_t002_d0_031_d9534a/with/gamma_triplet_deadline_prove_0ff0925b/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 1.3139053529994271,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/grow/proofs/2026-12-31_17h32m26s_t002_d0_031_d9534a/with/gamma_triplet_deadline_cover_42736652/job",
+      "log_excerpt": "SBY 17:43:24 [job] engine_0: ##   0:00:00  Checking cover reachability in step 0..\nSBY 17:43:24 [job] engine_0: ##   0:00:00  Checking cover reachability in step 1..\nSBY 17:43:24 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 17:43:24 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY 17:43:24 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY 17:43:24 [job] engine_0: ##   0:00:00  Reached cover statement in step 4 at gamma_triplet_deadline: gamma_triplet_deadline.sv:250.5-250.47 (_witness_.check_cover_gamma_triplet_deadline_sv_250_148)\nSBY 17:43:24 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace0.vcd\nSBY 17:43:24 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace0_tb.v\nSBY 17:43:24 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace0.smtc\nSBY 17:43:24 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace0.yw\nSBY 17:43:24 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY 17:43:24 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY 17:43:24 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY 17:43:24 [job] engine_0: ##   0:00:00  Reached cover statement in step 6 at gamma_triplet_deadline: gamma_triplet_deadline.sv:251.5-251.47 (_witness_.check_cover_gamma_triplet_deadline_sv_251_152)\nSBY 17:43:24 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY 17:43:24 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY 17:43:24 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY 17:43:24 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY 17:43:24 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY 17:43:24 [job] engine_0: ##   0:00:00  Checking cover reachability in step 7..\nSBY 17:43:24 [job] engine_0: ##   0:00:00  Reached cover statement in step 7 at gamma_triplet_deadline: gamma_triplet_deadline.sv:249.5-249.42 (_witness_.check_cover_gamma_triplet_deadline_sv_249_142)\nSBY 17:43:24 [job] engine_0: ##   0:00:00  Reached cover statement in step 7 at gamma_triplet_deadline: gamma_triplet_deadline.sv:252.5-252.60 (_witness_.check_cover_gamma_triplet_deadline_sv_252_156)\nSBY 17:43:24 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY 17:43:24 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY 17:43:24 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY 17:43:24 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY 17:43:24 [job] engine_0: ##   0:00:00  Status: passed\nSBY 17:43:24 [job] engine_0: finished (returncode=0)\nSBY 17:43:24 [job] engine_0: Status returned by engine: pass\nSBY 17:43:24 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 17:43:24 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 17:43:24 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY 17:43:24 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 17:43:24 [job] summary:   reached cover statement gamma_triplet_deadline._witness_.check_cover_gamma_triplet_deadline_sv_250_148 at gamma_triplet_deadline.sv:250.5-250.47 step 4\nSBY 17:43:24 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 17:43:24 [job] summary:   reached cover statement gamma_triplet_deadline._witness_.check_cover_gamma_triplet_deadline_sv_251_152 at gamma_triplet_deadline.sv:251.5-251.47 step 6\nSBY 17:43:24 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY 17:43:24 [job] summary:   reached cover statement gamma_triplet_deadline._witness_.check_cover_gamma_triplet_deadline_sv_249_142 at gamma_triplet_deadline.sv:249.5-249.42 step 7\nSBY 17:43:24 [job] summary:   reached cover statement gamma_triplet_deadline._witness_.check_cover_gamma_triplet_deadline_sv_252_156 at gamma_triplet_deadline.sv:252.5-252.60 step 7\nSBY 17:43:24 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/grow/proofs/2026-12-31_17h32m26s_t002_d0_031_d9534a/with/gamma_triplet_deadline_cover_42736652/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/grow/proofs/2026-12-31_17h32m26s_t002_d0_031_d9534a/with/gamma_triplet_deadline_cover_42736652/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/grow/proofs/2026-12-31_17h32m26s_t002_d0_031_d9534a/with/gamma_triplet_deadline_cover_42736652/job/engine_0/trace2.vcd"
+      ],
+      "reached_covers": [
+       "pv && $rose(deadline_expired)",
+       "pv && pending && deadline == 32'd3",
+       "pv && pending && deadline == 32'd1",
+       "pv && deadline_expired && out_valid && !pending"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    anyinit_procdff_1142 = 0\n    available = 1\n    blue_cursor = 32'h00000000\n    blue_goal = 32'h00000000\n    blue_intensity = 32'h00000000\n    blue_last = 0\n    blue_sample = 32'h00000000\n    cfg_index = 32'h00000000\n    cfg_ready = 1\n    cfg_valid = 0\n    cfg_value = 32'h00000000\n    clk = 1\n    blue_fifo<0> = 32'h00000000\n    blue_fifo<1> = 32'h00000000\n    blue_fifo<2> = 32'h00000000\n    blue_fifo<3> = 32'h00000000\n    blue_fifo<4> = 32'h00000000\n    blue_fifo<5> = 32'h00000000\n    cfg_index = 32'h00000000\n    cfg_ready = 1\n    cfg_valid = 0\n    cfg_value = 32'h00000000\n    clk = 1\n    count = 3'h0\n    green_fifo<0> = 32'h00000000\n    green_fifo<1> = 32'h00000000\n    green_fifo<2> = 32'h00000000\n    green_fifo<3> = 32'h00000000\n    green_fifo<4> = 32'h00000000\n    green_fifo<5> = 32'h00000000\n    head_blue = 32'h00000000\n    head_cfg = 1\n    head_green = 32'h00000000\n    head_ready = 1\n    head_red = 32'h00000000\n    head_valid = 0\n    i_ce = 1\n    in_blue = 32'h00000000\n    in_green = 32'h00000000\n    in_ready = 1\n    in_red = 32'h00000000\n    in_valid = 1\n    is_cfg = 6'h3f\n    k = 32'h00000006\n    pop = 0\n    prefer_cfg = 1\n    push = 1\n    push_cfg = 0\n    push_rgb = 1\n    red_fifo<0> = 32'h00000000\n    red_fifo<1> = 32'h00000000\n    red_fifo<2> = 32'h00000000\n    red_fifo<3> = 32'h00000000\n    red_fifo<4> = 32'h00000000\n    red_fifo<5> = 32'h00000000\n    reservation_tail = 32'h00000000\n    room = 1\n    triplets = 3'h0\n    wr_slot = 3'h0\n    deadline = 32'h00000000\n    deadline_expired = 1\n    gamma_lut<0> = 32'h00000000\n    green_cursor = 32'h00000000\n    green_goal = 32'h00000000\n    green_intensity = 32'h00000000\n    green_last = 0\n    green_sample = 32'h00000000\n    i_ce = 1\n    in_blue = 32'h00000000\n    in_green = 32'h00000000\n    in_ready = 1\n    in_red = 32'h00000000\n    in_valid = 1\n    n = 32'h00000010\n    out_blue = 32'h00000000\n    out_green = 32'h00000000\n    out_ready = 0\n    out_red = 32'h00000000\n    out_valid = 0\n    pending = 0\n    pv = 0\n    q_blue = 32'h00000000\n    q_cfg = 1\n    q_green = 32'h00000000\n    q_issue_goal = 32'h00000004\n    q_pop = 0\n    q_red = 32'h00000000\n    q_triplets = 3'h0\n    q_valid = 0\n    queued_commands = 3'h0\n    queued_goal_tail = 32'h00000000\n    red_cursor = 32'h00000000\n    red_goal = 32'h00000000\n    red_intensity = 32'h00000000\n    red_last = 0\n    red_sample = 32'h00000000\n  At cover reached (step 5):\n    anyinit_procdff_1142 = 0\n    available = 0\n    blue_cursor = 32'h00000005\n    blue_goal = 32'h00000014\n    blue_intensity = 32'h00000000\n    blue_last = 0\n    blue_sample = 32'h00000000\n    cfg_index = 32'h00000000\n    cfg_ready = 0\n    cfg_valid = 0\n    cfg_value = 32'h00000000\n    clk = 1\n    blue_fifo<0> = 32'h00000000\n    blue_fifo<1> = 32'h00000000\n    blue_fifo<2> = 32'h00000000\n    blue_fifo<3> = 32'h00000000\n    blue_fifo<4> = 32'h00000000\n    blue_fifo<5> = 32'h00000000\n    cfg_index = 32'h00000000\n    cfg_ready = 0\n    cfg_valid = 0\n    cfg_value = 32'h00000000\n    clk = 1\n    count = 3'h0\n    green_fifo<0> = 32'h00000000\n    green_fifo<1> = 32'h00000000\n    green_fifo<2> = 32'h00000000\n    green_fifo<3> = 32'h00000000\n    green_fifo<4> = 32'h00000000\n    green_fifo<5> = 32'h00000000\n    head_blue = 32'h00000000\n    head_cfg = 1\n    head_green = 32'h00000000\n    head_ready = 0\n    head_red = 32'h00000000\n    head_valid = 0\n    i_ce = 0\n    in_blue = 32'h00000000\n    in_green = 32'h00000000\n    in_ready = 0\n    in_red = 32'h00000000\n    in_valid = 0\n    is_cfg = 6'h3f\n    k = 32'h00000006\n    pop = 0\n    prefer_cfg = 1\n    push = 0\n    push_cfg = 0\n    push_rgb = 0\n    red_fifo<0> = 32'h00000000\n    red_fifo<1> = 32'h00000000\n    red_fifo<2> = 32'h00000000\n    red_fifo<3> = 32'h00000000\n    red_fifo<4> = 32'h00000000\n    red_fifo<5> = 32'h00000000\n    reservation_tail = 32'h00000004\n    room = 1\n    triplets = 3'h0\n    wr_slot = 3'h0\n    deadline = 32'h00000003\n    deadline_expired = 0\n    gamma_lut<0> = 32'h00000000\n    green_cursor = 32'h00000003\n    green_goal = 32'h0000000c\n    green_intensity = 32'h00000000\n    green_last = 0\n    green_sample = 32'h00000000\n    i_ce = 0\n    in_blue = 32'h00000000\n    in_green = 32'h00000000\n    in_ready = 0\n    in_red = 32'h00000000\n    in_valid = 0\n    n = 32'h00000010\n    out_blue = 32'h00000000\n    out_green = 32'h00000000\n    out_ready = 0\n    out_red = 32'h00000000\n    out_valid = 0\n    pending = 1\n    pv = 1\n    q_blue = 32'h00000000\n    q_cfg = 1\n    q_green = 32'h00000000\n    q_issue_goal = 32'h00000008\n    q_pop = 0\n    q_red = 32'h00000000\n    q_triplets = 3'h0\n    q_valid = 0\n    queued_commands = 3'h0\n    queued_goal_tail = 32'h00000004\n    red_cursor = 32'h00000001\n    red_goal = 32'h00000004\n    red_intensity = 32'h00000000\n    red_last = 0\n    red_sample = 32'h00000000",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/grow/proofs/2026-12-31_17h32m26s_t002_d0_031_d9534a/with/gamma_triplet_deadline_cover_42736652/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 1,
+    "reason": "prove run hit sby timeout (300s)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 302.03181813899937,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/grow/proofs/2026-12-31_17h32m26s_t002_d0_031_d9534a/without/gamma_triplet_deadline_prove_bdb643b4/job",
+      "log_excerpt": "SBY 17:43:25 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY 17:43:25 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY 17:43:25 [job] engine_0.induction: ##   0:00:00  Trying induction in step 7..\nSBY 17:43:25 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY 17:43:25 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY 17:43:25 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY 17:43:25 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY 17:43:26 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY 17:43:26 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY 17:43:26 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 9..\nSBY 17:43:26 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 17:43:26 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 17:43:26 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 17:43:26 [job] engine_0.induction: ##   0:00:00  Assert failed in gamma_triplet_deadline: gamma_triplet_deadline.sv:234.13-234.30 (_witness_.check_assert_gamma_triplet_deadline_sv_234_106)\nSBY 17:43:26 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 17:43:26 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 17:43:26 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 17:43:26 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 17:43:26 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY 17:43:26 [job] engine_0.induction: finished (returncode=1)\nSBY 17:43:26 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 17:43:26 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 10..\nSBY 17:43:26 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 10..\nSBY 17:43:29 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 11..\nSBY 17:43:29 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 11..\nSBY 17:43:39 [job] engine_0.basecase: ##   0:00:13  Checking assumptions in step 12..\nSBY 17:43:39 [job] engine_0.basecase: ##   0:00:13  Checking assertions in step 12..\nSBY 17:44:05 [job] engine_0.basecase: ##   0:00:39  Checking assumptions in step 13..\nSBY 17:44:05 [job] engine_0.basecase: ##   0:00:39  Checking assertions in step 13..\nSBY 17:45:05 [job] engine_0.basecase: ##   0:01:39  waiting for solver (1 minute)\nSBY 17:47:31 [job] engine_0.basecase: ##   0:04:06  Checking assumptions in step 14..\nSBY 17:47:31 [job] engine_0.basecase: ##   0:04:06  Checking assertions in step 14..\nSBY 17:48:26 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY 17:48:26 [job] engine_0.basecase: terminating process\nSBY 17:48:26 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY 17:48:26 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 17:48:26 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 17:48:26 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 17:48:26 [job] summary:   failed assertion gamma_triplet_deadline._witness_.check_assert_gamma_triplet_deadline_sv_234_106 at gamma_triplet_deadline.sv:234.13-234.30\nSBY 17:48:26 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/grow/proofs/2026-12-31_17h32m26s_t002_d0_031_d9534a/without/gamma_triplet_deadline_prove_bdb643b4/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": "sby",
+      "notes": [
+       "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       234
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    anyinit_procdff_1089 = 0\n    available = 0\n    blue_cursor = 32'hfffffffb\n    blue_goal = 32'h80000000\n    blue_intensity = 32'h00000000\n    blue_last = 0\n    blue_sample = 32'h00000000\n    cfg_index = 32'h00000000\n    cfg_ready = 0\n    cfg_valid = 0\n    cfg_value = 32'h00000000\n    clk = 1\n    blue_fifo<0> = 32'h00000000\n    blue_fifo<1> = 32'h00000000\n    blue_fifo<2> = 32'h00000000\n    blue_fifo<3> = 32'h00000000\n    blue_fifo<4> = 32'h00000000\n    blue_fifo<5> = 32'h00000000\n    cfg_index = 32'h00000000\n    cfg_ready = 0\n    cfg_valid = 0\n    cfg_value = 32'h00000000\n    clk = 1\n    count = 3'h6\n    green_fifo<0> = 32'h00000000\n    green_fifo<1> = 32'h00000000\n    green_fifo<2> = 32'h00000000\n    green_fifo<3> = 32'h00000000\n    green_fifo<4> = 32'h00000000\n    green_fifo<5> = 32'h00000000\n    head_blue = 32'h00000000\n    head_cfg = 0\n    head_green = 32'h00000000\n    head_ready = 0\n    head_red = 32'h00000000\n    head_valid = 1\n    i_ce = 0\n    in_blue = 32'h00000000\n    in_green = 32'h00000000\n    in_ready = 0\n    in_red = 32'h00000000\n    in_valid = 0\n    is_cfg = 6'h00\n    k = 32'h00000006\n    pop = 0\n    prefer_cfg = 0\n    push = 0\n    push_cfg = 0\n    push_rgb = 0\n    red_fifo<0> = 32'h00000000\n    red_fifo<1> = 32'h00000000\n    red_fifo<2> = 32'h00000000\n    red_fifo<3> = 32'h00000000\n    red_fifo<4> = 32'h00000000\n    red_fifo<5> = 32'h00000000\n    reservation_tail = 32'h00000014\n    room = 0\n    triplets = 3'h6\n    wr_slot = 3'h6\n    deadline = 32'h00000001\n    deadline_expired = 0\n    gamma_lut<0> = 32'h00000000\n    green_cursor = 32'hfffffffd\n    green_goal = 32'h80000000\n    green_intensity = 32'h00000000\n    green_last = 0\n    green_sample = 32'h00000000\n    i_ce = 0\n    in_blue = 32'h00000000\n    in_green = 32'h00000000\n    in_ready = 0\n    in_red = 32'h00000000\n    in_valid = 0\n    n = 32'h00000010\n    out_blue = 32'h00000000\n    out_green = 32'h00000000\n    out_ready = 0\n    out_red = 32'h00000000\n    out_valid = 0\n    pending = 1\n    pv = 1\n    q_blue = 32'h00000000\n    q_cfg = 0\n    q_green = 32'h00000000\n    q_issue_goal = 32'h00000000\n    q_pop = 0\n    q_red = 32'h00000000\n    q_triplets = 3'h6\n    q_valid = 1\n    queued_commands = 3'h6\n    queued_goal_tail = 32'h00000014\n    red_cursor = 32'hffffffff\n    red_goal = 32'h80000000\n    red_intensity = 32'h00000000\n    red_last = 0\n    red_sample = 32'h00000000\n  At failure (step 21):\n    anyinit_procdff_1089 = 1\n    available = 0\n    blue_cursor = 32'h00000000\n    blue_goal = 32'h80000000\n    blue_intensity = 32'h00000000\n    blue_last = 0\n    blue_sample = 32'h00000000\n    cfg_index = 32'h00000000\n    cfg_ready = 0\n    cfg_valid = 0\n    cfg_value = 32'h00000000\n    clk = 1\n    blue_fifo<0> = 32'h00000000\n    blue_fifo<1> = 32'h00000000\n    blue_fifo<2> = 32'h00000000\n    blue_fifo<3> = 32'h00000000\n    blue_fifo<4> = 32'h00000000\n    blue_fifo<5> = 32'h00000000\n    cfg_index = 32'h00000000\n    cfg_ready = 0\n    cfg_valid = 0\n    cfg_value = 32'h00000000\n    clk = 1\n    count = 3'h6\n    green_fifo<0> = 32'h00000000\n    green_fifo<1> = 32'h00000000\n    green_fifo<2> = 32'h00000000\n    green_fifo<3> = 32'h00000000\n    green_fifo<4> = 32'h00000000\n    green_fifo<5> = 32'h00000000\n    head_blue = 32'h00000000\n    head_cfg = 0\n    head_green = 32'h00000000\n    head_ready = 0\n    head_red = 32'h00000000\n    head_valid = 1\n    i_ce = 0\n    in_blue = 32'h00000000\n    in_green = 32'h00000000\n    in_ready = 0\n    in_red = 32'h00000000\n    in_valid = 0\n    is_cfg = 6'h00\n    k = 32'h00000006\n    pop = 0\n    prefer_cfg = 0\n    push = 0\n    push_cfg = 0\n    push_rgb = 0\n    red_fifo<0> = 32'h00000000\n    red_fifo<1> = 32'h00000000\n    red_fifo<2> = 32'h00000000\n    red_fifo<3> = 32'h00000000\n    red_fifo<4> = 32'h00000000\n    red_fifo<5> = 32'h00000000\n    reservation_tail = 32'h00000014\n    room = 0\n    triplets = 3'h6\n    wr_slot = 3'h6\n    deadline = 32'h00000000\n    deadline_expired = 1\n    gamma_lut<0> = 32'h00000000\n    green_cursor = 32'h00000000\n    green_goal = 32'h80000000\n    green_intensity = 32'h00000000\n    green_last = 0\n    green_sample = 32'h00000000\n    i_ce = 0\n    in_blue = 32'h00000000\n    in_green = 32'h00000000\n    in_ready = 0\n    in_red = 32'h00000000\n    in_valid = 0\n    n = 32'h00000010\n    out_blue = 32'h00000000\n    out_green = 32'h00000000\n    out_ready = 0\n    out_red = 32'h00000000\n    out_valid = 0\n    pending = 1\n    pv = 1\n    q_blue = 32'h00000000\n    q_cfg = 0\n    q_green = 32'h00000000\n    q_issue_goal = 32'h00000000\n    q_pop = 0\n    q_red = 32'h00000000\n    q_triplets = 3'h6\n    q_valid = 1\n    queued_commands = 3'h6\n    queued_goal_tail = 32'h00000014\n    red_cursor = 32'h00000000\n    red_goal = 32'h80000000\n    red_intensity = 32'h00000000\n    red_last = 0\n    red_sample = 32'h00000000",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/grow/proofs/2026-12-31_17h32m26s_t002_d0_031_d9534a/without/gamma_triplet_deadline_prove_bdb643b4/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "new_shapes": [
+   "id == ( id + ( id << N ) )",
+   "id == ( id + id + ( id * id ) )"
+  ],
+  "grew_by": 0.806,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2026-12-31_run6_d1_017",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 6300,
+   "output": 312
+  },
+  "stop": "ok",
+  "parent_key": "2026-12-31_run6_d0_031",
+  "parent_label": "weak",
+  "reason": "The shared command queue adds useful burst buffering and fair arbitration while preserving configuration-write order relative to samples.",
+  "concern": "Checked that full-queue simultaneous push/pop preserves entries, queued writes cannot alter an active lookup, and output publication does not depend on receiver readiness.",
+  "stored_data_facts": false,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "Gamma lookup table: Maps input intensity values through a writable table memory to corrected output values."
+ ],
+ "parents": [
+  {
+   "id": "2026-12-31_run6_d0_031",
+   "invariants": [
+    "red_goal == (red_cursor + deadline)",
+    "green_goal == (green_cursor + deadline + (deadline << 32'd1))",
+    "blue_goal == (blue_cursor + deadline + (deadline << 32'd2))",
+    "deadline <= LATENCY"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2026-12-31_run6_d0_031",
+  "verilog": "module gamma_triplet_deadline #(\n    parameter integer ENTRIES = 16,\n    parameter [31:0] LATENCY = 32'd4\n) (\n    input  wire        clk,\n    input  wire        i_ce,\n\n    input  wire        cfg_valid,\n    output wire        cfg_ready,\n    input  wire [31:0] cfg_index,\n    input  wire [31:0] cfg_value,\n\n    input  wire        in_valid,\n    output wire        in_ready,\n    input  wire [31:0] in_red,\n    input  wire [31:0] in_green,\n    input  wire [31:0] in_blue,\n\n    output reg         out_valid,\n    input  wire        out_ready,\n    output reg  [31:0] out_red,\n    output reg  [31:0] out_green,\n    output reg  [31:0] out_blue\n);\n\n    // LATENCY must be at least two. All transfers and latency accounting\n    // use enabled clock edges: i_ce && valid && ready.\n    // Deasserting i_ce freezes every register, including output valid/data.\n    reg [31:0] gamma_lut [0:ENTRIES-1];\n    reg [31:0] red_intensity, green_intensity, blue_intensity;\n    reg [31:0] red_sample, green_sample, blue_sample;\n\n    // Independent lane scheduling cursors use native strides of 1, 3, 5.\n    // Goals reserve the completion position for the accepted triplet.\n    reg [31:0] red_cursor, green_cursor, blue_cursor;\n    reg [31:0] red_goal, green_goal, blue_goal;\n    reg [31:0] deadline;\n    reg pending;\n    reg pv;\n\n    wire deadline_expired = (deadline == 32'd0);\n    wire available = !pending && !out_valid && deadline_expired;\n    assign cfg_ready = i_ce && available;\n    assign in_ready = i_ce && available && !cfg_valid;\n\n    wire red_last = (red_goal == red_cursor + 32'd1);\n    wire green_last = (green_goal == green_cursor + 32'd3);\n    wire blue_last = (blue_goal == blue_cursor + 32'd5);\n\n    integer n;\n    initial begin\n        for (n = 32'd0; n < ENTRIES; n = n + 32'd1)\n            gamma_lut[n] = n;\n        red_intensity = 32'd0;\n        green_intensity = 32'd0;\n        blue_intensity = 32'd0;\n        red_sample = 32'd0;\n        green_sample = 32'd0;\n        blue_sample = 32'd0;\n        red_cursor = 32'd0;\n        green_cursor = 32'd0;\n        blue_cursor = 32'd0;\n        red_goal = 32'd0;\n        green_goal = 32'd0;\n        blue_goal = 32'd0;\n        deadline = 32'd0;\n        pending = 1'b0;\n        pv = 1'b0;\n        out_valid = 1'b0;\n        out_red = 32'd0;\n        out_green = 32'd0;\n        out_blue = 32'd0;\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            pv <= 1'b1;\n\n            if (out_valid && out_ready)\n                out_valid <= 1'b0;\n\n            // Configuration has priority over a new intensity triplet.\n            // Writes are refused while a triplet or its output occupies us.\n            if (cfg_valid && cfg_ready)\n                gamma_lut[cfg_index % ENTRIES] <= cfg_value;\n\n            if (in_valid && in_ready) begin\n                red_intensity <= in_red;\n                green_intensity <= in_green;\n                blue_intensity <= in_blue;\n                red_goal <= red_cursor + LATENCY;\n                green_goal <= green_cursor + LATENCY\n                              + (LATENCY << 32'd1);\n                blue_goal <= blue_cursor + LATENCY\n                             + (LATENCY << 32'd2);\n                deadline <= LATENCY;\n                pending <= 1'b1;\n            end else begin\n                if (deadline != 32'd0)\n                    deadline <= deadline - 32'd1;\n\n                if (red_cursor != red_goal)\n                    red_cursor <= red_cursor + 32'd1;\n                if (green_cursor != green_goal)\n                    green_cursor <= green_cursor + 32'd3;\n                if (blue_cursor != blue_goal)\n                    blue_cursor <= blue_cursor + 32'd5;\n\n                if (pending) begin\n                    // Each lane reads the shared writable gamma table on\n                    // its penultimate scheduling position.\n                    if (red_goal == red_cursor + 32'd2)\n                        red_sample <= gamma_lut[red_intensity % ENTRIES];\n                    if (green_goal == green_cursor + 32'd6)\n                        green_sample <= gamma_lut[green_intensity % ENTRIES];\n                    if (blue_goal == blue_cursor + 32'd10)\n                        blue_sample <= gamma_lut[blue_intensity % ENTRIES];\n\n                    // Publish only a complete triplet. Receiver readiness\n                    // never controls lookup progress or publication.\n                    if (red_last && green_last && blue_last) begin\n                        out_red <= red_sample;\n                        out_green <= green_sample;\n                        out_blue <= blue_sample;\n                        out_valid <= 1'b1;\n                        pending <= 1'b0;\n                    end\n                end\n            end\n        end\n    end\n\n    // Global bounded response: expiration must find the request completed.\n    always @(posedge clk) begin\n        if (pv && $rose(deadline_expired))\n            assert (!pending);\n    end\nendmodule"
+ },
+ "closest_logic": [
+  {
+   "id": "2026-12-31_run6_d0_031",
+   "verilog": "module gamma_triplet_deadline #(\n    parameter integer ENTRIES = 16,\n    parameter [31:0] LATENCY = 32'd4\n) (\n    input  wire        clk,\n    input  wire        i_ce,\n\n    input  wire        cfg_valid,\n    output wire        cfg_ready,\n    input  wire [31:0] cfg_index,\n    input  wire [31:0] cfg_value,\n\n    input  wire        in_valid,\n    output wire        in_ready,\n    input  wire [31:0] in_red,\n    input  wire [31:0] in_green,\n    input  wire [31:0] in_blue,\n\n    output reg         out_valid,\n    input  wire        out_ready,\n    output reg  [31:0] out_red,\n    output reg  [31:0] out_green,\n    output reg  [31:0] out_blue\n);\n\n    // LATENCY must be at least two. All transfers and latency accounting\n    // use enabled clock edges: i_ce && valid && ready.\n    // Deasserting i_ce freezes every register, including output valid/data.\n    reg [31:0] gamma_lut [0:ENTRIES-1];\n    reg [31:0] red_intensity, green_intensity, blue_intensity;\n    reg [31:0] red_sample, green_sample, blue_sample;\n\n    // Independent lane scheduling cursors use native strides of 1, 3, 5.\n    // Goals reserve the completion position for the accepted triplet.\n    reg [31:0] red_cursor, green_cursor, blue_cursor;\n    reg [31:0] red_goal, green_goal, blue_goal;\n    reg [31:0] deadline;\n    reg pending;\n    reg pv;\n\n    wire deadline_expired = (deadline == 32'd0);\n    wire available = !pending && !out_valid && deadline_expired;\n    assign cfg_ready = i_ce && available;\n    assign in_ready = i_ce && available && !cfg_valid;\n\n    wire red_last = (red_goal == red_cursor + 32'd1);\n    wire green_last = (green_goal == green_cursor + 32'd3);\n    wire blue_last = (blue_goal == blue_cursor + 32'd5);\n\n    integer n;\n    initial begin\n        for (n = 32'd0; n < ENTRIES; n = n + 32'd1)\n            gamma_lut[n] = n;\n        red_intensity = 32'd0;\n        green_intensity = 32'd0;\n        blue_intensity = 32'd0;\n        red_sample = 32'd0;\n        green_sample = 32'd0;\n        blue_sample = 32'd0;\n        red_cursor = 32'd0;\n        green_cursor = 32'd0;\n        blue_cursor = 32'd0;\n        red_goal = 32'd0;\n        green_goal = 32'd0;\n        blue_goal = 32'd0;\n        deadline = 32'd0;\n        pending = 1'b0;\n        pv = 1'b0;\n        out_valid = 1'b0;\n        out_red = 32'd0;\n        out_green = 32'd0;\n        out_blue = 32'd0;\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            pv <= 1'b1;\n\n            if (out_valid && out_ready)\n                out_valid <= 1'b0;\n\n            // Configuration has priority over a new intensity triplet.\n            // Writes are refused while a triplet or its output occupies us.\n            if (cfg_valid && cfg_ready)\n                gamma_lut[cfg_index % ENTRIES] <= cfg_value;\n\n            if (in_valid && in_ready) begin\n                red_intensity <= in_red;\n                green_intensity <= in_green;\n                blue_intensity <= in_blue;\n                red_goal <= red_cursor + LATENCY;\n                green_goal <= green_cursor + LATENCY\n                              + (LATENCY << 32'd1);\n                blue_goal <= blue_cursor + LATENCY\n                             + (LATENCY << 32'd2);\n                deadline <= LATENCY;\n                pending <= 1'b1;\n            end else begin\n                if (deadline != 32'd0)\n                    deadline <= deadline - 32'd1;\n\n                if (red_cursor != red_goal)\n                    red_cursor <= red_cursor + 32'd1;\n                if (green_cursor != green_goal)\n                    green_cursor <= green_cursor + 32'd3;\n                if (blue_cursor != blue_goal)\n                    blue_cursor <= blue_cursor + 32'd5;\n\n                if (pending) begin\n                    // Each lane reads the shared writable gamma table on\n                    // its penultimate scheduling position.\n                    if (red_goal == red_cursor + 32'd2)\n                        red_sample <= gamma_lut[red_intensity % ENTRIES];\n                    if (green_goal == green_cursor + 32'd6)\n                        green_sample <= gamma_lut[green_intensity % ENTRIES];\n                    if (blue_goal == blue_cursor + 32'd10)\n                        blue_sample <= gamma_lut[blue_intensity % ENTRIES];\n\n                    // Publish only a complete triplet. Receiver readiness\n                    // never controls lookup progress or publication.\n                    if (red_last && green_last && blue_last) begin\n                        out_red <= red_sample;\n                        out_green <= green_sample;\n                        out_blue <= blue_sample;\n                        out_valid <= 1'b1;\n                        pending <= 1'b0;\n                    end\n                end\n            end\n        end\n    end\n\n    // Global bounded response: expiration must find the request completed.\n    always @(posedge clk) begin\n        if (pv && $rose(deadline_expired))\n            assert (!pending);\n    end\nendmodule",
+   "top_module": "gamma_triplet_deadline"
+  }
+ ]
+}

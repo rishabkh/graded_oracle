@@ -1,0 +1,385 @@
+{
+ "row": {
+  "id": "2026-12-31_run6_d0_014",
+  "generation": 0,
+  "parent": null,
+  "source_run_id": "2026-12-31_14h40m57s",
+  "source_attempt": 14,
+  "prompt_version": "nocap+size-params+plain-facts+no-async-reset-reads+explanation-after-design+senders-told-to-wait+items-delivered-unaided",
+  "readme_id": "racerxdl/LVDS-7-to-1-Serializer",
+  "construct": "Cascaded slave controller link: Connects a secondary interrupt controller into one input of a primary controller and forwards the slave's vector on acknowledge, keeping a cascade-identity register and a slave-mode configuration bit.",
+  "style": "state the property with the property keyword, unclocked, at module level: assert property (expr); - no @(posedge clk) inside the parentheses, the toolchain rejects that form",
+  "pattern": "Bounded Response, safety form: once a request is accepted a countdown register guarantees completion within k cycles; assert that the countdown never expires while the request is still outstanding",
+  "scope": "after Q until R: keep a window register set by Q and cleared by R, where R may never arrive, so the property must hold from Q onwards whether or not the window ever closes. List the window register in antecedents.",
+  "top_module": "timed_cascade_vector_link",
+  "clock": "clk",
+  "antecedents": [
+   "window",
+   "outstanding"
+  ],
+  "sanity_covers": [
+   "window && outstanding && countdown == 16'd1",
+   "window && out_valid",
+   "window && slave_mode && !outstanding && !out_valid"
+  ],
+  "verilog": "module timed_cascade_vector_link #(\n    parameter integer DATA_W = 16,\n    parameter integer TIME_W = 16,\n    parameter integer ID_W = 16,\n    parameter [TIME_W-1:0] DEFAULT_SPAN = 16'd7\n) (\n    input  wire                  clk,\n    input  wire                  i_ce,\n\n    input  wire                  cfg_valid,\n    output wire                  cfg_ready,\n    input  wire [ID_W-1:0]       cfg_cascade_identity,\n    input  wire                  cfg_slave_mode,\n    input  wire [TIME_W-1:0]     cfg_phase_offset,\n    input  wire [TIME_W-1:0]     cfg_response_span,\n\n    input  wire                  scope_close,\n    output wire                  scope_close_ready,\n\n    input  wire                  in_valid,\n    output wire                  in_ready,\n    input  wire [DATA_W-1:0]     in_vector,\n\n    output reg                   out_valid,\n    input  wire                  out_ready,\n    output reg  [DATA_W-1:0]     out_vector\n);\n    localparam [TIME_W-1:0] TIME_ZERO = {TIME_W{1'b0}};\n    localparam [TIME_W-1:0] TIME_ONE = {{(TIME_W-1){1'b0}}, 1'b1};\n    localparam [ID_W-1:0] ID_ZERO = {ID_W{1'b0}};\n    localparam [DATA_W-1:0] DATA_ZERO = {DATA_W{1'b0}};\n\n    reg [ID_W-1:0] cascade_identity;\n    reg slave_mode;\n    reg [TIME_W-1:0] phase_offset;\n    reg [TIME_W-1:0] configured_span;\n\n    reg window;\n    reg outstanding;\n    reg [DATA_W-1:0] saved_vector;\n    reg [ID_W-1:0] selected_line;\n\n    reg [TIME_W-1:0] primary_tick;\n    reg [TIME_W-1:0] slave_tick;\n    reg [TIME_W-1:0] primary_due;\n    reg [TIME_W-1:0] slave_due;\n    reg [TIME_W-1:0] countdown;\n\n    wire empty = !outstanding && !out_valid;\n\n    // Configuration acceptance is Q: it opens the monitoring window.\n    // An accepted close command is R; closing is allowed only when empty.\n    assign scope_close_ready = i_ce && empty;\n    assign cfg_ready = i_ce && empty && !scope_close;\n    assign in_ready = i_ce && empty && window && slave_mode\n                      && (configured_span != TIME_ZERO)\n                      && !cfg_valid && !scope_close;\n\n    // The only populated primary-controller input is the cascade line.\n    // Its interrupt level comes directly from the secondary controller.\n    wire slave_irq = outstanding;\n    wire primary_cascade_irq = slave_irq;\n\n    wire [TIME_W-1:0] primary_next = primary_tick + TIME_ONE;\n    wire [TIME_W-1:0] slave_next = slave_tick + TIME_ONE;\n\n    // The primary selects the configured cascade identity and acknowledges\n    // at its scheduled link slot. The slave uses its offset local clock.\n    wire primary_ack = primary_cascade_irq\n                       && (selected_line == cascade_identity)\n                       && (primary_next == primary_due);\n    wire slave_reply = primary_ack && slave_mode\n                       && (slave_next == slave_due);\n\n    initial begin\n        cascade_identity = ID_ZERO;\n        slave_mode = 1'b0;\n        phase_offset = TIME_ZERO;\n        configured_span = DEFAULT_SPAN;\n        window = 1'b0;\n        outstanding = 1'b0;\n        saved_vector = DATA_ZERO;\n        selected_line = ID_ZERO;\n        primary_tick = TIME_ZERO;\n        slave_tick = TIME_ZERO;\n        primary_due = TIME_ZERO;\n        slave_due = TIME_ZERO;\n        countdown = TIME_ZERO;\n        out_valid = 1'b0;\n        out_vector = DATA_ZERO;\n    end\n\n    // i_ce defines enabled link-clock cycles, including handshake sampling.\n    // With i_ce low every state register holds its value. The response bound\n    // counts enabled cycles through presentation of the forwarded vector,\n    // not through its potentially back-pressured consumption.\n    always @(posedge clk) begin\n        if (i_ce) begin\n            if (out_valid && out_ready)\n                out_valid <= 1'b0;\n\n            if (scope_close && scope_close_ready)\n                window <= 1'b0;\n\n            if (cfg_valid && cfg_ready) begin\n                cascade_identity <= cfg_cascade_identity;\n                slave_mode <= cfg_slave_mode;\n                phase_offset <= cfg_phase_offset;\n                configured_span <= cfg_response_span;\n                primary_tick <= TIME_ZERO;\n                slave_tick <= cfg_phase_offset;\n                window <= 1'b1;\n            end\n\n            if (in_valid && in_ready) begin\n                saved_vector <= in_vector;\n                selected_line <= cascade_identity;\n                primary_due <= primary_tick + configured_span;\n                slave_due <= slave_tick + configured_span;\n                countdown <= configured_span;\n                outstanding <= 1'b1;\n            end\n\n            // Autonomous servicing does not depend on subsequent requests\n            // or on the receiver raising out_ready.\n            if (outstanding) begin\n                primary_tick <= primary_next;\n                slave_tick <= slave_next;\n                countdown <= countdown - TIME_ONE;\n                if (slave_reply) begin\n                    out_vector <= saved_vector;\n                    out_valid <= 1'b1;\n                    outstanding <= 1'b0;\n                end\n            end\n        end\n    end\n\n    assert property (!window || !outstanding || (countdown != TIME_ZERO));\nendmodule",
+  "property": [
+   "!window || !outstanding || (countdown != TIME_ZERO)"
+  ],
+  "invariants": [
+   "slave_tick == primary_tick + phase_offset",
+   "!outstanding || (slave_due == primary_due + phase_offset)",
+   "!outstanding || (countdown == primary_due - primary_tick)",
+   "!outstanding || (selected_line == cascade_identity)",
+   "!outstanding || slave_mode"
+  ],
+  "metrics": {
+   "state_bits": 164,
+   "coi_ratio": 0.186,
+   "pdr_wall_s": null,
+   "engine_alone": "not_tried",
+   "clause_count": 5,
+   "invariant_templates": [
+    "id == id + id",
+    "! id || ( id == id + id )",
+    "! id || ( id == id - id )",
+    "! id || ( id == id )",
+    "! id || id"
+   ]
+  },
+  "constructs_file": "kinds_after_0.txt",
+  "scale": "Make the design's counters and data words 16-bit (wider only where a count needs more); if it stores several items, give that storage 256 entries.",
+  "seed_weights": "even",
+  "model": "openai:gpt-6.1-sol",
+  "trait": "valid/ready handshake and a register loaded from an input: give the main input or the main output a valid/ready handshake with back-pressure: an item moves only on a cycle when valid and ready are both high; as the sender, the design holds valid and its data steady until the item moves; as the receiver, it lowers ready when it cannot take more instead of dropping data. With the incoming valid and ready held low nothing moves: that is the idle condition. Also load one register from an input port - a limit, a starting value or a configuration - at reset or when a load command is high, so its value is not fixed and the property and the invariants must hold for every value it can take; it still gets an initial value, which a load replaces, and it keeps its value between loads, including while the design idles.",
+  "parent2": null
+ },
+ "record": {
+  "run_id": "2026-12-31_14h40m57s",
+  "cmd": "pilot",
+  "attempt": 14,
+  "graded": true,
+  "timestamp": "2026-12-31T14:40:57.295213+00:00",
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "served_model": null,
+  "temperature": "n/a: removed from the API on this model; effort + seed rotation are the diversity knobs",
+  "prompt_version": "nocap+size-params+plain-facts+no-async-reset-reads+explanation-after-design+senders-told-to-wait+items-delivered-unaided",
+  "readme_id": "racerxdl/LVDS-7-to-1-Serializer",
+  "construct": "Cascaded slave controller link: Connects a secondary interrupt controller into one input of a primary controller and forwards the slave's vector on acknowledge, keeping a cascade-identity register and a slave-mode configuration bit.",
+  "style": "state the property with the property keyword, unclocked, at module level: assert property (expr); - no @(posedge clk) inside the parentheses, the toolchain rejects that form",
+  "pattern": "Bounded Response, safety form: once a request is accepted a countdown register guarantees completion within k cycles; assert that the countdown never expires while the request is still outstanding",
+  "scope": "after Q until R: keep a window register set by Q and cleared by R, where R may never arrive, so the property must hold from Q onwards whether or not the window ever closes. List the window register in antecedents.",
+  "trait": "valid/ready handshake and a register loaded from an input: give the main input or the main output a valid/ready handshake with back-pressure: an item moves only on a cycle when valid and ready are both high; as the sender, the design holds valid and its data steady until the item moves; as the receiver, it lowers ready when it cannot take more instead of dropping data. With the incoming valid and ready held low nothing moves: that is the idle condition. Also load one register from an input port - a limit, a starting value or a configuration - at reset or when a load command is high, so its value is not fixed and the property and the invariants must hold for every value it can take; it still gets an initial value, which a load replaces, and it keeps its value between loads, including while the design idles.",
+  "exemplar_id": "A_fifo",
+  "seed": 3377616545,
+  "patterns_file": "patterns.txt",
+  "exemplars_file": "exemplars.json",
+  "traits_file": "design_traits.txt",
+  "scales_file": "scales_real_hardware.txt",
+  "question_sha": "ed45ce4d4873",
+  "asking": "a12f1998b7ca",
+  "constructs_file": "kinds_after_0.txt",
+  "scale": "Make the design's counters and data words 16-bit (wider only where a count needs more); if it stores several items, give that storage 256 entries.",
+  "seed_weights": "even",
+  "repairs_allowed": 2,
+  "mode": "initiate",
+  "usage": {
+   "input": 4318,
+   "output": 9660
+  },
+  "proof_dir": "initiator_proofs/2026-12-31_14h40m57s_a014",
+  "history": [
+   {
+    "verdict": "NECESSARY",
+    "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+    "result": {
+     "verdict": "NecessityVerdict.NECESSARY",
+     "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+     "with_invariants": {
+      "tier": 6,
+      "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+      "runs": [
+       {
+        "mode": "prove",
+        "rc": 0,
+        "depth": 20,
+        "engine": "smtbmc yices",
+        "duration_s": 3.4889224340000737,
+        "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a014/r0/with/timed_cascade_vector_link_prove_ace83ad4/job",
+        "log_excerpt": "SBY 14:54:28 [job] engine_0.induction: finished (returncode=0)\nSBY 14:54:28 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY 14:54:28 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 6..\nSBY 14:54:28 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 6..\nSBY 14:54:29 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY 14:54:29 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY 14:54:29 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY 14:54:29 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY 14:54:29 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY 14:54:29 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 9..\nSBY 14:54:29 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 10..\nSBY 14:54:29 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 10..\nSBY 14:54:29 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 11..\nSBY 14:54:29 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 11..\nSBY 14:54:30 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 12..\nSBY 14:54:30 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 12..\nSBY 14:54:30 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 13..\nSBY 14:54:30 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 13..\nSBY 14:54:30 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 14..\nSBY 14:54:30 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 14..\nSBY 14:54:30 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 15..\nSBY 14:54:30 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 15..\nSBY 14:54:30 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 16..\nSBY 14:54:30 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 16..\nSBY 14:54:31 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 17..\nSBY 14:54:31 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 17..\nSBY 14:54:31 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 18..\nSBY 14:54:31 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 18..\nSBY 14:54:31 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 19..\nSBY 14:54:31 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 19..\nSBY 14:54:31 [job] engine_0.basecase: ##   0:00:03  Status: passed\nSBY 14:54:31 [job] engine_0.basecase: finished (returncode=0)\nSBY 14:54:31 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 14:54:31 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:03 (3)\nSBY 14:54:31 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:02 (2)\nSBY 14:54:31 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 14:54:31 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 14:54:31 [job] summary: engine_0 did not produce any traces\nSBY 14:54:31 [job] summary: successful proof by k-induction.\nSBY 14:54:31 [job] DONE (PASS, rc=0)",
+        "trace_paths": [],
+        "reached_covers": [],
+        "unreached_covers": [],
+        "timeout_source": null,
+        "notes": [],
+        "failed_assert_lines": [],
+        "trace_text": null,
+        "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a014/r0/with/timed_cascade_vector_link_prove_ace83ad4/job/logfile.txt"
+       },
+       {
+        "mode": "cover",
+        "rc": 0,
+        "depth": 20,
+        "engine": "smtbmc yices",
+        "duration_s": 0.5982714740000574,
+        "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a014/r0/with/timed_cascade_vector_link_cover_3223bbbf/job",
+        "log_excerpt": "SBY 14:54:32 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace0_tb.v\nSBY 14:54:32 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace0.smtc\nSBY 14:54:32 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace0.yw\nSBY 14:54:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 14:54:32 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at timed_cascade_vector_link: timed_cascade_vector_link.sv:154.5-154.63 (_witness_.check_cover_timed_cascade_vector_link_sv_154_70)\nSBY 14:54:32 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY 14:54:32 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY 14:54:32 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY 14:54:32 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY 14:54:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 14:54:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY 14:54:32 [job] engine_0: ##   0:00:00  Reached cover statement in step 3 at timed_cascade_vector_link: timed_cascade_vector_link.sv:151.5-151.24 (_witness_.check_cover_timed_cascade_vector_link_sv_151_63)\nSBY 14:54:32 [job] engine_0: ##   0:00:00  Reached cover statement in step 3 at timed_cascade_vector_link: timed_cascade_vector_link.sv:152.5-152.56 (_witness_.check_cover_timed_cascade_vector_link_sv_152_64)\nSBY 14:54:32 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY 14:54:32 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY 14:54:32 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY 14:54:32 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY 14:54:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY 14:54:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY 14:54:32 [job] engine_0: ##   0:00:00  Reached cover statement in step 4 at timed_cascade_vector_link: timed_cascade_vector_link.sv:153.5-153.32 (_witness_.check_cover_timed_cascade_vector_link_sv_153_68)\nSBY 14:54:32 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace3.vcd\nSBY 14:54:32 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace3_tb.v\nSBY 14:54:32 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace3.smtc\nSBY 14:54:32 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace3.yw\nSBY 14:54:32 [job] engine_0: ##   0:00:00  Status: passed\nSBY 14:54:32 [job] engine_0: finished (returncode=0)\nSBY 14:54:32 [job] engine_0: Status returned by engine: pass\nSBY 14:54:32 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 14:54:32 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 14:54:32 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY 14:54:32 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 14:54:32 [job] summary:   reached cover statement timed_cascade_vector_link._witness_.check_cover_timed_cascade_vector_link_sv_150_62 at timed_cascade_vector_link.sv:150.5-150.19 step 2\nSBY 14:54:32 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 14:54:32 [job] summary:   reached cover statement timed_cascade_vector_link._witness_.check_cover_timed_cascade_vector_link_sv_154_70 at timed_cascade_vector_link.sv:154.5-154.63 step 2\nSBY 14:54:32 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY 14:54:32 [job] summary:   reached cover statement timed_cascade_vector_link._witness_.check_cover_timed_cascade_vector_link_sv_151_63 at timed_cascade_vector_link.sv:151.5-151.24 step 3\nSBY 14:54:32 [job] summary:   reached cover statement timed_cascade_vector_link._witness_.check_cover_timed_cascade_vector_link_sv_152_64 at timed_cascade_vector_link.sv:152.5-152.56 step 3\nSBY 14:54:32 [job] summary: cover trace: job/engine_0/trace3.vcd\nSBY 14:54:32 [job] summary:   reached cover statement timed_cascade_vector_link._witness_.check_cover_timed_cascade_vector_link_sv_153_68 at timed_cascade_vector_link.sv:153.5-153.32 step 4\nSBY 14:54:32 [job] DONE (PASS, rc=0)",
+        "trace_paths": [
+         "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a014/r0/with/timed_cascade_vector_link_cover_3223bbbf/job/engine_0/trace0.vcd",
+         "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a014/r0/with/timed_cascade_vector_link_cover_3223bbbf/job/engine_0/trace1.vcd",
+         "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a014/r0/with/timed_cascade_vector_link_cover_3223bbbf/job/engine_0/trace2.vcd",
+         "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a014/r0/with/timed_cascade_vector_link_cover_3223bbbf/job/engine_0/trace3.vcd"
+        ],
+        "reached_covers": [
+         "window",
+         "outstanding",
+         "window && outstanding && countdown == 16'd1",
+         "window && out_valid",
+         "window && slave_mode && !outstanding && !out_valid"
+        ],
+        "unreached_covers": [],
+        "timeout_source": null,
+        "notes": [],
+        "failed_assert_lines": [],
+        "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    cascade_identity = 16'h0000\n    cfg_cascade_identity = 16'h0000\n    cfg_phase_offset = 16'h0000\n    cfg_ready = 1\n    cfg_response_span = 16'h0000\n    cfg_slave_mode = 0\n    cfg_valid = 1\n    clk = 1\n    configured_span = 16'h0007\n    countdown = 16'h0000\n    empty = 1\n    i_ce = 1\n    in_ready = 0\n    in_valid = 0\n    in_vector = 16'h0000\n    out_ready = 0\n    out_valid = 0\n    out_vector = 16'h0000\n    outstanding = 0\n    primary_ack = 0\n    primary_cascade_irq = 0\n    primary_due = 16'h0000\n    primary_next = 16'h0001\n    primary_tick = 16'h0000\n    saved_vector = 16'h0000\n    scope_close = 0\n    scope_close_ready = 1\n    selected_line = 16'h0000\n    slave_due = 16'h0000\n    slave_irq = 0\n    slave_mode = 0\n    slave_next = 16'h0001\n    slave_reply = 0\n    slave_tick = 16'h0000\n    window = 0\n  At cover reached (step 3):\n    cascade_identity = 16'h0000\n    cfg_cascade_identity = 16'h0000\n    cfg_phase_offset = 16'h0000\n    cfg_ready = 0\n    cfg_response_span = 16'h0000\n    cfg_slave_mode = 0\n    cfg_valid = 0\n    clk = 1\n    configured_span = 16'h0000\n    countdown = 16'h0000\n    empty = 1\n    i_ce = 0\n    in_ready = 0\n    in_valid = 0\n    in_vector = 16'h0000\n    out_ready = 0\n    out_valid = 0\n    out_vector = 16'h0000\n    outstanding = 0\n    primary_ack = 0\n    primary_cascade_irq = 0\n    primary_due = 16'h0000\n    primary_next = 16'h0001\n    primary_tick = 16'h0000\n    saved_vector = 16'h0000\n    scope_close = 0\n    scope_close_ready = 0\n    selected_line = 16'h0000\n    slave_due = 16'h0000\n    slave_irq = 0\n    slave_mode = 0\n    slave_next = 16'h0001\n    slave_reply = 0\n    slave_tick = 16'h0000\n    window = 1",
+        "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a014/r0/with/timed_cascade_vector_link_cover_3223bbbf/job/logfile.txt"
+       }
+      ]
+     },
+     "without_invariants": {
+      "tier": 1,
+      "reason": "prove run hit sby timeout (300s)",
+      "runs": [
+       {
+        "mode": "prove",
+        "rc": 8,
+        "depth": 20,
+        "engine": "smtbmc yices",
+        "duration_s": 301.69294144700007,
+        "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a014/r0/without/timed_cascade_vector_link_prove_bdc0e0e1/job",
+        "log_excerpt": "SBY 14:54:32 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY 14:54:32 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 6..\nSBY 14:54:32 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY 14:54:32 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 6..\nSBY 14:54:32 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY 14:54:32 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY 14:54:32 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 14:54:32 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 14:54:32 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 14:54:32 [job] engine_0.induction: ##   0:00:00  Assert failed in timed_cascade_vector_link: timed_cascade_vector_link.sv:137.8-139.74 (_witness_.check_assert_timed_cascade_vector_link_sv_137_34)\nSBY 14:54:32 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 14:54:32 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 14:54:32 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY 14:54:32 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY 14:54:32 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 14:54:32 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 14:54:32 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY 14:54:32 [job] engine_0.induction: finished (returncode=1)\nSBY 14:54:32 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 14:54:33 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY 14:54:33 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY 14:54:34 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 9..\nSBY 14:54:34 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 9..\nSBY 14:54:36 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 10..\nSBY 14:54:36 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 10..\nSBY 14:54:41 [job] engine_0.basecase: ##   0:00:08  Checking assumptions in step 11..\nSBY 14:54:41 [job] engine_0.basecase: ##   0:00:08  Checking assertions in step 11..\nSBY 14:54:57 [job] engine_0.basecase: ##   0:00:25  Checking assumptions in step 12..\nSBY 14:54:57 [job] engine_0.basecase: ##   0:00:25  Checking assertions in step 12..\nSBY 14:55:36 [job] engine_0.basecase: ##   0:01:04  Checking assumptions in step 13..\nSBY 14:55:36 [job] engine_0.basecase: ##   0:01:04  Checking assertions in step 13..\nSBY 14:56:36 [job] engine_0.basecase: ##   0:02:04  waiting for solver (1 minute)\nSBY 14:59:33 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY 14:59:33 [job] engine_0.basecase: terminating process\nSBY 14:59:33 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY 14:59:33 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 14:59:33 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 14:59:33 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 14:59:33 [job] summary:   failed assertion timed_cascade_vector_link._witness_.check_assert_timed_cascade_vector_link_sv_137_34 at timed_cascade_vector_link.sv:137.8-139.74\nSBY 14:59:33 [job] DONE (TIMEOUT, rc=8)",
+        "trace_paths": [
+         "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a014/r0/without/timed_cascade_vector_link_prove_bdc0e0e1/job/engine_0/trace_induct.vcd"
+        ],
+        "reached_covers": [],
+        "unreached_covers": [],
+        "timeout_source": "sby",
+        "notes": [
+         "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)",
+         "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+        ],
+        "failed_assert_lines": [
+         137
+        ],
+        "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    cascade_identity = 16'h0000\n    cfg_cascade_identity = 16'h0000\n    cfg_phase_offset = 16'h0000\n    cfg_ready = 0\n    cfg_response_span = 16'h0000\n    cfg_slave_mode = 0\n    cfg_valid = 0\n    clk = 1\n    configured_span = 16'h8000\n    countdown = 16'h0001\n    empty = 0\n    i_ce = 0\n    in_ready = 0\n    in_valid = 0\n    in_vector = 16'h0000\n    out_ready = 0\n    out_valid = 0\n    out_vector = 16'h0000\n    outstanding = 1\n    primary_ack = 0\n    primary_cascade_irq = 1\n    primary_due = 16'h0000\n    primary_next = 16'h0001\n    primary_tick = 16'h0000\n    saved_vector = 16'h0000\n    scope_close = 0\n    scope_close_ready = 0\n    selected_line = 16'h8000\n    slave_due = 16'h0000\n    slave_irq = 1\n    slave_mode = 0\n    slave_next = 16'h0001\n    slave_reply = 0\n    slave_tick = 16'h0000\n    window = 1\n  At failure (step 21):\n    cascade_identity = 16'h0000\n    cfg_cascade_identity = 16'h0000\n    cfg_phase_offset = 16'h0000\n    cfg_ready = 0\n    cfg_response_span = 16'h0000\n    cfg_slave_mode = 0\n    cfg_valid = 0\n    clk = 1\n    configured_span = 16'h8000\n    countdown = 16'h0000\n    empty = 0\n    i_ce = 0\n    in_ready = 0\n    in_valid = 0\n    in_vector = 16'h0000\n    out_ready = 0\n    out_valid = 0\n    out_vector = 16'h0000\n    outstanding = 1\n    primary_ack = 0\n    primary_cascade_irq = 1\n    primary_due = 16'h0000\n    primary_next = 16'h0002\n    primary_tick = 16'h0001\n    saved_vector = 16'h0000\n    scope_close = 0\n    scope_close_ready = 0\n    selected_line = 16'h8000\n    slave_due = 16'h0000\n    slave_irq = 1\n    slave_mode = 0\n    slave_next = 16'h0002\n    slave_reply = 0\n    slave_tick = 16'h0001\n    window = 1",
+        "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a014/r0/without/timed_cascade_vector_link_prove_bdc0e0e1/job/logfile.txt"
+       }
+      ]
+     }
+    },
+    "grade_wall_s": 305.84,
+    "freeze_check": {
+     "result": "moves",
+     "moved": 379,
+     "still": 0,
+     "last_move": 1999,
+     "quiet": {
+      "bursts": [
+       1,
+       2,
+       4
+      ],
+      "stuck": false
+     },
+     "channels": [
+      {
+       "name": "cfg",
+       "valid": "cfg_valid",
+       "ready": "cfg_ready",
+       "side": "in"
+      },
+      {
+       "name": "in",
+       "valid": "in_valid",
+       "ready": "in_ready",
+       "side": "in"
+      },
+      {
+       "name": "out",
+       "valid": "out_valid",
+       "ready": "out_ready",
+       "side": "out"
+      }
+     ]
+    },
+    "design": "{\"sanity_covers\": [\"window && outstanding && countdown == 16'd1\", \"window && out_valid\", \"window && slave_mode && !outstanding && !out_valid\"], \"cti_explanation\": \"The state satisfies P because its armed, outstanding request has countdown 1, but violates the clock-offset invariant: slave_tick is 16'h1011 rather than 16'h1010. Holding i_ce low freezes it indefinitely; one enabled cycle acknowledges at the primary but fails the slave's timestamp check, leaving the request outstanding with countdown zero.\", \"cti_state\": [{\"signal\": \"window\", \"value\": \"1'b1\"}, {\"signal\": \"outstanding\", \"value\": \"1'b1\"}, {\"signal\": \"countdown\", \"value\": \"16'd1\"}, {\"signal\": \"primary_tick\", \"value\": \"16'h1000\"}, {\"signal\": \"slave_tick\", \"value\": \"16'h1011\"}, {\"signal\": \"phase_offset\", \"value\": \"16'h0010\"}, {\"signal\": \"primary_due\", \"value\": \"16'h1001\"}, {\"signal\": \"slave_due\", \"value\": \"16'h1011\"}, {\"signal\": \"selected_line\", \"value\": \"16'h0003\"}, {\"signal\": \"cascade_identity\", \"value\": \"16'h0003\"}, {\"signal\": \"slave_mode\", \"value\": \"1'b1\"}, {\"signal\": \"configured_span\", \"value\": \"16'd7\"}, {\"signal\": \"saved_vector\", \"value\": \"16'h5aa5\"}, {\"signal\": \"out_valid\", \"value\": \"1'b0\"}, {\"signal\": \"out_vector\", \"value\": \"16'h0000\"}], \"antecedents\": [\"window\", \"outstanding\"], \"invariants\": [\"slave_tick == primary_tick + phase_offset\", \"!outstanding || (slave_due == primary_due + phase_offset)\", \"!outstanding || (countdown == primary_due - primary_tick)\", \"!outstanding || (selected_line == cascade_identity)\", \"!outstanding || slave_mode\"], \"top_module\": \"timed_cascade_vector_link\", \"clock\": \"clk\", \"verilog\": \"module timed_cascade_vector_link #(\\n    parameter integer DATA_W = 16,\\n    parameter integer TIME_W = 16,\\n    parameter integer ID_W = 16,\\n    parameter [TIME_W-1:0] DEFAULT_SPAN = 16'd7\\n) (\\n    input  wire                  clk,\\n    input  wire                  i_ce,\\n\\n    input  wire                  cfg_valid,\\n    output wire                  cfg_ready,\\n    input  wire [ID_W-1:0]       cfg_cascade_identity,\\n    input  wire                  cfg_slave_mode,\\n    input  wire [TIME_W-1:0]     cfg_phase_offset,\\n    input  wire [TIME_W-1:0]     cfg_response_span,\\n\\n    input  wire                  scope_close,\\n    output wire                  scope_close_ready,\\n\\n    input  wire                  in_valid,\\n    output wire                  in_ready,\\n    input  wire [DATA_W-1:0]     in_vector,\\n\\n    output reg                   out_valid,\\n    input  wire                  out_ready,\\n    output reg  [DATA_W-1:0]     out_vector\\n);\\n    localparam [TIME_W-1:0] TIME_ZERO = {TIME_W{1'b0}};\\n    localparam [TIME_W-1:0] TIME_ONE = {{(TIME_W-1){1'b0}}, 1'b1};\\n    localparam [ID_W-1:0] ID_ZERO = {ID_W{1'b0}};\\n    localparam [DATA_W-1:0] DATA_ZERO = {DATA_W{1'b0}};\\n\\n    reg [ID_W-1:0] cascade_identity;\\n    reg slave_mode;\\n    reg [TIME_W-1:0] phase_offset;\\n    reg [TIME_W-1:0] configured_span;\\n\\n    reg window;\\n    reg outstanding;\\n    reg [DATA_W-1:0] saved_vector;\\n    reg [ID_W-1:0] selected_line;\\n\\n    reg [TIME_W-1:0] primary_tick;\\n    reg [TIME_W-1:0] slave_tick;\\n    reg [TIME_W-1:0] primary_due;\\n    reg [TIME_W-1:0] slave_due;\\n    reg [TIME_W-1:0] countdown;\\n\\n    wire empty = !outstanding && !out_valid;\\n\\n    // Configuration acceptance is Q: it opens the monitoring window.\\n    // An accepted close command is R; closing is allowed only when empty.\\n    assign scope_close_ready = i_ce && empty;\\n    assign cfg_ready = i_ce && empty && !scope_close;\\n    assign in_ready = i_ce && empty && window && slave_mode\\n                      && (configured_span != TIME_ZERO)\\n                      && !cfg_valid && !scope_close;\\n\\n    // The only populated primary-controller input is the cascade line.\\n    // Its interrupt level comes directly from the secondary controller.\\n    wire slave_irq = outstanding;\\n    wire primary_cascade_irq = slave_irq;\\n\\n    wire [TIME_W-1:0] primary_next = primary_tick + TIME_ONE;\\n    wire [TIME_W-1:0] slave_next = slave_tick + TIME_ONE;\\n\\n    // The primary selects the configured cascade identity and acknowledges\\n    // at its scheduled link slot. The slave uses its offset local clock.\\n    wire primary_ack = primary_cascade_irq\\n                       && (selected_line == cascade_identity)\\n                       && (primary_next == primary_due);\\n    wire slave_reply = primary_ack && slave_mode\\n                       && (slave_next == slave_due);\\n\\n    initial begin\\n        cascade_identity = ID_ZERO;\\n        slave_mode = 1'b0;\\n        phase_offset = TIME_ZERO;\\n        configured_span = DEFAULT_SPAN;\\n        window = 1'b0;\\n        outstanding = 1'b0;\\n        saved_vector = DATA_ZERO;\\n        selected_line = ID_ZERO;\\n        primary_tick = TIME_ZERO;\\n        slave_tick = TIME_ZERO;\\n        primary_due = TIME_ZERO;\\n        slave_due = TIME_ZERO;\\n        countdown = TIME_ZERO;\\n        out_valid = 1'b0;\\n        out_vector = DATA_ZERO;\\n    end\\n\\n    // i_ce defines enabled link-clock cycles, including handshake sampling.\\n    // With i_ce low every state register holds its value. The response bound\\n    // counts enabled cycles through presentation of the forwarded vector,\\n    // not through its potentially back-pressured consumption.\\n    always @(posedge clk) begin\\n        if (i_ce) begin\\n            if (out_valid && out_ready)\\n                out_valid <= 1'b0;\\n\\n            if (scope_close && scope_close_ready)\\n                window <= 1'b0;\\n\\n            if (cfg_valid && cfg_ready) begin\\n                cascade_identity <= cfg_cascade_identity;\\n                slave_mode <= cfg_slave_mode;\\n                phase_offset <= cfg_phase_offset;\\n                configured_span <= cfg_response_span;\\n                primary_tick <= TIME_ZERO;\\n                slave_tick <= cfg_phase_offset;\\n                window <= 1'b1;\\n            end\\n\\n            if (in_valid && in_ready) begin\\n                saved_vector <= in_vector;\\n                selected_line <= cascade_identity;\\n                primary_due <= primary_tick + configured_span;\\n                slave_due <= slave_tick + configured_span;\\n                countdown <= configured_span;\\n                outstanding <= 1'b1;\\n            end\\n\\n            // Autonomous servicing does not depend on subsequent requests\\n            // or on the receiver raising out_ready.\\n            if (outstanding) begin\\n                primary_tick <= primary_next;\\n                slave_tick <= slave_next;\\n                countdown <= countdown - TIME_ONE;\\n                if (slave_reply) begin\\n                    out_vector <= saved_vector;\\n                    out_valid <= 1'b1;\\n                    outstanding <= 1'b0;\\n                end\\n            end\\n        end\\n    end\\n\\n    assert property (!window || !outstanding || (countdown != TIME_ZERO));\\nendmodule\"}",
+    "call": {
+     "usage": {
+      "input": 4318,
+      "output": 9660
+     },
+     "stop": "ok",
+     "seconds": 234.84,
+     "batch_id": null,
+     "custom_id": null
+    },
+    "proof_dir": "initiator_proofs/2026-12-31_14h40m57s_a014/r0"
+   }
+  ],
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 3.4889224340000737,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a014/r0/with/timed_cascade_vector_link_prove_ace83ad4/job",
+      "log_excerpt": "SBY 14:54:28 [job] engine_0.induction: finished (returncode=0)\nSBY 14:54:28 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY 14:54:28 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 6..\nSBY 14:54:28 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 6..\nSBY 14:54:29 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY 14:54:29 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY 14:54:29 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY 14:54:29 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY 14:54:29 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY 14:54:29 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 9..\nSBY 14:54:29 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 10..\nSBY 14:54:29 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 10..\nSBY 14:54:29 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 11..\nSBY 14:54:29 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 11..\nSBY 14:54:30 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 12..\nSBY 14:54:30 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 12..\nSBY 14:54:30 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 13..\nSBY 14:54:30 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 13..\nSBY 14:54:30 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 14..\nSBY 14:54:30 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 14..\nSBY 14:54:30 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 15..\nSBY 14:54:30 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 15..\nSBY 14:54:30 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 16..\nSBY 14:54:30 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 16..\nSBY 14:54:31 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 17..\nSBY 14:54:31 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 17..\nSBY 14:54:31 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 18..\nSBY 14:54:31 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 18..\nSBY 14:54:31 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 19..\nSBY 14:54:31 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 19..\nSBY 14:54:31 [job] engine_0.basecase: ##   0:00:03  Status: passed\nSBY 14:54:31 [job] engine_0.basecase: finished (returncode=0)\nSBY 14:54:31 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 14:54:31 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:03 (3)\nSBY 14:54:31 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:02 (2)\nSBY 14:54:31 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 14:54:31 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 14:54:31 [job] summary: engine_0 did not produce any traces\nSBY 14:54:31 [job] summary: successful proof by k-induction.\nSBY 14:54:31 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a014/r0/with/timed_cascade_vector_link_prove_ace83ad4/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.5982714740000574,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a014/r0/with/timed_cascade_vector_link_cover_3223bbbf/job",
+      "log_excerpt": "SBY 14:54:32 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace0_tb.v\nSBY 14:54:32 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace0.smtc\nSBY 14:54:32 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace0.yw\nSBY 14:54:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 14:54:32 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at timed_cascade_vector_link: timed_cascade_vector_link.sv:154.5-154.63 (_witness_.check_cover_timed_cascade_vector_link_sv_154_70)\nSBY 14:54:32 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY 14:54:32 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY 14:54:32 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY 14:54:32 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY 14:54:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 14:54:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY 14:54:32 [job] engine_0: ##   0:00:00  Reached cover statement in step 3 at timed_cascade_vector_link: timed_cascade_vector_link.sv:151.5-151.24 (_witness_.check_cover_timed_cascade_vector_link_sv_151_63)\nSBY 14:54:32 [job] engine_0: ##   0:00:00  Reached cover statement in step 3 at timed_cascade_vector_link: timed_cascade_vector_link.sv:152.5-152.56 (_witness_.check_cover_timed_cascade_vector_link_sv_152_64)\nSBY 14:54:32 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY 14:54:32 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY 14:54:32 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY 14:54:32 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY 14:54:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY 14:54:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY 14:54:32 [job] engine_0: ##   0:00:00  Reached cover statement in step 4 at timed_cascade_vector_link: timed_cascade_vector_link.sv:153.5-153.32 (_witness_.check_cover_timed_cascade_vector_link_sv_153_68)\nSBY 14:54:32 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace3.vcd\nSBY 14:54:32 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace3_tb.v\nSBY 14:54:32 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace3.smtc\nSBY 14:54:32 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace3.yw\nSBY 14:54:32 [job] engine_0: ##   0:00:00  Status: passed\nSBY 14:54:32 [job] engine_0: finished (returncode=0)\nSBY 14:54:32 [job] engine_0: Status returned by engine: pass\nSBY 14:54:32 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 14:54:32 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 14:54:32 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY 14:54:32 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 14:54:32 [job] summary:   reached cover statement timed_cascade_vector_link._witness_.check_cover_timed_cascade_vector_link_sv_150_62 at timed_cascade_vector_link.sv:150.5-150.19 step 2\nSBY 14:54:32 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 14:54:32 [job] summary:   reached cover statement timed_cascade_vector_link._witness_.check_cover_timed_cascade_vector_link_sv_154_70 at timed_cascade_vector_link.sv:154.5-154.63 step 2\nSBY 14:54:32 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY 14:54:32 [job] summary:   reached cover statement timed_cascade_vector_link._witness_.check_cover_timed_cascade_vector_link_sv_151_63 at timed_cascade_vector_link.sv:151.5-151.24 step 3\nSBY 14:54:32 [job] summary:   reached cover statement timed_cascade_vector_link._witness_.check_cover_timed_cascade_vector_link_sv_152_64 at timed_cascade_vector_link.sv:152.5-152.56 step 3\nSBY 14:54:32 [job] summary: cover trace: job/engine_0/trace3.vcd\nSBY 14:54:32 [job] summary:   reached cover statement timed_cascade_vector_link._witness_.check_cover_timed_cascade_vector_link_sv_153_68 at timed_cascade_vector_link.sv:153.5-153.32 step 4\nSBY 14:54:32 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a014/r0/with/timed_cascade_vector_link_cover_3223bbbf/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a014/r0/with/timed_cascade_vector_link_cover_3223bbbf/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a014/r0/with/timed_cascade_vector_link_cover_3223bbbf/job/engine_0/trace2.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a014/r0/with/timed_cascade_vector_link_cover_3223bbbf/job/engine_0/trace3.vcd"
+      ],
+      "reached_covers": [
+       "window",
+       "outstanding",
+       "window && outstanding && countdown == 16'd1",
+       "window && out_valid",
+       "window && slave_mode && !outstanding && !out_valid"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    cascade_identity = 16'h0000\n    cfg_cascade_identity = 16'h0000\n    cfg_phase_offset = 16'h0000\n    cfg_ready = 1\n    cfg_response_span = 16'h0000\n    cfg_slave_mode = 0\n    cfg_valid = 1\n    clk = 1\n    configured_span = 16'h0007\n    countdown = 16'h0000\n    empty = 1\n    i_ce = 1\n    in_ready = 0\n    in_valid = 0\n    in_vector = 16'h0000\n    out_ready = 0\n    out_valid = 0\n    out_vector = 16'h0000\n    outstanding = 0\n    primary_ack = 0\n    primary_cascade_irq = 0\n    primary_due = 16'h0000\n    primary_next = 16'h0001\n    primary_tick = 16'h0000\n    saved_vector = 16'h0000\n    scope_close = 0\n    scope_close_ready = 1\n    selected_line = 16'h0000\n    slave_due = 16'h0000\n    slave_irq = 0\n    slave_mode = 0\n    slave_next = 16'h0001\n    slave_reply = 0\n    slave_tick = 16'h0000\n    window = 0\n  At cover reached (step 3):\n    cascade_identity = 16'h0000\n    cfg_cascade_identity = 16'h0000\n    cfg_phase_offset = 16'h0000\n    cfg_ready = 0\n    cfg_response_span = 16'h0000\n    cfg_slave_mode = 0\n    cfg_valid = 0\n    clk = 1\n    configured_span = 16'h0000\n    countdown = 16'h0000\n    empty = 1\n    i_ce = 0\n    in_ready = 0\n    in_valid = 0\n    in_vector = 16'h0000\n    out_ready = 0\n    out_valid = 0\n    out_vector = 16'h0000\n    outstanding = 0\n    primary_ack = 0\n    primary_cascade_irq = 0\n    primary_due = 16'h0000\n    primary_next = 16'h0001\n    primary_tick = 16'h0000\n    saved_vector = 16'h0000\n    scope_close = 0\n    scope_close_ready = 0\n    selected_line = 16'h0000\n    slave_due = 16'h0000\n    slave_irq = 0\n    slave_mode = 0\n    slave_next = 16'h0001\n    slave_reply = 0\n    slave_tick = 16'h0000\n    window = 1",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a014/r0/with/timed_cascade_vector_link_cover_3223bbbf/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 1,
+    "reason": "prove run hit sby timeout (300s)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 301.69294144700007,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a014/r0/without/timed_cascade_vector_link_prove_bdc0e0e1/job",
+      "log_excerpt": "SBY 14:54:32 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY 14:54:32 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 6..\nSBY 14:54:32 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY 14:54:32 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 6..\nSBY 14:54:32 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY 14:54:32 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY 14:54:32 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 14:54:32 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 14:54:32 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 14:54:32 [job] engine_0.induction: ##   0:00:00  Assert failed in timed_cascade_vector_link: timed_cascade_vector_link.sv:137.8-139.74 (_witness_.check_assert_timed_cascade_vector_link_sv_137_34)\nSBY 14:54:32 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 14:54:32 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 14:54:32 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY 14:54:32 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY 14:54:32 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 14:54:32 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 14:54:32 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY 14:54:32 [job] engine_0.induction: finished (returncode=1)\nSBY 14:54:32 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 14:54:33 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY 14:54:33 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY 14:54:34 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 9..\nSBY 14:54:34 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 9..\nSBY 14:54:36 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 10..\nSBY 14:54:36 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 10..\nSBY 14:54:41 [job] engine_0.basecase: ##   0:00:08  Checking assumptions in step 11..\nSBY 14:54:41 [job] engine_0.basecase: ##   0:00:08  Checking assertions in step 11..\nSBY 14:54:57 [job] engine_0.basecase: ##   0:00:25  Checking assumptions in step 12..\nSBY 14:54:57 [job] engine_0.basecase: ##   0:00:25  Checking assertions in step 12..\nSBY 14:55:36 [job] engine_0.basecase: ##   0:01:04  Checking assumptions in step 13..\nSBY 14:55:36 [job] engine_0.basecase: ##   0:01:04  Checking assertions in step 13..\nSBY 14:56:36 [job] engine_0.basecase: ##   0:02:04  waiting for solver (1 minute)\nSBY 14:59:33 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY 14:59:33 [job] engine_0.basecase: terminating process\nSBY 14:59:33 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY 14:59:33 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 14:59:33 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 14:59:33 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 14:59:33 [job] summary:   failed assertion timed_cascade_vector_link._witness_.check_assert_timed_cascade_vector_link_sv_137_34 at timed_cascade_vector_link.sv:137.8-139.74\nSBY 14:59:33 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a014/r0/without/timed_cascade_vector_link_prove_bdc0e0e1/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": "sby",
+      "notes": [
+       "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       137
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    cascade_identity = 16'h0000\n    cfg_cascade_identity = 16'h0000\n    cfg_phase_offset = 16'h0000\n    cfg_ready = 0\n    cfg_response_span = 16'h0000\n    cfg_slave_mode = 0\n    cfg_valid = 0\n    clk = 1\n    configured_span = 16'h8000\n    countdown = 16'h0001\n    empty = 0\n    i_ce = 0\n    in_ready = 0\n    in_valid = 0\n    in_vector = 16'h0000\n    out_ready = 0\n    out_valid = 0\n    out_vector = 16'h0000\n    outstanding = 1\n    primary_ack = 0\n    primary_cascade_irq = 1\n    primary_due = 16'h0000\n    primary_next = 16'h0001\n    primary_tick = 16'h0000\n    saved_vector = 16'h0000\n    scope_close = 0\n    scope_close_ready = 0\n    selected_line = 16'h8000\n    slave_due = 16'h0000\n    slave_irq = 1\n    slave_mode = 0\n    slave_next = 16'h0001\n    slave_reply = 0\n    slave_tick = 16'h0000\n    window = 1\n  At failure (step 21):\n    cascade_identity = 16'h0000\n    cfg_cascade_identity = 16'h0000\n    cfg_phase_offset = 16'h0000\n    cfg_ready = 0\n    cfg_response_span = 16'h0000\n    cfg_slave_mode = 0\n    cfg_valid = 0\n    clk = 1\n    configured_span = 16'h8000\n    countdown = 16'h0000\n    empty = 0\n    i_ce = 0\n    in_ready = 0\n    in_valid = 0\n    in_vector = 16'h0000\n    out_ready = 0\n    out_valid = 0\n    out_vector = 16'h0000\n    outstanding = 1\n    primary_ack = 0\n    primary_cascade_irq = 1\n    primary_due = 16'h0000\n    primary_next = 16'h0002\n    primary_tick = 16'h0001\n    saved_vector = 16'h0000\n    scope_close = 0\n    scope_close_ready = 0\n    selected_line = 16'h8000\n    slave_due = 16'h0000\n    slave_irq = 1\n    slave_mode = 0\n    slave_next = 16'h0002\n    slave_reply = 0\n    slave_tick = 16'h0001\n    window = 1",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a014/r0/without/timed_cascade_vector_link_prove_bdc0e0e1/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "grade_wall_s": 305.84,
+  "repair_attempts": 0,
+  "freeze_check": {
+   "result": "moves",
+   "moved": 379,
+   "still": 0,
+   "last_move": 1999,
+   "quiet": {
+    "bursts": [
+     1,
+     2,
+     4
+    ],
+    "stuck": false
+   },
+   "channels": [
+    {
+     "name": "cfg",
+     "valid": "cfg_valid",
+     "ready": "cfg_ready",
+     "side": "in"
+    },
+    {
+     "name": "in",
+     "valid": "in_valid",
+     "ready": "in_ready",
+     "side": "in"
+    },
+    {
+     "name": "out",
+     "valid": "out_valid",
+     "ready": "out_ready",
+     "side": "out"
+    }
+   ]
+  },
+  "raw_json": "{\"sanity_covers\": [\"window && outstanding && countdown == 16'd1\", \"window && out_valid\", \"window && slave_mode && !outstanding && !out_valid\"], \"cti_explanation\": \"The state satisfies P because its armed, outstanding request has countdown 1, but violates the clock-offset invariant: slave_tick is 16'h1011 rather than 16'h1010. Holding i_ce low freezes it indefinitely; one enabled cycle acknowledges at the primary but fails the slave's timestamp check, leaving the request outstanding with countdown zero.\", \"cti_state\": [{\"signal\": \"window\", \"value\": \"1'b1\"}, {\"signal\": \"outstanding\", \"value\": \"1'b1\"}, {\"signal\": \"countdown\", \"value\": \"16'd1\"}, {\"signal\": \"primary_tick\", \"value\": \"16'h1000\"}, {\"signal\": \"slave_tick\", \"value\": \"16'h1011\"}, {\"signal\": \"phase_offset\", \"value\": \"16'h0010\"}, {\"signal\": \"primary_due\", \"value\": \"16'h1001\"}, {\"signal\": \"slave_due\", \"value\": \"16'h1011\"}, {\"signal\": \"selected_line\", \"value\": \"16'h0003\"}, {\"signal\": \"cascade_identity\", \"value\": \"16'h0003\"}, {\"signal\": \"slave_mode\", \"value\": \"1'b1\"}, {\"signal\": \"configured_span\", \"value\": \"16'd7\"}, {\"signal\": \"saved_vector\", \"value\": \"16'h5aa5\"}, {\"signal\": \"out_valid\", \"value\": \"1'b0\"}, {\"signal\": \"out_vector\", \"value\": \"16'h0000\"}], \"antecedents\": [\"window\", \"outstanding\"], \"invariants\": [\"slave_tick == primary_tick + phase_offset\", \"!outstanding || (slave_due == primary_due + phase_offset)\", \"!outstanding || (countdown == primary_due - primary_tick)\", \"!outstanding || (selected_line == cascade_identity)\", \"!outstanding || slave_mode\"], \"top_module\": \"timed_cascade_vector_link\", \"clock\": \"clk\", \"verilog\": \"module timed_cascade_vector_link #(\\n    parameter integer DATA_W = 16,\\n    parameter integer TIME_W = 16,\\n    parameter integer ID_W = 16,\\n    parameter [TIME_W-1:0] DEFAULT_SPAN = 16'd7\\n) (\\n    input  wire                  clk,\\n    input  wire                  i_ce,\\n\\n    input  wire                  cfg_valid,\\n    output wire                  cfg_ready,\\n    input  wire [ID_W-1:0]       cfg_cascade_identity,\\n    input  wire                  cfg_slave_mode,\\n    input  wire [TIME_W-1:0]     cfg_phase_offset,\\n    input  wire [TIME_W-1:0]     cfg_response_span,\\n\\n    input  wire                  scope_close,\\n    output wire                  scope_close_ready,\\n\\n    input  wire                  in_valid,\\n    output wire                  in_ready,\\n    input  wire [DATA_W-1:0]     in_vector,\\n\\n    output reg                   out_valid,\\n    input  wire                  out_ready,\\n    output reg  [DATA_W-1:0]     out_vector\\n);\\n    localparam [TIME_W-1:0] TIME_ZERO = {TIME_W{1'b0}};\\n    localparam [TIME_W-1:0] TIME_ONE = {{(TIME_W-1){1'b0}}, 1'b1};\\n    localparam [ID_W-1:0] ID_ZERO = {ID_W{1'b0}};\\n    localparam [DATA_W-1:0] DATA_ZERO = {DATA_W{1'b0}};\\n\\n    reg [ID_W-1:0] cascade_identity;\\n    reg slave_mode;\\n    reg [TIME_W-1:0] phase_offset;\\n    reg [TIME_W-1:0] configured_span;\\n\\n    reg window;\\n    reg outstanding;\\n    reg [DATA_W-1:0] saved_vector;\\n    reg [ID_W-1:0] selected_line;\\n\\n    reg [TIME_W-1:0] primary_tick;\\n    reg [TIME_W-1:0] slave_tick;\\n    reg [TIME_W-1:0] primary_due;\\n    reg [TIME_W-1:0] slave_due;\\n    reg [TIME_W-1:0] countdown;\\n\\n    wire empty = !outstanding && !out_valid;\\n\\n    // Configuration acceptance is Q: it opens the monitoring window.\\n    // An accepted close command is R; closing is allowed only when empty.\\n    assign scope_close_ready = i_ce && empty;\\n    assign cfg_ready = i_ce && empty && !scope_close;\\n    assign in_ready = i_ce && empty && window && slave_mode\\n                      && (configured_span != TIME_ZERO)\\n                      && !cfg_valid && !scope_close;\\n\\n    // The only populated primary-controller input is the cascade line.\\n    // Its interrupt level comes directly from the secondary controller.\\n    wire slave_irq = outstanding;\\n    wire primary_cascade_irq = slave_irq;\\n\\n    wire [TIME_W-1:0] primary_next = primary_tick + TIME_ONE;\\n    wire [TIME_W-1:0] slave_next = slave_tick + TIME_ONE;\\n\\n    // The primary selects the configured cascade identity and acknowledges\\n    // at its scheduled link slot. The slave uses its offset local clock.\\n    wire primary_ack = primary_cascade_irq\\n                       && (selected_line == cascade_identity)\\n                       && (primary_next == primary_due);\\n    wire slave_reply = primary_ack && slave_mode\\n                       && (slave_next == slave_due);\\n\\n    initial begin\\n        cascade_identity = ID_ZERO;\\n        slave_mode = 1'b0;\\n        phase_offset = TIME_ZERO;\\n        configured_span = DEFAULT_SPAN;\\n        window = 1'b0;\\n        outstanding = 1'b0;\\n        saved_vector = DATA_ZERO;\\n        selected_line = ID_ZERO;\\n        primary_tick = TIME_ZERO;\\n        slave_tick = TIME_ZERO;\\n        primary_due = TIME_ZERO;\\n        slave_due = TIME_ZERO;\\n        countdown = TIME_ZERO;\\n        out_valid = 1'b0;\\n        out_vector = DATA_ZERO;\\n    end\\n\\n    // i_ce defines enabled link-clock cycles, including handshake sampling.\\n    // With i_ce low every state register holds its value. The response bound\\n    // counts enabled cycles through presentation of the forwarded vector,\\n    // not through its potentially back-pressured consumption.\\n    always @(posedge clk) begin\\n        if (i_ce) begin\\n            if (out_valid && out_ready)\\n                out_valid <= 1'b0;\\n\\n            if (scope_close && scope_close_ready)\\n                window <= 1'b0;\\n\\n            if (cfg_valid && cfg_ready) begin\\n                cascade_identity <= cfg_cascade_identity;\\n                slave_mode <= cfg_slave_mode;\\n                phase_offset <= cfg_phase_offset;\\n                configured_span <= cfg_response_span;\\n                primary_tick <= TIME_ZERO;\\n                slave_tick <= cfg_phase_offset;\\n                window <= 1'b1;\\n            end\\n\\n            if (in_valid && in_ready) begin\\n                saved_vector <= in_vector;\\n                selected_line <= cascade_identity;\\n                primary_due <= primary_tick + configured_span;\\n                slave_due <= slave_tick + configured_span;\\n                countdown <= configured_span;\\n                outstanding <= 1'b1;\\n            end\\n\\n            // Autonomous servicing does not depend on subsequent requests\\n            // or on the receiver raising out_ready.\\n            if (outstanding) begin\\n                primary_tick <= primary_next;\\n                slave_tick <= slave_next;\\n                countdown <= countdown - TIME_ONE;\\n                if (slave_reply) begin\\n                    out_vector <= saved_vector;\\n                    out_valid <= 1'b1;\\n                    outstanding <= 1'b0;\\n                end\\n            end\\n        end\\n    end\\n\\n    assert property (!window || !outstanding || (countdown != TIME_ZERO));\\nendmodule\"}"
+ },
+ "label": {
+  "key": "2026-12-31_run6_d0_014",
+  "label": "weak",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 2545,
+   "output": 438
+  },
+  "stop": "ok",
+  "reason": "This is mainly a programmable delay buffer, with cascade selection and the slave clock reduced to copies rather than meaningful controller behavior.",
+  "concern": "Backpressure and autonomous replies work, but selected_line only copies cascade_identity and slave_tick duplicates primary_tick plus an offset; the identity fact covers stored request metadata.",
+  "stored_data_facts": true,
+  "parent_key": null
+ },
+ "kinds": [
+  "Cascaded slave controller link: Connects a secondary interrupt controller into one input of a primary controller and forwards the slave's vector on acknowledge, keeping a cascade-identity register and a slave-mode configuration bit."
+ ],
+ "parents": [],
+ "closest": {
+  "id": "2026-12-30_run4_d0_028",
+  "verilog": "module inhibit_issue_deadline #(\n    parameter integer WORD_W = 16,\n    parameter [WORD_W-1:0] SERVICE_CYCLES = 16'd8\n) (\n    input  wire                  clk,\n    input  wire                  rst_n,\n\n    input  wire                  cfg_valid,\n    output wire                  cfg_ready,\n    input  wire [WORD_W-1:0]     cfg_requested_mask,\n    input  wire [WORD_W-1:0]     cfg_inhibit_mask,\n    input  wire                  cfg_debug_entry,\n\n    input  wire                  in_valid,\n    output wire                  in_ready,\n    input  wire [WORD_W-1:0]     in_data,\n\n    output reg                   out_valid,\n    input  wire                  out_ready,\n    output reg  [WORD_W-1:0]     out_data\n);\n    localparam [WORD_W-1:0] ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] ONE = {{(WORD_W-1){1'b0}}, 1'b1};\n    localparam [WORD_W-1:0] DEADLINE =\n        (SERVICE_CYCLES == ZERO) ? ONE : SERVICE_CYCLES;\n\n    reg [WORD_W-1:0] requested_mask;\n    reg [WORD_W-1:0] inhibit_mask;\n    reg [WORD_W-1:0] allowed_mask;\n    reg [WORD_W-1:0] countdown;\n    reg pending;\n    reg before_debug;\n\n    // Inhibit gates: each veto bit suppresses its requested issue lane.\n    wire [WORD_W-1:0] cfg_allowed =\n        cfg_requested_mask & ~cfg_inhibit_mask;\n    wire [WORD_W-1:0] live_allowed =\n        requested_mask & ~inhibit_mask;\n\n    // Configuration has priority when the single execution slot is empty.\n    assign cfg_ready = !pending && !out_valid;\n    assign in_ready = !pending && !out_valid && !cfg_valid &&\n                      (live_allowed != ZERO);\n\n    wire cfg_take = cfg_valid && cfg_ready;\n    wire in_take = in_valid && in_ready;\n\n    initial begin\n        requested_mask = ONE;\n        inhibit_mask = ZERO;\n        allowed_mask = ONE;\n        countdown = ZERO;\n        pending = 1'b0;\n        out_valid = 1'b0;\n        out_data = ZERO;\n        before_debug = 1'b1;\n    end\n\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            requested_mask <= ONE;\n            inhibit_mask <= ZERO;\n            allowed_mask <= ONE;\n            countdown <= ZERO;\n            pending <= 1'b0;\n            out_valid <= 1'b0;\n            out_data <= ZERO;\n            before_debug <= 1'b1;\n        end else begin\n            if (cfg_take) begin\n                requested_mask <= cfg_requested_mask;\n                inhibit_mask <= cfg_inhibit_mask;\n                allowed_mask <= cfg_allowed;\n                // The first accepted debug-entry configuration ends scope.\n                if (cfg_debug_entry)\n                    before_debug <= 1'b0;\n            end\n\n            if (out_valid && out_ready)\n                out_valid <= 1'b0;\n\n            if (in_take) begin\n                out_data <= in_data & allowed_mask;\n                pending <= 1'b1;\n                countdown <= (allowed_mask != ZERO) ? DEADLINE : ZERO;\n            end else if (pending) begin\n                // Execution advances without further requests or output ready.\n                if (countdown > ONE) begin\n                    countdown <= countdown - ONE;\n                end else begin\n                    countdown <= ZERO;\n                    pending <= 1'b0;\n                    out_valid <= 1'b1;\n                end\n            end\n            // Once valid, the result remains unchanged until transferred.\n            // With no pending execution and no handshakes, all state holds.\n        end\n    end\n\n    // Before debug entry, execution must finish before its budget expires.\n    always @(posedge clk)\n        assert (!before_debug || !pending || (countdown != ZERO));\nendmodule"
+ },
+ "closest_logic": [
+  {
+   "id": "before_2052_p0_250",
+   "verilog": "module checksum_word_divider #(\n    parameter integer WORD_BITS = 64\n) (\n    input  wire                 clk,\n    input  wire                 i_ce,\n    input  wire                 cmd_valid,\n    output wire                 cmd_ready,\n    input  wire [WORD_BITS-1:0]  checksum_word,\n    input  wire [WORD_BITS-1:0]  divisor_in,\n    output reg                  busy,\n    output reg                  done,\n    output reg  [WORD_BITS-1:0]  quotient,\n    output wire                 quotient_valid,\n    input  wire                 quotient_ready,\n    output reg  [WORD_BITS-1:0]  remainder,\n    output wire                 remainder_valid,\n    input  wire                 remainder_ready\n);\n    localparam integer COUNT_BITS = (WORD_BITS < 2) ? 1 : $clog2(WORD_BITS + 1);\n    localparam [COUNT_BITS-1:0] COUNT_ZERO = {COUNT_BITS{1'b0}};\n    localparam [COUNT_BITS-1:0] COUNT_ONE = {{(COUNT_BITS-1){1'b0}}, 1'b1};\n    localparam [COUNT_BITS-1:0] TOTAL_STEPS = WORD_BITS;\n    localparam [WORD_BITS-1:0] WORD_ZERO = {WORD_BITS{1'b0}};\n    localparam [WORD_BITS-1:0] WORD_ONE = {{(WORD_BITS-1){1'b0}}, 1'b1};\n\n    reg [WORD_BITS-1:0] divisor;\n    reg [WORD_BITS-1:0] quotient_work;\n    reg [WORD_BITS-1:0] remainder_work;\n    reg [COUNT_BITS-1:0] iteration;\n    reg [COUNT_BITS-1:0] deadline;\n    reg q_pending;\n    reg r_pending;\n\n    // Each result channel advertises its item independently of ready.\n    // When disabled, no interface transfer occurs and all state holds.\n    assign quotient_valid = i_ce && q_pending;\n    assign remainder_valid = i_ce && r_pending;\n\n    // Accept a new operation when both result slots are empty or are\n    // independently being consumed on this edge.\n    assign cmd_ready = i_ce && !busy\n                     && (!q_pending || quotient_ready)\n                     && (!r_pending || remainder_ready);\n\n    wire [WORD_BITS-1:0] shifted_remainder =\n        (remainder_work << 1)\n        | {{(WORD_BITS-1){1'b0}}, quotient_work[WORD_BITS-1]};\n    wire shift_carry = remainder_work[WORD_BITS-1];\n    wire [WORD_BITS-1:0] trial_remainder = shifted_remainder - divisor;\n    wire trial_borrow = !shift_carry && (shifted_remainder < divisor);\n    wire [WORD_BITS-1:0] remainder_next =\n        trial_borrow ? shifted_remainder : trial_remainder;\n    wire [WORD_BITS-1:0] quotient_next =\n        (quotient_work << 1) | {{(WORD_BITS-1){1'b0}}, !trial_borrow};\n\n    initial begin\n        busy = 1'b0;\n        done = 1'b0;\n        quotient = WORD_ZERO;\n        remainder = WORD_ZERO;\n        divisor = WORD_ONE;\n        quotient_work = WORD_ZERO;\n        remainder_work = WORD_ZERO;\n        iteration = COUNT_ZERO;\n        deadline = COUNT_ZERO;\n        q_pending = 1'b0;\n        r_pending = 1'b0;\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            done <= 1'b0;\n\n            // Consuming one output never waits for the other output.\n            if (q_pending && quotient_ready)\n                q_pending <= 1'b0;\n            if (r_pending && remainder_ready)\n                r_pending <= 1'b0;\n\n            // Once accepted, an operation advances without further commands\n            // and without waiting for either result receiver to assert ready.\n            if (busy) begin\n                quotient_work <= quotient_next;\n                remainder_work <= remainder_next;\n                iteration <= iteration + COUNT_ONE;\n                deadline <= deadline - COUNT_ONE;\n                if (iteration == TOTAL_STEPS - COUNT_ONE) begin\n                    busy <= 1'b0;\n                    done <= 1'b1;\n                    quotient <= quotient_next;\n                    remainder <= remainder_next;\n                    q_pending <= 1'b1;\n                    r_pending <= 1'b1;\n                end\n            end else if (cmd_valid && cmd_ready) begin\n                divisor <= divisor_in;\n                quotient_work <= checksum_word;\n                remainder_work <= WORD_ZERO;\n                iteration <= COUNT_ZERO;\n                deadline <= TOTAL_STEPS;\n                busy <= 1'b1;\n            end\n        end\n    end\n\n    always @(posedge clk) begin\n        if (deadline == COUNT_ZERO)\n            assert (!busy);\n    end\nendmodule",
+   "top_module": "checksum_word_divider"
+  }
+ ]
+}

@@ -1,0 +1,372 @@
+{
+ "row": {
+  "id": "2026-12-31_run6_d1_006",
+  "generation": 1,
+  "parent": "2026-12-31_run6_d0_015",
+  "parent2": null,
+  "source_extension_id": "2026-12-31_15h59m10s_t016",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "added": "Add a six-entry output-prefetch subunit containing a word array, a three-bit occupancy register, and a COUNT_W-bit cumulative fill counter. Its occupancy gates the existing main-storage take_pop through prefetch_ready and supplies o_empty; its array supplies o_word.",
+  "content_hash": "c7c226f6c16ce902fb5b9ed9df2bb4af9be2fac802121ea40f1929edf6186a1a",
+  "top_module": "endpoint_word_shift_fifo",
+  "clock": "i_clk",
+  "antecedents": [
+   "pv"
+  ],
+  "sanity_covers": [
+   "pv && o_near_empty && !o_near_full",
+   "pv && o_near_full && !o_near_empty",
+   "level == CAPACITY"
+  ],
+  "verilog": "module endpoint_prefetch_queue #(\n    parameter integer DEPTH = 6,\n    parameter integer WORD_W = 32,\n    parameter integer COUNT_W = 32,\n    parameter integer OCC_W = $clog2(DEPTH+1)\n) (\n    input  wire                  i_clk,\n    input  wire                  i_ce,\n    input  wire                  i_valid,\n    input  wire [WORD_W-1:0]     i_word,\n    input  wire                  i_pop,\n    output wire                  o_ready,\n    output wire                  o_empty,\n    output wire [WORD_W-1:0]     o_word,\n    output reg  [OCC_W-1:0]      o_count,\n    output reg  [COUNT_W-1:0]    o_filled_words\n);\n    reg [WORD_W-1:0] entries [0:DEPTH-1];\n    wire push;\n    wire pop;\n    assign o_ready = (o_count < DEPTH);\n    assign o_empty = (o_count == {OCC_W{1'b0}});\n    assign o_word = entries[32'd0];\n    assign push = i_ce && i_valid && o_ready;\n    assign pop = i_ce && i_pop && !o_empty;\n    initial begin\n        o_count = {OCC_W{1'b0}};\n        o_filled_words = {COUNT_W{1'b0}};\n        for (integer j = 32'd0; j < DEPTH; j = j + 32'd1)\n            entries[j] = {WORD_W{1'b0}};\n    end\n    always @(posedge i_clk) begin\n        if (i_ce) begin\n            if (push)\n                o_filled_words <= o_filled_words + 1'b1;\n            case ({push, pop})\n                2'b10: o_count <= o_count + 1'b1;\n                2'b01: o_count <= o_count - 1'b1;\n                default: begin end\n            endcase\n            if (pop) begin\n                for (integer k = 32'd0; k < DEPTH-32'd1; k = k + 32'd1)\n                    entries[k] <= entries[k+32'd1];\n                entries[DEPTH-32'd1] <= {WORD_W{1'b0}};\n            end\n            if (push) begin\n                if (pop)\n                    entries[o_count-1'b1] <= i_word;\n                else\n                    entries[o_count] <= i_word;\n            end\n        end\n    end\nendmodule\n\nmodule endpoint_word_shift_fifo #(\n    parameter integer DEPTH = 32,\n    parameter integer WORD_W = 32,\n    parameter integer COUNT_W = 32,\n    parameter integer PREFETCH_DEPTH = 6\n) (\n    input  wire                  i_clk,\n    input  wire                  i_ce,\n    input  wire                  i_push,\n    input  wire                  i_pop,\n    input  wire [WORD_W-1:0]     i_word,\n    output wire [WORD_W-1:0]     o_word,\n    output wire                  o_empty,\n    output wire                  o_full,\n    output wire                  o_near_empty,\n    output wire                  o_near_full,\n    output wire                  o_push_ready,\n    output wire [$clog2(PREFETCH_DEPTH+1)-1:0] o_prefetch_count,\n    output wire [COUNT_W-1:0]    o_prefetched_words\n);\n    localparam [COUNT_W-1:0] COUNT_ZERO = {COUNT_W{1'b0}};\n    localparam [COUNT_W-1:0] COUNT_ONE = {{(COUNT_W-1){1'b0}}, 1'b1};\n    localparam [COUNT_W-1:0] CAPACITY = DEPTH;\n    localparam [COUNT_W-1:0] BYTES_PER_WORD = WORD_W / 32'd8;\n    localparam [COUNT_W-1:0] BYTE_CAPACITY = CAPACITY * BYTES_PER_WORD;\n    localparam [COUNT_W-1:0] WATERMARK = DEPTH / 32'd4;\n\n    reg [WORD_W-1:0] words [0:DEPTH-1];\n    reg [COUNT_W-1:0] level;\n    reg [COUNT_W-1:0] free_credits;\n    reg [COUNT_W-1:0] buffered_bytes;\n    reg [COUNT_W-1:0] accepted_words;\n    reg [COUNT_W-1:0] retired_words;\n    reg pv;\n\n    wire [COUNT_W-1:0] pending_words;\n    wire take_push;\n    wire take_pop;\n    wire prefetch_ready;\n    wire retire_output;\n\n    endpoint_prefetch_queue #(\n        .DEPTH(PREFETCH_DEPTH), .WORD_W(WORD_W), .COUNT_W(COUNT_W)\n    ) prefetch (\n        .i_clk(i_clk), .i_ce(i_ce), .i_valid(level != COUNT_ZERO),\n        .i_word(words[32'd0]), .i_pop(i_pop),\n        .o_ready(prefetch_ready), .o_empty(o_empty), .o_word(o_word),\n        .o_count(o_prefetch_count), .o_filled_words(o_prefetched_words)\n    );\n    assign o_push_ready = i_ce && !o_full;\n    assign retire_output = i_ce && i_pop && !o_empty;\n\n    assign pending_words = accepted_words - retired_words;\n    assign o_full = (level == CAPACITY);\n    assign o_near_empty = (pending_words <= WATERMARK);\n    assign o_near_full = (free_credits <= WATERMARK);\n\n    // Main storage refills the output buffer whenever it has room.\n    // External pops consume only words already available at the output.\n    assign take_push = i_ce && i_push && !o_full;\n    assign take_pop = i_ce && prefetch_ready && (level != COUNT_ZERO);\n\n    initial begin\n        level = COUNT_ZERO;\n        free_credits = CAPACITY;\n        buffered_bytes = COUNT_ZERO;\n        accepted_words = COUNT_ZERO;\n        retired_words = COUNT_ZERO;\n        pv = 1'b0;\n        for (integer j = 32'd0; j < DEPTH; j = j + 32'd1)\n            words[j] = {WORD_W{1'b0}};\n    end\n\n    always @(posedge i_clk) begin\n        if (i_ce) begin\n            pv <= 1'b1;\n\n            if (take_push)\n                accepted_words <= accepted_words + COUNT_ONE;\n            if (retire_output)\n                retired_words <= retired_words + COUNT_ONE;\n\n            case ({take_push, take_pop})\n                2'b10: begin\n                    level <= level + COUNT_ONE;\n                    free_credits <= free_credits - COUNT_ONE;\n                    buffered_bytes <= buffered_bytes + BYTES_PER_WORD;\n                end\n                2'b01: begin\n                    level <= level - COUNT_ONE;\n                    free_credits <= free_credits + COUNT_ONE;\n                    buffered_bytes <= buffered_bytes - BYTES_PER_WORD;\n                end\n                default: begin\n                    // Simultaneous transfer or idle preserves occupancy.\n                end\n            endcase\n\n            if (take_pop) begin\n                for (integer k = 32'd0; k < DEPTH-32'd1; k = k + 32'd1)\n                    words[k] <= words[k+32'd1];\n                words[DEPTH-32'd1] <= {WORD_W{1'b0}};\n            end\n\n            if (take_push) begin\n                if (take_pop)\n                    words[level-COUNT_ONE] <= i_word;\n                else\n                    words[level] <= i_word;\n            end\n        end\n    end\n\n    // Previous-cycle congestion and current starvation must never coexist.\n    // With one-word transfers and separated watermarks, a legal queue\n    // cannot traverse that occupancy gap in one clock.\n    always @(posedge i_clk)\n        if (pv)\n            assert (!($past(o_near_full) && o_near_empty));\nendmodule\n",
+  "property": [
+   "!($past(o_near_full) && o_near_empty)"
+  ],
+  "invariants": [
+   "level <= CAPACITY",
+   "free_credits <= CAPACITY",
+   "buffered_bytes <= BYTE_CAPACITY",
+   "buffered_bytes == ((accepted_words - o_prefetched_words) * BYTES_PER_WORD)",
+   "buffered_bytes == (level * BYTES_PER_WORD)",
+   "(level + free_credits) == CAPACITY",
+   "o_prefetch_count <= PREFETCH_DEPTH",
+   "(o_prefetched_words - retired_words) == o_prefetch_count"
+  ],
+  "metrics": {
+   "state_bits": 1381,
+   "coi_ratio": 0.183,
+   "pdr_wall_s": 121.60308877300031,
+   "engine_alone": "timed_out",
+   "without_main_s": 1.468849586000033,
+   "clause_count": 8,
+   "invariant_templates": [
+    "id <= id",
+    "id <= id",
+    "id <= id",
+    "id == ( ( id - id ) * id )",
+    "id == ( id * id )",
+    "( id + id ) == id",
+    "id <= id",
+    "( id - id ) == id"
+   ]
+  }
+ },
+ "record": {
+  "extension_id": "2026-12-31_15h59m10s_t016",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "k": 1,
+  "parent_id": "2026-12-31_run6_d0_015",
+  "parent2_id": null,
+  "batch_task": 16,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "a12f1998b7ca",
+  "usage": {
+   "input": 6701,
+   "output": 9424
+  },
+  "new_state": "Add a six-entry output-prefetch subunit containing a word array, a three-bit occupancy register, and a COUNT_W-bit cumulative fill counter. Its occupancy gates the existing main-storage take_pop through prefetch_ready and supplies o_empty; its array supplies o_word. Main-storage removal now fills this buffer independently of i_pop, while retired_words advances only on an actual external consumption. The fill counter is exposed as a prefetch-traffic status output and participates in the conservation facts. All registers use initial values and posedge-only updates, matching the original reset-free design.",
+  "coupling": "Words prefetched but not retired must equal the new buffer occupancy, while the main FIFO's buffered_bytes accounts for accepted words minus prefetched words.",
+  "induction_gap": "At the default widths, take pv=1, level=24, free_credits=8, buffered_bytes=96, accepted_words=9, retired_words=0, o_prefetched_words=32'hfffffff1, and o_prefetch_count=1. This satisfies every retained parent clause, the replacement main-byte conservation equation, and the new occupancy bound, but violates prefetch-minus-retirement conservation. With i_ce=0 it persists indefinitely, with o_near_full=1 and o_near_empty=0 throughout the twenty-step window. Then enable one cycle with i_pop=1 and i_push=0. External consumption advances retired_words to 1, making pending_words=8 and o_near_empty=1 after the transition; the preceding o_near_full was true, so the unchanged assertion fails at the next observation.",
+  "why_parent_insufficient": "The retained parent clauses constrain main occupancy, credits, and bytes, but do not relate the new prefetch counter or occupancy to retired_words. The old accepted-minus-retired byte equation cannot remain an invariant: prefetched words are no longer in buffered_bytes but have not yet retired. Its replacement accounts for removal from main storage; the additional prefetch-minus-retired occupancy relation is needed to reconnect that accounting to pending_words and the existing assertion.",
+  "patch": "+ module endpoint_prefetch_queue #(\n+     parameter integer DEPTH = 6,\n+     parameter integer WORD_W = 32,\n+     parameter integer COUNT_W = 32,\n+     parameter integer OCC_W = $clog2(DEPTH+1)\n+ ) (\n+     input  wire                  i_clk,\n+     input  wire                  i_ce,\n+     input  wire                  i_valid,\n+     input  wire [WORD_W-1:0]     i_word,\n+     input  wire                  i_pop,\n+     output wire                  o_ready,\n+     output wire                  o_empty,\n+     output wire [WORD_W-1:0]     o_word,\n+     output reg  [OCC_W-1:0]      o_count,\n+     output reg  [COUNT_W-1:0]    o_filled_words\n+ );\n+     reg [WORD_W-1:0] entries [0:DEPTH-1];\n+     wire push;\n+     wire pop;\n+     assign o_ready = (o_count < DEPTH);\n+     assign o_empty = (o_count == {OCC_W{1'b0}});\n+     assign o_word = entries[32'd0];\n+     assign push = i_ce && i_valid && o_ready;\n+     assign pop = i_ce && i_pop && !o_empty;\n+     initial begin\n+         o_count = {OCC_W{1'b0}};\n+         o_filled_words = {COUNT_W{1'b0}};\n+         for (integer j = 32'd0; j < DEPTH; j = j + 32'd1)\n+             entries[j] = {WORD_W{1'b0}};\n+     end\n+     always @(posedge i_clk) begin\n+         if (i_ce) begin\n+             if (push)\n+                 o_filled_words <= o_filled_words + 1'b1;\n+             case ({push, pop})\n+                 2'b10: o_count <= o_count + 1'b1;\n+                 2'b01: o_count <= o_count - 1'b1;\n+                 default: begin end\n+             endcase\n+             if (pop) begin\n+                 for (integer k = 32'd0; k < DEPTH-32'd1; k = k + 32'd1)\n+                     entries[k] <= entries[k+32'd1];\n+                 entries[DEPTH-32'd1] <= {WORD_W{1'b0}};\n+             end\n+             if (push) begin\n+                 if (pop)\n+                     entries[o_count-1'b1] <= i_word;\n+                 else\n+                     entries[o_count] <= i_word;\n+             end\n+         end\n+     end\n+ endmodule\n+\n@@     parameter integer WORD_W = 32, @@\n-     parameter integer COUNT_W = 32\n+     parameter integer COUNT_W = 32,\n+     parameter integer PREFETCH_DEPTH = 6\n@@     output wire                  o_near_empty, @@\n-     output wire                  o_near_full\n+     output wire                  o_near_full,\n+     output wire                  o_push_ready,\n+     output wire [$clog2(PREFETCH_DEPTH+1)-1:0] o_prefetch_count,\n+     output wire [COUNT_W-1:0]    o_prefetched_words\n@@     wire take_pop; @@\n+     wire prefetch_ready;\n+     wire retire_output;\n+\n+     endpoint_prefetch_queue #(\n+         .DEPTH(PREFETCH_DEPTH), .WORD_W(WORD_W), .COUNT_W(COUNT_W)\n+     ) prefetch (\n+         .i_clk(i_clk), .i_ce(i_ce), .i_valid(level != COUNT_ZERO),\n+         .i_word(words[32'd0]), .i_pop(i_pop),\n+         .o_ready(prefetch_ready), .o_empty(o_empty), .o_word(o_word),\n+         .o_count(o_prefetch_count), .o_filled_words(o_prefetched_words)\n+     );\n+     assign o_push_ready = i_ce && !o_full;\n+     assign retire_output = i_ce && i_pop && !o_empty;\n@@     assign pending_words = accepted_words - retired_words; @@\n-     assign o_word = words[32'd0];\n-     assign o_empty = (level == COUNT_ZERO);\n@@     assign o_near_full = (free_credits <= WATERMARK); @@\n-     // Commands are sampled only on enabled edges. Full refuses a push;\n-     // empty refuses a pop. No ready/valid handshake is used.\n+     // Main storage refills the output buffer whenever it has room.\n+     // External pops consume only words already available at the output.\n@@     assign take_push = i_ce && i_push && !o_full; @@\n-     assign take_pop = i_ce && i_pop && !o_empty;\n+     assign take_pop = i_ce && prefetch_ready && (level != COUNT_ZERO);\n@@                 accepted_words <= accepted_words + COUNT_ONE; @@\n-             if (take_pop)\n+             if (retire_output)\n",
+  "dispositions": [
+   {
+    "reason": "The main storage retains its original capacity.",
+    "status": "kept",
+    "clause": "level <= CAPACITY",
+    "replaced_by": []
+   },
+   {
+    "reason": "Credits continue to describe free main-storage entries.",
+    "status": "kept",
+    "clause": "free_credits <= CAPACITY",
+    "replaced_by": []
+   },
+   {
+    "reason": "buffered_bytes still measures only main-storage bytes.",
+    "status": "kept",
+    "clause": "buffered_bytes <= BYTE_CAPACITY",
+    "replaced_by": []
+   },
+   {
+    "reason": "A word now leaves main storage when prefetched, but is retired only when consumed from the new buffer.",
+    "status": "superseded",
+    "clause": "buffered_bytes == ((accepted_words - retired_words) * BYTES_PER_WORD)",
+    "replaced_by": [
+     "buffered_bytes == ((accepted_words - o_prefetched_words) * BYTES_PER_WORD)",
+     "(o_prefetched_words - retired_words) == o_prefetch_count"
+    ]
+   },
+   {
+    "reason": "The main FIFO's byte and word occupancy accounting is unchanged.",
+    "status": "kept",
+    "clause": "buffered_bytes == (level * BYTES_PER_WORD)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Prefetching releases a main-storage credit.",
+    "status": "kept",
+    "clause": "(level + free_credits) == CAPACITY",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "retire_output",
+    "held": "level + o_prefetch_count",
+    "inputs": [
+     {
+      "offer": "i_ce && i_push",
+      "ready": "o_push_ready"
+     }
+    ],
+    "flush": "",
+    "name": "accepted words through main storage and output prefetch"
+   }
+  ],
+  "invariants": [
+   "level <= CAPACITY",
+   "free_credits <= CAPACITY",
+   "buffered_bytes <= BYTE_CAPACITY",
+   "buffered_bytes == ((accepted_words - o_prefetched_words) * BYTES_PER_WORD)",
+   "buffered_bytes == (level * BYTES_PER_WORD)",
+   "(level + free_credits) == CAPACITY",
+   "o_prefetch_count <= PREFETCH_DEPTH",
+   "(o_prefetched_words - retired_words) == o_prefetch_count"
+  ],
+  "child_verilog": "module endpoint_prefetch_queue #(\n    parameter integer DEPTH = 6,\n    parameter integer WORD_W = 32,\n    parameter integer COUNT_W = 32,\n    parameter integer OCC_W = $clog2(DEPTH+1)\n) (\n    input  wire                  i_clk,\n    input  wire                  i_ce,\n    input  wire                  i_valid,\n    input  wire [WORD_W-1:0]     i_word,\n    input  wire                  i_pop,\n    output wire                  o_ready,\n    output wire                  o_empty,\n    output wire [WORD_W-1:0]     o_word,\n    output reg  [OCC_W-1:0]      o_count,\n    output reg  [COUNT_W-1:0]    o_filled_words\n);\n    reg [WORD_W-1:0] entries [0:DEPTH-1];\n    wire push;\n    wire pop;\n    assign o_ready = (o_count < DEPTH);\n    assign o_empty = (o_count == {OCC_W{1'b0}});\n    assign o_word = entries[32'd0];\n    assign push = i_ce && i_valid && o_ready;\n    assign pop = i_ce && i_pop && !o_empty;\n    initial begin\n        o_count = {OCC_W{1'b0}};\n        o_filled_words = {COUNT_W{1'b0}};\n        for (integer j = 32'd0; j < DEPTH; j = j + 32'd1)\n            entries[j] = {WORD_W{1'b0}};\n    end\n    always @(posedge i_clk) begin\n        if (i_ce) begin\n            if (push)\n                o_filled_words <= o_filled_words + 1'b1;\n            case ({push, pop})\n                2'b10: o_count <= o_count + 1'b1;\n                2'b01: o_count <= o_count - 1'b1;\n                default: begin end\n            endcase\n            if (pop) begin\n                for (integer k = 32'd0; k < DEPTH-32'd1; k = k + 32'd1)\n                    entries[k] <= entries[k+32'd1];\n                entries[DEPTH-32'd1] <= {WORD_W{1'b0}};\n            end\n            if (push) begin\n                if (pop)\n                    entries[o_count-1'b1] <= i_word;\n                else\n                    entries[o_count] <= i_word;\n            end\n        end\n    end\nendmodule\n\nmodule endpoint_word_shift_fifo #(\n    parameter integer DEPTH = 32,\n    parameter integer WORD_W = 32,\n    parameter integer COUNT_W = 32,\n    parameter integer PREFETCH_DEPTH = 6\n) (\n    input  wire                  i_clk,\n    input  wire                  i_ce,\n    input  wire                  i_push,\n    input  wire                  i_pop,\n    input  wire [WORD_W-1:0]     i_word,\n    output wire [WORD_W-1:0]     o_word,\n    output wire                  o_empty,\n    output wire                  o_full,\n    output wire                  o_near_empty,\n    output wire                  o_near_full,\n    output wire                  o_push_ready,\n    output wire [$clog2(PREFETCH_DEPTH+1)-1:0] o_prefetch_count,\n    output wire [COUNT_W-1:0]    o_prefetched_words\n);\n    localparam [COUNT_W-1:0] COUNT_ZERO = {COUNT_W{1'b0}};\n    localparam [COUNT_W-1:0] COUNT_ONE = {{(COUNT_W-1){1'b0}}, 1'b1};\n    localparam [COUNT_W-1:0] CAPACITY = DEPTH;\n    localparam [COUNT_W-1:0] BYTES_PER_WORD = WORD_W / 32'd8;\n    localparam [COUNT_W-1:0] BYTE_CAPACITY = CAPACITY * BYTES_PER_WORD;\n    localparam [COUNT_W-1:0] WATERMARK = DEPTH / 32'd4;\n\n    reg [WORD_W-1:0] words [0:DEPTH-1];\n    reg [COUNT_W-1:0] level;\n    reg [COUNT_W-1:0] free_credits;\n    reg [COUNT_W-1:0] buffered_bytes;\n    reg [COUNT_W-1:0] accepted_words;\n    reg [COUNT_W-1:0] retired_words;\n    reg pv;\n\n    wire [COUNT_W-1:0] pending_words;\n    wire take_push;\n    wire take_pop;\n    wire prefetch_ready;\n    wire retire_output;\n\n    endpoint_prefetch_queue #(\n        .DEPTH(PREFETCH_DEPTH), .WORD_W(WORD_W), .COUNT_W(COUNT_W)\n    ) prefetch (\n        .i_clk(i_clk), .i_ce(i_ce), .i_valid(level != COUNT_ZERO),\n        .i_word(words[32'd0]), .i_pop(i_pop),\n        .o_ready(prefetch_ready), .o_empty(o_empty), .o_word(o_word),\n        .o_count(o_prefetch_count), .o_filled_words(o_prefetched_words)\n    );\n    assign o_push_ready = i_ce && !o_full;\n    assign retire_output = i_ce && i_pop && !o_empty;\n\n    assign pending_words = accepted_words - retired_words;\n    assign o_full = (level == CAPACITY);\n    assign o_near_empty = (pending_words <= WATERMARK);\n    assign o_near_full = (free_credits <= WATERMARK);\n\n    // Main storage refills the output buffer whenever it has room.\n    // External pops consume only words already available at the output.\n    assign take_push = i_ce && i_push && !o_full;\n    assign take_pop = i_ce && prefetch_ready && (level != COUNT_ZERO);\n\n    initial begin\n        level = COUNT_ZERO;\n        free_credits = CAPACITY;\n        buffered_bytes = COUNT_ZERO;\n        accepted_words = COUNT_ZERO;\n        retired_words = COUNT_ZERO;\n        pv = 1'b0;\n        for (integer j = 32'd0; j < DEPTH; j = j + 32'd1)\n            words[j] = {WORD_W{1'b0}};\n    end\n\n    always @(posedge i_clk) begin\n        if (i_ce) begin\n            pv <= 1'b1;\n\n            if (take_push)\n                accepted_words <= accepted_words + COUNT_ONE;\n            if (retire_output)\n                retired_words <= retired_words + COUNT_ONE;\n\n            case ({take_push, take_pop})\n                2'b10: begin\n                    level <= level + COUNT_ONE;\n                    free_credits <= free_credits - COUNT_ONE;\n                    buffered_bytes <= buffered_bytes + BYTES_PER_WORD;\n                end\n                2'b01: begin\n                    level <= level - COUNT_ONE;\n                    free_credits <= free_credits + COUNT_ONE;\n                    buffered_bytes <= buffered_bytes - BYTES_PER_WORD;\n                end\n                default: begin\n                    // Simultaneous transfer or idle preserves occupancy.\n                end\n            endcase\n\n            if (take_pop) begin\n                for (integer k = 32'd0; k < DEPTH-32'd1; k = k + 32'd1)\n                    words[k] <= words[k+32'd1];\n                words[DEPTH-32'd1] <= {WORD_W{1'b0}};\n            end\n\n            if (take_push) begin\n                if (take_pop)\n                    words[level-COUNT_ONE] <= i_word;\n                else\n                    words[level] <= i_word;\n            end\n        end\n    end\n\n    // Previous-cycle congestion and current starvation must never coexist.\n    // With one-word transfers and separated watermarks, a legal queue\n    // cannot traverse that occupancy gap in one clock.\n    always @(posedge i_clk)\n        if (pv)\n            assert (!($past(o_near_full) && o_near_empty));\nendmodule\n",
+  "new_inputs": [],
+  "parent_state_bits": 1154,
+  "child_state_bits": 1381,
+  "state_grew": true,
+  "new_identifiers": [
+   "OCC_W",
+   "PREFETCH_DEPTH",
+   "clog2",
+   "endpoint_prefetch_queue",
+   "entries",
+   "i_valid",
+   "o_count",
+   "o_filled_words",
+   "o_prefetch_count",
+   "o_prefetched_words",
+   "o_push_ready",
+   "o_ready",
+   "pop",
+   "prefetch",
+   "prefetch_ready",
+   "push",
+   "retire_output"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2026-12-31_15h59m10s_t016_d0_015_a5a53d",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 5.7,
+   "reset": null,
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/grow/proofs/2026-12-31_15h59m10s_t016_d0_015_a5a53d/nothing_lost/nothing_lost_bmc_bb83bfd8/job"
+  },
+  "freeze_check": {
+   "result": "not_checked",
+   "why": "no valid/ready pair"
+  },
+  "grade_wall_s": 148.3,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 2.225457925000228,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/grow/proofs/2026-12-31_15h59m10s_t016_d0_015_a5a53d/with/endpoint_word_shift_fifo_prove_7ddf8340/job",
+      "log_excerpt": "SBY 16:03:04 [job] engine_0.induction: ##   0:00:00  Temporal induction successful.\nSBY 16:03:04 [job] engine_0.induction: ##   0:00:00  Status: passed\nSBY 16:03:04 [job] engine_0.induction: finished (returncode=0)\nSBY 16:03:04 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY 16:03:04 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY 16:03:04 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY 16:03:04 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY 16:03:04 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY 16:03:04 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY 16:03:04 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 9..\nSBY 16:03:04 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 10..\nSBY 16:03:04 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 10..\nSBY 16:03:04 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 11..\nSBY 16:03:04 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 11..\nSBY 16:03:04 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 12..\nSBY 16:03:04 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 12..\nSBY 16:03:04 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 13..\nSBY 16:03:04 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 13..\nSBY 16:03:04 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 14..\nSBY 16:03:04 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 14..\nSBY 16:03:04 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 15..\nSBY 16:03:04 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 15..\nSBY 16:03:04 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 16..\nSBY 16:03:04 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 16..\nSBY 16:03:04 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 17..\nSBY 16:03:04 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 17..\nSBY 16:03:05 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 18..\nSBY 16:03:05 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 18..\nSBY 16:03:05 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 19..\nSBY 16:03:05 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 19..\nSBY 16:03:05 [job] engine_0.basecase: ##   0:00:01  Status: passed\nSBY 16:03:05 [job] engine_0.basecase: finished (returncode=0)\nSBY 16:03:05 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 16:03:05 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:02 (2)\nSBY 16:03:05 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:02 (2)\nSBY 16:03:05 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 16:03:05 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 16:03:05 [job] summary: engine_0 did not produce any traces\nSBY 16:03:05 [job] summary: successful proof by k-induction.\nSBY 16:03:05 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/grow/proofs/2026-12-31_15h59m10s_t016_d0_015_a5a53d/with/endpoint_word_shift_fifo_prove_7ddf8340/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 2,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 2.252009048999753,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/grow/proofs/2026-12-31_15h59m10s_t016_d0_015_a5a53d/with/endpoint_word_shift_fifo_cover_92428a0f/job",
+      "log_excerpt": "SBY 16:03:06 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 16:03:06 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at endpoint_word_shift_fifo: endpoint_word_shift_fifo.sv:188.5-188.15 (_witness_.check_cover_endpoint_word_shift_fifo_sv_188_930)\nSBY 16:03:06 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at endpoint_word_shift_fifo: endpoint_word_shift_fifo.sv:189.5-189.47 (_witness_.check_cover_endpoint_word_shift_fifo_sv_189_931)\nSBY 16:03:06 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace0.vcd\nSBY 16:03:06 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace0_tb.v\nSBY 16:03:06 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace0.smtc\nSBY 16:03:06 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace0.yw\nSBY 16:03:06 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 16:03:06 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY 16:03:06 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY 16:03:06 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY 16:03:06 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY 16:03:06 [job] engine_0: ##   0:00:00  Checking cover reachability in step 7..\nSBY 16:03:06 [job] engine_0: ##   0:00:00  Checking cover reachability in step 8..\nSBY 16:03:06 [job] engine_0: ##   0:00:00  Checking cover reachability in step 9..\nSBY 16:03:06 [job] engine_0: ##   0:00:00  Checking cover reachability in step 10..\nSBY 16:03:06 [job] engine_0: ##   0:00:00  Checking cover reachability in step 11..\nSBY 16:03:06 [job] engine_0: ##   0:00:00  Checking cover reachability in step 12..\nSBY 16:03:06 [job] engine_0: ##   0:00:00  Checking cover reachability in step 13..\nSBY 16:03:06 [job] engine_0: ##   0:00:00  Checking cover reachability in step 14..\nSBY 16:03:06 [job] engine_0: ##   0:00:00  Checking cover reachability in step 15..\nSBY 16:03:07 [job] engine_0: ##   0:00:00  Checking cover reachability in step 16..\nSBY 16:03:07 [job] engine_0: ##   0:00:01  Checking cover reachability in step 17..\nSBY 16:03:07 [job] engine_0: ##   0:00:01  Checking cover reachability in step 18..\nSBY 16:03:07 [job] engine_0: ##   0:00:01  Checking cover reachability in step 19..\nSBY 16:03:07 [job] engine_0: ##   0:00:01  Unreached cover statement at endpoint_word_shift_fifo: endpoint_word_shift_fifo.sv:190.5-190.47 (_witness_.check_cover_endpoint_word_shift_fifo_sv_190_935)\nSBY 16:03:07 [job] engine_0: ##   0:00:01  Unreached cover statement at endpoint_word_shift_fifo: endpoint_word_shift_fifo.sv:191.5-191.30 (_witness_.check_cover_endpoint_word_shift_fifo_sv_191_939)\nSBY 16:03:07 [job] engine_0: ##   0:00:01  Status: failed\nSBY 16:03:07 [job] engine_0: finished (returncode=1)\nSBY 16:03:07 [job] engine_0: Status returned by engine: FAIL\nSBY 16:03:07 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:02 (2)\nSBY 16:03:07 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:02 (2)\nSBY 16:03:07 [job] summary: engine_0 (smtbmc yices) returned FAIL\nSBY 16:03:07 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 16:03:07 [job] summary:   reached cover statement endpoint_word_shift_fifo._witness_.check_cover_endpoint_word_shift_fifo_sv_188_930 at endpoint_word_shift_fifo.sv:188.5-188.15 step 2\nSBY 16:03:07 [job] summary:   reached cover statement endpoint_word_shift_fifo._witness_.check_cover_endpoint_word_shift_fifo_sv_189_931 at endpoint_word_shift_fifo.sv:189.5-189.47 step 2\nSBY 16:03:07 [job] summary: unreached cover statements:\nSBY 16:03:07 [job] summary:   endpoint_word_shift_fifo._witness_.check_cover_endpoint_word_shift_fifo_sv_190_935 at endpoint_word_shift_fifo.sv:190.5-190.47\nSBY 16:03:07 [job] summary:   endpoint_word_shift_fifo._witness_.check_cover_endpoint_word_shift_fifo_sv_191_939 at endpoint_word_shift_fifo.sv:191.5-191.30\nSBY 16:03:07 [job] DONE (FAIL, rc=2)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/grow/proofs/2026-12-31_15h59m10s_t016_d0_015_a5a53d/with/endpoint_word_shift_fifo_cover_92428a0f/job/engine_0/trace0.vcd"
+      ],
+      "reached_covers": [
+       "pv",
+       "pv && o_near_empty && !o_near_full"
+      ],
+      "unreached_covers": [
+       "pv && o_near_full && !o_near_empty",
+       "level == CAPACITY"
+      ],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    accepted_words = 32'h00000000\n    free_credits = 32'h00000020\n    i_ce = 1\n    i_clk = 1\n    i_pop = 0\n    i_push = 0\n    i_word = 32'h00000000\n    level = 32'h00000000\n    o_empty = 1\n    o_full = 0\n    o_near_empty = 1\n    o_near_full = 0\n    o_prefetch_count = 3'h0\n    o_prefetched_words = 32'h00000000\n    o_push_ready = 1\n    o_word = 32'h00000000\n    pending_words = 32'h00000000\n    entries<0> = 32'h00000000\n    entries<1> = 32'h00000000\n    entries<2> = 32'h00000000\n    entries<3> = 32'h00000000\n    entries<4> = 32'h00000000\n    entries<5> = 32'h00000000\n    i_ce = 1\n    i_clk = 1\n    i_pop = 0\n    i_valid = 0\n    i_word = 32'h00000000\n    o_count = 3'h0\n    o_empty = 1\n    o_filled_words = 32'h00000000\n    o_ready = 1\n    o_word = 32'h00000000\n    pop = 0\n    push = 0\n    prefetch_ready = 1\n    pv = 0\n    retire_output = 0\n    retired_words = 32'h00000000\n    take_pop = 0\n    take_push = 0\n    words<00> = 32'h00000000\n    words<01> = 32'h00000000\n    words<02> = 32'h00000000\n    words<03> = 32'h00000000\n    words<04> = 32'h00000000\n    words<05> = 32'h00000000\n    words<06> = 32'h00000000\n    words<07> = 32'h00000000\n    words<08> = 32'h00000000\n    words<09> = 32'h00000000\n    words<0a> = 32'h00000000\n    words<0b> = 32'h00000000\n    words<0c> = 32'h00000000\n    words<0d> = 32'h00000000\n    words<0e> = 32'h00000000\n    words<0f> = 32'h00000000\n    words<10> = 32'h00000000\n    words<11> = 32'h00000000\n    words<12> = 32'h00000000\n    words<13> = 32'h00000000\n    words<14> = 32'h00000000\n    words<15> = 32'h00000000\n    words<16> = 32'h00000000\n    words<17> = 32'h00000000\n    words<18> = 32'h00000000\n    words<19> = 32'h00000000\n    words<1a> = 32'h00000000\n    words<1b> = 32'h00000000\n    words<1c> = 32'h00000000\n    words<1d> = 32'h00000000\n    words<1e> = 32'h00000000\n    words<1f> = 32'h00000000\n  At cover reached (step 3):\n    accepted_words = 32'h00000000\n    free_credits = 32'h00000020\n    i_ce = 0\n    i_clk = 1\n    i_pop = 0\n    i_push = 0\n    i_word = 32'h00000000\n    level = 32'h00000000\n    o_empty = 1\n    o_full = 0\n    o_near_empty = 1\n    o_near_full = 0\n    o_prefetch_count = 3'h0\n    o_prefetched_words = 32'h00000000\n    o_push_ready = 0\n    o_word = 32'h00000000\n    pending_words = 32'h00000000\n    entries<0> = 32'h00000000\n    entries<1> = 32'h00000000\n    entries<2> = 32'h00000000\n    entries<3> = 32'h00000000\n    entries<4> = 32'h00000000\n    entries<5> = 32'h00000000\n    i_ce = 0\n    i_clk = 1\n    i_pop = 0\n    i_valid = 0\n    i_word = 32'h00000000\n    o_count = 3'h0\n    o_empty = 1\n    o_filled_words = 32'h00000000\n    o_ready = 1\n    o_word = 32'h00000000\n    pop = 0\n    push = 0\n    prefetch_ready = 1\n    pv = 1\n    retire_output = 0\n    retired_words = 32'h00000000\n    take_pop = 0\n    take_push = 0\n    words<00> = 32'h00000000\n    words<01> = 32'h00000000\n    words<02> = 32'h00000000\n    words<03> = 32'h00000000\n    words<04> = 32'h00000000\n    words<05> = 32'h00000000\n    words<06> = 32'h00000000\n    words<07> = 32'h00000000\n    words<08> = 32'h00000000\n    words<09> = 32'h00000000\n    words<0a> = 32'h00000000\n    words<0b> = 32'h00000000\n    words<0c> = 32'h00000000\n    words<0d> = 32'h00000000\n    words<0e> = 32'h00000000\n    words<0f> = 32'h00000000\n    words<10> = 32'h00000000\n    words<11> = 32'h00000000\n    words<12> = 32'h00000000\n    words<13> = 32'h00000000\n    words<14> = 32'h00000000\n    words<15> = 32'h00000000\n    words<16> = 32'h00000000\n    words<17> = 32'h00000000\n    words<18> = 32'h00000000\n    words<19> = 32'h00000000\n    words<1a> = 32'h00000000\n    words<1b> = 32'h00000000\n    words<1c> = 32'h00000000\n    words<1d> = 32'h00000000\n    words<1e> = 32'h00000000\n    words<1f> = 32'h00000000",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/grow/proofs/2026-12-31_15h59m10s_t016_d0_015_a5a53d/with/endpoint_word_shift_fifo_cover_92428a0f/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 148,
+      "engine": "smtbmc yices",
+      "duration_s": 20.352085841999724,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/grow/proofs/2026-12-31_15h59m10s_t016_d0_015_a5a53d/with/endpoint_word_shift_fifo_deep_cover_13a6d98f/job",
+      "log_excerpt": "SBY 16:03:14 [job] engine_0: ##   0:00:06  Checking cover reachability in step 25..\nSBY 16:03:15 [job] engine_0: ##   0:00:06  Checking cover reachability in step 26..\nSBY 16:03:15 [job] engine_0: ##   0:00:07  Checking cover reachability in step 27..\nSBY 16:03:16 [job] engine_0: ##   0:00:08  Checking cover reachability in step 28..\nSBY 16:03:18 [job] engine_0: ##   0:00:09  Checking cover reachability in step 29..\nSBY 16:03:21 [job] engine_0: ##   0:00:12  Checking cover reachability in step 30..\nSBY 16:03:23 [job] engine_0: ##   0:00:14  Checking cover reachability in step 31..\nSBY 16:03:25 [job] engine_0: ##   0:00:16  Reached cover statement in step 31 at endpoint_word_shift_fifo: endpoint_word_shift_fifo.sv:190.5-190.47 (_witness_.check_cover_endpoint_word_shift_fifo_sv_190_935)\nSBY 16:03:25 [job] engine_0: ##   0:00:16  Writing trace to VCD file: engine_0/trace1.vcd\nSBY 16:03:25 [job] engine_0: ##   0:00:16  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY 16:03:25 [job] engine_0: ##   0:00:16  Writing trace to constraints file: engine_0/trace1.smtc\nSBY 16:03:25 [job] engine_0: ##   0:00:17  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY 16:03:25 [job] engine_0: ##   0:00:17  Checking cover reachability in step 31..\nSBY 16:03:26 [job] engine_0: ##   0:00:17  Checking cover reachability in step 32..\nSBY 16:03:26 [job] engine_0: ##   0:00:17  Checking cover reachability in step 33..\nSBY 16:03:26 [job] engine_0: ##   0:00:17  Checking cover reachability in step 34..\nSBY 16:03:26 [job] engine_0: ##   0:00:17  Checking cover reachability in step 35..\nSBY 16:03:26 [job] engine_0: ##   0:00:17  Checking cover reachability in step 36..\nSBY 16:03:26 [job] engine_0: ##   0:00:18  Checking cover reachability in step 37..\nSBY 16:03:26 [job] engine_0: ##   0:00:18  Checking cover reachability in step 38..\nSBY 16:03:27 [job] engine_0: ##   0:00:18  Checking cover reachability in step 39..\nSBY 16:03:27 [job] engine_0: ##   0:00:18  Reached cover statement in step 39 at endpoint_word_shift_fifo: endpoint_word_shift_fifo.sv:191.5-191.30 (_witness_.check_cover_endpoint_word_shift_fifo_sv_191_939)\nSBY 16:03:27 [job] engine_0: ##   0:00:18  Writing trace to VCD file: engine_0/trace2.vcd\nSBY 16:03:27 [job] engine_0: ##   0:00:19  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY 16:03:27 [job] engine_0: ##   0:00:19  Writing trace to constraints file: engine_0/trace2.smtc\nSBY 16:03:27 [job] engine_0: ##   0:00:19  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY 16:03:28 [job] engine_0: ##   0:00:19  Status: passed\nSBY 16:03:28 [job] engine_0: finished (returncode=0)\nSBY 16:03:28 [job] engine_0: Status returned by engine: pass\nSBY 16:03:28 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:20 (20)\nSBY 16:03:28 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:20 (20)\nSBY 16:03:28 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY 16:03:28 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 16:03:28 [job] summary:   reached cover statement endpoint_word_shift_fifo._witness_.check_cover_endpoint_word_shift_fifo_sv_188_930 at endpoint_word_shift_fifo.sv:188.5-188.15 step 2\nSBY 16:03:28 [job] summary:   reached cover statement endpoint_word_shift_fifo._witness_.check_cover_endpoint_word_shift_fifo_sv_189_931 at endpoint_word_shift_fifo.sv:189.5-189.47 step 2\nSBY 16:03:28 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 16:03:28 [job] summary:   reached cover statement endpoint_word_shift_fifo._witness_.check_cover_endpoint_word_shift_fifo_sv_190_935 at endpoint_word_shift_fifo.sv:190.5-190.47 step 31\nSBY 16:03:28 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY 16:03:28 [job] summary:   reached cover statement endpoint_word_shift_fifo._witness_.check_cover_endpoint_word_shift_fifo_sv_191_939 at endpoint_word_shift_fifo.sv:191.5-191.30 step 39\nSBY 16:03:28 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/grow/proofs/2026-12-31_15h59m10s_t016_d0_015_a5a53d/with/endpoint_word_shift_fifo_deep_cover_13a6d98f/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/grow/proofs/2026-12-31_15h59m10s_t016_d0_015_a5a53d/with/endpoint_word_shift_fifo_deep_cover_13a6d98f/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/grow/proofs/2026-12-31_15h59m10s_t016_d0_015_a5a53d/with/endpoint_word_shift_fifo_deep_cover_13a6d98f/job/engine_0/trace2.vcd"
+      ],
+      "reached_covers": [
+       "pv",
+       "pv && o_near_empty && !o_near_full",
+       "pv && o_near_full && !o_near_empty",
+       "level == CAPACITY"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "deep_cover: looked to depth 148; reached 2 condition(s) unreached at depth 20"
+      ],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    accepted_words = 32'h00000000\n    free_credits = 32'h00000020\n    i_ce = 1\n    i_clk = 1\n    i_pop = 0\n    i_push = 0\n    i_word = 32'h00000000\n    level = 32'h00000000\n    o_empty = 1\n    o_full = 0\n    o_near_empty = 1\n    o_near_full = 0\n    o_prefetch_count = 3'h0\n    o_prefetched_words = 32'h00000000\n    o_push_ready = 1\n    o_word = 32'h00000000\n    pending_words = 32'h00000000\n    entries<0> = 32'h00000000\n    entries<1> = 32'h00000000\n    entries<2> = 32'h00000000\n    entries<3> = 32'h00000000\n    entries<4> = 32'h00000000\n    entries<5> = 32'h00000000\n    i_ce = 1\n    i_clk = 1\n    i_pop = 0\n    i_valid = 0\n    i_word = 32'h00000000\n    o_count = 3'h0\n    o_empty = 1\n    o_filled_words = 32'h00000000\n    o_ready = 1\n    o_word = 32'h00000000\n    pop = 0\n    push = 0\n    prefetch_ready = 1\n    pv = 0\n    retire_output = 0\n    retired_words = 32'h00000000\n    take_pop = 0\n    take_push = 0\n    words<00> = 32'h00000000\n    words<01> = 32'h00000000\n    words<02> = 32'h00000000\n    words<03> = 32'h00000000\n    words<04> = 32'h00000000\n    words<05> = 32'h00000000\n    words<06> = 32'h00000000\n    words<07> = 32'h00000000\n    words<08> = 32'h00000000\n    words<09> = 32'h00000000\n    words<0a> = 32'h00000000\n    words<0b> = 32'h00000000\n    words<0c> = 32'h00000000\n    words<0d> = 32'h00000000\n    words<0e> = 32'h00000000\n    words<0f> = 32'h00000000\n    words<10> = 32'h00000000\n    words<11> = 32'h00000000\n    words<12> = 32'h00000000\n    words<13> = 32'h00000000\n    words<14> = 32'h00000000\n    words<15> = 32'h00000000\n    words<16> = 32'h00000000\n    words<17> = 32'h00000000\n    words<18> = 32'h00000000\n    words<19> = 32'h00000000\n    words<1a> = 32'h00000000\n    words<1b> = 32'h00000000\n    words<1c> = 32'h00000000\n    words<1d> = 32'h00000000\n    words<1e> = 32'h00000000\n    words<1f> = 32'h00000000\n  At cover reached (step 3):\n    accepted_words = 32'h00000000\n    free_credits = 32'h00000020\n    i_ce = 0\n    i_clk = 1\n    i_pop = 0\n    i_push = 0\n    i_word = 32'h00000000\n    level = 32'h00000000\n    o_empty = 1\n    o_full = 0\n    o_near_empty = 1\n    o_near_full = 0\n    o_prefetch_count = 3'h0\n    o_prefetched_words = 32'h00000000\n    o_push_ready = 0\n    o_word = 32'h00000000\n    pending_words = 32'h00000000\n    entries<0> = 32'h00000000\n    entries<1> = 32'h00000000\n    entries<2> = 32'h00000000\n    entries<3> = 32'h00000000\n    entries<4> = 32'h00000000\n    entries<5> = 32'h00000000\n    i_ce = 0\n    i_clk = 1\n    i_pop = 0\n    i_valid = 0\n    i_word = 32'h00000000\n    o_count = 3'h0\n    o_empty = 1\n    o_filled_words = 32'h00000000\n    o_ready = 1\n    o_word = 32'h00000000\n    pop = 0\n    push = 0\n    prefetch_ready = 1\n    pv = 1\n    retire_output = 0\n    retired_words = 32'h00000000\n    take_pop = 0\n    take_push = 0\n    words<00> = 32'h00000000\n    words<01> = 32'h00000000\n    words<02> = 32'h00000000\n    words<03> = 32'h00000000\n    words<04> = 32'h00000000\n    words<05> = 32'h00000000\n    words<06> = 32'h00000000\n    words<07> = 32'h00000000\n    words<08> = 32'h00000000\n    words<09> = 32'h00000000\n    words<0a> = 32'h00000000\n    words<0b> = 32'h00000000\n    words<0c> = 32'h00000000\n    words<0d> = 32'h00000000\n    words<0e> = 32'h00000000\n    words<0f> = 32'h00000000\n    words<10> = 32'h00000000\n    words<11> = 32'h00000000\n    words<12> = 32'h00000000\n    words<13> = 32'h00000000\n    words<14> = 32'h00000000\n    words<15> = 32'h00000000\n    words<16> = 32'h00000000\n    words<17> = 32'h00000000\n    words<18> = 32'h00000000\n    words<19> = 32'h00000000\n    words<1a> = 32'h00000000\n    words<1b> = 32'h00000000\n    words<1c> = 32'h00000000\n    words<1d> = 32'h00000000\n    words<1e> = 32'h00000000\n    words<1f> = 32'h00000000",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/grow/proofs/2026-12-31_15h59m10s_t016_d0_015_a5a53d/with/endpoint_word_shift_fifo_deep_cover_13a6d98f/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 4,
+    "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 4,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 1.468849586000033,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/grow/proofs/2026-12-31_15h59m10s_t016_d0_015_a5a53d/without/endpoint_word_shift_fifo_prove_d02f7576/job",
+      "log_excerpt": "SBY 16:03:29 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY 16:03:29 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 11..\nSBY 16:03:29 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY 16:03:29 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 12..\nSBY 16:03:29 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 12..\nSBY 16:03:29 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 16:03:29 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 13..\nSBY 16:03:29 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 13..\nSBY 16:03:29 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 16:03:29 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 16:03:29 [job] engine_0.induction: ##   0:00:00  Assert failed in endpoint_word_shift_fifo: endpoint_word_shift_fifo.sv:174.13-174.59 (_witness_.check_assert_endpoint_word_shift_fifo_sv_174_870)\nSBY 16:03:29 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 16:03:29 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 14..\nSBY 16:03:29 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 14..\nSBY 16:03:29 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 15..\nSBY 16:03:29 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 15..\nSBY 16:03:29 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 16..\nSBY 16:03:29 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 16..\nSBY 16:03:29 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 17..\nSBY 16:03:29 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 17..\nSBY 16:03:29 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 18..\nSBY 16:03:29 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 18..\nSBY 16:03:29 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 16:03:29 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 19..\nSBY 16:03:29 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 19..\nSBY 16:03:29 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 16:03:29 [job] engine_0.basecase: ##   0:00:00  Status: passed\nSBY 16:03:29 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 16:03:29 [job] engine_0.basecase: finished (returncode=0)\nSBY 16:03:29 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 16:03:29 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY 16:03:29 [job] engine_0.induction: finished (returncode=1)\nSBY 16:03:29 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 16:03:29 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 16:03:29 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 16:03:29 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 16:03:29 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 16:03:29 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 16:03:29 [job] summary:   failed assertion endpoint_word_shift_fifo._witness_.check_assert_endpoint_word_shift_fifo_sv_174_870 at endpoint_word_shift_fifo.sv:174.13-174.59\nSBY 16:03:29 [job] DONE (UNKNOWN, rc=4)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/grow/proofs/2026-12-31_15h59m10s_t016_d0_015_a5a53d/without/endpoint_word_shift_fifo_prove_d02f7576/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "vacuity_check: not_applicable (no antecedent)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       174
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    anyinit_procdff_1885 = 1\n    accepted_words = 32'h00000000\n    free_credits = 32'h00000000\n    i_ce = 0\n    i_clk = 1\n    i_pop = 0\n    i_push = 0\n    i_word = 32'h00000000\n    level = 32'h00000000\n    o_empty = 1\n    o_full = 0\n    o_near_empty = 1\n    o_near_full = 1\n    o_prefetch_count = 3'h0\n    o_prefetched_words = 32'h00000000\n    o_push_ready = 0\n    o_word = 32'h00000000\n    pending_words = 32'h00000000\n    entries<0> = 32'h00000000\n    entries<1> = 32'h00000000\n    entries<2> = 32'h00000000\n    entries<3> = 32'h00000000\n    entries<4> = 32'h00000000\n    entries<5> = 32'h00000000\n    i_ce = 0\n    i_clk = 1\n    i_pop = 0\n    i_valid = 0\n    i_word = 32'h00000000\n    o_count = 3'h0\n    o_empty = 1\n    o_filled_words = 32'h00000000\n    o_ready = 1\n    o_word = 32'h00000000\n    pop = 0\n    push = 0\n    prefetch_ready = 1\n    pv = 0\n    retire_output = 0\n    retired_words = 32'h00000000\n    take_pop = 0\n    take_push = 0\n    words<00> = 32'h00000000\n    words<01> = 32'h00000000\n    words<02> = 32'h00000000\n    words<03> = 32'h00000000\n    words<04> = 32'h00000000\n    words<05> = 32'h00000000\n    words<06> = 32'h00000000\n    words<07> = 32'h00000000\n    words<08> = 32'h00000000\n    words<09> = 32'h00000000\n    words<0a> = 32'h00000000\n    words<0b> = 32'h00000000\n    words<0c> = 32'h00000000\n    words<0d> = 32'h00000000\n    words<0e> = 32'h00000000\n    words<0f> = 32'h00000000\n    words<10> = 32'h00000000\n    words<11> = 32'h00000000\n    words<12> = 32'h00000000\n    words<13> = 32'h00000000\n    words<14> = 32'h00000000\n    words<15> = 32'h00000000\n    words<16> = 32'h00000000\n    words<17> = 32'h00000000\n    words<18> = 32'h00000000\n    words<19> = 32'h00000000\n    words<1a> = 32'h00000000\n    words<1b> = 32'h00000000\n    words<1c> = 32'h00000000\n    words<1d> = 32'h00000000\n    words<1e> = 32'h00000000\n    words<1f> = 32'h00000000\n  At failure (step 21):\n    anyinit_procdff_1885 = 1\n    accepted_words = 32'h00000000\n    free_credits = 32'h00000000\n    i_ce = 0\n    i_clk = 1\n    i_pop = 0\n    i_push = 0\n    i_word = 32'h00000000\n    level = 32'h00000000\n    o_empty = 1\n    o_full = 0\n    o_near_empty = 1\n    o_near_full = 1\n    o_prefetch_count = 3'h0\n    o_prefetched_words = 32'h00000000\n    o_push_ready = 0\n    o_word = 32'h00000000\n    pending_words = 32'h00000000\n    entries<0> = 32'h00000000\n    entries<1> = 32'h00000000\n    entries<2> = 32'h00000000\n    entries<3> = 32'h00000000\n    entries<4> = 32'h00000000\n    entries<5> = 32'h00000000\n    i_ce = 0\n    i_clk = 1\n    i_pop = 0\n    i_valid = 0\n    i_word = 32'h00000000\n    o_count = 3'h0\n    o_empty = 1\n    o_filled_words = 32'h00000000\n    o_ready = 1\n    o_word = 32'h00000000\n    pop = 0\n    push = 0\n    prefetch_ready = 1\n    pv = 1\n    retire_output = 0\n    retired_words = 32'h00000000\n    take_pop = 0\n    take_push = 0\n    words<00> = 32'h00000000\n    words<01> = 32'h00000000\n    words<02> = 32'h00000000\n    words<03> = 32'h00000000\n    words<04> = 32'h00000000\n    words<05> = 32'h00000000\n    words<06> = 32'h00000000\n    words<07> = 32'h00000000\n    words<08> = 32'h00000000\n    words<09> = 32'h00000000\n    words<0a> = 32'h00000000\n    words<0b> = 32'h00000000\n    words<0c> = 32'h00000000\n    words<0d> = 32'h00000000\n    words<0e> = 32'h00000000\n    words<0f> = 32'h00000000\n    words<10> = 32'h00000000\n    words<11> = 32'h00000000\n    words<12> = 32'h00000000\n    words<13> = 32'h00000000\n    words<14> = 32'h00000000\n    words<15> = 32'h00000000\n    words<16> = 32'h00000000\n    words<17> = 32'h00000000\n    words<18> = 32'h00000000\n    words<19> = 32'h00000000\n    words<1a> = 32'h00000000\n    words<1b> = 32'h00000000\n    words<1c> = 32'h00000000\n    words<1d> = 32'h00000000\n    words<1e> = 32'h00000000\n    words<1f> = 32'h00000000",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/grow/proofs/2026-12-31_15h59m10s_t016_d0_015_a5a53d/without/endpoint_word_shift_fifo_prove_d02f7576/job/logfile.txt"
+     },
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "abc pdr",
+      "duration_s": 121.60308877300031,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/grow/proofs/2026-12-31_15h59m10s_t016_d0_015_a5a53d/without/endpoint_word_shift_fifo_pdr2nd_prove_3e196713/job",
+      "log_excerpt": "SBY 16:05:18 [job] engine_0: 25 : ... 439 619 718 838 933 1263 1360 1475 1640 1849 1941 1777 ~36      27    34     44.12 sec  T/O =  0  PRV =  0\nSBY 16:05:19 [job] engine_0: 25 : ... 439 620 720 841 934 1263 1363 1482 1643 1856 1957 1796 ~36      27    34     44.25 sec  T/O =  0  PRV =  0\nSBY 16:05:19 [job] engine_0: 25 : ... 447 633 740 861 935 1263 1363 1482 1643 1856 1957 1796 ~36      46    34     44.47 sec  T/O =  0  PRV =  0\nSBY 16:05:19 [job] engine_0: 25 : ... 447 633 741 878 972 1285 1364 1482 1643 1856 1957 1796 ~36      60    34     44.75 sec  T/O =  0  PRV =  0\nSBY 16:05:19 [job] engine_0: 25 : ... 447 634 742 884 992 1320 1369 1482 1643 1856 1957 1796 ~36      76    34     44.98 sec  T/O =  0  PRV =  0\nSBY 16:05:20 [job] engine_0: 25 : ... 447 634 742 884 993 1330 1431 1489 1643 1856 1957 1796 ~36      90    34     45.28 sec  T/O =  0  PRV =  0\nSBY 16:05:20 [job] engine_0: 25 : ... 453 642 754 899 1011 1341 1434 1489 1643 1856 1957 1796 ~36    108    34     45.61 sec  T/O =  0  PRV =  0\nSBY 16:05:20 [job] engine_0: 25 : ... 453 642 754 902 1019 1359 1468 1511 1643 1856 1957 1796 ~36    123    34     45.92 sec  T/O =  0  PRV =  0\nSBY 16:05:21 [job] engine_0: 25 : ... 453 642 754 902 1019 1360 1480 1577 1644 1856 1957 1796 ~36    130    34     46.22 sec  T/O =  0  PRV =  0\nSBY 16:05:21 [job] engine_0: 25 : ... 455 646 760 908 1019 1360 1480 1601 1663 1857 1957 1796 ~36    145    34     46.45 sec  T/O =  0  PRV =  0\nSBY 16:05:21 [job] engine_0: 25 : ... 455 646 763 926 1047 1383 1480 1601 1663 1857 1957 1796 ~36    165    34     46.69 sec  T/O =  0  PRV =  0\nSBY 16:05:21 [job] engine_0: 25 : ... 455 647 766 932 1057 1402 1508 1602 1663 1857 1957 1796 ~36    179    34     46.93 sec  T/O =  0  PRV =  0\nSBY 16:05:21 [job] engine_0: 25 : ... 455 649 768 937 1067 1419 1533 1610 1663 1857 1957 1796 ~36    195    34     47.15 sec  T/O =  0  PRV =  0\nSBY 16:05:22 [job] engine_0: 25 : ... 455 649 768 937 1067 1419 1535 1651 1692 1858 1957 1796 ~36    189    34     47.34 sec  T/O =  0  PRV =  0\nSBY 16:05:22 [job] engine_0: 25 : ... 455 649 768 937 1067 1419 1535 1666 1740 1858 1957 1796 ~36    191    34     47.52 sec  T/O =  0  PRV =  0\nSBY 16:05:22 [job] engine_0: 25 : ... 467 652 769 937 1068 1419 1535 1676 1763 1858 1957 1796 ~36    212    34     47.76 sec  T/O =  0  PRV =  0\nSBY 16:05:22 [job] engine_0: 25 : ... 472 667 800 950 1069 1419 1535 1676 1763 1858 1957 1796 ~36    227    34     48.06 sec  T/O =  0  PRV =  0\nSBY 16:05:23 [job] engine_0: 25 : ... 472 669 814 991 1083 1419 1535 1676 1763 1858 1957 1796 ~36    252    34     48.38 sec  T/O =  0  PRV =  0\nSBY 16:05:23 [job] engine_0: 25 : ... 669 815 1007 1141 1426 1535 1676 1763 1858 1957 1796 ~36       266    34     48.72 sec  T/O =  0  PRV =  0\nSBY 16:05:23 [job] engine_0: 25 : ... 669 815 1007 1154 1494 1540 1676 1763 1858 1957 1796 ~36       278    34     49.13 sec  T/O =  0  PRV =  0\nSBY 16:05:24 [job] engine_0: 25 : ... 669 816 1015 1169 1520 1566 1676 1763 1858 1957 1796 ~36       300    34     49.47 sec  T/O =  0  PRV =  0\nSBY 16:05:24 [job] engine_0: 25 : ... 669 816 1015 1172 1537 1626 1677 1763 1858 1957 1796 ~36       319    34     49.81 sec  T/O =  0  PRV =  0\nSBY 16:05:24 [job] engine_0: 25 : ... 669 816 1015 1172 1542 1671 1706 1763 1858 1957 1796 ~36       328    34     50.15 sec  T/O =  0  PRV =  0\nSBY 16:05:25 [job] engine_0: 25 : ... 669 816 1015 1172 1542 1677 1790 1766 1858 1957 1796 ~36       333    34     50.49 sec  T/O =  0  PRV =  0\nSBY 16:05:25 [job] engine_0: 25 : ... 669 816 1017 1181 1554 1691 1821 1772 1858 1957 1796 ~36       357    34     50.84 sec  T/O =  0  PRV =  0\nSBY 16:05:25 [job] engine_0: 25 : ... 669 816 1017 1184 1566 1719 1851 1773 1858 1957 1796 ~36       381    34     51.17 sec  T/O =  0  PRV =  0\nSBY 16:05:26 [job] engine_0: 25 : ... 669 816 1017 1184 1566 1720 1879 1819 1858 1957 1796 ~36       406    34     51.47 sec  T/O =  0  PRV =  0\nSBY 16:05:26 [job] engine_0: 25 : ... 669 816 1017 1184 1570 1732 1897 1856 1865 1957 1796 ~36       426    34     51.82 sec  T/O =  0  PRV =  0\nSBY 16:05:26 [job] engine_0: 25 : ... 669 816 1017 1184 1570 1732 1900 1940 1868 1957 1796 ~36       429    34     52.12 sec  T/O =  0  PRV =  0\nSBY 16:05:27 [job] engine_0: 25 : ... 669 817 1021 1186 1570 1733 1905 1995 1871 1957 1796 ~36       426    34     52.41 sec  T/O =  0  PRV =  0\nSBY 16:05:27 [job] engine_0: 25 : ... 669 817 1023 1200 1589 1738 1905 1995 1871 1957 1796 ~36       436    34     52.60 sec  T/O =  0  PRV =  0\nSBY 16:05:27 [job] engine_0: Timing out on output 0 in frame 25 (retrying in next anytime pass).\nSBY 16:05:27 [job] engine_0: 25 : ... 669 817 1023 1200 1589 1738 1905 1995 1871 1957 1796 ~36         0    34     52.60 sec  T/O =  1  PRV =  0\nSBY 16:05:31 [job] Reached TIMEOUT (120 seconds). Terminating all subprocesses.\nSBY 16:05:31 [job] engine_0: terminating process\nSBY 16:05:31 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:02:01 (121)\nSBY 16:05:31 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 16:05:31 [job] summary: engine_0 (abc pdr) did not return a status\nSBY 16:05:31 [job] summary: engine_0 did not produce any traces\nSBY 16:05:31 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "pdr_second_opinion: inconclusive (rc=8) - NOT_INDUCTIVE retained; safe error direction is yield, not contamination"
+      ],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/grow/proofs/2026-12-31_15h59m10s_t016_d0_015_a5a53d/without/endpoint_word_shift_fifo_pdr2nd_prove_3e196713/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "new_shapes": [
+   "( id - id ) == id"
+  ],
+  "grew_by": 0.775,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2026-12-31_run6_d1_006",
+  "label": "weak",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 4968,
+   "output": 167
+  },
+  "stop": "ok",
+  "parent_key": "2026-12-31_run6_d0_015",
+  "parent_label": "weak",
+  "reason": "The step adds another buffer on the same FIFO path, with helper facts that track only occupancy and transfer counts rather than stored data.",
+  "concern": "A full prefetch queue stalls main-storage transfers without losing data, and simultaneous insertion and removal preserve word order.",
+  "stored_data_facts": false,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "Shift-register FIFO: Stores entries in a chain of registers that all shift toward the output on each pop, with new data written at the position given by a fill-level register."
+ ],
+ "parents": [
+  {
+   "id": "2026-12-31_run6_d0_015",
+   "invariants": [
+    "level <= CAPACITY",
+    "free_credits <= CAPACITY",
+    "buffered_bytes <= BYTE_CAPACITY",
+    "buffered_bytes == ((accepted_words - retired_words) * BYTES_PER_WORD)",
+    "buffered_bytes == (level * BYTES_PER_WORD)",
+    "(level + free_credits) == CAPACITY"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2026-12-31_run6_d0_015",
+  "verilog": "module endpoint_word_shift_fifo #(\n    parameter integer DEPTH = 32,\n    parameter integer WORD_W = 32,\n    parameter integer COUNT_W = 32\n) (\n    input  wire                  i_clk,\n    input  wire                  i_ce,\n    input  wire                  i_push,\n    input  wire                  i_pop,\n    input  wire [WORD_W-1:0]     i_word,\n    output wire [WORD_W-1:0]     o_word,\n    output wire                  o_empty,\n    output wire                  o_full,\n    output wire                  o_near_empty,\n    output wire                  o_near_full\n);\n    localparam [COUNT_W-1:0] COUNT_ZERO = {COUNT_W{1'b0}};\n    localparam [COUNT_W-1:0] COUNT_ONE = {{(COUNT_W-1){1'b0}}, 1'b1};\n    localparam [COUNT_W-1:0] CAPACITY = DEPTH;\n    localparam [COUNT_W-1:0] BYTES_PER_WORD = WORD_W / 32'd8;\n    localparam [COUNT_W-1:0] BYTE_CAPACITY = CAPACITY * BYTES_PER_WORD;\n    localparam [COUNT_W-1:0] WATERMARK = DEPTH / 32'd4;\n\n    reg [WORD_W-1:0] words [0:DEPTH-1];\n    reg [COUNT_W-1:0] level;\n    reg [COUNT_W-1:0] free_credits;\n    reg [COUNT_W-1:0] buffered_bytes;\n    reg [COUNT_W-1:0] accepted_words;\n    reg [COUNT_W-1:0] retired_words;\n    reg pv;\n\n    wire [COUNT_W-1:0] pending_words;\n    wire take_push;\n    wire take_pop;\n\n    assign pending_words = accepted_words - retired_words;\n    assign o_word = words[32'd0];\n    assign o_empty = (level == COUNT_ZERO);\n    assign o_full = (level == CAPACITY);\n    assign o_near_empty = (pending_words <= WATERMARK);\n    assign o_near_full = (free_credits <= WATERMARK);\n\n    // Commands are sampled only on enabled edges. Full refuses a push;\n    // empty refuses a pop. No ready/valid handshake is used.\n    assign take_push = i_ce && i_push && !o_full;\n    assign take_pop = i_ce && i_pop && !o_empty;\n\n    initial begin\n        level = COUNT_ZERO;\n        free_credits = CAPACITY;\n        buffered_bytes = COUNT_ZERO;\n        accepted_words = COUNT_ZERO;\n        retired_words = COUNT_ZERO;\n        pv = 1'b0;\n        for (integer j = 32'd0; j < DEPTH; j = j + 32'd1)\n            words[j] = {WORD_W{1'b0}};\n    end\n\n    always @(posedge i_clk) begin\n        if (i_ce) begin\n            pv <= 1'b1;\n\n            if (take_push)\n                accepted_words <= accepted_words + COUNT_ONE;\n            if (take_pop)\n                retired_words <= retired_words + COUNT_ONE;\n\n            case ({take_push, take_pop})\n                2'b10: begin\n                    level <= level + COUNT_ONE;\n                    free_credits <= free_credits - COUNT_ONE;\n                    buffered_bytes <= buffered_bytes + BYTES_PER_WORD;\n                end\n                2'b01: begin\n                    level <= level - COUNT_ONE;\n                    free_credits <= free_credits + COUNT_ONE;\n                    buffered_bytes <= buffered_bytes - BYTES_PER_WORD;\n                end\n                default: begin\n                    // Simultaneous transfer or idle preserves occupancy.\n                end\n            endcase\n\n            if (take_pop) begin\n                for (integer k = 32'd0; k < DEPTH-32'd1; k = k + 32'd1)\n                    words[k] <= words[k+32'd1];\n                words[DEPTH-32'd1] <= {WORD_W{1'b0}};\n            end\n\n            if (take_push) begin\n                if (take_pop)\n                    words[level-COUNT_ONE] <= i_word;\n                else\n                    words[level] <= i_word;\n            end\n        end\n    end\n\n    // Previous-cycle congestion and current starvation must never coexist.\n    // With one-word transfers and separated watermarks, a legal queue\n    // cannot traverse that occupancy gap in one clock.\n    always @(posedge i_clk)\n        if (pv)\n            assert (!($past(o_near_full) && o_near_empty));\nendmodule\n"
+ },
+ "closest_logic": [
+  {
+   "id": "2026-12-31_run6_d0_015",
+   "verilog": "module endpoint_word_shift_fifo #(\n    parameter integer DEPTH = 32,\n    parameter integer WORD_W = 32,\n    parameter integer COUNT_W = 32\n) (\n    input  wire                  i_clk,\n    input  wire                  i_ce,\n    input  wire                  i_push,\n    input  wire                  i_pop,\n    input  wire [WORD_W-1:0]     i_word,\n    output wire [WORD_W-1:0]     o_word,\n    output wire                  o_empty,\n    output wire                  o_full,\n    output wire                  o_near_empty,\n    output wire                  o_near_full\n);\n    localparam [COUNT_W-1:0] COUNT_ZERO = {COUNT_W{1'b0}};\n    localparam [COUNT_W-1:0] COUNT_ONE = {{(COUNT_W-1){1'b0}}, 1'b1};\n    localparam [COUNT_W-1:0] CAPACITY = DEPTH;\n    localparam [COUNT_W-1:0] BYTES_PER_WORD = WORD_W / 32'd8;\n    localparam [COUNT_W-1:0] BYTE_CAPACITY = CAPACITY * BYTES_PER_WORD;\n    localparam [COUNT_W-1:0] WATERMARK = DEPTH / 32'd4;\n\n    reg [WORD_W-1:0] words [0:DEPTH-1];\n    reg [COUNT_W-1:0] level;\n    reg [COUNT_W-1:0] free_credits;\n    reg [COUNT_W-1:0] buffered_bytes;\n    reg [COUNT_W-1:0] accepted_words;\n    reg [COUNT_W-1:0] retired_words;\n    reg pv;\n\n    wire [COUNT_W-1:0] pending_words;\n    wire take_push;\n    wire take_pop;\n\n    assign pending_words = accepted_words - retired_words;\n    assign o_word = words[32'd0];\n    assign o_empty = (level == COUNT_ZERO);\n    assign o_full = (level == CAPACITY);\n    assign o_near_empty = (pending_words <= WATERMARK);\n    assign o_near_full = (free_credits <= WATERMARK);\n\n    // Commands are sampled only on enabled edges. Full refuses a push;\n    // empty refuses a pop. No ready/valid handshake is used.\n    assign take_push = i_ce && i_push && !o_full;\n    assign take_pop = i_ce && i_pop && !o_empty;\n\n    initial begin\n        level = COUNT_ZERO;\n        free_credits = CAPACITY;\n        buffered_bytes = COUNT_ZERO;\n        accepted_words = COUNT_ZERO;\n        retired_words = COUNT_ZERO;\n        pv = 1'b0;\n        for (integer j = 32'd0; j < DEPTH; j = j + 32'd1)\n            words[j] = {WORD_W{1'b0}};\n    end\n\n    always @(posedge i_clk) begin\n        if (i_ce) begin\n            pv <= 1'b1;\n\n            if (take_push)\n                accepted_words <= accepted_words + COUNT_ONE;\n            if (take_pop)\n                retired_words <= retired_words + COUNT_ONE;\n\n            case ({take_push, take_pop})\n                2'b10: begin\n                    level <= level + COUNT_ONE;\n                    free_credits <= free_credits - COUNT_ONE;\n                    buffered_bytes <= buffered_bytes + BYTES_PER_WORD;\n                end\n                2'b01: begin\n                    level <= level - COUNT_ONE;\n                    free_credits <= free_credits + COUNT_ONE;\n                    buffered_bytes <= buffered_bytes - BYTES_PER_WORD;\n                end\n                default: begin\n                    // Simultaneous transfer or idle preserves occupancy.\n                end\n            endcase\n\n            if (take_pop) begin\n                for (integer k = 32'd0; k < DEPTH-32'd1; k = k + 32'd1)\n                    words[k] <= words[k+32'd1];\n                words[DEPTH-32'd1] <= {WORD_W{1'b0}};\n            end\n\n            if (take_push) begin\n                if (take_pop)\n                    words[level-COUNT_ONE] <= i_word;\n                else\n                    words[level] <= i_word;\n            end\n        end\n    end\n\n    // Previous-cycle congestion and current starvation must never coexist.\n    // With one-word transfers and separated watermarks, a legal queue\n    // cannot traverse that occupancy gap in one clock.\n    always @(posedge i_clk)\n        if (pv)\n            assert (!($past(o_near_full) && o_near_empty));\nendmodule\n",
+   "top_module": "endpoint_word_shift_fifo"
+  }
+ ]
+}

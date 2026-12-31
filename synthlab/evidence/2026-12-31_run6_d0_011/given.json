@@ -1,0 +1,382 @@
+{
+ "row": {
+  "id": "2026-12-31_run6_d0_011",
+  "generation": 0,
+  "parent": null,
+  "source_run_id": "2026-12-31_14h40m57s",
+  "source_attempt": 3,
+  "prompt_version": "nocap+size-params+plain-facts+no-async-reset-reads+explanation-after-design+senders-told-to-wait+items-delivered-unaided",
+  "readme_id": "SymbiFlow/sphinxcontrib-hdl-diagrams",
+  "construct": "Multi-port register file: Provides several simultaneous read ports and one or more write ports over an array of addressable registers.",
+  "style": "state the property as a no-change check using $stable: when a guard signal did not change, some other state must not have changed either",
+  "pattern": "Bounded Response, safety form: once a request is accepted a countdown register guarantees completion within k cycles; assert that the countdown never expires while the request is still outstanding",
+  "scope": "globally: the property applies in every reachable state, with no arming register",
+  "top_module": "diagram_label_scan_rf",
+  "clock": "clk",
+  "antecedents": [
+   "past_valid && busy && $stable(busy)"
+  ],
+  "sanity_covers": [
+   "busy && countdown == 16'd3",
+   "result_pending && !busy",
+   "origin == 16'hFFFF && busy && countdown == 16'd1"
+  ],
+  "verilog": "module diagram_label_scan_rf #(\n    parameter integer DEPTH = 32'd4,\n    parameter integer ADDR_W = (DEPTH <= 32'd1) ? 32'd1 : $clog2(DEPTH)\n) (\n    input  wire                  clk,\n    input  wire                  i_ce,\n\n    input  wire                  cfg_valid,\n    output wire                  cfg_ready,\n    input  wire [ADDR_W-1:0]     cfg_addr,\n    input  wire [15:0]           cfg_word,\n    input  wire [15:0]           cfg_origin,\n\n    input  wire [ADDR_W-1:0]     read_a_addr,\n    input  wire [ADDR_W-1:0]     read_b_addr,\n    output wire [15:0]           read_a_data,\n    output wire [15:0]           read_b_data,\n\n    input  wire                  req_valid,\n    output wire                  req_ready,\n    output reg                   busy,\n\n    output wire                  out_valid,\n    input  wire                  out_ready,\n    output reg  [15:0]           out_label\n);\n    localparam integer LOW_COUNT = DEPTH / 32'd2;\n    localparam [15:0] SCAN_CYCLES = DEPTH;\n    localparam [15:0] LAST_OFFSET = SCAN_CYCLES - 16'd1;\n\n    // One addressed synchronous write port and two independent asynchronous\n    // read ports. Dedicated reduction taps also read the label contributions.\n    reg [15:0] label_rf [0:DEPTH-1];\n    reg [15:0] partial_lo;\n    reg [15:0] partial_hi;\n    reg [15:0] cached_total;\n    reg [15:0] origin;\n\n    reg [15:0] cursor;\n    reg [15:0] countdown;\n    reg        result_pending;\n    reg        past_valid;\n\n    reg [15:0] raw_lo;\n    reg [15:0] raw_hi;\n    integer r;\n    integer init_index;\n\n    initial begin\n        for (init_index = 32'd0; init_index < DEPTH;\n             init_index = init_index + 32'd1)\n            label_rf[init_index] = 16'd0;\n        partial_lo    = 16'd0;\n        partial_hi    = 16'd0;\n        cached_total  = 16'd0;\n        origin        = 16'd0;\n        cursor        = 16'd0;\n        countdown     = 16'd0;\n        busy          = 1'b0;\n        result_pending = 1'b0;\n        past_valid    = 1'b0;\n        out_label     = 16'd0;\n    end\n\n    assign read_a_data = (read_a_addr < DEPTH)\n                       ? label_rf[read_a_addr] : 16'd0;\n    assign read_b_data = (read_b_addr < DEPTH)\n                       ? label_rf[read_b_addr] : 16'd0;\n\n    always @(*) begin\n        raw_lo = 16'd0;\n        raw_hi = 16'd0;\n        for (r = 32'd0; r < DEPTH; r = r + 32'd1) begin\n            if (r < LOW_COUNT)\n                raw_lo = raw_lo + label_rf[r];\n            else\n                raw_hi = raw_hi + label_rf[r];\n        end\n    end\n\n    wire [15:0] old_cfg_word = (cfg_addr < DEPTH)\n                            ? label_rf[cfg_addr] : 16'd0;\n    wire [15:0] write_delta = cfg_word - old_cfg_word;\n    wire [15:0] terminal_label = origin + raw_lo + raw_hi + LAST_OFFSET;\n    wire deadline_zero = (countdown == 16'd0);\n\n    // Configuration has priority over a new scan. Neither is accepted while\n    // a scan or an unread result occupies the engine.\n    assign cfg_ready = i_ce && !busy && !result_pending\n                     && (cfg_addr < DEPTH);\n    assign req_ready = i_ce && !busy && !result_pending && !cfg_valid;\n\n    // Transfers are qualified by i_ce on both interfaces. A finished result\n    // is presented independently of out_ready and retained until consumed.\n    assign out_valid = i_ce && result_pending;\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            past_valid <= 1'b1;\n\n            if (result_pending && out_ready)\n                result_pending <= 1'b0;\n\n            if (cfg_valid && cfg_ready) begin\n                label_rf[cfg_addr] <= cfg_word;\n                origin <= cfg_origin;\n                cached_total <= cached_total + write_delta;\n                if (cfg_addr < LOW_COUNT)\n                    partial_lo <= partial_lo + write_delta;\n                else\n                    partial_hi <= partial_hi + write_delta;\n            end else if (req_valid && req_ready) begin\n                // Visit DEPTH consecutive labels, starting at the cached\n                // aggregate coordinate. Arithmetic is modulo 2^16.\n                busy <= 1'b1;\n                cursor <= origin + cached_total;\n                countdown <= SCAN_CYCLES;\n            end else if (busy && countdown != 16'd0) begin\n                countdown <= countdown - 16'd1;\n                if (cursor == terminal_label) begin\n                    busy <= 1'b0;\n                    result_pending <= 1'b1;\n                    out_label <= cursor;\n                end else begin\n                    cursor <= cursor + 16'd1;\n                end\n            end\n        end\n    end\n\n    // A request receives SCAN_CYCLES enabled scan cycles. While the same\n    // request remains outstanding, its deadline-zero state cannot change.\n    always @(posedge clk) begin\n        if (past_valid && busy && $stable(busy))\n            assert ($stable(deadline_zero));\n    end\nendmodule",
+  "property": [
+   "$stable(deadline_zero)"
+  ],
+  "invariants": [
+   "partial_lo == raw_lo",
+   "partial_hi == raw_hi",
+   "cached_total == partial_lo + partial_hi",
+   "!busy || (cursor + countdown == origin + cached_total + SCAN_CYCLES)",
+   "countdown <= SCAN_CYCLES"
+  ],
+  "metrics": {
+   "state_bits": 149,
+   "coi_ratio": 0.175,
+   "pdr_wall_s": null,
+   "engine_alone": "not_tried",
+   "clause_count": 5,
+   "invariant_templates": [
+    "id == id",
+    "id == id",
+    "id == id + id",
+    "! id || ( id + id == id + id + id )",
+    "id <= id"
+   ]
+  },
+  "constructs_file": "kinds_after_0.txt",
+  "scale": "Make the design's counters and data words 16-bit (wider only where a count needs more); if it stores several items, give that storage 4 entries.",
+  "seed_weights": "even",
+  "model": "openai:gpt-6.1-sol",
+  "trait": "a register loaded from an input: load one register from an input port - a limit, a starting value or a configuration - at reset or when a load command is high, so its value is not fixed and the property and the invariants must hold for every value it can take; it still gets an initial value, which a load replaces, and it keeps its value between loads, including while the design idles.",
+  "parent2": null
+ },
+ "record": {
+  "run_id": "2026-12-31_14h40m57s",
+  "cmd": "pilot",
+  "attempt": 3,
+  "graded": true,
+  "timestamp": "2026-12-31T14:40:57.293556+00:00",
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "served_model": null,
+  "temperature": "n/a: removed from the API on this model; effort + seed rotation are the diversity knobs",
+  "prompt_version": "nocap+size-params+plain-facts+no-async-reset-reads+explanation-after-design+senders-told-to-wait+items-delivered-unaided",
+  "readme_id": "SymbiFlow/sphinxcontrib-hdl-diagrams",
+  "construct": "Multi-port register file: Provides several simultaneous read ports and one or more write ports over an array of addressable registers.",
+  "style": "state the property as a no-change check using $stable: when a guard signal did not change, some other state must not have changed either",
+  "pattern": "Bounded Response, safety form: once a request is accepted a countdown register guarantees completion within k cycles; assert that the countdown never expires while the request is still outstanding",
+  "scope": "globally: the property applies in every reachable state, with no arming register",
+  "trait": "a register loaded from an input: load one register from an input port - a limit, a starting value or a configuration - at reset or when a load command is high, so its value is not fixed and the property and the invariants must hold for every value it can take; it still gets an initial value, which a load replaces, and it keeps its value between loads, including while the design idles.",
+  "exemplar_id": "A_fifo",
+  "seed": 3377616545,
+  "patterns_file": "patterns.txt",
+  "exemplars_file": "exemplars.json",
+  "traits_file": "design_traits.txt",
+  "scales_file": "scales_real_hardware.txt",
+  "question_sha": "ed45ce4d4873",
+  "asking": "a12f1998b7ca",
+  "constructs_file": "kinds_after_0.txt",
+  "scale": "Make the design's counters and data words 16-bit (wider only where a count needs more); if it stores several items, give that storage 4 entries.",
+  "seed_weights": "even",
+  "repairs_allowed": 2,
+  "mode": "initiate",
+  "usage": {
+   "input": 4441,
+   "output": 13366
+  },
+  "proof_dir": "initiator_proofs/2026-12-31_14h40m57s_a003",
+  "history": [
+   {
+    "verdict": "NECESSARY",
+    "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+    "result": {
+     "verdict": "NecessityVerdict.NECESSARY",
+     "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+     "with_invariants": {
+      "tier": 6,
+      "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+      "runs": [
+       {
+        "mode": "prove",
+        "rc": 0,
+        "depth": 20,
+        "engine": "smtbmc yices",
+        "duration_s": 25.842155138000066,
+        "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a003/r0/with/diagram_label_scan_rf_prove_06f28378/job",
+        "log_excerpt": "SBY 14:50:12 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 5..\nSBY 14:50:12 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 5..\nSBY 14:50:13 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 6..\nSBY 14:50:13 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 6..\nSBY 14:50:14 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 7..\nSBY 14:50:14 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 7..\nSBY 14:50:15 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 8..\nSBY 14:50:15 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 8..\nSBY 14:50:16 [job] engine_0.basecase: ##   0:00:06  Checking assumptions in step 9..\nSBY 14:50:16 [job] engine_0.basecase: ##   0:00:06  Checking assertions in step 9..\nSBY 14:50:17 [job] engine_0.basecase: ##   0:00:07  Checking assumptions in step 10..\nSBY 14:50:17 [job] engine_0.basecase: ##   0:00:07  Checking assertions in step 10..\nSBY 14:50:20 [job] engine_0.basecase: ##   0:00:10  Checking assumptions in step 11..\nSBY 14:50:20 [job] engine_0.basecase: ##   0:00:10  Checking assertions in step 11..\nSBY 14:50:21 [job] engine_0.basecase: ##   0:00:11  Checking assumptions in step 12..\nSBY 14:50:21 [job] engine_0.basecase: ##   0:00:11  Checking assertions in step 12..\nSBY 14:50:22 [job] engine_0.basecase: ##   0:00:13  Checking assumptions in step 13..\nSBY 14:50:22 [job] engine_0.basecase: ##   0:00:13  Checking assertions in step 13..\nSBY 14:50:24 [job] engine_0.basecase: ##   0:00:14  Checking assumptions in step 14..\nSBY 14:50:24 [job] engine_0.basecase: ##   0:00:14  Checking assertions in step 14..\nSBY 14:50:26 [job] engine_0.basecase: ##   0:00:16  Checking assumptions in step 15..\nSBY 14:50:26 [job] engine_0.basecase: ##   0:00:16  Checking assertions in step 15..\nSBY 14:50:27 [job] engine_0.basecase: ##   0:00:18  Checking assumptions in step 16..\nSBY 14:50:28 [job] engine_0.basecase: ##   0:00:18  Checking assertions in step 16..\nSBY 14:50:29 [job] engine_0.basecase: ##   0:00:19  Checking assumptions in step 17..\nSBY 14:50:29 [job] engine_0.basecase: ##   0:00:19  Checking assertions in step 17..\nSBY 14:50:32 [job] engine_0.basecase: ##   0:00:22  Checking assumptions in step 18..\nSBY 14:50:32 [job] engine_0.basecase: ##   0:00:22  Checking assertions in step 18..\nSBY 14:50:33 [job] engine_0.basecase: ##   0:00:23  Checking assumptions in step 19..\nSBY 14:50:33 [job] engine_0.basecase: ##   0:00:23  Checking assertions in step 19..\nSBY 14:50:35 [job] engine_0.basecase: ##   0:00:25  Status: passed\nSBY 14:50:35 [job] engine_0.basecase: finished (returncode=0)\nSBY 14:50:35 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 14:50:35 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:25 (25)\nSBY 14:50:35 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:26 (26)\nSBY 14:50:35 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 14:50:35 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 14:50:35 [job] summary: engine_0 did not produce any traces\nSBY 14:50:35 [job] summary: successful proof by k-induction.\nSBY 14:50:35 [job] DONE (PASS, rc=0)",
+        "trace_paths": [],
+        "reached_covers": [],
+        "unreached_covers": [],
+        "timeout_source": null,
+        "notes": [],
+        "failed_assert_lines": [],
+        "trace_text": null,
+        "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a003/r0/with/diagram_label_scan_rf_prove_06f28378/job/logfile.txt"
+       },
+       {
+        "mode": "cover",
+        "rc": 0,
+        "depth": 20,
+        "engine": "smtbmc yices",
+        "duration_s": 0.5351976769999283,
+        "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a003/r0/with/diagram_label_scan_rf_cover_ca49cb7d/job",
+        "log_excerpt": "SBY 14:50:35 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace0.vcd\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace0_tb.v\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace0.smtc\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace0.yw\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Reached cover statement in step 3 at diagram_label_scan_rf: diagram_label_scan_rf.sv:148.5-148.39 (_witness_.check_cover_diagram_label_scan_rf_sv_148_101)\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Reached cover statement in step 6 at diagram_label_scan_rf: diagram_label_scan_rf.sv:150.5-150.61 (_witness_.check_cover_diagram_label_scan_rf_sv_150_107)\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Reached cover statement in step 6 at diagram_label_scan_rf: diagram_label_scan_rf.sv:149.5-149.36 (_witness_.check_cover_diagram_label_scan_rf_sv_149_104)\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace3.vcd\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace3_tb.v\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace3.smtc\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace3.yw\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Status: passed\nSBY 14:50:36 [job] engine_0: finished (returncode=0)\nSBY 14:50:36 [job] engine_0: Status returned by engine: pass\nSBY 14:50:36 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 14:50:36 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 14:50:36 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY 14:50:36 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 14:50:36 [job] summary:   reached cover statement diagram_label_scan_rf._witness_.check_cover_diagram_label_scan_rf_sv_147_97 at diagram_label_scan_rf.sv:147.5-147.48 step 3\nSBY 14:50:36 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 14:50:36 [job] summary:   reached cover statement diagram_label_scan_rf._witness_.check_cover_diagram_label_scan_rf_sv_148_101 at diagram_label_scan_rf.sv:148.5-148.39 step 3\nSBY 14:50:36 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY 14:50:36 [job] summary:   reached cover statement diagram_label_scan_rf._witness_.check_cover_diagram_label_scan_rf_sv_150_107 at diagram_label_scan_rf.sv:150.5-150.61 step 6\nSBY 14:50:36 [job] summary: cover trace: job/engine_0/trace3.vcd\nSBY 14:50:36 [job] summary:   reached cover statement diagram_label_scan_rf._witness_.check_cover_diagram_label_scan_rf_sv_149_104 at diagram_label_scan_rf.sv:149.5-149.36 step 6\nSBY 14:50:36 [job] DONE (PASS, rc=0)",
+        "trace_paths": [
+         "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a003/r0/with/diagram_label_scan_rf_cover_ca49cb7d/job/engine_0/trace0.vcd",
+         "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a003/r0/with/diagram_label_scan_rf_cover_ca49cb7d/job/engine_0/trace1.vcd",
+         "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a003/r0/with/diagram_label_scan_rf_cover_ca49cb7d/job/engine_0/trace2.vcd",
+         "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a003/r0/with/diagram_label_scan_rf_cover_ca49cb7d/job/engine_0/trace3.vcd"
+        ],
+        "reached_covers": [
+         "past_valid && busy && $stable(busy)",
+         "busy && countdown == 16'd3",
+         "result_pending && !busy",
+         "origin == 16'hFFFF && busy && countdown == 16'd1"
+        ],
+        "unreached_covers": [],
+        "timeout_source": null,
+        "notes": [],
+        "failed_assert_lines": [],
+        "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    anyinit_procdff_252 = 0\n    busy = 0\n    cached_total = 16'h0000\n    cfg_addr = 2'h2\n    cfg_origin = 16'h0000\n    cfg_ready = 1\n    cfg_valid = 0\n    cfg_word = 16'h0000\n    clk = 1\n    countdown = 16'h0000\n    cursor = 16'h0000\n    i_ce = 1\n    init_index = 32'h00000004\n    label_rf<0> = 16'h0000\n    label_rf<1> = 16'h0000\n    label_rf<2> = 16'h0000\n    label_rf<3> = 16'h0000\n    old_cfg_word = 16'h0000\n    origin = 16'h0000\n    out_label = 16'h0000\n    out_ready = 0\n    out_valid = 0\n    past_valid = 0\n    r = 32'h00000004\n    raw_hi = 16'h0000\n    raw_lo = 16'h0000\n    read_a_addr = 2'h0\n    read_a_data = 16'h0000\n    read_b_addr = 2'h0\n    read_b_data = 16'h0000\n    req_ready = 1\n    req_valid = 1\n    result_pending = 0\n    terminal_label = 16'h0003\n    write_delta = 16'h0000\n  At cover reached (step 4):\n    anyinit_procdff_252 = 1\n    busy = 1\n    cached_total = 16'h0000\n    cfg_addr = 2'h0\n    cfg_origin = 16'h0000\n    cfg_ready = 0\n    cfg_valid = 0\n    cfg_word = 16'h0000\n    clk = 1\n    countdown = 16'h0004\n    cursor = 16'h0000\n    i_ce = 0\n    init_index = 32'h00000004\n    label_rf<0> = 16'h0000\n    label_rf<1> = 16'h0000\n    label_rf<2> = 16'h0000\n    label_rf<3> = 16'h0000\n    old_cfg_word = 16'h0000\n    origin = 16'h0000\n    out_label = 16'h0000\n    out_ready = 0\n    out_valid = 0\n    past_valid = 1\n    r = 32'h00000004\n    raw_hi = 16'h0000\n    raw_lo = 16'h0000\n    read_a_addr = 2'h0\n    read_a_data = 16'h0000\n    read_b_addr = 2'h0\n    read_b_data = 16'h0000\n    req_ready = 0\n    req_valid = 0\n    result_pending = 0\n    terminal_label = 16'h0003\n    write_delta = 16'h0000",
+        "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a003/r0/with/diagram_label_scan_rf_cover_ca49cb7d/job/logfile.txt"
+       }
+      ]
+     },
+     "without_invariants": {
+      "tier": 1,
+      "reason": "prove run hit sby timeout (300s)",
+      "runs": [
+       {
+        "mode": "prove",
+        "rc": 8,
+        "depth": 20,
+        "engine": "smtbmc yices",
+        "duration_s": 301.46167570299997,
+        "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a003/r0/without/diagram_label_scan_rf_prove_b32709c0/job",
+        "log_excerpt": "SBY 14:50:36 [job] engine_0.induction: ##   0:00:00  Trying induction in step 15..\nSBY 14:50:36 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY 14:50:36 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY 14:50:36 [job] engine_0.induction: ##   0:00:00  Trying induction in step 14..\nSBY 14:50:36 [job] engine_0.induction: ##   0:00:00  Trying induction in step 13..\nSBY 14:50:36 [job] engine_0.induction: ##   0:00:00  Trying induction in step 12..\nSBY 14:50:36 [job] engine_0.induction: ##   0:00:00  Trying induction in step 11..\nSBY 14:50:36 [job] engine_0.induction: ##   0:00:00  Trying induction in step 10..\nSBY 14:50:36 [job] engine_0.induction: ##   0:00:00  Trying induction in step 9..\nSBY 14:50:36 [job] engine_0.induction: ##   0:00:00  Trying induction in step 8..\nSBY 14:50:36 [job] engine_0.induction: ##   0:00:00  Trying induction in step 7..\nSBY 14:50:36 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY 14:50:36 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY 14:50:36 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY 14:50:36 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY 14:50:36 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY 14:50:36 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 14:50:36 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 14:50:36 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 14:50:36 [job] engine_0.induction: ##   0:00:00  Assert failed in diagram_label_scan_rf: diagram_label_scan_rf.sv:135.13-135.44 (_witness_.check_assert_diagram_label_scan_rf_sv_135_75)\nSBY 14:50:36 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 14:50:36 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 14:50:36 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 14:50:36 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 14:50:36 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY 14:50:36 [job] engine_0.induction: finished (returncode=1)\nSBY 14:50:36 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 14:50:36 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY 14:50:36 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY 14:50:46 [job] engine_0.basecase: ##   0:00:09  Checking assumptions in step 9..\nSBY 14:50:46 [job] engine_0.basecase: ##   0:00:09  Checking assertions in step 9..\nSBY 14:51:46 [job] engine_0.basecase: ##   0:01:09  waiting for solver (1 minute)\nSBY 14:55:37 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY 14:55:37 [job] engine_0.basecase: terminating process\nSBY 14:55:37 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY 14:55:37 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 14:55:37 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 14:55:37 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 14:55:37 [job] summary:   failed assertion diagram_label_scan_rf._witness_.check_assert_diagram_label_scan_rf_sv_135_75 at diagram_label_scan_rf.sv:135.13-135.44\nSBY 14:55:37 [job] DONE (TIMEOUT, rc=8)",
+        "trace_paths": [
+         "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a003/r0/without/diagram_label_scan_rf_prove_b32709c0/job/engine_0/trace_induct.vcd"
+        ],
+        "reached_covers": [],
+        "unreached_covers": [],
+        "timeout_source": "sby",
+        "notes": [
+         "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)",
+         "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+        ],
+        "failed_assert_lines": [
+         135
+        ],
+        "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    anyinit_procdff_217 = 0\n    anyinit_procdff_218 = 1\n    busy = 1\n    cached_total = 16'h0000\n    cfg_addr = 2'h3\n    cfg_origin = 16'h0000\n    cfg_ready = 0\n    cfg_valid = 0\n    cfg_word = 16'h0000\n    clk = 1\n    countdown = 16'h0002\n    cursor = 16'hffff\n    deadline_zero = 0\n    i_ce = 0\n    init_index = 32'h00000004\n    label_rf<0> = 16'h7fff\n    label_rf<1> = 16'hbfff\n    label_rf<2> = 16'hbfff\n    label_rf<3> = 16'h0000\n    old_cfg_word = 16'h0000\n    origin = 16'h8000\n    out_label = 16'h0000\n    out_ready = 0\n    out_valid = 0\n    past_valid = 0\n    r = 32'h00000004\n    raw_hi = 16'hbfff\n    raw_lo = 16'h3ffe\n    read_a_addr = 2'h0\n    read_a_data = 16'h7fff\n    read_b_addr = 2'h0\n    read_b_data = 16'h7fff\n    req_ready = 0\n    req_valid = 0\n    result_pending = 0\n    terminal_label = 16'h8000\n    write_delta = 16'h0000\n  At failure (step 21):\n    anyinit_procdff_217 = 1\n    anyinit_procdff_218 = 1\n    busy = 1\n    cached_total = 16'h0000\n    cfg_addr = 2'h0\n    cfg_origin = 16'h0000\n    cfg_ready = 0\n    cfg_valid = 0\n    cfg_word = 16'h0000\n    clk = 1\n    countdown = 16'h0000\n    cursor = 16'h0001\n    deadline_zero = 1\n    i_ce = 0\n    init_index = 32'h00000004\n    label_rf<0> = 16'h7fff\n    label_rf<1> = 16'hbfff\n    label_rf<2> = 16'hbfff\n    label_rf<3> = 16'h0000\n    old_cfg_word = 16'h7fff\n    origin = 16'h8000\n    out_label = 16'h0000\n    out_ready = 0\n    out_valid = 0\n    past_valid = 1\n    r = 32'h00000004\n    raw_hi = 16'hbfff\n    raw_lo = 16'h3ffe\n    read_a_addr = 2'h0\n    read_a_data = 16'h7fff\n    read_b_addr = 2'h0\n    read_b_data = 16'h7fff\n    req_ready = 0\n    req_valid = 0\n    result_pending = 0\n    terminal_label = 16'h8000\n    write_delta = 16'h8001",
+        "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a003/r0/without/diagram_label_scan_rf_prove_b32709c0/job/logfile.txt"
+       }
+      ]
+     }
+    },
+    "grade_wall_s": 327.91,
+    "freeze_check": {
+     "result": "moves",
+     "moved": 487,
+     "still": 0,
+     "last_move": 1999,
+     "quiet": {
+      "bursts": [
+       1,
+       2,
+       4
+      ],
+      "stuck": false
+     },
+     "channels": [
+      {
+       "name": "cfg",
+       "valid": "cfg_valid",
+       "ready": "cfg_ready",
+       "side": "in"
+      },
+      {
+       "name": "out",
+       "valid": "out_valid",
+       "ready": "out_ready",
+       "side": "out"
+      },
+      {
+       "name": "req",
+       "valid": "req_valid",
+       "ready": "req_ready",
+       "side": "in"
+      }
+     ]
+    },
+    "design": "{\"sanity_covers\": [\"busy && countdown == 16'd3\", \"result_pending && !busy\", \"origin == 16'hFFFF && busy && countdown == 16'd1\"], \"cti_explanation\": \"After any stuttering history, this state satisfies P because busy and deadline_zero are unchanged, but violates cached_total == partial_lo + partial_hi because 1 != 0 + 0. It can idle indefinitely with i_ce low; one enabled step compares cursor 0x0104 against terminal_label 0x0103, keeps busy asserted, and decrements countdown to zero, changing deadline_zero and violating P.\", \"cti_state\": [{\"signal\": \"label_rf[0]\", \"value\": \"16'h0000\"}, {\"signal\": \"label_rf[1]\", \"value\": \"16'h0000\"}, {\"signal\": \"label_rf[2]\", \"value\": \"16'h0000\"}, {\"signal\": \"label_rf[3]\", \"value\": \"16'h0000\"}, {\"signal\": \"partial_lo\", \"value\": \"16'h0000\"}, {\"signal\": \"partial_hi\", \"value\": \"16'h0000\"}, {\"signal\": \"cached_total\", \"value\": \"16'h0001\"}, {\"signal\": \"origin\", \"value\": \"16'h0100\"}, {\"signal\": \"cursor\", \"value\": \"16'h0104\"}, {\"signal\": \"countdown\", \"value\": \"16'd1\"}, {\"signal\": \"busy\", \"value\": \"1'b1\"}, {\"signal\": \"past_valid\", \"value\": \"1'b1\"}, {\"signal\": \"result_pending\", \"value\": \"1'b0\"}, {\"signal\": \"out_label\", \"value\": \"16'h0000\"}, {\"signal\": \"raw_lo\", \"value\": \"16'h0000\"}, {\"signal\": \"raw_hi\", \"value\": \"16'h0000\"}, {\"signal\": \"terminal_label\", \"value\": \"16'h0103\"}, {\"signal\": \"deadline_zero\", \"value\": \"1'b0\"}], \"antecedents\": [\"past_valid && busy && $stable(busy)\"], \"invariants\": [\"partial_lo == raw_lo\", \"partial_hi == raw_hi\", \"cached_total == partial_lo + partial_hi\", \"!busy || (cursor + countdown == origin + cached_total + SCAN_CYCLES)\", \"countdown <= SCAN_CYCLES\"], \"top_module\": \"diagram_label_scan_rf\", \"clock\": \"clk\", \"verilog\": \"module diagram_label_scan_rf #(\\n    parameter integer DEPTH = 32'd4,\\n    parameter integer ADDR_W = (DEPTH <= 32'd1) ? 32'd1 : $clog2(DEPTH)\\n) (\\n    input  wire                  clk,\\n    input  wire                  i_ce,\\n\\n    input  wire                  cfg_valid,\\n    output wire                  cfg_ready,\\n    input  wire [ADDR_W-1:0]     cfg_addr,\\n    input  wire [15:0]           cfg_word,\\n    input  wire [15:0]           cfg_origin,\\n\\n    input  wire [ADDR_W-1:0]     read_a_addr,\\n    input  wire [ADDR_W-1:0]     read_b_addr,\\n    output wire [15:0]           read_a_data,\\n    output wire [15:0]           read_b_data,\\n\\n    input  wire                  req_valid,\\n    output wire                  req_ready,\\n    output reg                   busy,\\n\\n    output wire                  out_valid,\\n    input  wire                  out_ready,\\n    output reg  [15:0]           out_label\\n);\\n    localparam integer LOW_COUNT = DEPTH / 32'd2;\\n    localparam [15:0] SCAN_CYCLES = DEPTH;\\n    localparam [15:0] LAST_OFFSET = SCAN_CYCLES - 16'd1;\\n\\n    // One addressed synchronous write port and two independent asynchronous\\n    // read ports. Dedicated reduction taps also read the label contributions.\\n    reg [15:0] label_rf [0:DEPTH-1];\\n    reg [15:0] partial_lo;\\n    reg [15:0] partial_hi;\\n    reg [15:0] cached_total;\\n    reg [15:0] origin;\\n\\n    reg [15:0] cursor;\\n    reg [15:0] countdown;\\n    reg        result_pending;\\n    reg        past_valid;\\n\\n    reg [15:0] raw_lo;\\n    reg [15:0] raw_hi;\\n    integer r;\\n    integer init_index;\\n\\n    initial begin\\n        for (init_index = 32'd0; init_index < DEPTH;\\n             init_index = init_index + 32'd1)\\n            label_rf[init_index] = 16'd0;\\n        partial_lo    = 16'd0;\\n        partial_hi    = 16'd0;\\n        cached_total  = 16'd0;\\n        origin        = 16'd0;\\n        cursor        = 16'd0;\\n        countdown     = 16'd0;\\n        busy          = 1'b0;\\n        result_pending = 1'b0;\\n        past_valid    = 1'b0;\\n        out_label     = 16'd0;\\n    end\\n\\n    assign read_a_data = (read_a_addr < DEPTH)\\n                       ? label_rf[read_a_addr] : 16'd0;\\n    assign read_b_data = (read_b_addr < DEPTH)\\n                       ? label_rf[read_b_addr] : 16'd0;\\n\\n    always @(*) begin\\n        raw_lo = 16'd0;\\n        raw_hi = 16'd0;\\n        for (r = 32'd0; r < DEPTH; r = r + 32'd1) begin\\n            if (r < LOW_COUNT)\\n                raw_lo = raw_lo + label_rf[r];\\n            else\\n                raw_hi = raw_hi + label_rf[r];\\n        end\\n    end\\n\\n    wire [15:0] old_cfg_word = (cfg_addr < DEPTH)\\n                            ? label_rf[cfg_addr] : 16'd0;\\n    wire [15:0] write_delta = cfg_word - old_cfg_word;\\n    wire [15:0] terminal_label = origin + raw_lo + raw_hi + LAST_OFFSET;\\n    wire deadline_zero = (countdown == 16'd0);\\n\\n    // Configuration has priority over a new scan. Neither is accepted while\\n    // a scan or an unread result occupies the engine.\\n    assign cfg_ready = i_ce && !busy && !result_pending\\n                     && (cfg_addr < DEPTH);\\n    assign req_ready = i_ce && !busy && !result_pending && !cfg_valid;\\n\\n    // Transfers are qualified by i_ce on both interfaces. A finished result\\n    // is presented independently of out_ready and retained until consumed.\\n    assign out_valid = i_ce && result_pending;\\n\\n    always @(posedge clk) begin\\n        if (i_ce) begin\\n            past_valid <= 1'b1;\\n\\n            if (result_pending && out_ready)\\n                result_pending <= 1'b0;\\n\\n            if (cfg_valid && cfg_ready) begin\\n                label_rf[cfg_addr] <= cfg_word;\\n                origin <= cfg_origin;\\n                cached_total <= cached_total + write_delta;\\n                if (cfg_addr < LOW_COUNT)\\n                    partial_lo <= partial_lo + write_delta;\\n                else\\n                    partial_hi <= partial_hi + write_delta;\\n            end else if (req_valid && req_ready) begin\\n                // Visit DEPTH consecutive labels, starting at the cached\\n                // aggregate coordinate. Arithmetic is modulo 2^16.\\n                busy <= 1'b1;\\n                cursor <= origin + cached_total;\\n                countdown <= SCAN_CYCLES;\\n            end else if (busy && countdown != 16'd0) begin\\n                countdown <= countdown - 16'd1;\\n                if (cursor == terminal_label) begin\\n                    busy <= 1'b0;\\n                    result_pending <= 1'b1;\\n                    out_label <= cursor;\\n                end else begin\\n                    cursor <= cursor + 16'd1;\\n                end\\n            end\\n        end\\n    end\\n\\n    // A request receives SCAN_CYCLES enabled scan cycles. While the same\\n    // request remains outstanding, its deadline-zero state cannot change.\\n    always @(posedge clk) begin\\n        if (past_valid && busy && $stable(busy))\\n            assert ($stable(deadline_zero));\\n    end\\nendmodule\"}",
+    "call": {
+     "usage": {
+      "input": 4441,
+      "output": 13366
+     },
+     "stop": "ok",
+     "seconds": 311.52,
+     "batch_id": null,
+     "custom_id": null
+    },
+    "proof_dir": "initiator_proofs/2026-12-31_14h40m57s_a003/r0"
+   }
+  ],
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 25.842155138000066,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a003/r0/with/diagram_label_scan_rf_prove_06f28378/job",
+      "log_excerpt": "SBY 14:50:12 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 5..\nSBY 14:50:12 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 5..\nSBY 14:50:13 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 6..\nSBY 14:50:13 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 6..\nSBY 14:50:14 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 7..\nSBY 14:50:14 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 7..\nSBY 14:50:15 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 8..\nSBY 14:50:15 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 8..\nSBY 14:50:16 [job] engine_0.basecase: ##   0:00:06  Checking assumptions in step 9..\nSBY 14:50:16 [job] engine_0.basecase: ##   0:00:06  Checking assertions in step 9..\nSBY 14:50:17 [job] engine_0.basecase: ##   0:00:07  Checking assumptions in step 10..\nSBY 14:50:17 [job] engine_0.basecase: ##   0:00:07  Checking assertions in step 10..\nSBY 14:50:20 [job] engine_0.basecase: ##   0:00:10  Checking assumptions in step 11..\nSBY 14:50:20 [job] engine_0.basecase: ##   0:00:10  Checking assertions in step 11..\nSBY 14:50:21 [job] engine_0.basecase: ##   0:00:11  Checking assumptions in step 12..\nSBY 14:50:21 [job] engine_0.basecase: ##   0:00:11  Checking assertions in step 12..\nSBY 14:50:22 [job] engine_0.basecase: ##   0:00:13  Checking assumptions in step 13..\nSBY 14:50:22 [job] engine_0.basecase: ##   0:00:13  Checking assertions in step 13..\nSBY 14:50:24 [job] engine_0.basecase: ##   0:00:14  Checking assumptions in step 14..\nSBY 14:50:24 [job] engine_0.basecase: ##   0:00:14  Checking assertions in step 14..\nSBY 14:50:26 [job] engine_0.basecase: ##   0:00:16  Checking assumptions in step 15..\nSBY 14:50:26 [job] engine_0.basecase: ##   0:00:16  Checking assertions in step 15..\nSBY 14:50:27 [job] engine_0.basecase: ##   0:00:18  Checking assumptions in step 16..\nSBY 14:50:28 [job] engine_0.basecase: ##   0:00:18  Checking assertions in step 16..\nSBY 14:50:29 [job] engine_0.basecase: ##   0:00:19  Checking assumptions in step 17..\nSBY 14:50:29 [job] engine_0.basecase: ##   0:00:19  Checking assertions in step 17..\nSBY 14:50:32 [job] engine_0.basecase: ##   0:00:22  Checking assumptions in step 18..\nSBY 14:50:32 [job] engine_0.basecase: ##   0:00:22  Checking assertions in step 18..\nSBY 14:50:33 [job] engine_0.basecase: ##   0:00:23  Checking assumptions in step 19..\nSBY 14:50:33 [job] engine_0.basecase: ##   0:00:23  Checking assertions in step 19..\nSBY 14:50:35 [job] engine_0.basecase: ##   0:00:25  Status: passed\nSBY 14:50:35 [job] engine_0.basecase: finished (returncode=0)\nSBY 14:50:35 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 14:50:35 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:25 (25)\nSBY 14:50:35 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:26 (26)\nSBY 14:50:35 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 14:50:35 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 14:50:35 [job] summary: engine_0 did not produce any traces\nSBY 14:50:35 [job] summary: successful proof by k-induction.\nSBY 14:50:35 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a003/r0/with/diagram_label_scan_rf_prove_06f28378/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.5351976769999283,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a003/r0/with/diagram_label_scan_rf_cover_ca49cb7d/job",
+      "log_excerpt": "SBY 14:50:35 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace0.vcd\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace0_tb.v\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace0.smtc\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace0.yw\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Reached cover statement in step 3 at diagram_label_scan_rf: diagram_label_scan_rf.sv:148.5-148.39 (_witness_.check_cover_diagram_label_scan_rf_sv_148_101)\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Reached cover statement in step 6 at diagram_label_scan_rf: diagram_label_scan_rf.sv:150.5-150.61 (_witness_.check_cover_diagram_label_scan_rf_sv_150_107)\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Reached cover statement in step 6 at diagram_label_scan_rf: diagram_label_scan_rf.sv:149.5-149.36 (_witness_.check_cover_diagram_label_scan_rf_sv_149_104)\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace3.vcd\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace3_tb.v\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace3.smtc\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace3.yw\nSBY 14:50:35 [job] engine_0: ##   0:00:00  Status: passed\nSBY 14:50:36 [job] engine_0: finished (returncode=0)\nSBY 14:50:36 [job] engine_0: Status returned by engine: pass\nSBY 14:50:36 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 14:50:36 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 14:50:36 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY 14:50:36 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 14:50:36 [job] summary:   reached cover statement diagram_label_scan_rf._witness_.check_cover_diagram_label_scan_rf_sv_147_97 at diagram_label_scan_rf.sv:147.5-147.48 step 3\nSBY 14:50:36 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 14:50:36 [job] summary:   reached cover statement diagram_label_scan_rf._witness_.check_cover_diagram_label_scan_rf_sv_148_101 at diagram_label_scan_rf.sv:148.5-148.39 step 3\nSBY 14:50:36 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY 14:50:36 [job] summary:   reached cover statement diagram_label_scan_rf._witness_.check_cover_diagram_label_scan_rf_sv_150_107 at diagram_label_scan_rf.sv:150.5-150.61 step 6\nSBY 14:50:36 [job] summary: cover trace: job/engine_0/trace3.vcd\nSBY 14:50:36 [job] summary:   reached cover statement diagram_label_scan_rf._witness_.check_cover_diagram_label_scan_rf_sv_149_104 at diagram_label_scan_rf.sv:149.5-149.36 step 6\nSBY 14:50:36 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a003/r0/with/diagram_label_scan_rf_cover_ca49cb7d/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a003/r0/with/diagram_label_scan_rf_cover_ca49cb7d/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a003/r0/with/diagram_label_scan_rf_cover_ca49cb7d/job/engine_0/trace2.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a003/r0/with/diagram_label_scan_rf_cover_ca49cb7d/job/engine_0/trace3.vcd"
+      ],
+      "reached_covers": [
+       "past_valid && busy && $stable(busy)",
+       "busy && countdown == 16'd3",
+       "result_pending && !busy",
+       "origin == 16'hFFFF && busy && countdown == 16'd1"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    anyinit_procdff_252 = 0\n    busy = 0\n    cached_total = 16'h0000\n    cfg_addr = 2'h2\n    cfg_origin = 16'h0000\n    cfg_ready = 1\n    cfg_valid = 0\n    cfg_word = 16'h0000\n    clk = 1\n    countdown = 16'h0000\n    cursor = 16'h0000\n    i_ce = 1\n    init_index = 32'h00000004\n    label_rf<0> = 16'h0000\n    label_rf<1> = 16'h0000\n    label_rf<2> = 16'h0000\n    label_rf<3> = 16'h0000\n    old_cfg_word = 16'h0000\n    origin = 16'h0000\n    out_label = 16'h0000\n    out_ready = 0\n    out_valid = 0\n    past_valid = 0\n    r = 32'h00000004\n    raw_hi = 16'h0000\n    raw_lo = 16'h0000\n    read_a_addr = 2'h0\n    read_a_data = 16'h0000\n    read_b_addr = 2'h0\n    read_b_data = 16'h0000\n    req_ready = 1\n    req_valid = 1\n    result_pending = 0\n    terminal_label = 16'h0003\n    write_delta = 16'h0000\n  At cover reached (step 4):\n    anyinit_procdff_252 = 1\n    busy = 1\n    cached_total = 16'h0000\n    cfg_addr = 2'h0\n    cfg_origin = 16'h0000\n    cfg_ready = 0\n    cfg_valid = 0\n    cfg_word = 16'h0000\n    clk = 1\n    countdown = 16'h0004\n    cursor = 16'h0000\n    i_ce = 0\n    init_index = 32'h00000004\n    label_rf<0> = 16'h0000\n    label_rf<1> = 16'h0000\n    label_rf<2> = 16'h0000\n    label_rf<3> = 16'h0000\n    old_cfg_word = 16'h0000\n    origin = 16'h0000\n    out_label = 16'h0000\n    out_ready = 0\n    out_valid = 0\n    past_valid = 1\n    r = 32'h00000004\n    raw_hi = 16'h0000\n    raw_lo = 16'h0000\n    read_a_addr = 2'h0\n    read_a_data = 16'h0000\n    read_b_addr = 2'h0\n    read_b_data = 16'h0000\n    req_ready = 0\n    req_valid = 0\n    result_pending = 0\n    terminal_label = 16'h0003\n    write_delta = 16'h0000",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a003/r0/with/diagram_label_scan_rf_cover_ca49cb7d/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 1,
+    "reason": "prove run hit sby timeout (300s)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 301.46167570299997,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a003/r0/without/diagram_label_scan_rf_prove_b32709c0/job",
+      "log_excerpt": "SBY 14:50:36 [job] engine_0.induction: ##   0:00:00  Trying induction in step 15..\nSBY 14:50:36 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY 14:50:36 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY 14:50:36 [job] engine_0.induction: ##   0:00:00  Trying induction in step 14..\nSBY 14:50:36 [job] engine_0.induction: ##   0:00:00  Trying induction in step 13..\nSBY 14:50:36 [job] engine_0.induction: ##   0:00:00  Trying induction in step 12..\nSBY 14:50:36 [job] engine_0.induction: ##   0:00:00  Trying induction in step 11..\nSBY 14:50:36 [job] engine_0.induction: ##   0:00:00  Trying induction in step 10..\nSBY 14:50:36 [job] engine_0.induction: ##   0:00:00  Trying induction in step 9..\nSBY 14:50:36 [job] engine_0.induction: ##   0:00:00  Trying induction in step 8..\nSBY 14:50:36 [job] engine_0.induction: ##   0:00:00  Trying induction in step 7..\nSBY 14:50:36 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY 14:50:36 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY 14:50:36 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY 14:50:36 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY 14:50:36 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY 14:50:36 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 14:50:36 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 14:50:36 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 14:50:36 [job] engine_0.induction: ##   0:00:00  Assert failed in diagram_label_scan_rf: diagram_label_scan_rf.sv:135.13-135.44 (_witness_.check_assert_diagram_label_scan_rf_sv_135_75)\nSBY 14:50:36 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 14:50:36 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 14:50:36 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 14:50:36 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 14:50:36 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY 14:50:36 [job] engine_0.induction: finished (returncode=1)\nSBY 14:50:36 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 14:50:36 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY 14:50:36 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY 14:50:46 [job] engine_0.basecase: ##   0:00:09  Checking assumptions in step 9..\nSBY 14:50:46 [job] engine_0.basecase: ##   0:00:09  Checking assertions in step 9..\nSBY 14:51:46 [job] engine_0.basecase: ##   0:01:09  waiting for solver (1 minute)\nSBY 14:55:37 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY 14:55:37 [job] engine_0.basecase: terminating process\nSBY 14:55:37 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY 14:55:37 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 14:55:37 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 14:55:37 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 14:55:37 [job] summary:   failed assertion diagram_label_scan_rf._witness_.check_assert_diagram_label_scan_rf_sv_135_75 at diagram_label_scan_rf.sv:135.13-135.44\nSBY 14:55:37 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a003/r0/without/diagram_label_scan_rf_prove_b32709c0/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": "sby",
+      "notes": [
+       "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       135
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    anyinit_procdff_217 = 0\n    anyinit_procdff_218 = 1\n    busy = 1\n    cached_total = 16'h0000\n    cfg_addr = 2'h3\n    cfg_origin = 16'h0000\n    cfg_ready = 0\n    cfg_valid = 0\n    cfg_word = 16'h0000\n    clk = 1\n    countdown = 16'h0002\n    cursor = 16'hffff\n    deadline_zero = 0\n    i_ce = 0\n    init_index = 32'h00000004\n    label_rf<0> = 16'h7fff\n    label_rf<1> = 16'hbfff\n    label_rf<2> = 16'hbfff\n    label_rf<3> = 16'h0000\n    old_cfg_word = 16'h0000\n    origin = 16'h8000\n    out_label = 16'h0000\n    out_ready = 0\n    out_valid = 0\n    past_valid = 0\n    r = 32'h00000004\n    raw_hi = 16'hbfff\n    raw_lo = 16'h3ffe\n    read_a_addr = 2'h0\n    read_a_data = 16'h7fff\n    read_b_addr = 2'h0\n    read_b_data = 16'h7fff\n    req_ready = 0\n    req_valid = 0\n    result_pending = 0\n    terminal_label = 16'h8000\n    write_delta = 16'h0000\n  At failure (step 21):\n    anyinit_procdff_217 = 1\n    anyinit_procdff_218 = 1\n    busy = 1\n    cached_total = 16'h0000\n    cfg_addr = 2'h0\n    cfg_origin = 16'h0000\n    cfg_ready = 0\n    cfg_valid = 0\n    cfg_word = 16'h0000\n    clk = 1\n    countdown = 16'h0000\n    cursor = 16'h0001\n    deadline_zero = 1\n    i_ce = 0\n    init_index = 32'h00000004\n    label_rf<0> = 16'h7fff\n    label_rf<1> = 16'hbfff\n    label_rf<2> = 16'hbfff\n    label_rf<3> = 16'h0000\n    old_cfg_word = 16'h7fff\n    origin = 16'h8000\n    out_label = 16'h0000\n    out_ready = 0\n    out_valid = 0\n    past_valid = 1\n    r = 32'h00000004\n    raw_hi = 16'hbfff\n    raw_lo = 16'h3ffe\n    read_a_addr = 2'h0\n    read_a_data = 16'h7fff\n    read_b_addr = 2'h0\n    read_b_data = 16'h7fff\n    req_ready = 0\n    req_valid = 0\n    result_pending = 0\n    terminal_label = 16'h8000\n    write_delta = 16'h8001",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a003/r0/without/diagram_label_scan_rf_prove_b32709c0/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "grade_wall_s": 327.91,
+  "repair_attempts": 0,
+  "freeze_check": {
+   "result": "moves",
+   "moved": 487,
+   "still": 0,
+   "last_move": 1999,
+   "quiet": {
+    "bursts": [
+     1,
+     2,
+     4
+    ],
+    "stuck": false
+   },
+   "channels": [
+    {
+     "name": "cfg",
+     "valid": "cfg_valid",
+     "ready": "cfg_ready",
+     "side": "in"
+    },
+    {
+     "name": "out",
+     "valid": "out_valid",
+     "ready": "out_ready",
+     "side": "out"
+    },
+    {
+     "name": "req",
+     "valid": "req_valid",
+     "ready": "req_ready",
+     "side": "in"
+    }
+   ]
+  },
+  "raw_json": "{\"sanity_covers\": [\"busy && countdown == 16'd3\", \"result_pending && !busy\", \"origin == 16'hFFFF && busy && countdown == 16'd1\"], \"cti_explanation\": \"After any stuttering history, this state satisfies P because busy and deadline_zero are unchanged, but violates cached_total == partial_lo + partial_hi because 1 != 0 + 0. It can idle indefinitely with i_ce low; one enabled step compares cursor 0x0104 against terminal_label 0x0103, keeps busy asserted, and decrements countdown to zero, changing deadline_zero and violating P.\", \"cti_state\": [{\"signal\": \"label_rf[0]\", \"value\": \"16'h0000\"}, {\"signal\": \"label_rf[1]\", \"value\": \"16'h0000\"}, {\"signal\": \"label_rf[2]\", \"value\": \"16'h0000\"}, {\"signal\": \"label_rf[3]\", \"value\": \"16'h0000\"}, {\"signal\": \"partial_lo\", \"value\": \"16'h0000\"}, {\"signal\": \"partial_hi\", \"value\": \"16'h0000\"}, {\"signal\": \"cached_total\", \"value\": \"16'h0001\"}, {\"signal\": \"origin\", \"value\": \"16'h0100\"}, {\"signal\": \"cursor\", \"value\": \"16'h0104\"}, {\"signal\": \"countdown\", \"value\": \"16'd1\"}, {\"signal\": \"busy\", \"value\": \"1'b1\"}, {\"signal\": \"past_valid\", \"value\": \"1'b1\"}, {\"signal\": \"result_pending\", \"value\": \"1'b0\"}, {\"signal\": \"out_label\", \"value\": \"16'h0000\"}, {\"signal\": \"raw_lo\", \"value\": \"16'h0000\"}, {\"signal\": \"raw_hi\", \"value\": \"16'h0000\"}, {\"signal\": \"terminal_label\", \"value\": \"16'h0103\"}, {\"signal\": \"deadline_zero\", \"value\": \"1'b0\"}], \"antecedents\": [\"past_valid && busy && $stable(busy)\"], \"invariants\": [\"partial_lo == raw_lo\", \"partial_hi == raw_hi\", \"cached_total == partial_lo + partial_hi\", \"!busy || (cursor + countdown == origin + cached_total + SCAN_CYCLES)\", \"countdown <= SCAN_CYCLES\"], \"top_module\": \"diagram_label_scan_rf\", \"clock\": \"clk\", \"verilog\": \"module diagram_label_scan_rf #(\\n    parameter integer DEPTH = 32'd4,\\n    parameter integer ADDR_W = (DEPTH <= 32'd1) ? 32'd1 : $clog2(DEPTH)\\n) (\\n    input  wire                  clk,\\n    input  wire                  i_ce,\\n\\n    input  wire                  cfg_valid,\\n    output wire                  cfg_ready,\\n    input  wire [ADDR_W-1:0]     cfg_addr,\\n    input  wire [15:0]           cfg_word,\\n    input  wire [15:0]           cfg_origin,\\n\\n    input  wire [ADDR_W-1:0]     read_a_addr,\\n    input  wire [ADDR_W-1:0]     read_b_addr,\\n    output wire [15:0]           read_a_data,\\n    output wire [15:0]           read_b_data,\\n\\n    input  wire                  req_valid,\\n    output wire                  req_ready,\\n    output reg                   busy,\\n\\n    output wire                  out_valid,\\n    input  wire                  out_ready,\\n    output reg  [15:0]           out_label\\n);\\n    localparam integer LOW_COUNT = DEPTH / 32'd2;\\n    localparam [15:0] SCAN_CYCLES = DEPTH;\\n    localparam [15:0] LAST_OFFSET = SCAN_CYCLES - 16'd1;\\n\\n    // One addressed synchronous write port and two independent asynchronous\\n    // read ports. Dedicated reduction taps also read the label contributions.\\n    reg [15:0] label_rf [0:DEPTH-1];\\n    reg [15:0] partial_lo;\\n    reg [15:0] partial_hi;\\n    reg [15:0] cached_total;\\n    reg [15:0] origin;\\n\\n    reg [15:0] cursor;\\n    reg [15:0] countdown;\\n    reg        result_pending;\\n    reg        past_valid;\\n\\n    reg [15:0] raw_lo;\\n    reg [15:0] raw_hi;\\n    integer r;\\n    integer init_index;\\n\\n    initial begin\\n        for (init_index = 32'd0; init_index < DEPTH;\\n             init_index = init_index + 32'd1)\\n            label_rf[init_index] = 16'd0;\\n        partial_lo    = 16'd0;\\n        partial_hi    = 16'd0;\\n        cached_total  = 16'd0;\\n        origin        = 16'd0;\\n        cursor        = 16'd0;\\n        countdown     = 16'd0;\\n        busy          = 1'b0;\\n        result_pending = 1'b0;\\n        past_valid    = 1'b0;\\n        out_label     = 16'd0;\\n    end\\n\\n    assign read_a_data = (read_a_addr < DEPTH)\\n                       ? label_rf[read_a_addr] : 16'd0;\\n    assign read_b_data = (read_b_addr < DEPTH)\\n                       ? label_rf[read_b_addr] : 16'd0;\\n\\n    always @(*) begin\\n        raw_lo = 16'd0;\\n        raw_hi = 16'd0;\\n        for (r = 32'd0; r < DEPTH; r = r + 32'd1) begin\\n            if (r < LOW_COUNT)\\n                raw_lo = raw_lo + label_rf[r];\\n            else\\n                raw_hi = raw_hi + label_rf[r];\\n        end\\n    end\\n\\n    wire [15:0] old_cfg_word = (cfg_addr < DEPTH)\\n                            ? label_rf[cfg_addr] : 16'd0;\\n    wire [15:0] write_delta = cfg_word - old_cfg_word;\\n    wire [15:0] terminal_label = origin + raw_lo + raw_hi + LAST_OFFSET;\\n    wire deadline_zero = (countdown == 16'd0);\\n\\n    // Configuration has priority over a new scan. Neither is accepted while\\n    // a scan or an unread result occupies the engine.\\n    assign cfg_ready = i_ce && !busy && !result_pending\\n                     && (cfg_addr < DEPTH);\\n    assign req_ready = i_ce && !busy && !result_pending && !cfg_valid;\\n\\n    // Transfers are qualified by i_ce on both interfaces. A finished result\\n    // is presented independently of out_ready and retained until consumed.\\n    assign out_valid = i_ce && result_pending;\\n\\n    always @(posedge clk) begin\\n        if (i_ce) begin\\n            past_valid <= 1'b1;\\n\\n            if (result_pending && out_ready)\\n                result_pending <= 1'b0;\\n\\n            if (cfg_valid && cfg_ready) begin\\n                label_rf[cfg_addr] <= cfg_word;\\n                origin <= cfg_origin;\\n                cached_total <= cached_total + write_delta;\\n                if (cfg_addr < LOW_COUNT)\\n                    partial_lo <= partial_lo + write_delta;\\n                else\\n                    partial_hi <= partial_hi + write_delta;\\n            end else if (req_valid && req_ready) begin\\n                // Visit DEPTH consecutive labels, starting at the cached\\n                // aggregate coordinate. Arithmetic is modulo 2^16.\\n                busy <= 1'b1;\\n                cursor <= origin + cached_total;\\n                countdown <= SCAN_CYCLES;\\n            end else if (busy && countdown != 16'd0) begin\\n                countdown <= countdown - 16'd1;\\n                if (cursor == terminal_label) begin\\n                    busy <= 1'b0;\\n                    result_pending <= 1'b1;\\n                    out_label <= cursor;\\n                end else begin\\n                    cursor <= cursor + 16'd1;\\n                end\\n            end\\n        end\\n    end\\n\\n    // A request receives SCAN_CYCLES enabled scan cycles. While the same\\n    // request remains outstanding, its deadline-zero state cannot change.\\n    always @(posedge clk) begin\\n        if (past_valid && busy && $stable(busy))\\n            assert ($stable(deadline_zero));\\n    end\\nendmodule\"}"
+ },
+ "label": {
+  "key": "2026-12-31_run6_d0_011",
+  "label": "weak",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 2550,
+   "output": 307
+  },
+  "stop": "ok",
+  "reason": "The register file works, but its added scan merely counts toward a precomputable sum, adding artificial delay rather than processing entries.",
+  "concern": "The sum facts genuinely describe stored contents, and output backpressure is handled correctly, but the scan adds little realistic function.",
+  "stored_data_facts": true,
+  "parent_key": null
+ },
+ "kinds": [
+  "Multi-port register file: Provides several simultaneous read ports and one or more write ports over an array of addressable registers."
+ ],
+ "parents": [],
+ "closest": {
+  "id": "2026-12-31_run6_d0_004",
+  "verilog": "module bus_window_chain_limiter #(\n    parameter integer WINDOW = 16,\n    parameter integer DATA_W = 8,\n    parameter integer TRACE_AW = (WINDOW > 1) ? $clog2(WINDOW) : 1\n) (\n    input  wire                    clk,\n    input  wire                    i_ce,\n    input  wire                    i_scope_q,\n    input  wire                    i_valid,\n    input  wire [DATA_W-1:0]       i_data,\n    output wire                    in_ready,\n    input  wire                    out_ready,\n    output wire                    out_valid,\n    output reg  [DATA_W-1:0]       out_data,\n    output reg                     arm_evt,\n    output reg                     start_evt,\n    output reg                     finish_evt,\n    input  wire [TRACE_AW-1:0]     trace_index,\n    output wire                    trace_grant,\n    output wire [DATA_W-1:0]       trace_word\n);\n    // Supported window sizes: 4 through 128 enabled clocks.\n    localparam integer YOUNG_SPAN = WINDOW / 2;\n    localparam [7:0] YOUNG_CAP = YOUNG_SPAN;\n    localparam [7:0] OLD_CAP = WINDOW - YOUNG_SPAN;\n    localparam [7:0] WINDOW_CAP = WINDOW;\n\n    reg [WINDOW-1:0] grant_history;\n    reg [DATA_W-1:0] grant_data [0:WINDOW-1];\n    reg [7:0] young_count;\n    reg [7:0] old_count;\n    reg [7:0] grant_count;\n\n    reg active;\n    reg pending;\n    reg arm_seen;\n    reg start_seen;\n    reg scope_armed;\n    reg pv;\n    reg [DATA_W-1:0] work_data;\n\n    // One command reserves a three-grant arm/start/finish sequence.\n    // Waiting for an empty window before admission guarantees that no\n    // sliding window contains more than three grants.\n    // The active controller uses occupancy 0, 1, 2 as its three phases.\n    wire issue_arm = active && (grant_count == 8'd0);\n    wire issue_start = active && (grant_count == 8'd1);\n    wire issue_finish = active && (grant_count == 8'd2);\n    wire issue_grant = issue_arm || issue_start || issue_finish;\n\n    // Both externally visible handshakes are disabled during a clock stall.\n    // Output validity never depends on out_ready.\n    assign in_ready = i_ce && !active && !pending &&\n                      (grant_count == 8'd0);\n    assign out_valid = i_ce && pending;\n    wire take_input = i_valid && in_ready;\n\n    // Historical samples are diagnostic records, not queued requests.\n    // Their validity expires when they leave the sliding window.\n    assign trace_grant = (trace_index < WINDOW) ?\n                         grant_history[trace_index] : 1'b0;\n    assign trace_word = (trace_index < WINDOW) ?\n                        grant_data[trace_index] : {DATA_W{1'b0}};\n\n    // Same-cycle summaries for the separately supplied structural facts.\n    // The operational counters below are updated incrementally, not by\n    // recounting the history.\n    reg [7:0] young_ones;\n    reg [7:0] old_ones;\n    wire [7:0] history_ones = young_ones + old_ones;\n    always @(*) begin\n        young_ones = 8'd0;\n        old_ones = 8'd0;\n        for (integer k = 0; k < WINDOW; k = k + 1) begin\n            if (k < YOUNG_SPAN)\n                young_ones = young_ones +\n                             (grant_history[k] ? 8'd1 : 8'd0);\n            else\n                old_ones = old_ones +\n                           (grant_history[k] ? 8'd1 : 8'd0);\n        end\n    end\n\n    initial begin\n        grant_history = {WINDOW{1'b0}};\n        young_count = 8'd0;\n        old_count = 8'd0;\n        grant_count = 8'd0;\n        active = 1'b0;\n        pending = 1'b0;\n        arm_seen = 1'b0;\n        start_seen = 1'b0;\n        scope_armed = 1'b0;\n        pv = 1'b0;\n        work_data = {DATA_W{1'b0}};\n        out_data = {DATA_W{1'b0}};\n        arm_evt = 1'b0;\n        start_evt = 1'b0;\n        finish_evt = 1'b0;\n        for (integer j = 0; j < WINDOW; j = j + 1)\n            grant_data[j] = {DATA_W{1'b0}};\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            pv <= 1'b1;\n            if (i_scope_q)\n                scope_armed <= 1'b1;\n\n            arm_evt <= issue_arm;\n            start_evt <= issue_start;\n            finish_evt <= issue_finish;\n\n            grant_history <= {grant_history[WINDOW-2:0], issue_grant};\n            young_count <= young_count\n                         + (issue_grant ? 8'd1 : 8'd0)\n                         - (grant_history[YOUNG_SPAN-1] ? 8'd1 : 8'd0);\n            old_count <= old_count\n                       + (grant_history[YOUNG_SPAN-1] ? 8'd1 : 8'd0)\n                       - (grant_history[WINDOW-1] ? 8'd1 : 8'd0);\n            grant_count <= grant_count\n                         + (issue_grant ? 8'd1 : 8'd0)\n                         - (grant_history[WINDOW-1] ? 8'd1 : 8'd0);\n\n            for (integer j = WINDOW-1; j > 0; j = j - 1)\n                grant_data[j] <= grant_data[j-1];\n            grant_data[0] <= issue_grant ? work_data : {DATA_W{1'b0}};\n\n            if (pending && out_ready)\n                pending <= 1'b0;\n\n            if (take_input) begin\n                active <= 1'b1;\n                work_data <= i_data;\n                arm_seen <= 1'b0;\n                start_seen <= 1'b0;\n            end\n\n            if (issue_arm)\n                arm_seen <= 1'b1;\n            if (issue_start)\n                start_seen <= 1'b1;\n            if (issue_finish) begin\n                active <= 1'b0;\n                pending <= 1'b1;\n                // The most recent grant is this command's start record.\n                out_data <= grant_data[0];\n            end\n        end\n    end\n\n    // After the first Q, a start edge requires a preceding arm, and a\n    // finish edge requires both preceding steps of the same command.\n    always @(posedge clk) begin\n        if (pv && scope_armed)\n            assert ((!$rose(start_evt) || arm_seen) &&\n                    (!$rose(finish_evt) || (arm_seen && start_seen)));\n    end\nendmodule"
+ },
+ "closest_logic": [
+  {
+   "id": "2026-12-31_run4_d0_007",
+   "verilog": "module serial_register_search #(\n    parameter integer DEPTH = 32,\n    parameter integer WORD_WIDTH = 16\n) (\n    input  wire                  clk,\n    input  wire                  scan_enable,\n\n    input  wire                  mem_wr_valid,\n    output wire                  mem_wr_ready,\n    input  wire [15:0]           mem_wr_addr,\n    input  wire [WORD_WIDTH-1:0] mem_wr_data,\n\n    input  wire                  cmd_valid,\n    output wire                  cmd_ready,\n    input  wire [WORD_WIDTH-1:0] cmd_key,\n    input  wire [WORD_WIDTH-1:0] cmd_mask,\n    input  wire                  cmd_stop_on_mismatch,\n\n    output reg                   result_valid,\n    input  wire                  result_ready,\n    output reg  [15:0]           result_addr,\n    output reg  [WORD_WIDTH-1:0] result_word,\n    output reg                   result_hit,\n\n    input  wire                  scope_load,\n    input  wire                  scope_value\n);\n    // Searches a bank of serial-peripheral register images.\n    // DEPTH is supported from 1 through 65535.\n    localparam [15:0] REGION_WORDS = DEPTH;\n\n    reg [WORD_WIDTH-1:0] scan_mem [0:DEPTH-1];\n    reg [WORD_WIDTH-1:0] key_reg;\n    reg [WORD_WIDTH-1:0] mask_reg;\n    reg stop_on_mismatch_reg;\n    reg [15:0] scan_ptr;\n    reg [15:0] words_left;\n\n    // Historical evidence of an accepted, not-yet-retired search request.\n    reg request_shadow;\n    reg window;\n    reg past_valid;\n\n    wire scan_active;\n    wire scan_step;\n    wire masked_equal;\n    wire stop_now;\n    wire cmd_fire;\n    wire mem_wr_fire;\n    wire result_fire;\n    wire activity;\n\n    assign scan_active = (words_left != 16'd0);\n    assign scan_step = scan_enable && scan_active;\n\n    // Commands have priority over programming writes. Both interfaces\n    // explicitly refuse traffic while a search or its response occupies us.\n    assign cmd_ready = scan_enable && !scan_active && !result_valid;\n    assign mem_wr_ready = scan_enable && !scan_active && !result_valid\n                       && !cmd_valid && (mem_wr_addr < REGION_WORDS);\n    assign cmd_fire = cmd_valid && cmd_ready;\n    assign mem_wr_fire = mem_wr_valid && mem_wr_ready;\n    assign result_fire = result_valid && result_ready;\n\n    assign masked_equal = ((scan_mem[scan_ptr] & mask_reg)\n                         == (key_reg & mask_reg));\n    assign stop_now = stop_on_mismatch_reg ? !masked_equal : masked_equal;\n    assign activity = scope_load || cmd_fire || mem_wr_fire\n                   || scan_step || result_fire;\n\n    initial begin\n        key_reg = {WORD_WIDTH{1'b0}};\n        mask_reg = {WORD_WIDTH{1'b0}};\n        stop_on_mismatch_reg = 1'b0;\n        scan_ptr = 16'd0;\n        words_left = 16'd0;\n        request_shadow = 1'b0;\n        result_valid = 1'b0;\n        result_addr = 16'd0;\n        result_word = {WORD_WIDTH{1'b0}};\n        result_hit = 1'b0;\n        window = 1'b0;\n        past_valid = 1'b0;\n    end\n\n    genvar slot;\n    generate\n        for (slot = 0; slot < DEPTH; slot = slot + 1) begin : init_storage\n            initial scan_mem[slot] = {WORD_WIDTH{1'b0}};\n        end\n    endgenerate\n\n    always @(posedge clk) begin\n        // Q opens the monitoring window; its closing event need never occur.\n        // Q: scope_load && scope_value\n        // Closing event: scope_load && !scope_value\n        if (scope_load)\n            window <= scope_value;\n\n        if (activity)\n            past_valid <= 1'b1;\n\n        if (mem_wr_fire)\n            scan_mem[mem_wr_addr] <= mem_wr_data;\n\n        // Acknowledgement remains live while comparisons are paused.\n        if (result_fire) begin\n            result_valid <= 1'b0;\n            request_shadow <= 1'b0;\n        end\n\n        if (cmd_fire) begin\n            key_reg <= cmd_key;\n            mask_reg <= cmd_mask;\n            stop_on_mismatch_reg <= cmd_stop_on_mismatch;\n            scan_ptr <= 16'd0;\n            words_left <= REGION_WORDS;\n            request_shadow <= 1'b1;\n        end\n\n        // Once accepted, a search advances without further commands and\n        // without waiting for result_ready. scan_enable permits pausing it.\n        if (scan_step) begin\n            if (stop_now || (words_left == 16'd1)) begin\n                result_addr <= scan_ptr;\n                result_word <= scan_mem[scan_ptr];\n                result_hit <= stop_now;\n                result_valid <= 1'b1;\n                words_left <= 16'd0;\n            end else begin\n                scan_ptr <= scan_ptr + 16'd1;\n                words_left <= words_left - 16'd1;\n            end\n        end\n    end\n\n    // While result_valid is back-pressured, its data and valid are held.\n    // Complete idle condition: scan_enable=0, result_ready=0, scope_load=0.\n    // Input ready signals are then low, and every register and memory holds.\n\n    // Scoped precedence: an address update requires remembered evidence of\n    // an earlier accepted command. Across an interval with no such evidence,\n    // the published address must not change.\n    always @(posedge clk)\n        if (past_valid && window && !request_shadow\n            && $stable(request_shadow))\n            assert ($stable(result_addr));\nendmodule\n",
+   "top_module": "serial_register_search"
+  }
+ ]
+}

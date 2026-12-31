@@ -1,0 +1,411 @@
+{
+ "row": {
+  "id": "2026-12-31_run6_d1_009",
+  "generation": 1,
+  "parent": "2026-12-31_run6_d0_011",
+  "parent2": null,
+  "source_extension_id": "2026-12-31_15h45m16s_t012",
+  "ext_type": "structural",
+  "move": "STORAGE",
+  "added": "Add a six-entry configuration FIFO containing address, word, and origin arrays, with independent read/write pointers carrying wrap bits. Its output stage stores cfg_commit_addr, cfg_commit_word, cfg_commit_origin, cfg_commit_delta, and cfg_commit_valid.",
+  "content_hash": "6b29c7e909e411a42de2366b491a6b43eda00ec24d127f0d68b894608e4bb0cd",
+  "top_module": "diagram_label_scan_rf",
+  "clock": "clk",
+  "antecedents": [
+   "past_valid && busy && $stable(busy)"
+  ],
+  "sanity_covers": [
+   "busy && countdown == 16'd3",
+   "result_pending && !busy",
+   "origin == 16'hFFFF && busy && countdown == 16'd1"
+  ],
+  "verilog": "module diagram_label_scan_rf #(\n    parameter integer DEPTH = 32'd4,\n    parameter integer ADDR_W = (DEPTH <= 32'd1) ? 32'd1 : $clog2(DEPTH),\n    parameter integer CFG_DEPTH = 32'd6,\n    parameter integer CFG_AW = (CFG_DEPTH <= 32'd1) ? 32'd1 : $clog2(CFG_DEPTH),\n    parameter integer CFG_COUNT_W = $clog2(CFG_DEPTH + 32'd2)\n) (\n    input  wire                  clk,\n    input  wire                  i_ce,\n\n    input  wire                  cfg_valid,\n    output wire                  cfg_ready,\n    input  wire [ADDR_W-1:0]     cfg_addr,\n    input  wire [15:0]           cfg_word,\n    input  wire [15:0]           cfg_origin,\n\n    input  wire [ADDR_W-1:0]     read_a_addr,\n    input  wire [ADDR_W-1:0]     read_b_addr,\n    output wire [15:0]           read_a_data,\n    output wire [15:0]           read_b_data,\n\n    input  wire                  req_valid,\n    output wire                  req_ready,\n    output reg                   busy,\n\n    output wire                  out_valid,\n    input  wire                  out_ready,\n    output reg  [15:0]           out_label,\n    output wire [CFG_COUNT_W-1:0] cfg_pending\n);\n    localparam integer LOW_COUNT = DEPTH / 32'd2;\n    localparam [15:0] SCAN_CYCLES = DEPTH;\n    localparam [15:0] LAST_OFFSET = SCAN_CYCLES - 16'd1;\n\n    // One addressed synchronous write port and two independent asynchronous\n    // read ports. Dedicated reduction taps also read the label contributions.\n    reg [15:0] label_rf [0:DEPTH-1];\n    reg [15:0] partial_lo;\n    reg [15:0] partial_hi;\n    reg [15:0] cached_total;\n    reg [15:0] origin;\n\n    reg [15:0] cursor;\n    reg [15:0] countdown;\n    reg        result_pending;\n    reg        past_valid;\n\n    reg [15:0] raw_lo;\n    reg [15:0] raw_hi;\n    integer r;\n    integer init_index;\n\n    localparam [CFG_AW-1:0] CFG_LAST = CFG_DEPTH - 32'd1;\n    reg [ADDR_W-1:0] cfg_q_addr [0:CFG_DEPTH-1];\n    reg [15:0] cfg_q_word [0:CFG_DEPTH-1];\n    reg [15:0] cfg_q_origin [0:CFG_DEPTH-1];\n    reg [CFG_AW:0] cfg_wr_ptr, cfg_rd_ptr;\n    reg [ADDR_W-1:0] cfg_commit_addr;\n    reg [15:0] cfg_commit_word, cfg_commit_origin, cfg_commit_delta;\n    reg cfg_commit_valid;\n    reg prefer_req;\n    integer cfg_init_index;\n\n    initial begin\n        for (init_index = 32'd0; init_index < DEPTH;\n             init_index = init_index + 32'd1)\n            label_rf[init_index] = 16'd0;\n        partial_lo    = 16'd0;\n        partial_hi    = 16'd0;\n        cached_total  = 16'd0;\n        origin        = 16'd0;\n        cursor        = 16'd0;\n        countdown     = 16'd0;\n        busy          = 1'b0;\n        result_pending = 1'b0;\n        past_valid    = 1'b0;\n        out_label     = 16'd0;\n        cfg_wr_ptr = {(CFG_AW+1){1'b0}};\n        cfg_rd_ptr = {(CFG_AW+1){1'b0}};\n        cfg_commit_addr = {ADDR_W{1'b0}};\n        cfg_commit_word = 16'd0;\n        cfg_commit_origin = 16'd0;\n        cfg_commit_delta = 16'd0;\n        cfg_commit_valid = 1'b0;\n        prefer_req = 1'b0;\n        for (cfg_init_index = 32'd0; cfg_init_index < CFG_DEPTH;\n             cfg_init_index = cfg_init_index + 32'd1) begin\n            cfg_q_addr[cfg_init_index] = {ADDR_W{1'b0}};\n            cfg_q_word[cfg_init_index] = 16'd0;\n            cfg_q_origin[cfg_init_index] = 16'd0;\n        end\n    end\n\n    wire [CFG_AW-1:0] cfg_wr_index = cfg_wr_ptr[CFG_AW-1:0];\n    wire [CFG_AW-1:0] cfg_rd_index = cfg_rd_ptr[CFG_AW-1:0];\n    wire cfg_empty = (cfg_wr_ptr == cfg_rd_ptr);\n    wire cfg_full = (cfg_wr_ptr[CFG_AW] != cfg_rd_ptr[CFG_AW])\n                 && (cfg_wr_index == cfg_rd_index);\n    wire [CFG_AW:0] cfg_used =\n        (cfg_wr_ptr[CFG_AW] == cfg_rd_ptr[CFG_AW])\n        ? {1'b0, cfg_wr_index} - {1'b0, cfg_rd_index}\n        : CFG_DEPTH + {1'b0, cfg_wr_index} - {1'b0, cfg_rd_index};\n    wire cfg_engine_idle = !busy && !cfg_commit_valid;\n    wire cfg_push = cfg_valid && cfg_ready;\n    wire cfg_pop = i_ce && cfg_engine_idle && !cfg_empty\n                 && (!req_valid || !prefer_req || result_pending);\n    wire cfg_commit = i_ce && cfg_commit_valid && !busy;\n    wire req_take = req_valid && req_ready;\n    wire [15:0] cfg_head_old = (cfg_rd_index < CFG_DEPTH)\n                            ? label_rf[cfg_q_addr[cfg_rd_index]] : 16'd0;\n    assign cfg_pending = cfg_used + cfg_commit_valid;\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            if (cfg_push) begin\n                cfg_q_addr[cfg_wr_index] <= cfg_addr;\n                cfg_q_word[cfg_wr_index] <= cfg_word;\n                cfg_q_origin[cfg_wr_index] <= cfg_origin;\n                cfg_wr_ptr <= (cfg_wr_index == CFG_LAST)\n                    ? {!cfg_wr_ptr[CFG_AW], {CFG_AW{1'b0}}}\n                    : cfg_wr_ptr + 1'b1;\n            end\n            if (cfg_pop) begin\n                cfg_rd_ptr <= (cfg_rd_index == CFG_LAST)\n                    ? {!cfg_rd_ptr[CFG_AW], {CFG_AW{1'b0}}}\n                    : cfg_rd_ptr + 1'b1;\n                cfg_commit_addr <= cfg_q_addr[cfg_rd_index];\n                cfg_commit_word <= cfg_q_word[cfg_rd_index];\n                cfg_commit_origin <= cfg_q_origin[cfg_rd_index];\n                cfg_commit_delta <= cfg_q_word[cfg_rd_index] - cfg_head_old;\n                cfg_commit_valid <= 1'b1;\n            end\n            if (cfg_commit)\n                cfg_commit_valid <= 1'b0;\n            if (cfg_pop)\n                prefer_req <= 1'b1;\n            else if (req_take)\n                prefer_req <= 1'b0;\n        end\n    end\n\n    assign read_a_data = (read_a_addr < DEPTH)\n                       ? label_rf[read_a_addr] : 16'd0;\n    assign read_b_data = (read_b_addr < DEPTH)\n                       ? label_rf[read_b_addr] : 16'd0;\n\n    always @(*) begin\n        raw_lo = 16'd0;\n        raw_hi = 16'd0;\n        for (r = 32'd0; r < DEPTH; r = r + 32'd1) begin\n            if (r < LOW_COUNT)\n                raw_lo = raw_lo + label_rf[r];\n            else\n                raw_hi = raw_hi + label_rf[r];\n        end\n    end\n\n    wire [15:0] old_cfg_word = (cfg_addr < DEPTH)\n                            ? label_rf[cfg_commit_addr] : 16'd0;\n    wire [15:0] write_delta = cfg_commit_delta;\n    wire [15:0] terminal_label = origin + raw_lo + raw_hi + LAST_OFFSET;\n    wire deadline_zero = (countdown == 16'd0);\n\n    // Buffer configuration independently; alternate queued writes and scans\n    // when both need the engine. An unread result does not block writes.\n    assign cfg_ready = i_ce && !cfg_full\n                     && (cfg_addr < DEPTH);\n    assign req_ready = i_ce && cfg_engine_idle && !result_pending\n                     && (cfg_empty || prefer_req);\n\n    // Transfers are qualified by i_ce on both interfaces. A finished result\n    // is presented independently of out_ready and retained until consumed.\n    assign out_valid = i_ce && result_pending;\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            past_valid <= 1'b1;\n\n            if (result_pending && out_ready)\n                result_pending <= 1'b0;\n\n            if (cfg_commit) begin\n                label_rf[cfg_commit_addr] <= cfg_commit_word;\n                origin <= cfg_commit_origin;\n                cached_total <= cached_total + write_delta;\n                if (cfg_commit_addr < LOW_COUNT)\n                    partial_lo <= partial_lo + write_delta;\n                else\n                    partial_hi <= partial_hi + write_delta;\n            end else if (req_valid && req_ready) begin\n                // Visit DEPTH consecutive labels, starting at the cached\n                // aggregate coordinate. Arithmetic is modulo 2^16.\n                busy <= 1'b1;\n                cursor <= origin + cached_total;\n                countdown <= SCAN_CYCLES;\n            end else if (busy && countdown != 16'd0) begin\n                countdown <= countdown - 16'd1;\n                if (cursor == terminal_label) begin\n                    busy <= 1'b0;\n                    result_pending <= 1'b1;\n                    out_label <= cursor;\n                end else begin\n                    cursor <= cursor + 16'd1;\n                end\n            end\n        end\n    end\n\n    // A request receives SCAN_CYCLES enabled scan cycles. While the same\n    // request remains outstanding, its deadline-zero state cannot change.\n    always @(posedge clk) begin\n        if (past_valid && busy && $stable(busy))\n            assert ($stable(deadline_zero));\n    end\n\n    always @(posedge clk) begin\n        if (past_valid && cfg_commit)\n            assert (cached_total + cfg_commit_delta\n                    == raw_lo + raw_hi + cfg_commit_word - old_cfg_word);\n    end\nendmodule",
+  "property": [
+   "$stable(deadline_zero)",
+   "cached_total + cfg_commit_delta\n                    == raw_lo + raw_hi + cfg_commit_word - old_cfg_word"
+  ],
+  "invariants": [
+   "partial_lo == raw_lo",
+   "partial_hi == raw_hi",
+   "cached_total == partial_lo + partial_hi",
+   "!busy || (cursor + countdown == origin + cached_total + SCAN_CYCLES)",
+   "countdown <= SCAN_CYCLES",
+   "cfg_rd_ptr[CFG_AW-1:0] < CFG_DEPTH",
+   "cfg_wr_ptr[CFG_AW-1:0] < CFG_DEPTH",
+   "!cfg_commit_valid || (cfg_commit_delta == cfg_commit_word - label_rf[cfg_commit_addr])"
+  ],
+  "metrics": {
+   "state_bits": 413,
+   "coi_ratio": 0.249,
+   "pdr_wall_s": null,
+   "engine_alone": "not_tried",
+   "without_main_s": 301.1746695969996,
+   "clause_count": 8,
+   "invariant_templates": [
+    "id == id",
+    "id == id",
+    "id == id + id",
+    "! id || ( id + id == id + id + id )",
+    "id <= id",
+    "id [ id - N : N ] < id",
+    "id [ id - N : N ] < id",
+    "! id || ( id == id - id [ id ] )"
+   ]
+  }
+ },
+ "record": {
+  "extension_id": "2026-12-31_15h45m16s_t012",
+  "ext_type": "structural",
+  "move": "STORAGE",
+  "k": 1,
+  "parent_id": "2026-12-31_run6_d0_011",
+  "parent2_id": null,
+  "batch_task": 12,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "a12f1998b7ca",
+  "usage": {
+   "input": 6765,
+   "output": 13128
+  },
+  "new_state": "Add a six-entry configuration FIFO containing address, word, and origin arrays, with independent read/write pointers carrying wrap bits. Its output stage stores cfg_commit_addr, cfg_commit_word, cfg_commit_origin, cfg_commit_delta, and cfg_commit_valid. The stage writes label_rf, origin, cached_total, partial_lo, and partial_hi. A round-robin prefer_req register arbitrates queued configuration dispatch against scan requests. Configuration reception continues during scans, and queued writes can retire while a completed scan result waits at the output. cfg_pending exposes queued and staged work. The stage reads label_rf to prepare its delta. One new assertion checks that retirement's predicted cached aggregate equals the aggregate obtained by replacing the addressed label contribution.",
+  "coupling": "While the configuration commit stage is valid, its stored delta must equal its stored replacement word minus the current label_rf entry at its stored address.",
+  "induction_gap": "Use the default parameters. Set every label_rf entry, partial_lo, partial_hi, cached_total, origin, cursor, countdown, and out_label to zero; set busy and result_pending low and past_valid high. Set both FIFO pointers to zero. Set cfg_commit_valid high, cfg_commit_addr to zero, cfg_commit_word to 16'd1, cfg_commit_delta to zero, and cfg_commit_origin to zero. The pointer bounds and all parent invariants hold, but the stage-value coupling does not. With i_ce low this state persists indefinitely, including for twenty induction steps. On the first edge with i_ce high, cfg_commit is true and the new retirement assertion compares zero against one, failing immediately. Such a stage cannot be produced by dispatch from any reachable state.",
+  "why_parent_insufficient": "All five parent clauses hold in the described state: both reductions and cached_total are zero, countdown is bounded, and the cursor relation is vacuous because busy is low. None constrains the staged replacement or its stored delta. They therefore cannot exclude an enabled retirement whose predicted cached aggregate disagrees with the replacement's actual aggregate.",
+  "patch": "@@ module diagram_label_scan_rf #( @@\n=     parameter integer DEPTH = 32'd4,\n-     parameter integer ADDR_W = (DEPTH <= 32'd1) ? 32'd1 : $clog2(DEPTH)\n+     parameter integer ADDR_W = (DEPTH <= 32'd1) ? 32'd1 : $clog2(DEPTH),\n+     parameter integer CFG_DEPTH = 32'd6,\n+     parameter integer CFG_AW = (CFG_DEPTH <= 32'd1) ? 32'd1 : $clog2(CFG_DEPTH),\n+     parameter integer CFG_COUNT_W = $clog2(CFG_DEPTH + 32'd2)\n@@     output wire                  out_valid, @@\n=     input  wire                  out_ready,\n-     output reg  [15:0]           out_label\n+     output reg  [15:0]           out_label,\n+     output wire [CFG_COUNT_W-1:0] cfg_pending\n@@     integer init_index; @@\n+\n+     localparam [CFG_AW-1:0] CFG_LAST = CFG_DEPTH - 32'd1;\n+     reg [ADDR_W-1:0] cfg_q_addr [0:CFG_DEPTH-1];\n+     reg [15:0] cfg_q_word [0:CFG_DEPTH-1];\n+     reg [15:0] cfg_q_origin [0:CFG_DEPTH-1];\n+     reg [CFG_AW:0] cfg_wr_ptr, cfg_rd_ptr;\n+     reg [ADDR_W-1:0] cfg_commit_addr;\n+     reg [15:0] cfg_commit_word, cfg_commit_origin, cfg_commit_delta;\n+     reg cfg_commit_valid;\n+     reg prefer_req;\n+     integer cfg_init_index;\n@@         out_label     = 16'd0; @@\n+         cfg_wr_ptr = {(CFG_AW+1){1'b0}};\n+         cfg_rd_ptr = {(CFG_AW+1){1'b0}};\n+         cfg_commit_addr = {ADDR_W{1'b0}};\n+         cfg_commit_word = 16'd0;\n+         cfg_commit_origin = 16'd0;\n+         cfg_commit_delta = 16'd0;\n+         cfg_commit_valid = 1'b0;\n+         prefer_req = 1'b0;\n+         for (cfg_init_index = 32'd0; cfg_init_index < CFG_DEPTH;\n+              cfg_init_index = cfg_init_index + 32'd1) begin\n+             cfg_q_addr[cfg_init_index] = {ADDR_W{1'b0}};\n+             cfg_q_word[cfg_init_index] = 16'd0;\n+             cfg_q_origin[cfg_init_index] = 16'd0;\n+         end\n=     end\n+\n+     wire [CFG_AW-1:0] cfg_wr_index = cfg_wr_ptr[CFG_AW-1:0];\n+     wire [CFG_AW-1:0] cfg_rd_index = cfg_rd_ptr[CFG_AW-1:0];\n+     wire cfg_empty = (cfg_wr_ptr == cfg_rd_ptr);\n+     wire cfg_full = (cfg_wr_ptr[CFG_AW] != cfg_rd_ptr[CFG_AW])\n+                  && (cfg_wr_index == cfg_rd_index);\n+     wire [CFG_AW:0] cfg_used =\n+         (cfg_wr_ptr[CFG_AW] == cfg_rd_ptr[CFG_AW])\n+         ? {1'b0, cfg_wr_index} - {1'b0, cfg_rd_index}\n+         : CFG_DEPTH + {1'b0, cfg_wr_index} - {1'b0, cfg_rd_index};\n+     wire cfg_engine_idle = !busy && !cfg_commit_valid;\n+     wire cfg_push = cfg_valid && cfg_ready;\n+     wire cfg_pop = i_ce && cfg_engine_idle && !cfg_empty\n+                  && (!req_valid || !prefer_req || result_pending);\n+     wire cfg_commit = i_ce && cfg_commit_valid && !busy;\n+     wire req_take = req_valid && req_ready;\n+     wire [15:0] cfg_head_old = (cfg_rd_index < CFG_DEPTH)\n+                             ? label_rf[cfg_q_addr[cfg_rd_index]] : 16'd0;\n+     assign cfg_pending = cfg_used + cfg_commit_valid;\n+\n+     always @(posedge clk) begin\n+         if (i_ce) begin\n+             if (cfg_push) begin\n+                 cfg_q_addr[cfg_wr_index] <= cfg_addr;\n+                 cfg_q_word[cfg_wr_index] <= cfg_word;\n+                 cfg_q_origin[cfg_wr_index] <= cfg_origin;\n+                 cfg_wr_ptr <= (cfg_wr_index == CFG_LAST)\n+                     ? {!cfg_wr_ptr[CFG_AW], {CFG_AW{1'b0}}}\n+                     : cfg_wr_ptr + 1'b1;\n+             end\n+             if (cfg_pop) begin\n+                 cfg_rd_ptr <= (cfg_rd_index == CFG_LAST)\n+                     ? {!cfg_rd_ptr[CFG_AW], {CFG_AW{1'b0}}}\n+                     : cfg_rd_ptr + 1'b1;\n+                 cfg_commit_addr <= cfg_q_addr[cfg_rd_index];\n+                 cfg_commit_word <= cfg_q_word[cfg_rd_index];\n+                 cfg_commit_origin <= cfg_q_origin[cfg_rd_index];\n+                 cfg_commit_delta <= cfg_q_word[cfg_rd_index] - cfg_head_old;\n+                 cfg_commit_valid <= 1'b1;\n+             end\n+             if (cfg_commit)\n+                 cfg_commit_valid <= 1'b0;\n+             if (cfg_pop)\n+                 prefer_req <= 1'b1;\n+             else if (req_take)\n+                 prefer_req <= 1'b0;\n+         end\n+     end\n@@     wire [15:0] old_cfg_word = (cfg_addr < DEPTH) @@\n-                             ? label_rf[cfg_addr] : 16'd0;\n-     wire [15:0] write_delta = cfg_word - old_cfg_word;\n+                             ? label_rf[cfg_commit_addr] : 16'd0;\n+     wire [15:0] write_delta = cfg_commit_delta;\n@@     wire deadline_zero = (countdown == 16'd0); @@\n-     // Configuration has priority over a new scan. Neither is accepted while\n-     // a scan or an unread result occupies the engine.\n-     assign cfg_ready = i_ce && !busy && !result_pending\n+     // Buffer configuration independently; alternate queued writes and scans\n+     // when both need the engine. An unread result does not block writes.\n+     assign cfg_ready = i_ce && !cfg_full\n=                      && (cfg_addr < DEPTH);\n-     assign req_ready = i_ce && !busy && !result_pending && !cfg_valid;\n+     assign req_ready = i_ce && cfg_engine_idle && !result_pending\n+                      && (cfg_empty || prefer_req);\n@@             if (result_pending && out_ready) @@\n=                 result_pending <= 1'b0;\n-             if (cfg_valid && cfg_ready) begin\n-                 label_rf[cfg_addr] <= cfg_word;\n-                 origin <= cfg_origin;\n+             if (cfg_commit) begin\n+                 label_rf[cfg_commit_addr] <= cfg_commit_word;\n+                 origin <= cfg_commit_origin;\n=                 cached_total <= cached_total + write_delta;\n-                 if (cfg_addr < LOW_COUNT)\n+                 if (cfg_commit_addr < LOW_COUNT)\n@@             assert ($stable(deadline_zero)); @@\n=     end\n+\n+     always @(posedge clk) begin\n+         if (past_valid && cfg_commit)\n+             assert (cached_total + cfg_commit_delta\n+                     == raw_lo + raw_hi + cfg_commit_word - old_cfg_word);\n+     end",
+  "dispositions": [
+   {
+    "reason": "The commit stage updates the low-bank reduction with the delta corresponding to the actual replacement.",
+    "status": "kept",
+    "clause": "partial_lo == raw_lo",
+    "replaced_by": []
+   },
+   {
+    "reason": "The commit stage updates the high-bank reduction with the delta corresponding to the actual replacement.",
+    "status": "kept",
+    "clause": "partial_hi == raw_hi",
+    "replaced_by": []
+   },
+   {
+    "reason": "Each committed delta updates cached_total and exactly one partial reduction.",
+    "status": "kept",
+    "clause": "cached_total == partial_lo + partial_hi",
+    "replaced_by": []
+   },
+   {
+    "reason": "Configuration retirement is blocked during a scan, and scan initialization still uses the committed aggregate.",
+    "status": "kept",
+    "clause": "!busy || (cursor + countdown == origin + cached_total + SCAN_CYCLES)",
+    "replaced_by": []
+   },
+   {
+    "reason": "The scan countdown loading and decrement rules are unchanged.",
+    "status": "kept",
+    "clause": "countdown <= SCAN_CYCLES",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "cfg_commit",
+    "held": "cfg_pending",
+    "inputs": [
+     {
+      "offer": "i_ce && cfg_valid",
+      "ready": "cfg_ready"
+     }
+    ],
+    "flush": "",
+    "name": "buffered configuration writes"
+   },
+   {
+    "delivered": "out_valid && out_ready",
+    "held": "{1'b0, busy} + {1'b0, result_pending}",
+    "inputs": [
+     {
+      "offer": "i_ce && req_valid",
+      "ready": "req_ready"
+     }
+    ],
+    "flush": "",
+    "name": "arbitrated scan requests"
+   }
+  ],
+  "invariants": [
+   "partial_lo == raw_lo",
+   "partial_hi == raw_hi",
+   "cached_total == partial_lo + partial_hi",
+   "!busy || (cursor + countdown == origin + cached_total + SCAN_CYCLES)",
+   "countdown <= SCAN_CYCLES",
+   "cfg_rd_ptr[CFG_AW-1:0] < CFG_DEPTH",
+   "cfg_wr_ptr[CFG_AW-1:0] < CFG_DEPTH",
+   "!cfg_commit_valid || (cfg_commit_delta == cfg_commit_word - label_rf[cfg_commit_addr])"
+  ],
+  "child_verilog": "module diagram_label_scan_rf #(\n    parameter integer DEPTH = 32'd4,\n    parameter integer ADDR_W = (DEPTH <= 32'd1) ? 32'd1 : $clog2(DEPTH),\n    parameter integer CFG_DEPTH = 32'd6,\n    parameter integer CFG_AW = (CFG_DEPTH <= 32'd1) ? 32'd1 : $clog2(CFG_DEPTH),\n    parameter integer CFG_COUNT_W = $clog2(CFG_DEPTH + 32'd2)\n) (\n    input  wire                  clk,\n    input  wire                  i_ce,\n\n    input  wire                  cfg_valid,\n    output wire                  cfg_ready,\n    input  wire [ADDR_W-1:0]     cfg_addr,\n    input  wire [15:0]           cfg_word,\n    input  wire [15:0]           cfg_origin,\n\n    input  wire [ADDR_W-1:0]     read_a_addr,\n    input  wire [ADDR_W-1:0]     read_b_addr,\n    output wire [15:0]           read_a_data,\n    output wire [15:0]           read_b_data,\n\n    input  wire                  req_valid,\n    output wire                  req_ready,\n    output reg                   busy,\n\n    output wire                  out_valid,\n    input  wire                  out_ready,\n    output reg  [15:0]           out_label,\n    output wire [CFG_COUNT_W-1:0] cfg_pending\n);\n    localparam integer LOW_COUNT = DEPTH / 32'd2;\n    localparam [15:0] SCAN_CYCLES = DEPTH;\n    localparam [15:0] LAST_OFFSET = SCAN_CYCLES - 16'd1;\n\n    // One addressed synchronous write port and two independent asynchronous\n    // read ports. Dedicated reduction taps also read the label contributions.\n    reg [15:0] label_rf [0:DEPTH-1];\n    reg [15:0] partial_lo;\n    reg [15:0] partial_hi;\n    reg [15:0] cached_total;\n    reg [15:0] origin;\n\n    reg [15:0] cursor;\n    reg [15:0] countdown;\n    reg        result_pending;\n    reg        past_valid;\n\n    reg [15:0] raw_lo;\n    reg [15:0] raw_hi;\n    integer r;\n    integer init_index;\n\n    localparam [CFG_AW-1:0] CFG_LAST = CFG_DEPTH - 32'd1;\n    reg [ADDR_W-1:0] cfg_q_addr [0:CFG_DEPTH-1];\n    reg [15:0] cfg_q_word [0:CFG_DEPTH-1];\n    reg [15:0] cfg_q_origin [0:CFG_DEPTH-1];\n    reg [CFG_AW:0] cfg_wr_ptr, cfg_rd_ptr;\n    reg [ADDR_W-1:0] cfg_commit_addr;\n    reg [15:0] cfg_commit_word, cfg_commit_origin, cfg_commit_delta;\n    reg cfg_commit_valid;\n    reg prefer_req;\n    integer cfg_init_index;\n\n    initial begin\n        for (init_index = 32'd0; init_index < DEPTH;\n             init_index = init_index + 32'd1)\n            label_rf[init_index] = 16'd0;\n        partial_lo    = 16'd0;\n        partial_hi    = 16'd0;\n        cached_total  = 16'd0;\n        origin        = 16'd0;\n        cursor        = 16'd0;\n        countdown     = 16'd0;\n        busy          = 1'b0;\n        result_pending = 1'b0;\n        past_valid    = 1'b0;\n        out_label     = 16'd0;\n        cfg_wr_ptr = {(CFG_AW+1){1'b0}};\n        cfg_rd_ptr = {(CFG_AW+1){1'b0}};\n        cfg_commit_addr = {ADDR_W{1'b0}};\n        cfg_commit_word = 16'd0;\n        cfg_commit_origin = 16'd0;\n        cfg_commit_delta = 16'd0;\n        cfg_commit_valid = 1'b0;\n        prefer_req = 1'b0;\n        for (cfg_init_index = 32'd0; cfg_init_index < CFG_DEPTH;\n             cfg_init_index = cfg_init_index + 32'd1) begin\n            cfg_q_addr[cfg_init_index] = {ADDR_W{1'b0}};\n            cfg_q_word[cfg_init_index] = 16'd0;\n            cfg_q_origin[cfg_init_index] = 16'd0;\n        end\n    end\n\n    wire [CFG_AW-1:0] cfg_wr_index = cfg_wr_ptr[CFG_AW-1:0];\n    wire [CFG_AW-1:0] cfg_rd_index = cfg_rd_ptr[CFG_AW-1:0];\n    wire cfg_empty = (cfg_wr_ptr == cfg_rd_ptr);\n    wire cfg_full = (cfg_wr_ptr[CFG_AW] != cfg_rd_ptr[CFG_AW])\n                 && (cfg_wr_index == cfg_rd_index);\n    wire [CFG_AW:0] cfg_used =\n        (cfg_wr_ptr[CFG_AW] == cfg_rd_ptr[CFG_AW])\n        ? {1'b0, cfg_wr_index} - {1'b0, cfg_rd_index}\n        : CFG_DEPTH + {1'b0, cfg_wr_index} - {1'b0, cfg_rd_index};\n    wire cfg_engine_idle = !busy && !cfg_commit_valid;\n    wire cfg_push = cfg_valid && cfg_ready;\n    wire cfg_pop = i_ce && cfg_engine_idle && !cfg_empty\n                 && (!req_valid || !prefer_req || result_pending);\n    wire cfg_commit = i_ce && cfg_commit_valid && !busy;\n    wire req_take = req_valid && req_ready;\n    wire [15:0] cfg_head_old = (cfg_rd_index < CFG_DEPTH)\n                            ? label_rf[cfg_q_addr[cfg_rd_index]] : 16'd0;\n    assign cfg_pending = cfg_used + cfg_commit_valid;\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            if (cfg_push) begin\n                cfg_q_addr[cfg_wr_index] <= cfg_addr;\n                cfg_q_word[cfg_wr_index] <= cfg_word;\n                cfg_q_origin[cfg_wr_index] <= cfg_origin;\n                cfg_wr_ptr <= (cfg_wr_index == CFG_LAST)\n                    ? {!cfg_wr_ptr[CFG_AW], {CFG_AW{1'b0}}}\n                    : cfg_wr_ptr + 1'b1;\n            end\n            if (cfg_pop) begin\n                cfg_rd_ptr <= (cfg_rd_index == CFG_LAST)\n                    ? {!cfg_rd_ptr[CFG_AW], {CFG_AW{1'b0}}}\n                    : cfg_rd_ptr + 1'b1;\n                cfg_commit_addr <= cfg_q_addr[cfg_rd_index];\n                cfg_commit_word <= cfg_q_word[cfg_rd_index];\n                cfg_commit_origin <= cfg_q_origin[cfg_rd_index];\n                cfg_commit_delta <= cfg_q_word[cfg_rd_index] - cfg_head_old;\n                cfg_commit_valid <= 1'b1;\n            end\n            if (cfg_commit)\n                cfg_commit_valid <= 1'b0;\n            if (cfg_pop)\n                prefer_req <= 1'b1;\n            else if (req_take)\n                prefer_req <= 1'b0;\n        end\n    end\n\n    assign read_a_data = (read_a_addr < DEPTH)\n                       ? label_rf[read_a_addr] : 16'd0;\n    assign read_b_data = (read_b_addr < DEPTH)\n                       ? label_rf[read_b_addr] : 16'd0;\n\n    always @(*) begin\n        raw_lo = 16'd0;\n        raw_hi = 16'd0;\n        for (r = 32'd0; r < DEPTH; r = r + 32'd1) begin\n            if (r < LOW_COUNT)\n                raw_lo = raw_lo + label_rf[r];\n            else\n                raw_hi = raw_hi + label_rf[r];\n        end\n    end\n\n    wire [15:0] old_cfg_word = (cfg_addr < DEPTH)\n                            ? label_rf[cfg_commit_addr] : 16'd0;\n    wire [15:0] write_delta = cfg_commit_delta;\n    wire [15:0] terminal_label = origin + raw_lo + raw_hi + LAST_OFFSET;\n    wire deadline_zero = (countdown == 16'd0);\n\n    // Buffer configuration independently; alternate queued writes and scans\n    // when both need the engine. An unread result does not block writes.\n    assign cfg_ready = i_ce && !cfg_full\n                     && (cfg_addr < DEPTH);\n    assign req_ready = i_ce && cfg_engine_idle && !result_pending\n                     && (cfg_empty || prefer_req);\n\n    // Transfers are qualified by i_ce on both interfaces. A finished result\n    // is presented independently of out_ready and retained until consumed.\n    assign out_valid = i_ce && result_pending;\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            past_valid <= 1'b1;\n\n            if (result_pending && out_ready)\n                result_pending <= 1'b0;\n\n            if (cfg_commit) begin\n                label_rf[cfg_commit_addr] <= cfg_commit_word;\n                origin <= cfg_commit_origin;\n                cached_total <= cached_total + write_delta;\n                if (cfg_commit_addr < LOW_COUNT)\n                    partial_lo <= partial_lo + write_delta;\n                else\n                    partial_hi <= partial_hi + write_delta;\n            end else if (req_valid && req_ready) begin\n                // Visit DEPTH consecutive labels, starting at the cached\n                // aggregate coordinate. Arithmetic is modulo 2^16.\n                busy <= 1'b1;\n                cursor <= origin + cached_total;\n                countdown <= SCAN_CYCLES;\n            end else if (busy && countdown != 16'd0) begin\n                countdown <= countdown - 16'd1;\n                if (cursor == terminal_label) begin\n                    busy <= 1'b0;\n                    result_pending <= 1'b1;\n                    out_label <= cursor;\n                end else begin\n                    cursor <= cursor + 16'd1;\n                end\n            end\n        end\n    end\n\n    // A request receives SCAN_CYCLES enabled scan cycles. While the same\n    // request remains outstanding, its deadline-zero state cannot change.\n    always @(posedge clk) begin\n        if (past_valid && busy && $stable(busy))\n            assert ($stable(deadline_zero));\n    end\n\n    always @(posedge clk) begin\n        if (past_valid && cfg_commit)\n            assert (cached_total + cfg_commit_delta\n                    == raw_lo + raw_hi + cfg_commit_word - old_cfg_word);\n    end\nendmodule",
+  "new_inputs": [],
+  "own_property": "cached_total + cfg_commit_delta\n                    == raw_lo + raw_hi + cfg_commit_word - old_cfg_word",
+  "p2_new_ids": [
+   "cached_total",
+   "cfg_commit_delta",
+   "cfg_commit_word",
+   "old_cfg_word",
+   "raw_hi",
+   "raw_lo"
+  ],
+  "parent_state_bits": 149,
+  "child_state_bits": 413,
+  "state_grew": true,
+  "new_identifiers": [
+   "CFG_AW",
+   "CFG_COUNT_W",
+   "CFG_DEPTH",
+   "CFG_LAST",
+   "cfg_commit",
+   "cfg_commit_addr",
+   "cfg_commit_delta",
+   "cfg_commit_origin",
+   "cfg_commit_valid",
+   "cfg_commit_word",
+   "cfg_empty",
+   "cfg_engine_idle",
+   "cfg_full",
+   "cfg_head_old",
+   "cfg_init_index",
+   "cfg_pending",
+   "cfg_pop",
+   "cfg_push",
+   "cfg_q_addr",
+   "cfg_q_origin",
+   "cfg_q_word",
+   "cfg_rd_index",
+   "cfg_rd_ptr",
+   "cfg_used",
+   "cfg_wr_index",
+   "cfg_wr_ptr",
+   "prefer_req",
+   "req_take"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2026-12-31_15h45m16s_t012_d0_011_28c02f",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 45.6,
+   "reset": null,
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/grow/proofs/2026-12-31_15h45m16s_t012_d0_011_28c02f/nothing_lost/nothing_lost_bmc_74ef6139/job"
+  },
+  "freeze_check": {
+   "result": "moves",
+   "moved": 400,
+   "still": 0,
+   "last_move": 1999,
+   "quiet": {
+    "bursts": [
+     1,
+     2,
+     4
+    ],
+    "stuck": false
+   },
+   "channels": [
+    {
+     "name": "cfg",
+     "valid": "cfg_valid",
+     "ready": "cfg_ready",
+     "side": "in"
+    },
+    {
+     "name": "out",
+     "valid": "out_valid",
+     "ready": "out_ready",
+     "side": "out"
+    },
+    {
+     "name": "req",
+     "valid": "req_valid",
+     "ready": "req_ready",
+     "side": "in"
+    }
+   ]
+  },
+  "p2_unaided_tier": "TIMEOUT",
+  "p2_unaided_result": {
+   "tier": 1,
+   "reason": "prove run hit sby timeout (300s)",
+   "runs": [
+    {
+     "mode": "prove",
+     "rc": 8,
+     "depth": 20,
+     "engine": "smtbmc yices",
+     "duration_s": 301.73892931299997,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/grow/proofs/2026-12-31_15h45m16s_t012_d0_011_28c02f/p2_alone/diagram_label_scan_rf_prove_5b8d6b4e/job",
+     "log_excerpt": "SBY 15:59:28 [job] engine_0.induction: ##   0:00:00  Trying induction in step 14..\nSBY 15:59:28 [job] engine_0.induction: ##   0:00:00  Trying induction in step 13..\nSBY 15:59:29 [job] engine_0.induction: ##   0:00:00  Trying induction in step 12..\nSBY 15:59:29 [job] engine_0.induction: ##   0:00:00  Trying induction in step 11..\nSBY 15:59:29 [job] engine_0.induction: ##   0:00:00  Trying induction in step 10..\nSBY 15:59:29 [job] engine_0.induction: ##   0:00:00  Trying induction in step 9..\nSBY 15:59:29 [job] engine_0.induction: ##   0:00:00  Trying induction in step 8..\nSBY 15:59:29 [job] engine_0.induction: ##   0:00:00  Trying induction in step 7..\nSBY 15:59:29 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY 15:59:29 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY 15:59:29 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY 15:59:29 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY 15:59:29 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY 15:59:29 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 6..\nSBY 15:59:29 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 6..\nSBY 15:59:29 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 15:59:29 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 15:59:29 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 15:59:29 [job] engine_0.induction: ##   0:00:00  Assert failed in diagram_label_scan_rf: diagram_label_scan_rf.sv:218.13-219.73 (_witness_.check_assert_diagram_label_scan_rf_sv_218_163)\nSBY 15:59:29 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 15:59:29 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 15:59:29 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 15:59:29 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 15:59:29 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY 15:59:29 [job] engine_0.induction: finished (returncode=1)\nSBY 15:59:29 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 15:59:31 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 7..\nSBY 15:59:31 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 7..\nSBY 16:00:31 [job] engine_0.basecase: ##   0:01:02  waiting for solver (1 minute)\nSBY 16:01:36 [job] engine_0.basecase: ##   0:02:08  Checking assumptions in step 8..\nSBY 16:01:36 [job] engine_0.basecase: ##   0:02:08  Checking assertions in step 8..\nSBY 16:02:36 [job] engine_0.basecase: ##   0:03:08  waiting for solver (1 minute)\nSBY 16:04:30 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY 16:04:30 [job] engine_0.basecase: terminating process\nSBY 16:04:30 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY 16:04:30 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 16:04:30 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 16:04:30 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 16:04:30 [job] summary:   failed assertion diagram_label_scan_rf._witness_.check_assert_diagram_label_scan_rf_sv_218_163 at diagram_label_scan_rf.sv:218.13-219.73\nSBY 16:04:30 [job] DONE (TIMEOUT, rc=8)",
+     "trace_paths": [
+      "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/grow/proofs/2026-12-31_15h45m16s_t012_d0_011_28c02f/p2_alone/diagram_label_scan_rf_prove_5b8d6b4e/job/engine_0/trace_induct.vcd"
+     ],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": "sby",
+     "notes": [
+      "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)"
+     ],
+     "failed_assert_lines": [
+      218
+     ],
+     "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    busy = 0\n    cached_total = 16'h8820\n    cfg_addr = 2'h0\n    cfg_commit = 0\n    cfg_commit_addr = 2'h3\n    cfg_commit_delta = 16'h7810\n    cfg_commit_origin = 16'h0000\n    cfg_commit_valid = 0\n    cfg_commit_word = 16'h0000\n    cfg_empty = 0\n    cfg_engine_idle = 1\n    cfg_full = 1\n    cfg_head_old = 16'h0000\n    cfg_init_index = 32'h00000006\n    cfg_origin = 16'h0000\n    cfg_pending = 3'h6\n    cfg_pop = 0\n    cfg_push = 0\n    cfg_q_addr<0> = 2'h0\n    cfg_q_addr<1> = 2'h1\n    cfg_q_addr<2> = 2'bxx\n    cfg_q_origin<0> = 16'h0000\n    cfg_q_origin<1> = 16'h0820\n    cfg_q_origin<2> = 16'bxxxxxxxxxxxxxxxx\n    cfg_q_word<0> = 16'h77e0\n    cfg_q_word<1> = 16'h0000\n    cfg_q_word<2> = 16'bxxxxxxxxxxxxxxxx\n    cfg_rd_index = 3'h0\n    cfg_rd_ptr = 4'h8\n    cfg_ready = 0\n    cfg_used = 3'h6\n    cfg_valid = 0\n    cfg_word = 16'h0000\n    cfg_wr_index = 3'h0\n    cfg_wr_ptr = 4'h0\n    clk = 1\n    countdown = 16'h8000\n    cursor = 16'h0000\n    i_ce = 0\n    init_index = 32'h00000004\n    label_rf<0> = 16'h0000\n    label_rf<1> = 16'h8000\n    label_rf<2> = 16'h8000\n    label_rf<3> = 16'h0820\n    old_cfg_word = 16'h0820\n    origin = 16'h0000\n    out_label = 16'h0000\n    out_ready = 0\n    out_valid = 0\n    past_valid = 1\n    prefer_req = 0\n    r = 32'h00000004\n    raw_hi = 16'h8820\n    raw_lo = 16'h8000\n    read_a_addr = 2'h0\n    read_a_data = 16'h0000\n    read_b_addr = 2'h0\n    read_b_data = 16'h0000\n    req_ready = 0\n    req_take = 0\n    req_valid = 0\n    result_pending = 0\n    terminal_label = 16'h0823\n    write_delta = 16'h7810\n  At failure (step 21):\n    busy = 0\n    cached_total = 16'h0000\n    cfg_addr = 2'h0\n    cfg_commit = 0\n    cfg_commit_addr = 2'h0\n    cfg_commit_delta = 16'h77e0\n    cfg_commit_origin = 16'h0000\n    cfg_commit_valid = 0\n    cfg_commit_word = 16'h77e0\n    cfg_empty = 0\n    cfg_engine_idle = 1\n    cfg_full = 0\n    cfg_head_old = 16'h8000\n    cfg_init_index = 32'h00000006\n    cfg_origin = 16'h0000\n    cfg_pending = 3'h5\n    cfg_pop = 0\n    cfg_push = 0\n    cfg_q_addr<0> = 2'h0\n    cfg_q_addr<1> = 2'h1\n    cfg_q_addr<2> = 2'bxx\n    cfg_q_origin<0> = 16'h0000\n    cfg_q_origin<1> = 16'h0820\n    cfg_q_origin<2> = 16'bxxxxxxxxxxxxxxxx\n    cfg_q_word<0> = 16'h77e0\n    cfg_q_word<1> = 16'h0000\n    cfg_q_word<2> = 16'bxxxxxxxxxxxxxxxx\n    cfg_rd_index = 3'h1\n    cfg_rd_ptr = 4'h9\n    cfg_ready = 0\n    cfg_used = 3'h5\n    cfg_valid = 0\n    cfg_word = 16'h0000\n    cfg_wr_index = 3'h0\n    cfg_wr_ptr = 4'h0\n    clk = 1\n    countdown = 16'h8000\n    cursor = 16'h0000\n    i_ce = 0\n    init_index = 32'h00000004\n    label_rf<0> = 16'h77e0\n    label_rf<1> = 16'h8000\n    label_rf<2> = 16'h8000\n    label_rf<3> = 16'h0820\n    old_cfg_word = 16'h77e0\n    origin = 16'h0000\n    out_label = 16'h0000\n    out_ready = 0\n    out_valid = 0\n    past_valid = 1\n    prefer_req = 1\n    r = 32'h00000004\n    raw_hi = 16'h8820\n    raw_lo = 16'hf7e0\n    read_a_addr = 2'h0\n    read_a_data = 16'h77e0\n    read_b_addr = 2'h0\n    read_b_data = 16'h77e0\n    req_ready = 0\n    req_take = 0\n    req_valid = 0\n    result_pending = 0\n    terminal_label = 16'h8003\n    write_delta = 16'h77e0",
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/grow/proofs/2026-12-31_15h45m16s_t012_d0_011_28c02f/p2_alone/diagram_label_scan_rf_prove_5b8d6b4e/job/logfile.txt"
+    }
+   ]
+  },
+  "grade_wall_s": 506.61,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 204.76583755699994,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/grow/proofs/2026-12-31_15h45m16s_t012_d0_011_28c02f/with/diagram_label_scan_rf_prove_fc903238/job",
+      "log_excerpt": "SBY 16:04:31 [job] engine_0.induction: finished (returncode=0)\nSBY 16:04:31 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY 16:04:32 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 6..\nSBY 16:04:32 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 6..\nSBY 16:04:36 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 7..\nSBY 16:04:36 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 7..\nSBY 16:04:39 [job] engine_0.basecase: ##   0:00:09  Checking assumptions in step 8..\nSBY 16:04:39 [job] engine_0.basecase: ##   0:00:09  Checking assertions in step 8..\nSBY 16:04:43 [job] engine_0.basecase: ##   0:00:12  Checking assumptions in step 9..\nSBY 16:04:43 [job] engine_0.basecase: ##   0:00:12  Checking assertions in step 9..\nSBY 16:04:52 [job] engine_0.basecase: ##   0:00:22  Checking assumptions in step 10..\nSBY 16:04:52 [job] engine_0.basecase: ##   0:00:22  Checking assertions in step 10..\nSBY 16:05:02 [job] engine_0.basecase: ##   0:00:31  Checking assumptions in step 11..\nSBY 16:05:02 [job] engine_0.basecase: ##   0:00:31  Checking assertions in step 11..\nSBY 16:05:20 [job] engine_0.basecase: ##   0:00:50  Checking assumptions in step 12..\nSBY 16:05:20 [job] engine_0.basecase: ##   0:00:50  Checking assertions in step 12..\nSBY 16:05:35 [job] engine_0.basecase: ##   0:01:05  Checking assumptions in step 13..\nSBY 16:05:35 [job] engine_0.basecase: ##   0:01:05  Checking assertions in step 13..\nSBY 16:05:51 [job] engine_0.basecase: ##   0:01:20  Checking assumptions in step 14..\nSBY 16:05:51 [job] engine_0.basecase: ##   0:01:20  Checking assertions in step 14..\nSBY 16:06:10 [job] engine_0.basecase: ##   0:01:40  Checking assumptions in step 15..\nSBY 16:06:11 [job] engine_0.basecase: ##   0:01:40  Checking assertions in step 15..\nSBY 16:06:27 [job] engine_0.basecase: ##   0:01:56  Checking assumptions in step 16..\nSBY 16:06:27 [job] engine_0.basecase: ##   0:01:56  Checking assertions in step 16..\nSBY 16:06:38 [job] engine_0.basecase: ##   0:02:08  Checking assumptions in step 17..\nSBY 16:06:38 [job] engine_0.basecase: ##   0:02:08  Checking assertions in step 17..\nSBY 16:07:02 [job] engine_0.basecase: ##   0:02:31  Checking assumptions in step 18..\nSBY 16:07:02 [job] engine_0.basecase: ##   0:02:32  Checking assertions in step 18..\nSBY 16:07:36 [job] engine_0.basecase: ##   0:03:06  Checking assumptions in step 19..\nSBY 16:07:37 [job] engine_0.basecase: ##   0:03:07  Checking assertions in step 19..\nSBY 16:07:54 [job] engine_0.basecase: ##   0:03:24  Status: passed\nSBY 16:07:54 [job] engine_0.basecase: finished (returncode=0)\nSBY 16:07:54 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 16:07:54 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:03:24 (204)\nSBY 16:07:54 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:03:11 (191)\nSBY 16:07:54 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 16:07:54 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 16:07:54 [job] summary: engine_0 did not produce any traces\nSBY 16:07:54 [job] summary: successful proof by k-induction.\nSBY 16:07:54 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/grow/proofs/2026-12-31_15h45m16s_t012_d0_011_28c02f/with/diagram_label_scan_rf_prove_fc903238/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.5496181399994384,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/grow/proofs/2026-12-31_15h45m16s_t012_d0_011_28c02f/with/diagram_label_scan_rf_cover_b9302cc0/job",
+      "log_excerpt": "SBY 16:07:55 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace0.smtc\nSBY 16:07:55 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace0.yw\nSBY 16:07:55 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY 16:07:55 [job] engine_0: ##   0:00:00  Reached cover statement in step 3 at diagram_label_scan_rf: diagram_label_scan_rf.sv:235.5-235.39 (_witness_.check_cover_diagram_label_scan_rf_sv_235_207)\nSBY 16:07:55 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY 16:07:55 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY 16:07:55 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY 16:07:55 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY 16:07:55 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY 16:07:55 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY 16:07:55 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY 16:07:55 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY 16:07:55 [job] engine_0: ##   0:00:00  Reached cover statement in step 6 at diagram_label_scan_rf: diagram_label_scan_rf.sv:236.5-236.36 (_witness_.check_cover_diagram_label_scan_rf_sv_236_210)\nSBY 16:07:55 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY 16:07:55 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY 16:07:55 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY 16:07:55 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY 16:07:55 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY 16:07:55 [job] engine_0: ##   0:00:00  Checking cover reachability in step 7..\nSBY 16:07:55 [job] engine_0: ##   0:00:00  Checking cover reachability in step 8..\nSBY 16:07:55 [job] engine_0: ##   0:00:00  Reached cover statement in step 8 at diagram_label_scan_rf: diagram_label_scan_rf.sv:237.5-237.61 (_witness_.check_cover_diagram_label_scan_rf_sv_237_213)\nSBY 16:07:55 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace3.vcd\nSBY 16:07:55 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace3_tb.v\nSBY 16:07:55 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace3.smtc\nSBY 16:07:55 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace3.yw\nSBY 16:07:55 [job] engine_0: ##   0:00:00  Status: passed\nSBY 16:07:55 [job] engine_0: finished (returncode=0)\nSBY 16:07:55 [job] engine_0: Status returned by engine: pass\nSBY 16:07:55 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 16:07:55 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 16:07:55 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY 16:07:55 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 16:07:55 [job] summary:   reached cover statement diagram_label_scan_rf._witness_.check_cover_diagram_label_scan_rf_sv_234_203 at diagram_label_scan_rf.sv:234.5-234.48 step 3\nSBY 16:07:55 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 16:07:55 [job] summary:   reached cover statement diagram_label_scan_rf._witness_.check_cover_diagram_label_scan_rf_sv_235_207 at diagram_label_scan_rf.sv:235.5-235.39 step 3\nSBY 16:07:55 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY 16:07:55 [job] summary:   reached cover statement diagram_label_scan_rf._witness_.check_cover_diagram_label_scan_rf_sv_236_210 at diagram_label_scan_rf.sv:236.5-236.36 step 6\nSBY 16:07:55 [job] summary: cover trace: job/engine_0/trace3.vcd\nSBY 16:07:55 [job] summary:   reached cover statement diagram_label_scan_rf._witness_.check_cover_diagram_label_scan_rf_sv_237_213 at diagram_label_scan_rf.sv:237.5-237.61 step 8\nSBY 16:07:55 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/grow/proofs/2026-12-31_15h45m16s_t012_d0_011_28c02f/with/diagram_label_scan_rf_cover_b9302cc0/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/grow/proofs/2026-12-31_15h45m16s_t012_d0_011_28c02f/with/diagram_label_scan_rf_cover_b9302cc0/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/grow/proofs/2026-12-31_15h45m16s_t012_d0_011_28c02f/with/diagram_label_scan_rf_cover_b9302cc0/job/engine_0/trace2.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/grow/proofs/2026-12-31_15h45m16s_t012_d0_011_28c02f/with/diagram_label_scan_rf_cover_b9302cc0/job/engine_0/trace3.vcd"
+      ],
+      "reached_covers": [
+       "past_valid && busy && $stable(busy)",
+       "busy && countdown == 16'd3",
+       "result_pending && !busy",
+       "origin == 16'hFFFF && busy && countdown == 16'd1"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    anyinit_procdff_523 = 0\n    busy = 0\n    cached_total = 16'h0000\n    cfg_addr = 2'h0\n    cfg_commit = 0\n    cfg_commit_addr = 2'h0\n    cfg_commit_delta = 16'h0000\n    cfg_commit_origin = 16'h0000\n    cfg_commit_valid = 0\n    cfg_commit_word = 16'h0000\n    cfg_empty = 1\n    cfg_engine_idle = 1\n    cfg_full = 0\n    cfg_head_old = 16'h0000\n    cfg_init_index = 32'h00000006\n    cfg_origin = 16'h0000\n    cfg_pending = 3'h0\n    cfg_pop = 0\n    cfg_push = 0\n    cfg_q_addr<0> = 2'h0\n    cfg_q_origin<0> = 16'h0000\n    cfg_q_word<0> = 16'h0000\n    cfg_rd_index = 3'h0\n    cfg_rd_ptr = 4'h0\n    cfg_ready = 1\n    cfg_used = 3'h0\n    cfg_valid = 0\n    cfg_word = 16'h0000\n    cfg_wr_index = 3'h0\n    cfg_wr_ptr = 4'h0\n    clk = 1\n    countdown = 16'h0000\n    cursor = 16'h0000\n    i_ce = 1\n    init_index = 32'h00000004\n    label_rf<0> = 16'h0000\n    label_rf<1> = 16'h0000\n    label_rf<2> = 16'h0000\n    label_rf<3> = 16'h0000\n    origin = 16'h0000\n    out_label = 16'h0000\n    out_ready = 0\n    out_valid = 0\n    past_valid = 0\n    prefer_req = 0\n    r = 32'h00000004\n    raw_hi = 16'h0000\n    raw_lo = 16'h0000\n    read_a_addr = 2'h0\n    read_a_data = 16'h0000\n    read_b_addr = 2'h0\n    read_b_data = 16'h0000\n    req_ready = 1\n    req_take = 1\n    req_valid = 1\n    result_pending = 0\n    terminal_label = 16'h0003\n    write_delta = 16'h0000\n  At cover reached (step 4):\n    anyinit_procdff_523 = 1\n    busy = 1\n    cached_total = 16'h0000\n    cfg_addr = 2'h0\n    cfg_commit = 0\n    cfg_commit_addr = 2'h0\n    cfg_commit_delta = 16'h0000\n    cfg_commit_origin = 16'h0000\n    cfg_commit_valid = 0\n    cfg_commit_word = 16'h0000\n    cfg_empty = 1\n    cfg_engine_idle = 0\n    cfg_full = 0\n    cfg_head_old = 16'h0000\n    cfg_init_index = 32'h00000006\n    cfg_origin = 16'h0000\n    cfg_pending = 3'h0\n    cfg_pop = 0\n    cfg_push = 0\n    cfg_q_addr<0> = 2'h0\n    cfg_q_origin<0> = 16'h0000\n    cfg_q_word<0> = 16'h0000\n    cfg_rd_index = 3'h0\n    cfg_rd_ptr = 4'h0\n    cfg_ready = 0\n    cfg_used = 3'h0\n    cfg_valid = 0\n    cfg_word = 16'h0000\n    cfg_wr_index = 3'h0\n    cfg_wr_ptr = 4'h0\n    clk = 1\n    countdown = 16'h0004\n    cursor = 16'h0000\n    i_ce = 0\n    init_index = 32'h00000004\n    label_rf<0> = 16'h0000\n    label_rf<1> = 16'h0000\n    label_rf<2> = 16'h0000\n    label_rf<3> = 16'h0000\n    origin = 16'h0000\n    out_label = 16'h0000\n    out_ready = 0\n    out_valid = 0\n    past_valid = 1\n    prefer_req = 0\n    r = 32'h00000004\n    raw_hi = 16'h0000\n    raw_lo = 16'h0000\n    read_a_addr = 2'h0\n    read_a_data = 16'h0000\n    read_b_addr = 2'h0\n    read_b_data = 16'h0000\n    req_ready = 0\n    req_take = 0\n    req_valid = 0\n    result_pending = 0\n    terminal_label = 16'h0003\n    write_delta = 16'h0000",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/grow/proofs/2026-12-31_15h45m16s_t012_d0_011_28c02f/with/diagram_label_scan_rf_cover_b9302cc0/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 1,
+    "reason": "prove run hit sby timeout (300s)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 301.1746695969996,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/grow/proofs/2026-12-31_15h45m16s_t012_d0_011_28c02f/without/diagram_label_scan_rf_prove_ffd13db6/job",
+      "log_excerpt": "SBY 16:07:55 [job] engine_0.induction: ##   0:00:00  Trying induction in step 14..\nSBY 16:07:55 [job] engine_0.induction: ##   0:00:00  Trying induction in step 13..\nSBY 16:07:55 [job] engine_0.induction: ##   0:00:00  Trying induction in step 12..\nSBY 16:07:55 [job] engine_0.induction: ##   0:00:00  Trying induction in step 11..\nSBY 16:07:56 [job] engine_0.induction: ##   0:00:00  Trying induction in step 10..\nSBY 16:07:56 [job] engine_0.induction: ##   0:00:00  Trying induction in step 9..\nSBY 16:07:56 [job] engine_0.induction: ##   0:00:00  Trying induction in step 8..\nSBY 16:07:56 [job] engine_0.induction: ##   0:00:00  Trying induction in step 7..\nSBY 16:07:56 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY 16:07:56 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY 16:07:56 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY 16:07:56 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY 16:07:56 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY 16:07:56 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 16:07:56 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 16:07:56 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 16:07:56 [job] engine_0.induction: ##   0:00:00  Assert failed in diagram_label_scan_rf: diagram_label_scan_rf.sv:218.13-219.73 (_witness_.check_assert_diagram_label_scan_rf_sv_218_167)\nSBY 16:07:56 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 16:07:56 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 16:07:56 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 16:07:56 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 16:07:56 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY 16:07:56 [job] engine_0.induction: finished (returncode=1)\nSBY 16:07:56 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 16:07:56 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 6..\nSBY 16:07:56 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 6..\nSBY 16:07:57 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 7..\nSBY 16:07:57 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 7..\nSBY 16:08:57 [job] engine_0.basecase: ##   0:01:01  waiting for solver (1 minute)\nSBY 16:09:39 [job] engine_0.basecase: ##   0:01:43  Checking assumptions in step 8..\nSBY 16:09:39 [job] engine_0.basecase: ##   0:01:43  Checking assertions in step 8..\nSBY 16:10:39 [job] engine_0.basecase: ##   0:02:43  waiting for solver (1 minute)\nSBY 16:12:56 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY 16:12:56 [job] engine_0.basecase: terminating process\nSBY 16:12:56 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY 16:12:56 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 16:12:56 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 16:12:56 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 16:12:56 [job] summary:   failed assertion diagram_label_scan_rf._witness_.check_assert_diagram_label_scan_rf_sv_218_167 at diagram_label_scan_rf.sv:218.13-219.73\nSBY 16:12:56 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/grow/proofs/2026-12-31_15h45m16s_t012_d0_011_28c02f/without/diagram_label_scan_rf_prove_ffd13db6/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": "sby",
+      "notes": [
+       "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       218
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    anyinit_procdff_478 = 0\n    anyinit_procdff_479 = 1\n    busy = 1\n    cached_total = 16'hfff9\n    cfg_addr = 2'h0\n    cfg_commit = 0\n    cfg_commit_addr = 2'h3\n    cfg_commit_delta = 16'h0018\n    cfg_commit_origin = 16'h0000\n    cfg_commit_valid = 0\n    cfg_commit_word = 16'h0001\n    cfg_empty = 0\n    cfg_engine_idle = 0\n    cfg_full = 0\n    cfg_head_old = 16'h0000\n    cfg_init_index = 32'h00000006\n    cfg_origin = 16'h0000\n    cfg_pending = 3'h7\n    cfg_pop = 0\n    cfg_push = 0\n    cfg_q_addr<0> = 2'h0\n    cfg_q_addr<4> = 2'bxx\n    cfg_q_addr<6> = 2'bxx\n    cfg_q_addr<7> = 2'h2\n    cfg_q_origin<0> = 16'h0000\n    cfg_q_origin<4> = 16'bxxxxxxxxxxxxxxxx\n    cfg_q_origin<6> = 16'bxxxxxxxxxxxxxxxx\n    cfg_q_origin<7> = 16'h0000\n    cfg_q_word<0> = 16'h0000\n    cfg_q_word<4> = 16'bxxxxxxxxxxxxxxxx\n    cfg_q_word<6> = 16'bxxxxxxxxxxxxxxxx\n    cfg_q_word<7> = 16'h0000\n    cfg_rd_index = 3'h7\n    cfg_rd_ptr = 4'hf\n    cfg_ready = 0\n    cfg_used = 3'h7\n    cfg_valid = 0\n    cfg_word = 16'h0000\n    cfg_wr_index = 3'h6\n    cfg_wr_ptr = 4'he\n    clk = 1\n    countdown = 16'hc000\n    cursor = 16'hffff\n    deadline_zero = 0\n    i_ce = 0\n    init_index = 32'h00000004\n    label_rf<0> = 16'h0000\n    label_rf<1> = 16'h8000\n    label_rf<2> = 16'h0000\n    label_rf<3> = 16'h0000\n    old_cfg_word = 16'h0000\n    origin = 16'h7ffd\n    out_label = 16'h0000\n    out_ready = 0\n    out_valid = 0\n    past_valid = 0\n    prefer_req = 0\n    r = 32'h00000004\n    raw_hi = 16'h0000\n    raw_lo = 16'h8000\n    read_a_addr = 2'h0\n    read_a_data = 16'h0000\n    read_b_addr = 2'h0\n    read_b_data = 16'h0000\n    req_ready = 0\n    req_take = 0\n    req_valid = 0\n    result_pending = 0\n    terminal_label = 16'h0000\n    write_delta = 16'h0018\n  At failure (step 21):\n    anyinit_procdff_478 = 0\n    anyinit_procdff_479 = 0\n    busy = 0\n    cached_total = 16'h000c\n    cfg_addr = 2'h0\n    cfg_commit = 0\n    cfg_commit_addr = 2'h3\n    cfg_commit_delta = 16'h0013\n    cfg_commit_origin = 16'h0000\n    cfg_commit_valid = 0\n    cfg_commit_word = 16'h0013\n    cfg_empty = 1\n    cfg_engine_idle = 1\n    cfg_full = 0\n    cfg_head_old = 16'h0000\n    cfg_init_index = 32'h00000006\n    cfg_origin = 16'h0000\n    cfg_pending = 3'h0\n    cfg_pop = 0\n    cfg_push = 0\n    cfg_q_addr<0> = 2'h0\n    cfg_q_addr<4> = 2'bxx\n    cfg_q_addr<6> = 2'h0\n    cfg_q_addr<7> = 2'h3\n    cfg_q_origin<0> = 16'h0000\n    cfg_q_origin<4> = 16'bxxxxxxxxxxxxxxxx\n    cfg_q_origin<6> = 16'h0000\n    cfg_q_origin<7> = 16'h0000\n    cfg_q_word<0> = 16'h0000\n    cfg_q_word<4> = 16'bxxxxxxxxxxxxxxxx\n    cfg_q_word<6> = 16'h0000\n    cfg_q_word<7> = 16'h0013\n    cfg_rd_index = 3'h0\n    cfg_rd_ptr = 4'h0\n    cfg_ready = 0\n    cfg_used = 3'h0\n    cfg_valid = 0\n    cfg_word = 16'h0000\n    cfg_wr_index = 3'h0\n    cfg_wr_ptr = 4'h0\n    clk = 1\n    countdown = 16'hbffe\n    cursor = 16'h0000\n    deadline_zero = 0\n    i_ce = 0\n    init_index = 32'h00000004\n    label_rf<0> = 16'h0000\n    label_rf<1> = 16'h8000\n    label_rf<2> = 16'h0000\n    label_rf<3> = 16'h0013\n    old_cfg_word = 16'h0013\n    origin = 16'h0000\n    out_label = 16'h0000\n    out_ready = 0\n    out_valid = 0\n    past_valid = 1\n    prefer_req = 1\n    r = 32'h00000004\n    raw_hi = 16'h0013\n    raw_lo = 16'h8000\n    read_a_addr = 2'h0\n    read_a_data = 16'h0000\n    read_b_addr = 2'h0\n    read_b_data = 16'h0000\n    req_ready = 0\n    req_take = 0\n    req_valid = 0\n    result_pending = 0\n    terminal_label = 16'h8016\n    write_delta = 16'h0013",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/grow/proofs/2026-12-31_15h45m16s_t012_d0_011_28c02f/without/diagram_label_scan_rf_prove_ffd13db6/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "new_shapes": [
+   "! id || ( id == id - id [ id ] )",
+   "id [ id - N : N ] < id"
+  ],
+  "grew_by": 1.772,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2026-12-31_run6_d1_009",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 6125,
+   "output": 341
+  },
+  "stop": "ok",
+  "parent_key": "2026-12-31_run6_d0_011",
+  "parent_label": "weak",
+  "reason": "The configuration queue usefully accepts updates during scans, preserves their order, and includes a fact relating a staged update to the stored value it replaces.",
+  "concern": "Checked full-queue backpressure, consecutive writes to the same address, and draining configurations while an output waits; none loses data or blocks progress.",
+  "stored_data_facts": true,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "Multi-port register file: Provides several simultaneous read ports and one or more write ports over an array of addressable registers."
+ ],
+ "parents": [
+  {
+   "id": "2026-12-31_run6_d0_011",
+   "invariants": [
+    "partial_lo == raw_lo",
+    "partial_hi == raw_hi",
+    "cached_total == partial_lo + partial_hi",
+    "!busy || (cursor + countdown == origin + cached_total + SCAN_CYCLES)",
+    "countdown <= SCAN_CYCLES"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2026-12-31_run6_d0_011",
+  "verilog": "module diagram_label_scan_rf #(\n    parameter integer DEPTH = 32'd4,\n    parameter integer ADDR_W = (DEPTH <= 32'd1) ? 32'd1 : $clog2(DEPTH)\n) (\n    input  wire                  clk,\n    input  wire                  i_ce,\n\n    input  wire                  cfg_valid,\n    output wire                  cfg_ready,\n    input  wire [ADDR_W-1:0]     cfg_addr,\n    input  wire [15:0]           cfg_word,\n    input  wire [15:0]           cfg_origin,\n\n    input  wire [ADDR_W-1:0]     read_a_addr,\n    input  wire [ADDR_W-1:0]     read_b_addr,\n    output wire [15:0]           read_a_data,\n    output wire [15:0]           read_b_data,\n\n    input  wire                  req_valid,\n    output wire                  req_ready,\n    output reg                   busy,\n\n    output wire                  out_valid,\n    input  wire                  out_ready,\n    output reg  [15:0]           out_label\n);\n    localparam integer LOW_COUNT = DEPTH / 32'd2;\n    localparam [15:0] SCAN_CYCLES = DEPTH;\n    localparam [15:0] LAST_OFFSET = SCAN_CYCLES - 16'd1;\n\n    // One addressed synchronous write port and two independent asynchronous\n    // read ports. Dedicated reduction taps also read the label contributions.\n    reg [15:0] label_rf [0:DEPTH-1];\n    reg [15:0] partial_lo;\n    reg [15:0] partial_hi;\n    reg [15:0] cached_total;\n    reg [15:0] origin;\n\n    reg [15:0] cursor;\n    reg [15:0] countdown;\n    reg        result_pending;\n    reg        past_valid;\n\n    reg [15:0] raw_lo;\n    reg [15:0] raw_hi;\n    integer r;\n    integer init_index;\n\n    initial begin\n        for (init_index = 32'd0; init_index < DEPTH;\n             init_index = init_index + 32'd1)\n            label_rf[init_index] = 16'd0;\n        partial_lo    = 16'd0;\n        partial_hi    = 16'd0;\n        cached_total  = 16'd0;\n        origin        = 16'd0;\n        cursor        = 16'd0;\n        countdown     = 16'd0;\n        busy          = 1'b0;\n        result_pending = 1'b0;\n        past_valid    = 1'b0;\n        out_label     = 16'd0;\n    end\n\n    assign read_a_data = (read_a_addr < DEPTH)\n                       ? label_rf[read_a_addr] : 16'd0;\n    assign read_b_data = (read_b_addr < DEPTH)\n                       ? label_rf[read_b_addr] : 16'd0;\n\n    always @(*) begin\n        raw_lo = 16'd0;\n        raw_hi = 16'd0;\n        for (r = 32'd0; r < DEPTH; r = r + 32'd1) begin\n            if (r < LOW_COUNT)\n                raw_lo = raw_lo + label_rf[r];\n            else\n                raw_hi = raw_hi + label_rf[r];\n        end\n    end\n\n    wire [15:0] old_cfg_word = (cfg_addr < DEPTH)\n                            ? label_rf[cfg_addr] : 16'd0;\n    wire [15:0] write_delta = cfg_word - old_cfg_word;\n    wire [15:0] terminal_label = origin + raw_lo + raw_hi + LAST_OFFSET;\n    wire deadline_zero = (countdown == 16'd0);\n\n    // Configuration has priority over a new scan. Neither is accepted while\n    // a scan or an unread result occupies the engine.\n    assign cfg_ready = i_ce && !busy && !result_pending\n                     && (cfg_addr < DEPTH);\n    assign req_ready = i_ce && !busy && !result_pending && !cfg_valid;\n\n    // Transfers are qualified by i_ce on both interfaces. A finished result\n    // is presented independently of out_ready and retained until consumed.\n    assign out_valid = i_ce && result_pending;\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            past_valid <= 1'b1;\n\n            if (result_pending && out_ready)\n                result_pending <= 1'b0;\n\n            if (cfg_valid && cfg_ready) begin\n                label_rf[cfg_addr] <= cfg_word;\n                origin <= cfg_origin;\n                cached_total <= cached_total + write_delta;\n                if (cfg_addr < LOW_COUNT)\n                    partial_lo <= partial_lo + write_delta;\n                else\n                    partial_hi <= partial_hi + write_delta;\n            end else if (req_valid && req_ready) begin\n                // Visit DEPTH consecutive labels, starting at the cached\n                // aggregate coordinate. Arithmetic is modulo 2^16.\n                busy <= 1'b1;\n                cursor <= origin + cached_total;\n                countdown <= SCAN_CYCLES;\n            end else if (busy && countdown != 16'd0) begin\n                countdown <= countdown - 16'd1;\n                if (cursor == terminal_label) begin\n                    busy <= 1'b0;\n                    result_pending <= 1'b1;\n                    out_label <= cursor;\n                end else begin\n                    cursor <= cursor + 16'd1;\n                end\n            end\n        end\n    end\n\n    // A request receives SCAN_CYCLES enabled scan cycles. While the same\n    // request remains outstanding, its deadline-zero state cannot change.\n    always @(posedge clk) begin\n        if (past_valid && busy && $stable(busy))\n            assert ($stable(deadline_zero));\n    end\nendmodule"
+ },
+ "closest_logic": [
+  {
+   "id": "2026-12-31_run6_d0_011",
+   "verilog": "module diagram_label_scan_rf #(\n    parameter integer DEPTH = 32'd4,\n    parameter integer ADDR_W = (DEPTH <= 32'd1) ? 32'd1 : $clog2(DEPTH)\n) (\n    input  wire                  clk,\n    input  wire                  i_ce,\n\n    input  wire                  cfg_valid,\n    output wire                  cfg_ready,\n    input  wire [ADDR_W-1:0]     cfg_addr,\n    input  wire [15:0]           cfg_word,\n    input  wire [15:0]           cfg_origin,\n\n    input  wire [ADDR_W-1:0]     read_a_addr,\n    input  wire [ADDR_W-1:0]     read_b_addr,\n    output wire [15:0]           read_a_data,\n    output wire [15:0]           read_b_data,\n\n    input  wire                  req_valid,\n    output wire                  req_ready,\n    output reg                   busy,\n\n    output wire                  out_valid,\n    input  wire                  out_ready,\n    output reg  [15:0]           out_label\n);\n    localparam integer LOW_COUNT = DEPTH / 32'd2;\n    localparam [15:0] SCAN_CYCLES = DEPTH;\n    localparam [15:0] LAST_OFFSET = SCAN_CYCLES - 16'd1;\n\n    // One addressed synchronous write port and two independent asynchronous\n    // read ports. Dedicated reduction taps also read the label contributions.\n    reg [15:0] label_rf [0:DEPTH-1];\n    reg [15:0] partial_lo;\n    reg [15:0] partial_hi;\n    reg [15:0] cached_total;\n    reg [15:0] origin;\n\n    reg [15:0] cursor;\n    reg [15:0] countdown;\n    reg        result_pending;\n    reg        past_valid;\n\n    reg [15:0] raw_lo;\n    reg [15:0] raw_hi;\n    integer r;\n    integer init_index;\n\n    initial begin\n        for (init_index = 32'd0; init_index < DEPTH;\n             init_index = init_index + 32'd1)\n            label_rf[init_index] = 16'd0;\n        partial_lo    = 16'd0;\n        partial_hi    = 16'd0;\n        cached_total  = 16'd0;\n        origin        = 16'd0;\n        cursor        = 16'd0;\n        countdown     = 16'd0;\n        busy          = 1'b0;\n        result_pending = 1'b0;\n        past_valid    = 1'b0;\n        out_label     = 16'd0;\n    end\n\n    assign read_a_data = (read_a_addr < DEPTH)\n                       ? label_rf[read_a_addr] : 16'd0;\n    assign read_b_data = (read_b_addr < DEPTH)\n                       ? label_rf[read_b_addr] : 16'd0;\n\n    always @(*) begin\n        raw_lo = 16'd0;\n        raw_hi = 16'd0;\n        for (r = 32'd0; r < DEPTH; r = r + 32'd1) begin\n            if (r < LOW_COUNT)\n                raw_lo = raw_lo + label_rf[r];\n            else\n                raw_hi = raw_hi + label_rf[r];\n        end\n    end\n\n    wire [15:0] old_cfg_word = (cfg_addr < DEPTH)\n                            ? label_rf[cfg_addr] : 16'd0;\n    wire [15:0] write_delta = cfg_word - old_cfg_word;\n    wire [15:0] terminal_label = origin + raw_lo + raw_hi + LAST_OFFSET;\n    wire deadline_zero = (countdown == 16'd0);\n\n    // Configuration has priority over a new scan. Neither is accepted while\n    // a scan or an unread result occupies the engine.\n    assign cfg_ready = i_ce && !busy && !result_pending\n                     && (cfg_addr < DEPTH);\n    assign req_ready = i_ce && !busy && !result_pending && !cfg_valid;\n\n    // Transfers are qualified by i_ce on both interfaces. A finished result\n    // is presented independently of out_ready and retained until consumed.\n    assign out_valid = i_ce && result_pending;\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            past_valid <= 1'b1;\n\n            if (result_pending && out_ready)\n                result_pending <= 1'b0;\n\n            if (cfg_valid && cfg_ready) begin\n                label_rf[cfg_addr] <= cfg_word;\n                origin <= cfg_origin;\n                cached_total <= cached_total + write_delta;\n                if (cfg_addr < LOW_COUNT)\n                    partial_lo <= partial_lo + write_delta;\n                else\n                    partial_hi <= partial_hi + write_delta;\n            end else if (req_valid && req_ready) begin\n                // Visit DEPTH consecutive labels, starting at the cached\n                // aggregate coordinate. Arithmetic is modulo 2^16.\n                busy <= 1'b1;\n                cursor <= origin + cached_total;\n                countdown <= SCAN_CYCLES;\n            end else if (busy && countdown != 16'd0) begin\n                countdown <= countdown - 16'd1;\n                if (cursor == terminal_label) begin\n                    busy <= 1'b0;\n                    result_pending <= 1'b1;\n                    out_label <= cursor;\n                end else begin\n                    cursor <= cursor + 16'd1;\n                end\n            end\n        end\n    end\n\n    // A request receives SCAN_CYCLES enabled scan cycles. While the same\n    // request remains outstanding, its deadline-zero state cannot change.\n    always @(posedge clk) begin\n        if (past_valid && busy && $stable(busy))\n            assert ($stable(deadline_zero));\n    end\nendmodule",
+   "top_module": "diagram_label_scan_rf"
+  }
+ ]
+}

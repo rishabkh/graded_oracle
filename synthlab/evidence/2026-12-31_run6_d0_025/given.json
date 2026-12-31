@@ -1,0 +1,419 @@
+{
+ "row": {
+  "id": "2026-12-31_run6_d0_025",
+  "generation": 0,
+  "parent": null,
+  "source_run_id": "2026-12-31_14h40m57s",
+  "source_attempt": 25,
+  "prompt_version": "nocap+size-params+plain-facts+no-async-reset-reads+explanation-after-design+senders-told-to-wait+items-delivered-unaided",
+  "readme_id": "sifferman/labs-with-cva6",
+  "construct": "Block interleaver: Writes symbols row-wise and reads them column-wise from a block memory with write and read index counters.",
+  "style": "state the property as a guarded check: always @(posedge clk) if (guard) assert (expr); where the guard is a real design condition, not a constant",
+  "pattern": "Precedence: if something is observed now, something else must have happened earlier - keep a shadow register recording the earlier event or value, and assert the relation between the shadow and the present state",
+  "scope": "between Q and R: keep a window register, set by Q and cleared by R, and require the property only inside the window; the design must be able to open and close the window more than once. List the window register in antecedents.",
+  "top_module": "fetch_block_interleaver",
+  "clock": "clk",
+  "antecedents": [
+   "window",
+   "out_valid"
+  ],
+  "sanity_covers": [
+   "window && out_valid && fill_count == 16'd16 && read_row == 16'd1 && read_col == 16'd0",
+   "window && out_valid && fill_count == 16'd5 && read_row == 16'd1 && read_col == 16'd0",
+   "window && out_valid && read_col == 16'd1"
+  ],
+  "verilog": "module fetch_block_interleaver #(\n    parameter integer DEPTH = 16,\n    parameter integer COLS = 4\n) (\n    input  wire        clk,\n    input  wire        in_valid,\n    output wire        in_ready,\n    input  wire [15:0] in_symbol,\n    output wire        out_valid,\n    input  wire        out_ready,\n    output wire [15:0] out_symbol,\n    output wire [15:0] out_ticket\n);\n    // Supported geometry: positive COLS dividing DEPTH, with DEPTH <= 65535.\n    localparam integer ROWS = DEPTH / COLS;\n    localparam [15:0] DEPTH_COUNT = DEPTH;\n    localparam [15:0] COL_COUNT = COLS;\n    localparam [15:0] ROW_COUNT = ROWS;\n\n    reg [15:0] memory [0:DEPTH-1];\n    reg [15:0] fill_count;\n    reg [15:0] write_row, write_col;\n    reg [15:0] read_row, read_col;\n    reg [15:0] write_ticket;\n    reg [15:0] block_base;\n    reg [15:0] read_ticket;\n    reg [15:0] sealed_ticket;\n    reg window;\n\n    wire [15:0] write_addr = write_row * COL_COUNT + write_col;\n    wire [15:0] read_addr = read_row * COL_COUNT + read_col;\n    wire [15:0] next_row_addr =\n        (read_row + 16'd1) * COL_COUNT + read_col;\n\n    wire next_row_exists =\n        ((read_row + 16'd1) < ROW_COUNT) &&\n        (next_row_addr < fill_count);\n    wire next_col_exists =\n        ((read_col + 16'd1) < COL_COUNT) &&\n        ((read_col + 16'd1) < fill_count);\n\n    assign out_valid = (fill_count != 16'd0);\n    assign out_symbol = memory[read_addr];\n    assign out_ticket = read_ticket;\n\n    // Output transfers take priority, so acceptance and emission never overlap.\n    assign in_ready = !window && (fill_count < DEPTH_COUNT) &&\n                      !(out_valid && out_ready);\n\n    wire in_fire = in_valid && in_ready;\n    wire out_fire = out_valid && out_ready;\n    wire [15:0] admission_distance = sealed_ticket - read_ticket;\n\n    initial begin\n        fill_count = 16'd0;\n        write_row = 16'd0;\n        write_col = 16'd0;\n        read_row = 16'd0;\n        read_col = 16'd0;\n        write_ticket = 16'd0;\n        block_base = 16'd0;\n        read_ticket = 16'd0;\n        sealed_ticket = 16'd0;\n        window = 1'b0;\n        for (integer k = 0; k < DEPTH; k = k + 1)\n            memory[k] = 16'd0;\n    end\n\n    // A block is the row-major prefix accepted before its first output\n    // transfer. That transfer seals the prefix. Column-major draining skips\n    // unwritten cells, so even a single accepted symbol needs no later input.\n    always @(posedge clk) begin\n        if (in_fire) begin\n            memory[write_addr] <= in_symbol;\n            fill_count <= fill_count + 16'd1;\n            write_ticket <= write_ticket + 16'd1;\n            if (write_col == COL_COUNT - 16'd1) begin\n                write_col <= 16'd0;\n                write_row <= write_row + 16'd1;\n            end else begin\n                write_col <= write_col + 16'd1;\n            end\n        end else if (out_fire) begin\n            // Q: the first output transfer records the earlier admissions.\n            if (!window) begin\n                sealed_ticket <= write_ticket;\n                window <= 1'b1;\n            end\n\n            if (next_row_exists) begin\n                read_row <= read_row + 16'd1;\n                read_ticket <= read_ticket + COL_COUNT;\n            end else if (next_col_exists) begin\n                read_row <= 16'd0;\n                read_col <= read_col + 16'd1;\n                read_ticket <= read_ticket + 16'd1 -\n                               (read_row * COL_COUNT);\n            end else begin\n                // R: the final output transfer closes this block's window.\n                // For a singleton block, Q and R coincide.\n                window <= 1'b0;\n                fill_count <= 16'd0;\n                write_row <= 16'd0;\n                write_col <= 16'd0;\n                read_row <= 16'd0;\n                read_col <= 16'd0;\n                block_base <= write_ticket;\n                read_ticket <= write_ticket;\n            end\n        end\n    end\n\n    // Inside the sealed-block window, every observed output ticket must\n    // precede the captured admission frontier by between one and DEPTH\n    // admissions. Ticket subtraction intentionally wraps at sixteen bits.\n    always @(posedge clk)\n        if (window && out_valid)\n            assert ((admission_distance != 16'd0) &&\n                    (admission_distance <= DEPTH_COUNT));\nendmodule",
+  "property": [
+   "(admission_distance != 16'd0) &&\n                    (admission_distance <= DEPTH_COUNT)"
+  ],
+  "invariants": [
+   "fill_count <= DEPTH_COUNT",
+   "(write_row <= ROW_COUNT) && (write_col < COL_COUNT) && ((write_row != ROW_COUNT) || (write_col == 16'd0))",
+   "(read_row < ROW_COUNT) && (read_col < COL_COUNT)",
+   "fill_count == ((write_row * COL_COUNT) + write_col)",
+   "(fill_count == 16'd0) ? ((read_row == 16'd0) && (read_col == 16'd0)) : (read_addr < fill_count)",
+   "!window || (fill_count != 16'd0)",
+   "write_ticket == (block_base + fill_count)",
+   "read_ticket == (block_base + read_addr)",
+   "!window || (sealed_ticket == write_ticket)"
+  ],
+  "metrics": {
+   "state_bits": 383,
+   "coi_ratio": 0.225,
+   "pdr_wall_s": 121.20031757600009,
+   "engine_alone": "timed_out",
+   "clause_count": 9,
+   "invariant_templates": [
+    "id <= id",
+    "( id <= id ) && ( id < id ) && ( ( id != id ) || ( id == N ) )",
+    "( id < id ) && ( id < id )",
+    "id == ( ( id * id ) + id )",
+    "( id == N ) ? ( ( id == N ) && ( id == N ) ) : ( id < id )",
+    "! id || ( id != N )",
+    "id == ( id + id )",
+    "id == ( id + id )",
+    "! id || ( id == id )"
+   ]
+  },
+  "constructs_file": "kinds_after_0.txt",
+  "scale": "Make the design's counters and data words 16-bit (wider only where a count needs more); if it stores several items, give that storage 16 entries.",
+  "seed_weights": "even",
+  "model": "openai:gpt-6.1-sol",
+  "trait": "valid/ready handshake: give the main input or the main output a valid/ready handshake with back-pressure: an item moves only on a cycle when valid and ready are both high; as the sender, the design holds valid and its data steady until the item moves; as the receiver, it lowers ready when it cannot take more instead of dropping data. With the incoming valid and ready held low nothing moves: that is the idle condition.",
+  "parent2": null
+ },
+ "record": {
+  "run_id": "2026-12-31_14h40m57s",
+  "cmd": "pilot",
+  "attempt": 25,
+  "graded": true,
+  "timestamp": "2026-12-31T14:40:57.296717+00:00",
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "served_model": null,
+  "temperature": "n/a: removed from the API on this model; effort + seed rotation are the diversity knobs",
+  "prompt_version": "nocap+size-params+plain-facts+no-async-reset-reads+explanation-after-design+senders-told-to-wait+items-delivered-unaided",
+  "readme_id": "sifferman/labs-with-cva6",
+  "construct": "Block interleaver: Writes symbols row-wise and reads them column-wise from a block memory with write and read index counters.",
+  "style": "state the property as a guarded check: always @(posedge clk) if (guard) assert (expr); where the guard is a real design condition, not a constant",
+  "pattern": "Precedence: if something is observed now, something else must have happened earlier - keep a shadow register recording the earlier event or value, and assert the relation between the shadow and the present state",
+  "scope": "between Q and R: keep a window register, set by Q and cleared by R, and require the property only inside the window; the design must be able to open and close the window more than once. List the window register in antecedents.",
+  "trait": "valid/ready handshake: give the main input or the main output a valid/ready handshake with back-pressure: an item moves only on a cycle when valid and ready are both high; as the sender, the design holds valid and its data steady until the item moves; as the receiver, it lowers ready when it cannot take more instead of dropping data. With the incoming valid and ready held low nothing moves: that is the idle condition.",
+  "exemplar_id": "B_onehot",
+  "seed": 3377616545,
+  "patterns_file": "patterns.txt",
+  "exemplars_file": "exemplars.json",
+  "traits_file": "design_traits.txt",
+  "scales_file": "scales_real_hardware.txt",
+  "question_sha": "ed45ce4d4873",
+  "asking": "a12f1998b7ca",
+  "constructs_file": "kinds_after_0.txt",
+  "scale": "Make the design's counters and data words 16-bit (wider only where a count needs more); if it stores several items, give that storage 16 entries.",
+  "seed_weights": "even",
+  "repairs_allowed": 2,
+  "mode": "initiate",
+  "usage": {
+   "input": 3996,
+   "output": 15844
+  },
+  "proof_dir": "initiator_proofs/2026-12-31_14h40m57s_a025",
+  "history": [
+   {
+    "verdict": "NECESSARY",
+    "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+    "result": {
+     "verdict": "NecessityVerdict.NECESSARY",
+     "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+     "with_invariants": {
+      "tier": 6,
+      "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+      "runs": [
+       {
+        "mode": "prove",
+        "rc": 0,
+        "depth": 20,
+        "engine": "smtbmc yices",
+        "duration_s": 1.3240433309999844,
+        "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a025/r0/with/fetch_block_interleaver_prove_e681188f/job",
+        "log_excerpt": "SBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY 15:06:02 [job] engine_0.induction: ##   0:00:00  Temporal induction successful.\nSBY 15:06:02 [job] engine_0.induction: ##   0:00:00  Status: passed\nSBY 15:06:02 [job] engine_0.induction: finished (returncode=0)\nSBY 15:06:02 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 9..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 10..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 10..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 11..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 11..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 12..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 12..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 13..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 13..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 14..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 14..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 15..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 15..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 16..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 16..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 17..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 17..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 18..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 18..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 19..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 19..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:01  Status: passed\nSBY 15:06:02 [job] engine_0.basecase: finished (returncode=0)\nSBY 15:06:02 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 15:06:02 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 15:06:02 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 15:06:02 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 15:06:02 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 15:06:02 [job] summary: engine_0 did not produce any traces\nSBY 15:06:02 [job] summary: successful proof by k-induction.\nSBY 15:06:02 [job] DONE (PASS, rc=0)",
+        "trace_paths": [],
+        "reached_covers": [],
+        "unreached_covers": [],
+        "timeout_source": null,
+        "notes": [],
+        "failed_assert_lines": [],
+        "trace_text": null,
+        "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a025/r0/with/fetch_block_interleaver_prove_e681188f/job/logfile.txt"
+       },
+       {
+        "mode": "cover",
+        "rc": 0,
+        "depth": 20,
+        "engine": "smtbmc yices",
+        "duration_s": 0.4514440939999531,
+        "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a025/r0/with/fetch_block_interleaver_cover_8c7abd70/job",
+        "log_excerpt": "SBY 15:06:03 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY 15:06:03 [job] engine_0: ##   0:00:00  Checking cover reachability in step 7..\nSBY 15:06:03 [job] engine_0: ##   0:00:00  Reached cover statement in step 7 at fetch_block_interleaver: fetch_block_interleaver.sv:137.5-137.97 (_witness_.check_cover_fetch_block_interleaver_sv_137_123)\nSBY 15:06:03 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY 15:06:03 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY 15:06:03 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY 15:06:03 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY 15:06:03 [job] engine_0: ##   0:00:00  Checking cover reachability in step 7..\nSBY 15:06:03 [job] engine_0: ##   0:00:00  Checking cover reachability in step 8..\nSBY 15:06:03 [job] engine_0: ##   0:00:00  Checking cover reachability in step 9..\nSBY 15:06:03 [job] engine_0: ##   0:00:00  Checking cover reachability in step 10..\nSBY 15:06:03 [job] engine_0: ##   0:00:00  Checking cover reachability in step 11..\nSBY 15:06:03 [job] engine_0: ##   0:00:00  Checking cover reachability in step 12..\nSBY 15:06:03 [job] engine_0: ##   0:00:00  Checking cover reachability in step 13..\nSBY 15:06:03 [job] engine_0: ##   0:00:00  Checking cover reachability in step 14..\nSBY 15:06:03 [job] engine_0: ##   0:00:00  Checking cover reachability in step 15..\nSBY 15:06:03 [job] engine_0: ##   0:00:00  Checking cover reachability in step 16..\nSBY 15:06:03 [job] engine_0: ##   0:00:00  Checking cover reachability in step 17..\nSBY 15:06:03 [job] engine_0: ##   0:00:00  Checking cover reachability in step 18..\nSBY 15:06:03 [job] engine_0: ##   0:00:00  Reached cover statement in step 18 at fetch_block_interleaver: fetch_block_interleaver.sv:136.5-136.98 (_witness_.check_cover_fetch_block_interleaver_sv_136_115)\nSBY 15:06:03 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace3.vcd\nSBY 15:06:03 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace3_tb.v\nSBY 15:06:03 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace3.smtc\nSBY 15:06:03 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace3.yw\nSBY 15:06:03 [job] engine_0: ##   0:00:00  Status: passed\nSBY 15:06:03 [job] engine_0: finished (returncode=0)\nSBY 15:06:03 [job] engine_0: Status returned by engine: pass\nSBY 15:06:03 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 15:06:03 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 15:06:03 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY 15:06:03 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 15:06:03 [job] summary:   reached cover statement fetch_block_interleaver._witness_.check_cover_fetch_block_interleaver_sv_135_114 at fetch_block_interleaver.sv:135.5-135.22 step 2\nSBY 15:06:03 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 15:06:03 [job] summary:   reached cover statement fetch_block_interleaver._witness_.check_cover_fetch_block_interleaver_sv_134_113 at fetch_block_interleaver.sv:134.5-134.19 step 4\nSBY 15:06:03 [job] summary:   reached cover statement fetch_block_interleaver._witness_.check_cover_fetch_block_interleaver_sv_138_131 at fetch_block_interleaver.sv:138.5-138.53 step 4\nSBY 15:06:03 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY 15:06:03 [job] summary:   reached cover statement fetch_block_interleaver._witness_.check_cover_fetch_block_interleaver_sv_137_123 at fetch_block_interleaver.sv:137.5-137.97 step 7\nSBY 15:06:03 [job] summary: cover trace: job/engine_0/trace3.vcd\nSBY 15:06:03 [job] summary:   reached cover statement fetch_block_interleaver._witness_.check_cover_fetch_block_interleaver_sv_136_115 at fetch_block_interleaver.sv:136.5-136.98 step 18\nSBY 15:06:03 [job] DONE (PASS, rc=0)",
+        "trace_paths": [
+         "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a025/r0/with/fetch_block_interleaver_cover_8c7abd70/job/engine_0/trace0.vcd",
+         "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a025/r0/with/fetch_block_interleaver_cover_8c7abd70/job/engine_0/trace1.vcd",
+         "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a025/r0/with/fetch_block_interleaver_cover_8c7abd70/job/engine_0/trace2.vcd",
+         "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a025/r0/with/fetch_block_interleaver_cover_8c7abd70/job/engine_0/trace3.vcd"
+        ],
+        "reached_covers": [
+         "window",
+         "out_valid",
+         "window && out_valid && fill_count == 16'd16 && read_row == 16'd1 && read_col == 16'd0",
+         "window && out_valid && fill_count == 16'd5 && read_row == 16'd1 && read_col == 16'd0",
+         "window && out_valid && read_col == 16'd1"
+        ],
+        "unreached_covers": [],
+        "timeout_source": null,
+        "notes": [],
+        "failed_assert_lines": [],
+        "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    clk = 1\n    fill_count = 16'h0000\n    in_fire = 1\n    in_ready = 1\n    in_symbol = 16'h0000\n    in_valid = 1\n    memory<0> = 16'h0000\n    next_col_exists = 0\n    next_row_addr = 16'h0004\n    next_row_exists = 0\n    out_fire = 0\n    out_ready = 0\n    out_symbol = 16'h0000\n    out_ticket = 16'h0000\n    out_valid = 0\n    read_addr = 16'h0000\n    read_col = 16'h0000\n    read_row = 16'h0000\n    read_ticket = 16'h0000\n    window = 0\n    write_addr = 16'h0000\n    write_col = 16'h0000\n    write_row = 16'h0000\n    write_ticket = 16'h0000\n  At cover reached (step 3):\n    clk = 1\n    fill_count = 16'h0001\n    in_fire = 0\n    in_ready = 1\n    in_symbol = 16'h0000\n    in_valid = 0\n    memory<0> = 16'h0000\n    next_col_exists = 0\n    next_row_addr = 16'h0004\n    next_row_exists = 0\n    out_fire = 0\n    out_ready = 0\n    out_symbol = 16'h0000\n    out_ticket = 16'h0000\n    out_valid = 1\n    read_addr = 16'h0000\n    read_col = 16'h0000\n    read_row = 16'h0000\n    read_ticket = 16'h0000\n    window = 0\n    write_addr = 16'h0001\n    write_col = 16'h0001\n    write_row = 16'h0000\n    write_ticket = 16'h0001",
+        "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a025/r0/with/fetch_block_interleaver_cover_8c7abd70/job/logfile.txt"
+       }
+      ]
+     },
+     "without_invariants": {
+      "tier": 4,
+      "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+      "runs": [
+       {
+        "mode": "prove",
+        "rc": 4,
+        "depth": 20,
+        "engine": "smtbmc yices",
+        "duration_s": 17.494313460000058,
+        "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a025/r0/without/fetch_block_interleaver_prove_4d17a533/job",
+        "log_excerpt": "SBY 15:06:03 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY 15:06:03 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY 15:06:03 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY 15:06:03 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 15:06:03 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 15:06:03 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 15:06:03 [job] engine_0.induction: ##   0:00:00  Assert failed in fetch_block_interleaver: fetch_block_interleaver.sv:118.13-119.57 (_witness_.check_assert_fetch_block_interleaver_sv_118_68)\nSBY 15:06:03 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 15:06:03 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 12..\nSBY 15:06:03 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 12..\nSBY 15:06:03 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 15:06:03 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 15:06:03 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 15:06:03 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY 15:06:03 [job] engine_0.induction: finished (returncode=1)\nSBY 15:06:03 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 15:06:04 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 13..\nSBY 15:06:04 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 13..\nSBY 15:06:04 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 14..\nSBY 15:06:04 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 14..\nSBY 15:06:04 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 15..\nSBY 15:06:04 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 15..\nSBY 15:06:05 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 16..\nSBY 15:06:05 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 16..\nSBY 15:06:06 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 17..\nSBY 15:06:06 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 17..\nSBY 15:06:08 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 18..\nSBY 15:06:08 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 18..\nSBY 15:06:13 [job] engine_0.basecase: ##   0:00:10  Checking assumptions in step 19..\nSBY 15:06:13 [job] engine_0.basecase: ##   0:00:10  Checking assertions in step 19..\nSBY 15:06:20 [job] engine_0.basecase: ##   0:00:17  Status: passed\nSBY 15:06:20 [job] engine_0.basecase: finished (returncode=0)\nSBY 15:06:20 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 15:06:20 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:17 (17)\nSBY 15:06:20 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:17 (17)\nSBY 15:06:20 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 15:06:20 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 15:06:20 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 15:06:20 [job] summary:   failed assertion fetch_block_interleaver._witness_.check_assert_fetch_block_interleaver_sv_118_68 at fetch_block_interleaver.sv:118.13-119.57\nSBY 15:06:20 [job] DONE (UNKNOWN, rc=4)",
+        "trace_paths": [
+         "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a025/r0/without/fetch_block_interleaver_prove_4d17a533/job/engine_0/trace_induct.vcd"
+        ],
+        "reached_covers": [],
+        "unreached_covers": [],
+        "timeout_source": null,
+        "notes": [
+         "vacuity_check: not_applicable (no antecedent)",
+         "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+        ],
+        "failed_assert_lines": [
+         118
+        ],
+        "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    admission_distance = 16'h8004\n    clk = 1\n    fill_count = 16'h8000\n    in_fire = 0\n    in_ready = 0\n    in_symbol = 16'h0000\n    in_valid = 0\n    memory<0> = 16'bxxxxxxxxxxxxxxxx\n    memory<b> = 16'h0000\n    memory<f> = 16'h0000\n    next_col_exists = 0\n    next_row_addr = 16'h7fff\n    next_row_exists = 1\n    out_fire = 0\n    out_ready = 0\n    out_symbol = 16'h0000\n    out_ticket = 16'hfffc\n    out_valid = 1\n    read_addr = 4'hb\n    read_col = 16'h7fff\n    read_row = 16'hffff\n    read_ticket = 16'hfffc\n    sealed_ticket = 16'h8000\n    window = 0\n    write_addr = 4'h0\n    write_col = 16'h0000\n    write_row = 16'h0000\n    write_ticket = 16'h8000\n  At failure (step 21):\n    admission_distance = 16'h8000\n    clk = 1\n    fill_count = 16'h8000\n    in_fire = 0\n    in_ready = 0\n    in_symbol = 16'h0000\n    in_valid = 0\n    memory<0> = 16'bxxxxxxxxxxxxxxxx\n    memory<b> = 16'h0000\n    memory<f> = 16'h0000\n    next_col_exists = 0\n    next_row_addr = 16'h8003\n    next_row_exists = 0\n    out_fire = 0\n    out_ready = 0\n    out_symbol = 16'h0000\n    out_ticket = 16'h0000\n    out_valid = 1\n    read_addr = 4'hf\n    read_col = 16'h7fff\n    read_row = 16'h0000\n    read_ticket = 16'h0000\n    sealed_ticket = 16'h8000\n    window = 1\n    write_addr = 4'h0\n    write_col = 16'h0000\n    write_row = 16'h0000\n    write_ticket = 16'h8000",
+        "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a025/r0/without/fetch_block_interleaver_prove_4d17a533/job/logfile.txt"
+       },
+       {
+        "mode": "prove",
+        "rc": 8,
+        "depth": 20,
+        "engine": "abc pdr",
+        "duration_s": 121.20031757600009,
+        "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a025/r0/without/fetch_block_interleaver_pdr2nd_prove_70b600da/job",
+        "log_excerpt": "SBY 15:07:52 [job] engine_0: 78 : ... 62 69 110 299 254 146 261 388 260 256 232 421 1012 851 ~222      6    41     53.51 sec  T/O =  0  PRV =  0\nSBY 15:07:52 [job] engine_0: 78 : ... 62 69 110 299 254 146 261 388 260 256 232 421 1035 888 ~222      8    41     53.63 sec  T/O =  0  PRV =  0\nSBY 15:07:52 [job] engine_0: 78 : ... 62 69 110 299 254 146 261 388 260 256 232 423 1061 924 ~222      6    41     53.77 sec  T/O =  0  PRV =  0\nSBY 15:07:52 [job] engine_0: 78 : ... 62 69 110 299 254 146 261 388 260 256 232 423 1079 965 ~222      6    41     53.91 sec  T/O =  0  PRV =  0\nSBY 15:07:52 [job] engine_0: 78 : ... 69 110 299 254 146 261 388 260 256 232 424 1107 1000 ~222       11    41     54.06 sec  T/O =  0  PRV =  0\nSBY 15:07:53 [job] engine_0: 78 : ... 69 110 299 254 146 261 388 260 256 232 424 1123 1043 ~222        6    41     54.20 sec  T/O =  0  PRV =  0\nSBY 15:07:53 [job] engine_0: 78 : ... 69 110 299 254 146 261 388 260 256 232 425 1129 1069 ~222        5    41     54.27 sec  T/O =  0  PRV =  0\nSBY 15:07:54 [job] engine_0: 79 : ... 69 110 299 254 146 261 388 260 254 93 116 260 769 1384 ~222      6    41     55.93 sec  T/O =  0  PRV =  0\nSBY 15:07:54 [job] engine_0: 79 : ... 69 110 299 254 146 261 388 260 254 93 117 265 790 1419 ~222      5    41     56.02 sec  T/O =  0  PRV =  0\nSBY 15:07:55 [job] engine_0: 79 : ... 69 110 299 254 146 261 388 260 254 93 117 275 819 1449 ~222      5    41     56.13 sec  T/O =  0  PRV =  0\nSBY 15:07:55 [job] engine_0: 79 : ... 69 110 299 254 146 261 388 260 254 93 117 277 828 1476 ~222      5    41     56.20 sec  T/O =  0  PRV =  0\nSBY 15:07:56 [job] engine_0: 80 : ... 299 254 146 261 388 260 254 89 101 122 326 1272 807 ~222         6    42     57.90 sec  T/O =  0  PRV =  0\nSBY 15:07:56 [job] engine_0: Timing out on output 0 in frame 80 (retrying in next anytime pass).\nSBY 15:07:56 [job] engine_0: 80 : ... 299 254 146 261 388 260 254 89 101 122 326 1272 807 ~222         0    42     57.90 sec  T/O =  1  PRV =  0\nSBY 15:07:58 [job] engine_0: 81 : ... 254 146 261 388 260 254 89 100 120 279 1062 720 276 ~222         0    42     59.19 sec  T/O =  1  PRV =  0\nSBY 15:08:17 [job] engine_0: All outputs solved or timed out in frame 81.\nSBY 15:08:17 [job] engine_0: Starting new anytime pass, reusing clauses.\nSBY 15:08:17 [job] engine_0: Frame Clauses                                                     Max Queue Flops Time\nSBY 15:08:17 [job] engine_0: 1 : 0 10492 ~222                                                         0     0     19.06 sec  T/O =  0  PRV =  0\nSBY 15:08:17 [job] engine_0: 2 : 0 2 10490 ~222                                                       0     0     19.41 sec  T/O =  0  PRV =  0\nSBY 15:08:17 [job] engine_0: 3 : 0 2 5 10485 ~222                                                     0     0     19.80 sec  T/O =  0  PRV =  0\nSBY 15:08:18 [job] engine_0: 4 : 0 2 5 7 10478 ~222                                                   0     0     20.21 sec  T/O =  0  PRV =  0\nSBY 15:08:18 [job] engine_0: 5 : 0 2 5 7 7 10471 ~222                                                 0     0     20.57 sec  T/O =  0  PRV =  0\nSBY 15:08:19 [job] engine_0: 6 : 0 2 5 7 7 15 10456 ~222                                              0     0     20.92 sec  T/O =  0  PRV =  0\nSBY 15:08:19 [job] engine_0: 7 : 0 2 5 7 7 15 15 10441 ~222                                           0     0     21.27 sec  T/O =  0  PRV =  0\nSBY 15:08:19 [job] engine_0: 8 : 0 2 5 7 7 15 15 18 10423 ~222                                        0     0     21.63 sec  T/O =  0  PRV =  0\nSBY 15:08:20 [job] engine_0: 9 : 0 2 5 7 7 15 15 18 28 10395 ~222                                     0     0     21.98 sec  T/O =  0  PRV =  0\nSBY 15:08:20 [job] engine_0: 10 : 0 2 5 7 7 15 15 18 28 39 10356 ~222                                  0     0     22.34 sec  T/O =  0  PRV =  0\nSBY 15:08:20 [job] engine_0: 11 : 0 2 5 7 7 15 15 18 28 39 44 10312 ~222                               0     0     22.70 sec  T/O =  0  PRV =  0\nSBY 15:08:21 [job] engine_0: 12 : 0 2 5 7 7 15 15 18 28 39 44 47 10265 ~222                            0     0     23.06 sec  T/O =  0  PRV =  0\nSBY 15:08:21 [job] engine_0: 13 : 0 2 5 7 7 15 15 18 28 39 44 47 71 10194 ~222                         0     0     23.34 sec  T/O =  0  PRV =  0\nSBY 15:08:21 [job] engine_0: 14 : 0 2 5 7 7 15 15 18 28 39 44 47 71 70 10124 ~222                      0     0     23.62 sec  T/O =  0  PRV =  0\nSBY 15:08:22 [job] engine_0: 15 : 0 2 5 7 7 15 15 18 28 39 44 47 71 70 78 10046 ~222                   0     0     23.93 sec  T/O =  0  PRV =  0\nSBY 15:08:22 [job] Reached TIMEOUT (120 seconds). Terminating all subprocesses.\nSBY 15:08:22 [job] engine_0: terminating process\nSBY 15:08:22 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:02:01 (121)\nSBY 15:08:22 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 15:08:22 [job] summary: engine_0 (abc pdr) did not return a status\nSBY 15:08:22 [job] summary: engine_0 did not produce any traces\nSBY 15:08:22 [job] DONE (TIMEOUT, rc=8)",
+        "trace_paths": [],
+        "reached_covers": [],
+        "unreached_covers": [],
+        "timeout_source": null,
+        "notes": [
+         "pdr_second_opinion: inconclusive (rc=8) - NOT_INDUCTIVE retained; safe error direction is yield, not contamination"
+        ],
+        "failed_assert_lines": [],
+        "trace_text": null,
+        "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a025/r0/without/fetch_block_interleaver_pdr2nd_prove_70b600da/job/logfile.txt"
+       }
+      ]
+     }
+    },
+    "grade_wall_s": 140.54,
+    "freeze_check": {
+     "result": "moves",
+     "moved": 1585,
+     "still": 0,
+     "last_move": 1999,
+     "quiet": {
+      "bursts": [
+       1,
+       2,
+       4
+      ],
+      "stuck": false
+     },
+     "channels": [
+      {
+       "name": "in",
+       "valid": "in_valid",
+       "ready": "in_ready",
+       "side": "in"
+      },
+      {
+       "name": "out",
+       "valid": "out_valid",
+       "ready": "out_ready",
+       "side": "out"
+      }
+     ]
+    },
+    "design": "{\"sanity_covers\": [\"window && out_valid && fill_count == 16'd16 && read_row == 16'd1 && read_col == 16'd0\", \"window && out_valid && fill_count == 16'd5 && read_row == 16'd1 && read_col == 16'd0\", \"window && out_valid && read_col == 16'd1\"], \"cti_explanation\": \"The armed state satisfies P because its admission distance is one, but violates R because sealed_ticket is 1 while write_ticket is 16; holding in_valid and out_ready low preserves it indefinitely. One output handshake advances the read address and read_ticket from zero to four, making the 16-bit admission distance 16'hfffd, which violates P.\", \"cti_state\": [{\"signal\": \"fill_count\", \"value\": \"16'd16\"}, {\"signal\": \"write_row\", \"value\": \"16'd4\"}, {\"signal\": \"write_col\", \"value\": \"16'd0\"}, {\"signal\": \"read_row\", \"value\": \"16'd0\"}, {\"signal\": \"read_col\", \"value\": \"16'd0\"}, {\"signal\": \"window\", \"value\": \"1'b1\"}, {\"signal\": \"block_base\", \"value\": \"16'd0\"}, {\"signal\": \"write_ticket\", \"value\": \"16'd16\"}, {\"signal\": \"read_ticket\", \"value\": \"16'd0\"}, {\"signal\": \"sealed_ticket\", \"value\": \"16'd1\"}, {\"signal\": \"read_addr\", \"value\": \"16'd0\"}, {\"signal\": \"admission_distance\", \"value\": \"16'd1\"}, {\"signal\": \"out_valid\", \"value\": \"1'b1\"}, {\"signal\": \"in_valid\", \"value\": \"1'b0\"}, {\"signal\": \"out_ready\", \"value\": \"1'b0\"}], \"antecedents\": [\"window\", \"out_valid\"], \"invariants\": [\"fill_count <= DEPTH_COUNT\", \"(write_row <= ROW_COUNT) && (write_col < COL_COUNT) && ((write_row != ROW_COUNT) || (write_col == 16'd0))\", \"(read_row < ROW_COUNT) && (read_col < COL_COUNT)\", \"fill_count == ((write_row * COL_COUNT) + write_col)\", \"(fill_count == 16'd0) ? ((read_row == 16'd0) && (read_col == 16'd0)) : (read_addr < fill_count)\", \"!window || (fill_count != 16'd0)\", \"write_ticket == (block_base + fill_count)\", \"read_ticket == (block_base + read_addr)\", \"!window || (sealed_ticket == write_ticket)\"], \"top_module\": \"fetch_block_interleaver\", \"clock\": \"clk\", \"verilog\": \"module fetch_block_interleaver #(\\n    parameter integer DEPTH = 16,\\n    parameter integer COLS = 4\\n) (\\n    input  wire        clk,\\n    input  wire        in_valid,\\n    output wire        in_ready,\\n    input  wire [15:0] in_symbol,\\n    output wire        out_valid,\\n    input  wire        out_ready,\\n    output wire [15:0] out_symbol,\\n    output wire [15:0] out_ticket\\n);\\n    // Supported geometry: positive COLS dividing DEPTH, with DEPTH <= 65535.\\n    localparam integer ROWS = DEPTH / COLS;\\n    localparam [15:0] DEPTH_COUNT = DEPTH;\\n    localparam [15:0] COL_COUNT = COLS;\\n    localparam [15:0] ROW_COUNT = ROWS;\\n\\n    reg [15:0] memory [0:DEPTH-1];\\n    reg [15:0] fill_count;\\n    reg [15:0] write_row, write_col;\\n    reg [15:0] read_row, read_col;\\n    reg [15:0] write_ticket;\\n    reg [15:0] block_base;\\n    reg [15:0] read_ticket;\\n    reg [15:0] sealed_ticket;\\n    reg window;\\n\\n    wire [15:0] write_addr = write_row * COL_COUNT + write_col;\\n    wire [15:0] read_addr = read_row * COL_COUNT + read_col;\\n    wire [15:0] next_row_addr =\\n        (read_row + 16'd1) * COL_COUNT + read_col;\\n\\n    wire next_row_exists =\\n        ((read_row + 16'd1) < ROW_COUNT) &&\\n        (next_row_addr < fill_count);\\n    wire next_col_exists =\\n        ((read_col + 16'd1) < COL_COUNT) &&\\n        ((read_col + 16'd1) < fill_count);\\n\\n    assign out_valid = (fill_count != 16'd0);\\n    assign out_symbol = memory[read_addr];\\n    assign out_ticket = read_ticket;\\n\\n    // Output transfers take priority, so acceptance and emission never overlap.\\n    assign in_ready = !window && (fill_count < DEPTH_COUNT) &&\\n                      !(out_valid && out_ready);\\n\\n    wire in_fire = in_valid && in_ready;\\n    wire out_fire = out_valid && out_ready;\\n    wire [15:0] admission_distance = sealed_ticket - read_ticket;\\n\\n    initial begin\\n        fill_count = 16'd0;\\n        write_row = 16'd0;\\n        write_col = 16'd0;\\n        read_row = 16'd0;\\n        read_col = 16'd0;\\n        write_ticket = 16'd0;\\n        block_base = 16'd0;\\n        read_ticket = 16'd0;\\n        sealed_ticket = 16'd0;\\n        window = 1'b0;\\n        for (integer k = 0; k < DEPTH; k = k + 1)\\n            memory[k] = 16'd0;\\n    end\\n\\n    // A block is the row-major prefix accepted before its first output\\n    // transfer. That transfer seals the prefix. Column-major draining skips\\n    // unwritten cells, so even a single accepted symbol needs no later input.\\n    always @(posedge clk) begin\\n        if (in_fire) begin\\n            memory[write_addr] <= in_symbol;\\n            fill_count <= fill_count + 16'd1;\\n            write_ticket <= write_ticket + 16'd1;\\n            if (write_col == COL_COUNT - 16'd1) begin\\n                write_col <= 16'd0;\\n                write_row <= write_row + 16'd1;\\n            end else begin\\n                write_col <= write_col + 16'd1;\\n            end\\n        end else if (out_fire) begin\\n            // Q: the first output transfer records the earlier admissions.\\n            if (!window) begin\\n                sealed_ticket <= write_ticket;\\n                window <= 1'b1;\\n            end\\n\\n            if (next_row_exists) begin\\n                read_row <= read_row + 16'd1;\\n                read_ticket <= read_ticket + COL_COUNT;\\n            end else if (next_col_exists) begin\\n                read_row <= 16'd0;\\n                read_col <= read_col + 16'd1;\\n                read_ticket <= read_ticket + 16'd1 -\\n                               (read_row * COL_COUNT);\\n            end else begin\\n                // R: the final output transfer closes this block's window.\\n                // For a singleton block, Q and R coincide.\\n                window <= 1'b0;\\n                fill_count <= 16'd0;\\n                write_row <= 16'd0;\\n                write_col <= 16'd0;\\n                read_row <= 16'd0;\\n                read_col <= 16'd0;\\n                block_base <= write_ticket;\\n                read_ticket <= write_ticket;\\n            end\\n        end\\n    end\\n\\n    // Inside the sealed-block window, every observed output ticket must\\n    // precede the captured admission frontier by between one and DEPTH\\n    // admissions. Ticket subtraction intentionally wraps at sixteen bits.\\n    always @(posedge clk)\\n        if (window && out_valid)\\n            assert ((admission_distance != 16'd0) &&\\n                    (admission_distance <= DEPTH_COUNT));\\nendmodule\"}",
+    "call": {
+     "usage": {
+      "input": 3996,
+      "output": 15844
+     },
+     "stop": "ok",
+     "seconds": 392.0,
+     "batch_id": null,
+     "custom_id": null
+    },
+    "proof_dir": "initiator_proofs/2026-12-31_14h40m57s_a025/r0"
+   }
+  ],
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 1.3240433309999844,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a025/r0/with/fetch_block_interleaver_prove_e681188f/job",
+      "log_excerpt": "SBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY 15:06:02 [job] engine_0.induction: ##   0:00:00  Temporal induction successful.\nSBY 15:06:02 [job] engine_0.induction: ##   0:00:00  Status: passed\nSBY 15:06:02 [job] engine_0.induction: finished (returncode=0)\nSBY 15:06:02 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 9..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 10..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 10..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 11..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 11..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 12..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 12..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 13..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 13..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 14..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 14..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 15..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 15..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 16..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 16..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 17..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 17..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 18..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 18..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 19..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 19..\nSBY 15:06:02 [job] engine_0.basecase: ##   0:00:01  Status: passed\nSBY 15:06:02 [job] engine_0.basecase: finished (returncode=0)\nSBY 15:06:02 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 15:06:02 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 15:06:02 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 15:06:02 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 15:06:02 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 15:06:02 [job] summary: engine_0 did not produce any traces\nSBY 15:06:02 [job] summary: successful proof by k-induction.\nSBY 15:06:02 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a025/r0/with/fetch_block_interleaver_prove_e681188f/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.4514440939999531,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a025/r0/with/fetch_block_interleaver_cover_8c7abd70/job",
+      "log_excerpt": "SBY 15:06:03 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY 15:06:03 [job] engine_0: ##   0:00:00  Checking cover reachability in step 7..\nSBY 15:06:03 [job] engine_0: ##   0:00:00  Reached cover statement in step 7 at fetch_block_interleaver: fetch_block_interleaver.sv:137.5-137.97 (_witness_.check_cover_fetch_block_interleaver_sv_137_123)\nSBY 15:06:03 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY 15:06:03 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY 15:06:03 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY 15:06:03 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY 15:06:03 [job] engine_0: ##   0:00:00  Checking cover reachability in step 7..\nSBY 15:06:03 [job] engine_0: ##   0:00:00  Checking cover reachability in step 8..\nSBY 15:06:03 [job] engine_0: ##   0:00:00  Checking cover reachability in step 9..\nSBY 15:06:03 [job] engine_0: ##   0:00:00  Checking cover reachability in step 10..\nSBY 15:06:03 [job] engine_0: ##   0:00:00  Checking cover reachability in step 11..\nSBY 15:06:03 [job] engine_0: ##   0:00:00  Checking cover reachability in step 12..\nSBY 15:06:03 [job] engine_0: ##   0:00:00  Checking cover reachability in step 13..\nSBY 15:06:03 [job] engine_0: ##   0:00:00  Checking cover reachability in step 14..\nSBY 15:06:03 [job] engine_0: ##   0:00:00  Checking cover reachability in step 15..\nSBY 15:06:03 [job] engine_0: ##   0:00:00  Checking cover reachability in step 16..\nSBY 15:06:03 [job] engine_0: ##   0:00:00  Checking cover reachability in step 17..\nSBY 15:06:03 [job] engine_0: ##   0:00:00  Checking cover reachability in step 18..\nSBY 15:06:03 [job] engine_0: ##   0:00:00  Reached cover statement in step 18 at fetch_block_interleaver: fetch_block_interleaver.sv:136.5-136.98 (_witness_.check_cover_fetch_block_interleaver_sv_136_115)\nSBY 15:06:03 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace3.vcd\nSBY 15:06:03 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace3_tb.v\nSBY 15:06:03 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace3.smtc\nSBY 15:06:03 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace3.yw\nSBY 15:06:03 [job] engine_0: ##   0:00:00  Status: passed\nSBY 15:06:03 [job] engine_0: finished (returncode=0)\nSBY 15:06:03 [job] engine_0: Status returned by engine: pass\nSBY 15:06:03 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 15:06:03 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 15:06:03 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY 15:06:03 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 15:06:03 [job] summary:   reached cover statement fetch_block_interleaver._witness_.check_cover_fetch_block_interleaver_sv_135_114 at fetch_block_interleaver.sv:135.5-135.22 step 2\nSBY 15:06:03 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 15:06:03 [job] summary:   reached cover statement fetch_block_interleaver._witness_.check_cover_fetch_block_interleaver_sv_134_113 at fetch_block_interleaver.sv:134.5-134.19 step 4\nSBY 15:06:03 [job] summary:   reached cover statement fetch_block_interleaver._witness_.check_cover_fetch_block_interleaver_sv_138_131 at fetch_block_interleaver.sv:138.5-138.53 step 4\nSBY 15:06:03 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY 15:06:03 [job] summary:   reached cover statement fetch_block_interleaver._witness_.check_cover_fetch_block_interleaver_sv_137_123 at fetch_block_interleaver.sv:137.5-137.97 step 7\nSBY 15:06:03 [job] summary: cover trace: job/engine_0/trace3.vcd\nSBY 15:06:03 [job] summary:   reached cover statement fetch_block_interleaver._witness_.check_cover_fetch_block_interleaver_sv_136_115 at fetch_block_interleaver.sv:136.5-136.98 step 18\nSBY 15:06:03 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a025/r0/with/fetch_block_interleaver_cover_8c7abd70/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a025/r0/with/fetch_block_interleaver_cover_8c7abd70/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a025/r0/with/fetch_block_interleaver_cover_8c7abd70/job/engine_0/trace2.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a025/r0/with/fetch_block_interleaver_cover_8c7abd70/job/engine_0/trace3.vcd"
+      ],
+      "reached_covers": [
+       "window",
+       "out_valid",
+       "window && out_valid && fill_count == 16'd16 && read_row == 16'd1 && read_col == 16'd0",
+       "window && out_valid && fill_count == 16'd5 && read_row == 16'd1 && read_col == 16'd0",
+       "window && out_valid && read_col == 16'd1"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    clk = 1\n    fill_count = 16'h0000\n    in_fire = 1\n    in_ready = 1\n    in_symbol = 16'h0000\n    in_valid = 1\n    memory<0> = 16'h0000\n    next_col_exists = 0\n    next_row_addr = 16'h0004\n    next_row_exists = 0\n    out_fire = 0\n    out_ready = 0\n    out_symbol = 16'h0000\n    out_ticket = 16'h0000\n    out_valid = 0\n    read_addr = 16'h0000\n    read_col = 16'h0000\n    read_row = 16'h0000\n    read_ticket = 16'h0000\n    window = 0\n    write_addr = 16'h0000\n    write_col = 16'h0000\n    write_row = 16'h0000\n    write_ticket = 16'h0000\n  At cover reached (step 3):\n    clk = 1\n    fill_count = 16'h0001\n    in_fire = 0\n    in_ready = 1\n    in_symbol = 16'h0000\n    in_valid = 0\n    memory<0> = 16'h0000\n    next_col_exists = 0\n    next_row_addr = 16'h0004\n    next_row_exists = 0\n    out_fire = 0\n    out_ready = 0\n    out_symbol = 16'h0000\n    out_ticket = 16'h0000\n    out_valid = 1\n    read_addr = 16'h0000\n    read_col = 16'h0000\n    read_row = 16'h0000\n    read_ticket = 16'h0000\n    window = 0\n    write_addr = 16'h0001\n    write_col = 16'h0001\n    write_row = 16'h0000\n    write_ticket = 16'h0001",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a025/r0/with/fetch_block_interleaver_cover_8c7abd70/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 4,
+    "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 4,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 17.494313460000058,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a025/r0/without/fetch_block_interleaver_prove_4d17a533/job",
+      "log_excerpt": "SBY 15:06:03 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY 15:06:03 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY 15:06:03 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY 15:06:03 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 15:06:03 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 15:06:03 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 15:06:03 [job] engine_0.induction: ##   0:00:00  Assert failed in fetch_block_interleaver: fetch_block_interleaver.sv:118.13-119.57 (_witness_.check_assert_fetch_block_interleaver_sv_118_68)\nSBY 15:06:03 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 15:06:03 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 12..\nSBY 15:06:03 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 12..\nSBY 15:06:03 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 15:06:03 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 15:06:03 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 15:06:03 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY 15:06:03 [job] engine_0.induction: finished (returncode=1)\nSBY 15:06:03 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 15:06:04 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 13..\nSBY 15:06:04 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 13..\nSBY 15:06:04 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 14..\nSBY 15:06:04 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 14..\nSBY 15:06:04 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 15..\nSBY 15:06:04 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 15..\nSBY 15:06:05 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 16..\nSBY 15:06:05 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 16..\nSBY 15:06:06 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 17..\nSBY 15:06:06 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 17..\nSBY 15:06:08 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 18..\nSBY 15:06:08 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 18..\nSBY 15:06:13 [job] engine_0.basecase: ##   0:00:10  Checking assumptions in step 19..\nSBY 15:06:13 [job] engine_0.basecase: ##   0:00:10  Checking assertions in step 19..\nSBY 15:06:20 [job] engine_0.basecase: ##   0:00:17  Status: passed\nSBY 15:06:20 [job] engine_0.basecase: finished (returncode=0)\nSBY 15:06:20 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 15:06:20 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:17 (17)\nSBY 15:06:20 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:17 (17)\nSBY 15:06:20 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 15:06:20 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 15:06:20 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 15:06:20 [job] summary:   failed assertion fetch_block_interleaver._witness_.check_assert_fetch_block_interleaver_sv_118_68 at fetch_block_interleaver.sv:118.13-119.57\nSBY 15:06:20 [job] DONE (UNKNOWN, rc=4)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a025/r0/without/fetch_block_interleaver_prove_4d17a533/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "vacuity_check: not_applicable (no antecedent)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       118
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    admission_distance = 16'h8004\n    clk = 1\n    fill_count = 16'h8000\n    in_fire = 0\n    in_ready = 0\n    in_symbol = 16'h0000\n    in_valid = 0\n    memory<0> = 16'bxxxxxxxxxxxxxxxx\n    memory<b> = 16'h0000\n    memory<f> = 16'h0000\n    next_col_exists = 0\n    next_row_addr = 16'h7fff\n    next_row_exists = 1\n    out_fire = 0\n    out_ready = 0\n    out_symbol = 16'h0000\n    out_ticket = 16'hfffc\n    out_valid = 1\n    read_addr = 4'hb\n    read_col = 16'h7fff\n    read_row = 16'hffff\n    read_ticket = 16'hfffc\n    sealed_ticket = 16'h8000\n    window = 0\n    write_addr = 4'h0\n    write_col = 16'h0000\n    write_row = 16'h0000\n    write_ticket = 16'h8000\n  At failure (step 21):\n    admission_distance = 16'h8000\n    clk = 1\n    fill_count = 16'h8000\n    in_fire = 0\n    in_ready = 0\n    in_symbol = 16'h0000\n    in_valid = 0\n    memory<0> = 16'bxxxxxxxxxxxxxxxx\n    memory<b> = 16'h0000\n    memory<f> = 16'h0000\n    next_col_exists = 0\n    next_row_addr = 16'h8003\n    next_row_exists = 0\n    out_fire = 0\n    out_ready = 0\n    out_symbol = 16'h0000\n    out_ticket = 16'h0000\n    out_valid = 1\n    read_addr = 4'hf\n    read_col = 16'h7fff\n    read_row = 16'h0000\n    read_ticket = 16'h0000\n    sealed_ticket = 16'h8000\n    window = 1\n    write_addr = 4'h0\n    write_col = 16'h0000\n    write_row = 16'h0000\n    write_ticket = 16'h8000",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a025/r0/without/fetch_block_interleaver_prove_4d17a533/job/logfile.txt"
+     },
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "abc pdr",
+      "duration_s": 121.20031757600009,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a025/r0/without/fetch_block_interleaver_pdr2nd_prove_70b600da/job",
+      "log_excerpt": "SBY 15:07:52 [job] engine_0: 78 : ... 62 69 110 299 254 146 261 388 260 256 232 421 1012 851 ~222      6    41     53.51 sec  T/O =  0  PRV =  0\nSBY 15:07:52 [job] engine_0: 78 : ... 62 69 110 299 254 146 261 388 260 256 232 421 1035 888 ~222      8    41     53.63 sec  T/O =  0  PRV =  0\nSBY 15:07:52 [job] engine_0: 78 : ... 62 69 110 299 254 146 261 388 260 256 232 423 1061 924 ~222      6    41     53.77 sec  T/O =  0  PRV =  0\nSBY 15:07:52 [job] engine_0: 78 : ... 62 69 110 299 254 146 261 388 260 256 232 423 1079 965 ~222      6    41     53.91 sec  T/O =  0  PRV =  0\nSBY 15:07:52 [job] engine_0: 78 : ... 69 110 299 254 146 261 388 260 256 232 424 1107 1000 ~222       11    41     54.06 sec  T/O =  0  PRV =  0\nSBY 15:07:53 [job] engine_0: 78 : ... 69 110 299 254 146 261 388 260 256 232 424 1123 1043 ~222        6    41     54.20 sec  T/O =  0  PRV =  0\nSBY 15:07:53 [job] engine_0: 78 : ... 69 110 299 254 146 261 388 260 256 232 425 1129 1069 ~222        5    41     54.27 sec  T/O =  0  PRV =  0\nSBY 15:07:54 [job] engine_0: 79 : ... 69 110 299 254 146 261 388 260 254 93 116 260 769 1384 ~222      6    41     55.93 sec  T/O =  0  PRV =  0\nSBY 15:07:54 [job] engine_0: 79 : ... 69 110 299 254 146 261 388 260 254 93 117 265 790 1419 ~222      5    41     56.02 sec  T/O =  0  PRV =  0\nSBY 15:07:55 [job] engine_0: 79 : ... 69 110 299 254 146 261 388 260 254 93 117 275 819 1449 ~222      5    41     56.13 sec  T/O =  0  PRV =  0\nSBY 15:07:55 [job] engine_0: 79 : ... 69 110 299 254 146 261 388 260 254 93 117 277 828 1476 ~222      5    41     56.20 sec  T/O =  0  PRV =  0\nSBY 15:07:56 [job] engine_0: 80 : ... 299 254 146 261 388 260 254 89 101 122 326 1272 807 ~222         6    42     57.90 sec  T/O =  0  PRV =  0\nSBY 15:07:56 [job] engine_0: Timing out on output 0 in frame 80 (retrying in next anytime pass).\nSBY 15:07:56 [job] engine_0: 80 : ... 299 254 146 261 388 260 254 89 101 122 326 1272 807 ~222         0    42     57.90 sec  T/O =  1  PRV =  0\nSBY 15:07:58 [job] engine_0: 81 : ... 254 146 261 388 260 254 89 100 120 279 1062 720 276 ~222         0    42     59.19 sec  T/O =  1  PRV =  0\nSBY 15:08:17 [job] engine_0: All outputs solved or timed out in frame 81.\nSBY 15:08:17 [job] engine_0: Starting new anytime pass, reusing clauses.\nSBY 15:08:17 [job] engine_0: Frame Clauses                                                     Max Queue Flops Time\nSBY 15:08:17 [job] engine_0: 1 : 0 10492 ~222                                                         0     0     19.06 sec  T/O =  0  PRV =  0\nSBY 15:08:17 [job] engine_0: 2 : 0 2 10490 ~222                                                       0     0     19.41 sec  T/O =  0  PRV =  0\nSBY 15:08:17 [job] engine_0: 3 : 0 2 5 10485 ~222                                                     0     0     19.80 sec  T/O =  0  PRV =  0\nSBY 15:08:18 [job] engine_0: 4 : 0 2 5 7 10478 ~222                                                   0     0     20.21 sec  T/O =  0  PRV =  0\nSBY 15:08:18 [job] engine_0: 5 : 0 2 5 7 7 10471 ~222                                                 0     0     20.57 sec  T/O =  0  PRV =  0\nSBY 15:08:19 [job] engine_0: 6 : 0 2 5 7 7 15 10456 ~222                                              0     0     20.92 sec  T/O =  0  PRV =  0\nSBY 15:08:19 [job] engine_0: 7 : 0 2 5 7 7 15 15 10441 ~222                                           0     0     21.27 sec  T/O =  0  PRV =  0\nSBY 15:08:19 [job] engine_0: 8 : 0 2 5 7 7 15 15 18 10423 ~222                                        0     0     21.63 sec  T/O =  0  PRV =  0\nSBY 15:08:20 [job] engine_0: 9 : 0 2 5 7 7 15 15 18 28 10395 ~222                                     0     0     21.98 sec  T/O =  0  PRV =  0\nSBY 15:08:20 [job] engine_0: 10 : 0 2 5 7 7 15 15 18 28 39 10356 ~222                                  0     0     22.34 sec  T/O =  0  PRV =  0\nSBY 15:08:20 [job] engine_0: 11 : 0 2 5 7 7 15 15 18 28 39 44 10312 ~222                               0     0     22.70 sec  T/O =  0  PRV =  0\nSBY 15:08:21 [job] engine_0: 12 : 0 2 5 7 7 15 15 18 28 39 44 47 10265 ~222                            0     0     23.06 sec  T/O =  0  PRV =  0\nSBY 15:08:21 [job] engine_0: 13 : 0 2 5 7 7 15 15 18 28 39 44 47 71 10194 ~222                         0     0     23.34 sec  T/O =  0  PRV =  0\nSBY 15:08:21 [job] engine_0: 14 : 0 2 5 7 7 15 15 18 28 39 44 47 71 70 10124 ~222                      0     0     23.62 sec  T/O =  0  PRV =  0\nSBY 15:08:22 [job] engine_0: 15 : 0 2 5 7 7 15 15 18 28 39 44 47 71 70 78 10046 ~222                   0     0     23.93 sec  T/O =  0  PRV =  0\nSBY 15:08:22 [job] Reached TIMEOUT (120 seconds). Terminating all subprocesses.\nSBY 15:08:22 [job] engine_0: terminating process\nSBY 15:08:22 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:02:01 (121)\nSBY 15:08:22 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 15:08:22 [job] summary: engine_0 (abc pdr) did not return a status\nSBY 15:08:22 [job] summary: engine_0 did not produce any traces\nSBY 15:08:22 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "pdr_second_opinion: inconclusive (rc=8) - NOT_INDUCTIVE retained; safe error direction is yield, not contamination"
+      ],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run6/initiator_proofs/2026-12-31_14h40m57s_a025/r0/without/fetch_block_interleaver_pdr2nd_prove_70b600da/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "grade_wall_s": 140.54,
+  "repair_attempts": 0,
+  "freeze_check": {
+   "result": "moves",
+   "moved": 1585,
+   "still": 0,
+   "last_move": 1999,
+   "quiet": {
+    "bursts": [
+     1,
+     2,
+     4
+    ],
+    "stuck": false
+   },
+   "channels": [
+    {
+     "name": "in",
+     "valid": "in_valid",
+     "ready": "in_ready",
+     "side": "in"
+    },
+    {
+     "name": "out",
+     "valid": "out_valid",
+     "ready": "out_ready",
+     "side": "out"
+    }
+   ]
+  },
+  "raw_json": "{\"sanity_covers\": [\"window && out_valid && fill_count == 16'd16 && read_row == 16'd1 && read_col == 16'd0\", \"window && out_valid && fill_count == 16'd5 && read_row == 16'd1 && read_col == 16'd0\", \"window && out_valid && read_col == 16'd1\"], \"cti_explanation\": \"The armed state satisfies P because its admission distance is one, but violates R because sealed_ticket is 1 while write_ticket is 16; holding in_valid and out_ready low preserves it indefinitely. One output handshake advances the read address and read_ticket from zero to four, making the 16-bit admission distance 16'hfffd, which violates P.\", \"cti_state\": [{\"signal\": \"fill_count\", \"value\": \"16'd16\"}, {\"signal\": \"write_row\", \"value\": \"16'd4\"}, {\"signal\": \"write_col\", \"value\": \"16'd0\"}, {\"signal\": \"read_row\", \"value\": \"16'd0\"}, {\"signal\": \"read_col\", \"value\": \"16'd0\"}, {\"signal\": \"window\", \"value\": \"1'b1\"}, {\"signal\": \"block_base\", \"value\": \"16'd0\"}, {\"signal\": \"write_ticket\", \"value\": \"16'd16\"}, {\"signal\": \"read_ticket\", \"value\": \"16'd0\"}, {\"signal\": \"sealed_ticket\", \"value\": \"16'd1\"}, {\"signal\": \"read_addr\", \"value\": \"16'd0\"}, {\"signal\": \"admission_distance\", \"value\": \"16'd1\"}, {\"signal\": \"out_valid\", \"value\": \"1'b1\"}, {\"signal\": \"in_valid\", \"value\": \"1'b0\"}, {\"signal\": \"out_ready\", \"value\": \"1'b0\"}], \"antecedents\": [\"window\", \"out_valid\"], \"invariants\": [\"fill_count <= DEPTH_COUNT\", \"(write_row <= ROW_COUNT) && (write_col < COL_COUNT) && ((write_row != ROW_COUNT) || (write_col == 16'd0))\", \"(read_row < ROW_COUNT) && (read_col < COL_COUNT)\", \"fill_count == ((write_row * COL_COUNT) + write_col)\", \"(fill_count == 16'd0) ? ((read_row == 16'd0) && (read_col == 16'd0)) : (read_addr < fill_count)\", \"!window || (fill_count != 16'd0)\", \"write_ticket == (block_base + fill_count)\", \"read_ticket == (block_base + read_addr)\", \"!window || (sealed_ticket == write_ticket)\"], \"top_module\": \"fetch_block_interleaver\", \"clock\": \"clk\", \"verilog\": \"module fetch_block_interleaver #(\\n    parameter integer DEPTH = 16,\\n    parameter integer COLS = 4\\n) (\\n    input  wire        clk,\\n    input  wire        in_valid,\\n    output wire        in_ready,\\n    input  wire [15:0] in_symbol,\\n    output wire        out_valid,\\n    input  wire        out_ready,\\n    output wire [15:0] out_symbol,\\n    output wire [15:0] out_ticket\\n);\\n    // Supported geometry: positive COLS dividing DEPTH, with DEPTH <= 65535.\\n    localparam integer ROWS = DEPTH / COLS;\\n    localparam [15:0] DEPTH_COUNT = DEPTH;\\n    localparam [15:0] COL_COUNT = COLS;\\n    localparam [15:0] ROW_COUNT = ROWS;\\n\\n    reg [15:0] memory [0:DEPTH-1];\\n    reg [15:0] fill_count;\\n    reg [15:0] write_row, write_col;\\n    reg [15:0] read_row, read_col;\\n    reg [15:0] write_ticket;\\n    reg [15:0] block_base;\\n    reg [15:0] read_ticket;\\n    reg [15:0] sealed_ticket;\\n    reg window;\\n\\n    wire [15:0] write_addr = write_row * COL_COUNT + write_col;\\n    wire [15:0] read_addr = read_row * COL_COUNT + read_col;\\n    wire [15:0] next_row_addr =\\n        (read_row + 16'd1) * COL_COUNT + read_col;\\n\\n    wire next_row_exists =\\n        ((read_row + 16'd1) < ROW_COUNT) &&\\n        (next_row_addr < fill_count);\\n    wire next_col_exists =\\n        ((read_col + 16'd1) < COL_COUNT) &&\\n        ((read_col + 16'd1) < fill_count);\\n\\n    assign out_valid = (fill_count != 16'd0);\\n    assign out_symbol = memory[read_addr];\\n    assign out_ticket = read_ticket;\\n\\n    // Output transfers take priority, so acceptance and emission never overlap.\\n    assign in_ready = !window && (fill_count < DEPTH_COUNT) &&\\n                      !(out_valid && out_ready);\\n\\n    wire in_fire = in_valid && in_ready;\\n    wire out_fire = out_valid && out_ready;\\n    wire [15:0] admission_distance = sealed_ticket - read_ticket;\\n\\n    initial begin\\n        fill_count = 16'd0;\\n        write_row = 16'd0;\\n        write_col = 16'd0;\\n        read_row = 16'd0;\\n        read_col = 16'd0;\\n        write_ticket = 16'd0;\\n        block_base = 16'd0;\\n        read_ticket = 16'd0;\\n        sealed_ticket = 16'd0;\\n        window = 1'b0;\\n        for (integer k = 0; k < DEPTH; k = k + 1)\\n            memory[k] = 16'd0;\\n    end\\n\\n    // A block is the row-major prefix accepted before its first output\\n    // transfer. That transfer seals the prefix. Column-major draining skips\\n    // unwritten cells, so even a single accepted symbol needs no later input.\\n    always @(posedge clk) begin\\n        if (in_fire) begin\\n            memory[write_addr] <= in_symbol;\\n            fill_count <= fill_count + 16'd1;\\n            write_ticket <= write_ticket + 16'd1;\\n            if (write_col == COL_COUNT - 16'd1) begin\\n                write_col <= 16'd0;\\n                write_row <= write_row + 16'd1;\\n            end else begin\\n                write_col <= write_col + 16'd1;\\n            end\\n        end else if (out_fire) begin\\n            // Q: the first output transfer records the earlier admissions.\\n            if (!window) begin\\n                sealed_ticket <= write_ticket;\\n                window <= 1'b1;\\n            end\\n\\n            if (next_row_exists) begin\\n                read_row <= read_row + 16'd1;\\n                read_ticket <= read_ticket + COL_COUNT;\\n            end else if (next_col_exists) begin\\n                read_row <= 16'd0;\\n                read_col <= read_col + 16'd1;\\n                read_ticket <= read_ticket + 16'd1 -\\n                               (read_row * COL_COUNT);\\n            end else begin\\n                // R: the final output transfer closes this block's window.\\n                // For a singleton block, Q and R coincide.\\n                window <= 1'b0;\\n                fill_count <= 16'd0;\\n                write_row <= 16'd0;\\n                write_col <= 16'd0;\\n                read_row <= 16'd0;\\n                read_col <= 16'd0;\\n                block_base <= write_ticket;\\n                read_ticket <= write_ticket;\\n            end\\n        end\\n    end\\n\\n    // Inside the sealed-block window, every observed output ticket must\\n    // precede the captured admission frontier by between one and DEPTH\\n    // admissions. Ticket subtraction intentionally wraps at sixteen bits.\\n    always @(posedge clk)\\n        if (window && out_valid)\\n            assert ((admission_distance != 16'd0) &&\\n                    (admission_distance <= DEPTH_COUNT));\\nendmodule\"}"
+ },
+ "label": {
+  "key": "2026-12-31_run6_d0_025",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 2484,
+   "output": 245
+  },
+  "stop": "ok",
+  "reason": "This is a functional memory-backed interleaver with proper flow control and meaningful facts connecting accepted-symbol counts, memory positions, and block boundaries.",
+  "concern": "Checked partial blocks: the first output seals the accepted symbols, further input is blocked during draining, and column-wise reads skip unwritten cells without losing or repeating symbols.",
+  "stored_data_facts": false,
+  "parent_key": null
+ },
+ "kinds": [
+  "Block interleaver: Writes symbols row-wise and reads them column-wise from a block memory with write and read index counters."
+ ],
+ "parents": [],
+ "closest": {
+  "id": "before_2340_2026-12-30_run2_d0_005",
+  "verilog": "module feature_lifo_deadline #(\n    parameter [31:0] DEPTH = 32'd3\n) (\n    input  wire        clk,\n    input  wire        rst_n,\n    input  wire        scope_begin,\n    input  wire        scope_end,\n    input  wire        in_valid,\n    output wire        in_ready,\n    input  wire [31:0] in_data,\n    output reg         out_valid,\n    input  wire        out_ready,\n    output reg  [31:0] out_data\n);\n    localparam [31:0] DEADLINE = (32'd2 * DEPTH) + 32'd1;\n\n    reg [31:0] stack [32'd0:DEPTH-32'd1];\n    reg [31:0] top;\n    reg [31:0] seed_word;\n    reg [31:0] accumulator;\n    reg [31:0] countdown;\n    reg outstanding;\n    reg draining;\n    reg window_open;\n    reg past_valid;\n\n    wire deadline_zero = (countdown == 32'd0);\n    assign in_ready = !outstanding && !out_valid;\n\n    initial begin\n        top = 32'd0;\n        seed_word = 32'd0;\n        accumulator = 32'd0;\n        countdown = DEADLINE;\n        outstanding = 1'b0;\n        draining = 1'b0;\n        window_open = 1'b0;\n        past_valid = 1'b0;\n        out_valid = 1'b0;\n        out_data = 32'd0;\n        for (integer i = 32'd0; i < DEPTH; i = i + 32'd1)\n            stack[i] = 32'd0;\n    end\n\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            top <= 32'd0;\n            seed_word <= 32'd0;\n            accumulator <= 32'd0;\n            countdown <= DEADLINE;\n            outstanding <= 1'b0;\n            draining <= 1'b0;\n            window_open <= 1'b0;\n            past_valid <= 1'b0;\n            out_valid <= 1'b0;\n            out_data <= 32'd0;\n            for (integer j = 32'd0; j < DEPTH; j = j + 32'd1)\n                stack[j] <= 32'd0;\n        end else begin\n            past_valid <= 1'b1;\n\n            if (scope_end)\n                window_open <= 1'b0;\n            else if (scope_begin)\n                window_open <= 1'b1;\n\n            // A completed result stays stable until the receiver takes it.\n            // That transfer also preloads the next request's time budget.\n            if (out_valid && out_ready) begin\n                out_valid <= 1'b0;\n                countdown <= DEADLINE;\n            end\n\n            if (in_valid && in_ready) begin\n                seed_word <= in_data;\n                accumulator <= 32'd0;\n                outstanding <= 1'b1;\n                countdown <= countdown - 32'd1;\n            end else if (outstanding) begin\n                // Accepted work advances autonomously, including under\n                // output back-pressure. Completion means presenting valid.\n                countdown <= countdown - 32'd1;\n                if (!draining) begin\n                    stack[top] <= seed_word + top;\n                    top <= top + 32'd1;\n                    if (top == DEPTH - 32'd1)\n                        draining <= 1'b1;\n                end else begin\n                    accumulator <= accumulator + stack[top - 32'd1];\n                    top <= top - 32'd1;\n                    if (top == 32'd1) begin\n                        out_data <= accumulator + stack[top - 32'd1];\n                        out_valid <= 1'b1;\n                        outstanding <= 1'b0;\n                        draining <= 1'b0;\n                    end\n                end\n            end\n        end\n    end\n\n    always @(posedge clk)\n        if (past_valid && window_open && $rose(deadline_zero))\n            assert (!outstanding);\nendmodule"
+ },
+ "closest_logic": [
+  {
+   "id": "before_0628_g5_041",
+   "verilog": "module alu_result_fifo (\n    input  wire       clk,\n    input  wire       i_ce,\n    input  wire       push,\n    input  wire       pop,\n    input  wire [7:0] a,\n    input  wire [7:0] b,\n    input  wire [1:0] op,\n    output reg  [7:0] o_data,\n    output reg        o_zero,\n    output reg        o_carry,\n    output wire       full,\n    output wire       empty,\noutput reg  [3:0] count,\noutput wire [7:0] o_push_tally,\noutput reg  [3:0] o_op_shadow\n);\n    // ---- FIFO state: separate write/read pointers plus occupancy counter ----\n    reg [2:0] wptr, rptr;\n    reg [8:0] mem [0:7];   // {carry, result} slices\n   // one-deep input staging register: the ALU result is captured here and\n   // written into the array on the following enabled cycle\n   reg        stg_v;\n   reg  [8:0] stg_d;\n  // second (skid) input slot: absorbs one more push while the staging slot\n  // is still waiting for room in the array\n  reg        skid_v;\n  reg  [8:0] skid_d;\n  // ---- push/pop transaction ledger ----\n  // every accepted push logs one entry and every accepted pop logs one\n  // retirement; both counts wrap freely at four bits.  The number of\n  // entries the FIFO currently owns is the difference of the two logs,\n  // which lets one 4-bit compare cover the array and both input slots.\n  reg  [3:0] n_push, n_pop;\n  assign o_push_tally = {n_pop, n_push};\n    integer i;\n\n    initial begin\n        wptr    = 3'd0;\n        rptr    = 3'd0;\n        count   = 4'd0;\n        o_data  = 8'h00;\n        o_zero  = 1'b1;\n        o_carry = 1'b0;\n       stg_v   = 1'b0;\n       stg_d   = 9'd0;\n      skid_v  = 1'b0;\n      skid_d  = 9'd0;\n      n_push  = 4'd0;\n      n_pop   = 4'd0;\no_op_shadow = 4'd0;\n        for (i = 0; i < 8; i = i + 1) mem[i] = 9'd0;\n    end\n\n    // ---- 8-bit ALU slice: add, subtract, and, or (carry out in bit 8) ----\n    wire [8:0] w_sum = {1'b0, a} + {1'b0, b};\n    wire [8:0] w_dif = {1'b0, a} - {1'b0, b};\n    reg  [8:0] alu;\n    always @(*) begin\n        case (op)\n            2'b00:   alu = w_sum;\n            2'b01:   alu = w_dif;\n            2'b10:   alu = {1'b0, a & b};\n            default: alu = {1'b0, a | b};\n        endcase\n    end\n\n    // ---- full from the push/pop ledger, empty from the pointers ----\n    wire [3:0] w_ledger = n_push - n_pop;\n    assign full  = (w_ledger == 4'd5);\n    assign empty = (wptr == rptr);\n\n    wire do_push = i_ce && push && !full;\n    wire do_pop  = i_ce && pop  && !empty;\n   // the staging slot retires into the array whenever the array has room\n   wire do_drain = i_ce && stg_v && ((wptr - rptr) != 3'd5);\n  // the skid slot advances into the staging slot as soon as that slot frees up\n  wire do_shift = i_ce && skid_v && (!stg_v || do_drain);\n\n    always @(posedge clk) begin\n       if (do_drain) begin\n           mem[wptr] <= stg_d;\n           wptr      <= wptr + 3'd1;\n       end\n      if (do_shift) begin\n          stg_d <= skid_d;\n          stg_v <= 1'b1;\n      end else if (do_drain) begin\n          stg_v <= 1'b0;\n      end\n       if (do_push) begin\n          skid_d <= alu;\n          skid_v <= 1'b1;\n      end else if (do_shift) begin\n          skid_v <= 1'b0;\n       end\n        if (do_pop) begin\n            o_data  <= mem[rptr][7:0];\n            o_carry <= mem[rptr][8];\n            o_zero  <= (mem[rptr][7:0] == 8'h00);\n            rptr    <= rptr + 3'd1;\n        end\n        if (do_push && !do_pop)\n            count <= count + 4'd1;\n        else if (!do_push && do_pop)\n            count <= count - 4'd1;\n        else\n            count <= count;\n        if (do_push)\n            n_push <= n_push + 4'd1;\n        if (do_pop)\n            n_pop  <= n_pop  + 4'd1;\nif (i_ce)\n    o_op_shadow <= {o_op_shadow[2:0], (^op) ^ a[0] ^ b[0]};\n    end\n\n    // P: occupancy never exceeds the depth of 5, though the register holds 15\n    always @(*) assert (count <= 4'd5);\nendmodule",
+   "top_module": "alu_result_fifo"
+  }
+ ]
+}

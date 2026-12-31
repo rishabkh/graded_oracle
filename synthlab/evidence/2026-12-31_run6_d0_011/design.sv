@@ -1,0 +1,137 @@
+module diagram_label_scan_rf #(
+    parameter integer DEPTH = 32'd4,
+    parameter integer ADDR_W = (DEPTH <= 32'd1) ? 32'd1 : $clog2(DEPTH)
+) (
+    input  wire                  clk,
+    input  wire                  i_ce,
+
+    input  wire                  cfg_valid,
+    output wire                  cfg_ready,
+    input  wire [ADDR_W-1:0]     cfg_addr,
+    input  wire [15:0]           cfg_word,
+    input  wire [15:0]           cfg_origin,
+
+    input  wire [ADDR_W-1:0]     read_a_addr,
+    input  wire [ADDR_W-1:0]     read_b_addr,
+    output wire [15:0]           read_a_data,
+    output wire [15:0]           read_b_data,
+
+    input  wire                  req_valid,
+    output wire                  req_ready,
+    output reg                   busy,
+
+    output wire                  out_valid,
+    input  wire                  out_ready,
+    output reg  [15:0]           out_label
+);
+    localparam integer LOW_COUNT = DEPTH / 32'd2;
+    localparam [15:0] SCAN_CYCLES = DEPTH;
+    localparam [15:0] LAST_OFFSET = SCAN_CYCLES - 16'd1;
+
+    // One addressed synchronous write port and two independent asynchronous
+    // read ports. Dedicated reduction taps also read the label contributions.
+    reg [15:0] label_rf [0:DEPTH-1];
+    reg [15:0] partial_lo;
+    reg [15:0] partial_hi;
+    reg [15:0] cached_total;
+    reg [15:0] origin;
+
+    reg [15:0] cursor;
+    reg [15:0] countdown;
+    reg        result_pending;
+    reg        past_valid;
+
+    reg [15:0] raw_lo;
+    reg [15:0] raw_hi;
+    integer r;
+    integer init_index;
+
+    initial begin
+        for (init_index = 32'd0; init_index < DEPTH;
+             init_index = init_index + 32'd1)
+            label_rf[init_index] = 16'd0;
+        partial_lo    = 16'd0;
+        partial_hi    = 16'd0;
+        cached_total  = 16'd0;
+        origin        = 16'd0;
+        cursor        = 16'd0;
+        countdown     = 16'd0;
+        busy          = 1'b0;
+        result_pending = 1'b0;
+        past_valid    = 1'b0;
+        out_label     = 16'd0;
+    end
+
+    assign read_a_data = (read_a_addr < DEPTH)
+                       ? label_rf[read_a_addr] : 16'd0;
+    assign read_b_data = (read_b_addr < DEPTH)
+                       ? label_rf[read_b_addr] : 16'd0;
+
+    always @(*) begin
+        raw_lo = 16'd0;
+        raw_hi = 16'd0;
+        for (r = 32'd0; r < DEPTH; r = r + 32'd1) begin
+            if (r < LOW_COUNT)
+                raw_lo = raw_lo + label_rf[r];
+            else
+                raw_hi = raw_hi + label_rf[r];
+        end
+    end
+
+    wire [15:0] old_cfg_word = (cfg_addr < DEPTH)
+                            ? label_rf[cfg_addr] : 16'd0;
+    wire [15:0] write_delta = cfg_word - old_cfg_word;
+    wire [15:0] terminal_label = origin + raw_lo + raw_hi + LAST_OFFSET;
+    wire deadline_zero = (countdown == 16'd0);
+
+    // Configuration has priority over a new scan. Neither is accepted while
+    // a scan or an unread result occupies the engine.
+    assign cfg_ready = i_ce && !busy && !result_pending
+                     && (cfg_addr < DEPTH);
+    assign req_ready = i_ce && !busy && !result_pending && !cfg_valid;
+
+    // Transfers are qualified by i_ce on both interfaces. A finished result
+    // is presented independently of out_ready and retained until consumed.
+    assign out_valid = i_ce && result_pending;
+
+    always @(posedge clk) begin
+        if (i_ce) begin
+            past_valid <= 1'b1;
+
+            if (result_pending && out_ready)
+                result_pending <= 1'b0;
+
+            if (cfg_valid && cfg_ready) begin
+                label_rf[cfg_addr] <= cfg_word;
+                origin <= cfg_origin;
+                cached_total <= cached_total + write_delta;
+                if (cfg_addr < LOW_COUNT)
+                    partial_lo <= partial_lo + write_delta;
+                else
+                    partial_hi <= partial_hi + write_delta;
+            end else if (req_valid && req_ready) begin
+                // Visit DEPTH consecutive labels, starting at the cached
+                // aggregate coordinate. Arithmetic is modulo 2^16.
+                busy <= 1'b1;
+                cursor <= origin + cached_total;
+                countdown <= SCAN_CYCLES;
+            end else if (busy && countdown != 16'd0) begin
+                countdown <= countdown - 16'd1;
+                if (cursor == terminal_label) begin
+                    busy <= 1'b0;
+                    result_pending <= 1'b1;
+                    out_label <= cursor;
+                end else begin
+                    cursor <= cursor + 16'd1;
+                end
+            end
+        end
+    end
+
+    // A request receives SCAN_CYCLES enabled scan cycles. While the same
+    // request remains outstanding, its deadline-zero state cannot change.
+    always @(posedge clk) begin
+        if (past_valid && busy && $stable(busy))
+            assert ($stable(deadline_zero));
+    end
+endmodule
