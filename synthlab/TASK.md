@@ -59,12 +59,13 @@ Leave out what you don't use. One change does one thing. It can:
 - let a start that had N steps wait while others have had fewer
   (`"batch": {"most_from_one_start": 3}`).
 
-Mind the mix. Rishab wants memory designs to be 30 to 40% of the HARD designs and of
-the kept ones, never more, and the others to be of many different kinds. A design is
-a memory design when its proof mainly leans on stored entries or on a queue's pointers
-and counts, not whenever it holds a memory. `status` shows the mix. Reach it by making
-other kinds come out HARD more often, never by making fewer HARD memory designs. A
-change whose two batches together move the mix away from that range is not kept.
+Mind the mix. Rishab wants memory designs to be 30 to 40% of the HARD designs and of the
+kept ones, not more and not fewer, and the others to be of many different kinds. A
+design is a memory design when its proof mainly leans on stored entries or on a queue's
+pointers and counts, not whenever it holds a memory. `status` shows the mix. Reach it by
+making other kinds come out HARD more often, never by making fewer HARD memory designs.
+A change whose two batches together move the mix away from that range, to either side,
+is not kept.
 
 Then test that it fits, and take it as this run's job:
 
