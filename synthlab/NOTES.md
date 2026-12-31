@@ -321,3 +321,24 @@ entries are in the branch `synthlab-first-three-runs`.
   the old limit of 4 hours. The scripts that fit a batch to the run's time reached the
   branch at 07:27 UTC, 46 minutes after this run had planned its batch, so they were too
   late for it. Scoring took 24 minutes.
+
+## 2026-12-31_run5
+- Changed: nothing. The job was the first try of `tell-common-reasons`, but no batch was
+  made: `make_batch.sh` stops with an error before its first question to GPT.
+- What is broken: `synthlab/done/make_batch.py` gives the name `FIRST` two meanings. Line 52
+  sets it to 32 (the starts of the first part), and line 192 sets it again to
+  "each_fact_needed" (the reason told first). The second one wins, so `make_plan` (line 144)
+  stops with "TypeError: slice indices must be integers". `seconds_for` (line 444) reads the
+  same name and would go wrong too. It came with the scripts that fit a batch to the run's
+  time (commit 11a3cf1), and main has it as well.
+- It stops every run, whatever its job, until it is fixed.
+- The tests did not see it because those that make a batch set `FIRST` to a number
+  themselves. A test that reads it as the file leaves it would have.
+- A fix that was tried on a copy outside the repository, and not put in, as the scripts are
+  closed to the runs: another name for the second one, such as `SAID_FIRST`, in lines 192
+  and 213. The plan is then made (32 and 10 starts) and the 68 tests of
+  `tests/test_synthlab_make_batch.py` pass. No paid batch was made with it.
+- Before, After, Kept, Memory designs, Why designs failed: nothing to say, no batch.
+- Spent: $0. No call to GPT was made. So this run does not count against
+  `tell-common-reasons`, and its job is free again.
+- Next: fix the name, then the first try of `tell-common-reasons` as planned.
