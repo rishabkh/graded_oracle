@@ -1,0 +1,428 @@
+{
+ "row": {
+  "id": "2026-12-31_run3_d0_003",
+  "generation": 0,
+  "parent": null,
+  "source_run_id": "2026-12-31_02h40m57s",
+  "source_attempt": 3,
+  "prompt_version": "nocap+size-params+plain-facts+no-async-reset-reads+explanation-after-design+senders-told-to-wait+items-delivered-unaided",
+  "readme_id": "blarney-lang/blarney",
+  "construct": "Next-line prefetcher: Issues a fetch for the line following each demand miss, keeping the last miss address and a small queue of outstanding prefetch addresses.",
+  "style": "state the property as a no-change check using $stable: when a guard signal did not change, some other state must not have changed either",
+  "pattern": "Absence: two conditions are never true at the same time - two grants, two owners, a full flag and an empty flag together",
+  "scope": "between Q and R: keep a window register, set by Q and cleared by R, and require the property only inside the window; the design must be able to open and close the window more than once. List the window register in antecedents.",
+  "top_module": "scoped_nextline_prefetch",
+  "clock": "i_clk",
+  "antecedents": [
+   "past_valid",
+   "window",
+   "$past(o_fetch_valid)",
+   "$stable(o_issued_count)"
+  ],
+  "sanity_covers": [
+   "window && (used == 8'd1)",
+   "!window && (used == 8'd2)",
+   "window && (used == 8'd3)",
+   "window && have_data && (o_issued_count == 8'd1)"
+  ],
+  "verilog": "module scoped_nextline_prefetch #(\n    parameter integer ADDR_W = 8,\n    parameter integer DEPTH = 96\n) (\n    input  wire                  i_clk,\n    input  wire                  i_miss_valid,\n    output wire                  o_miss_ready,\n    input  wire [ADDR_W-1:0]     i_miss_line,\n    input  wire                  i_region_begin,\n    input  wire                  i_region_end,\n    output wire                  o_fetch_valid,\n    input  wire                  i_fetch_ready,\n    output wire [ADDR_W-1:0]     o_fetch_line,\n    output reg  [ADDR_W-1:0]     o_last_miss_line,\n    output reg  [ADDR_W-1:0]     o_issued_count\n);\n\n    localparam integer Q_W = ($clog2(DEPTH + 1) < 8)\n                             ? 8 : $clog2(DEPTH + 1);\n    localparam [Q_W-1:0] Q_ZERO = {Q_W{1'b0}};\n    localparam [Q_W-1:0] Q_ONE = {{(Q_W-1){1'b0}}, 1'b1};\n    localparam [Q_W-1:0] CAPACITY = DEPTH;\n    localparam [Q_W:0] CAPACITY_EXT = DEPTH;\n    localparam [Q_W-1:0] LAST_SLOT = DEPTH - 1;\n    localparam [ADDR_W-1:0] LINE_ONE =\n        {{(ADDR_W-1){1'b0}}, 1'b1};\n\n    reg [ADDR_W-1:0] prefetch_q [0:DEPTH-1];\n    reg [Q_W-1:0] rd_ptr;\n    reg [Q_W-1:0] wr_ptr;\n    reg [Q_W-1:0] used;\n    reg have_data;\n    reg have_space;\n    reg window;\n    reg past_valid;\n\n    wire push;\n    wire pop;\n    wire [Q_W-1:0] next_used;\n\n    assign o_miss_ready = have_space;\n    assign o_fetch_valid = have_data;\n    assign o_fetch_line = prefetch_q[rd_ptr];\n    assign push = i_miss_valid && o_miss_ready;\n    assign pop = o_fetch_valid && i_fetch_ready;\n    assign next_used = (push && !pop) ? (used + Q_ONE) :\n                       (pop && !push) ? (used - Q_ONE) : used;\n\n    integer init_i;\n    initial begin\n        rd_ptr = Q_ZERO;\n        wr_ptr = Q_ZERO;\n        used = Q_ZERO;\n        have_data = 1'b0;\n        have_space = 1'b1;\n        window = 1'b0;\n        past_valid = 1'b0;\n        o_last_miss_line = {ADDR_W{1'b0}};\n        o_issued_count = {ADDR_W{1'b0}};\n        for (init_i = 0; init_i < DEPTH; init_i = init_i + 1)\n            prefetch_q[init_i] = {ADDR_W{1'b0}};\n    end\n\n    // Each accepted demand miss creates exactly one next-line request.\n    // A full queue refuses new misses, even if a dequeue occurs that cycle.\n    always @(posedge i_clk) begin\n        if (push || pop) begin\n            used <= next_used;\n            have_data <= (next_used != Q_ZERO);\n            have_space <= (next_used < CAPACITY);\n            past_valid <= 1'b1;\n        end\n\n        if (push) begin\n            prefetch_q[wr_ptr] <= i_miss_line + LINE_ONE;\n            o_last_miss_line <= i_miss_line;\n            wr_ptr <= (wr_ptr == LAST_SLOT)\n                      ? Q_ZERO : (wr_ptr + Q_ONE);\n\n            // Q: accepted begin marker. R: accepted end marker.\n            // End wins if both metadata bits accompany the same miss.\n            if (i_region_end)\n                window <= 1'b0;\n            else if (i_region_begin)\n                window <= 1'b1;\n        end\n\n        if (pop) begin\n            rd_ptr <= (rd_ptr == LAST_SLOT)\n                      ? Q_ZERO : (rd_ptr + Q_ONE);\n            o_issued_count <= o_issued_count + LINE_ONE;\n        end\n    end\n\n    // Idle condition: i_miss_valid=0 and i_fetch_ready=0.\n    // Every register, including the scope and checker-valid state, then holds.\n    // Absence within the window: a live unissued head and replacement of\n    // its address must never coexist. An unchanged issue counter means\n    // that no output handshake occurred during the sampled transition.\n    always @(posedge i_clk) begin\n        if (past_valid && window && $past(o_fetch_valid) &&\n            $stable(o_issued_count))\n            assert ($stable(o_fetch_line));\n    end\n\nendmodule\n",
+  "property": [
+   "$stable(o_fetch_line)"
+  ],
+  "invariants": [
+   "have_data == (used != Q_ZERO)",
+   "have_space == (used < CAPACITY)",
+   "{1'b0, wr_ptr} == ((({1'b0, rd_ptr} + {1'b0, used}) >= CAPACITY_EXT) ? (({1'b0, rd_ptr} + {1'b0, used}) - CAPACITY_EXT) : ({1'b0, rd_ptr} + {1'b0, used}))",
+   "used <= CAPACITY",
+   "rd_ptr < CAPACITY",
+   "wr_ptr < CAPACITY"
+  ],
+  "metrics": {
+   "state_bits": 829,
+   "coi_ratio": 0.189,
+   "pdr_wall_s": 121.24312844400015,
+   "engine_alone": "timed_out",
+   "clause_count": 6,
+   "invariant_templates": [
+    "id == ( id != id )",
+    "id == ( id < id )",
+    "id == ( ( ( id + id ) >= id ) ? ( ( id + id ) - id ) : ( id + id ) )",
+    "id <= id",
+    "id < id",
+    "id < id"
+   ]
+  },
+  "constructs_file": "kinds_after_0.txt",
+  "scale": "Make the design's counters and data words 8-bit (wider only where a count needs more); if it stores several items, give that storage 96 entries.",
+  "seed_weights": "even",
+  "model": "openai:gpt-6.1-sol",
+  "trait": "valid/ready handshake: give the main input or the main output a valid/ready handshake with back-pressure: an item moves only on a cycle when valid and ready are both high; as the sender, the design holds valid and its data steady until the item moves; as the receiver, it lowers ready when it cannot take more instead of dropping data. With the incoming valid and ready held low nothing moves: that is the idle condition.",
+  "parent2": null
+ },
+ "record": {
+  "run_id": "2026-12-31_02h40m57s",
+  "cmd": "pilot",
+  "attempt": 3,
+  "graded": true,
+  "timestamp": "2026-12-31T02:40:57.075243+00:00",
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "served_model": null,
+  "temperature": "n/a: removed from the API on this model; effort + seed rotation are the diversity knobs",
+  "prompt_version": "nocap+size-params+plain-facts+no-async-reset-reads+explanation-after-design+senders-told-to-wait+items-delivered-unaided",
+  "readme_id": "blarney-lang/blarney",
+  "construct": "Next-line prefetcher: Issues a fetch for the line following each demand miss, keeping the last miss address and a small queue of outstanding prefetch addresses.",
+  "style": "state the property as a no-change check using $stable: when a guard signal did not change, some other state must not have changed either",
+  "pattern": "Absence: two conditions are never true at the same time - two grants, two owners, a full flag and an empty flag together",
+  "scope": "between Q and R: keep a window register, set by Q and cleared by R, and require the property only inside the window; the design must be able to open and close the window more than once. List the window register in antecedents.",
+  "trait": "valid/ready handshake: give the main input or the main output a valid/ready handshake with back-pressure: an item moves only on a cycle when valid and ready are both high; as the sender, the design holds valid and its data steady until the item moves; as the receiver, it lowers ready when it cannot take more instead of dropping data. With the incoming valid and ready held low nothing moves: that is the idle condition.",
+  "exemplar_id": "C_kitest",
+  "seed": 3748602400,
+  "patterns_file": "patterns.txt",
+  "exemplars_file": "exemplars.json",
+  "traits_file": "design_traits.txt",
+  "scales_file": "scales_real_hardware.txt",
+  "question_sha": "2e8b59d1c5a0",
+  "asking": "d7727903f584",
+  "constructs_file": "kinds_after_0.txt",
+  "scale": "Make the design's counters and data words 8-bit (wider only where a count needs more); if it stores several items, give that storage 96 entries.",
+  "seed_weights": "even",
+  "repairs_allowed": 2,
+  "mode": "initiate",
+  "usage": {
+   "input": 4051,
+   "output": 14609
+  },
+  "proof_dir": "initiator_proofs/2026-12-31_02h40m57s_a003",
+  "history": [
+   {
+    "verdict": "NECESSARY",
+    "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+    "result": {
+     "verdict": "NecessityVerdict.NECESSARY",
+     "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+     "with_invariants": {
+      "tier": 6,
+      "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+      "runs": [
+       {
+        "mode": "prove",
+        "rc": 0,
+        "depth": 20,
+        "engine": "smtbmc yices",
+        "duration_s": 1.4024288030000207,
+        "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/initiator_proofs/2026-12-31_02h40m57s_a003/r0/with/scoped_nextline_prefetch_prove_90b6d82d/job",
+        "log_excerpt": "SBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 6..\nSBY  3:05:55 [job] engine_0.induction: finished (returncode=0)\nSBY  3:05:55 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 6..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 9..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 10..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 10..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 11..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 11..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 12..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 12..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 13..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 13..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 14..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 14..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 15..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 15..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 16..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 16..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 17..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 17..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 18..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 18..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 19..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 19..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Status: passed\nSBY  3:05:55 [job] engine_0.basecase: finished (returncode=0)\nSBY  3:05:55 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  3:05:55 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY  3:05:55 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  3:05:55 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  3:05:55 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY  3:05:55 [job] summary: engine_0 did not produce any traces\nSBY  3:05:55 [job] summary: successful proof by k-induction.\nSBY  3:05:55 [job] DONE (PASS, rc=0)",
+        "trace_paths": [],
+        "reached_covers": [],
+        "unreached_covers": [],
+        "timeout_source": null,
+        "notes": [],
+        "failed_assert_lines": [],
+        "trace_text": null,
+        "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/initiator_proofs/2026-12-31_02h40m57s_a003/r0/with/scoped_nextline_prefetch_prove_90b6d82d/job/logfile.txt"
+       },
+       {
+        "mode": "cover",
+        "rc": 0,
+        "depth": 20,
+        "engine": "smtbmc yices",
+        "duration_s": 0.6260060069998872,
+        "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/initiator_proofs/2026-12-31_02h40m57s_a003/r0/with/scoped_nextline_prefetch_cover_6a5eb2aa/job",
+        "log_excerpt": "SBY  3:05:56 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY  3:05:56 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY  3:05:56 [job] engine_0: ##   0:00:00  Reached cover statement in step 3 at scoped_nextline_prefetch: scoped_nextline_prefetch.sv:122.5-122.38 (_witness_.check_cover_scoped_nextline_prefetch_sv_122_175)\nSBY  3:05:56 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace4.vcd\nSBY  3:05:56 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace4_tb.v\nSBY  3:05:56 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace4.smtc\nSBY  3:05:56 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace4.yw\nSBY  3:05:56 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY  3:05:56 [job] engine_0: ##   0:00:00  Reached cover statement in step 3 at scoped_nextline_prefetch: scoped_nextline_prefetch.sv:124.5-124.60 (_witness_.check_cover_scoped_nextline_prefetch_sv_124_182)\nSBY  3:05:56 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace5.vcd\nSBY  3:05:56 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace5_tb.v\nSBY  3:05:56 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace5.smtc\nSBY  3:05:56 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace5.yw\nSBY  3:05:56 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY  3:05:56 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY  3:05:56 [job] engine_0: ##   0:00:00  Reached cover statement in step 4 at scoped_nextline_prefetch: scoped_nextline_prefetch.sv:123.5-123.37 (_witness_.check_cover_scoped_nextline_prefetch_sv_123_179)\nSBY  3:05:56 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace6.vcd\nSBY  3:05:56 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace6_tb.v\nSBY  3:05:56 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace6.smtc\nSBY  3:05:56 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace6.yw\nSBY  3:05:56 [job] engine_0: ##   0:00:00  Status: passed\nSBY  3:05:56 [job] engine_0: finished (returncode=0)\nSBY  3:05:56 [job] engine_0: Status returned by engine: pass\nSBY  3:05:56 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  3:05:56 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  3:05:56 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY  3:05:56 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY  3:05:56 [job] summary:   reached cover statement scoped_nextline_prefetch._witness_.check_cover_scoped_nextline_prefetch_sv_119_169 at scoped_nextline_prefetch.sv:119.5-119.33 step 1\nSBY  3:05:56 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY  3:05:56 [job] summary:   reached cover statement scoped_nextline_prefetch._witness_.check_cover_scoped_nextline_prefetch_sv_120_170 at scoped_nextline_prefetch.sv:120.5-120.36 step 1\nSBY  3:05:56 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY  3:05:56 [job] summary:   reached cover statement scoped_nextline_prefetch._witness_.check_cover_scoped_nextline_prefetch_sv_117_167 at scoped_nextline_prefetch.sv:117.5-117.23 step 2\nSBY  3:05:56 [job] summary: cover trace: job/engine_0/trace3.vcd\nSBY  3:05:56 [job] summary:   reached cover statement scoped_nextline_prefetch._witness_.check_cover_scoped_nextline_prefetch_sv_118_168 at scoped_nextline_prefetch.sv:118.5-118.19 step 2\nSBY  3:05:56 [job] summary:   reached cover statement scoped_nextline_prefetch._witness_.check_cover_scoped_nextline_prefetch_sv_121_172 at scoped_nextline_prefetch.sv:121.5-121.37 step 2\nSBY  3:05:56 [job] summary: cover trace: job/engine_0/trace4.vcd\nSBY  3:05:56 [job] summary:   reached cover statement scoped_nextline_prefetch._witness_.check_cover_scoped_nextline_prefetch_sv_122_175 at scoped_nextline_prefetch.sv:122.5-122.38 step 3\nSBY  3:05:56 [job] summary: and 2 further traces\nSBY  3:05:56 [job] summary: see job/PASS for a complete summary\nSBY  3:05:56 [job] DONE (PASS, rc=0)",
+        "trace_paths": [
+         "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/initiator_proofs/2026-12-31_02h40m57s_a003/r0/with/scoped_nextline_prefetch_cover_6a5eb2aa/job/engine_0/trace0.vcd",
+         "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/initiator_proofs/2026-12-31_02h40m57s_a003/r0/with/scoped_nextline_prefetch_cover_6a5eb2aa/job/engine_0/trace1.vcd",
+         "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/initiator_proofs/2026-12-31_02h40m57s_a003/r0/with/scoped_nextline_prefetch_cover_6a5eb2aa/job/engine_0/trace2.vcd",
+         "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/initiator_proofs/2026-12-31_02h40m57s_a003/r0/with/scoped_nextline_prefetch_cover_6a5eb2aa/job/engine_0/trace3.vcd",
+         "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/initiator_proofs/2026-12-31_02h40m57s_a003/r0/with/scoped_nextline_prefetch_cover_6a5eb2aa/job/engine_0/trace4.vcd",
+         "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/initiator_proofs/2026-12-31_02h40m57s_a003/r0/with/scoped_nextline_prefetch_cover_6a5eb2aa/job/engine_0/trace5.vcd",
+         "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/initiator_proofs/2026-12-31_02h40m57s_a003/r0/with/scoped_nextline_prefetch_cover_6a5eb2aa/job/engine_0/trace6.vcd"
+        ],
+        "reached_covers": [
+         "past_valid",
+         "window",
+         "$past(o_fetch_valid)",
+         "$stable(o_issued_count)",
+         "window && (used == 8'd1)",
+         "!window && (used == 8'd2)",
+         "window && (used == 8'd3)",
+         "window && have_data && (o_issued_count == 8'd1)"
+        ],
+        "unreached_covers": [],
+        "timeout_source": null,
+        "notes": [],
+        "failed_assert_lines": [],
+        "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    anyinit_procdff_416 = 1\n    anyinit_procdff_417 = 8'h80\n    have_data = 0\n    have_space = 1\n    i_clk = 1\n    i_fetch_ready = 0\n    i_miss_line = 8'h00\n    i_miss_valid = 0\n    i_region_begin = 0\n    i_region_end = 0\n    init_i = 32'h00000060\n    next_used = 8'h00\n    o_fetch_line = 8'h00\n    o_fetch_valid = 0\n    o_issued_count = 8'h00\n    o_last_miss_line = 8'h00\n    o_miss_ready = 1\n    past_valid = 0\n    pop = 0\n    prefetch_q<00> = 8'h00\n    push = 0\n    rd_ptr = 8'h00\n    used = 8'h00\n    window = 0\n    wr_ptr = 8'h00\n  At cover reached (step 2):\n    anyinit_procdff_416 = 0\n    anyinit_procdff_417 = 8'h00\n    have_data = 0\n    have_space = 1\n    i_clk = 1\n    i_fetch_ready = 0\n    i_miss_line = 8'h00\n    i_miss_valid = 0\n    i_region_begin = 0\n    i_region_end = 0\n    init_i = 32'h00000060\n    next_used = 8'h00\n    o_fetch_line = 8'h00\n    o_fetch_valid = 0\n    o_issued_count = 8'h00\n    o_last_miss_line = 8'h00\n    o_miss_ready = 1\n    past_valid = 0\n    pop = 0\n    prefetch_q<00> = 8'h00\n    push = 0\n    rd_ptr = 8'h00\n    used = 8'h00\n    window = 0\n    wr_ptr = 8'h00",
+        "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/initiator_proofs/2026-12-31_02h40m57s_a003/r0/with/scoped_nextline_prefetch_cover_6a5eb2aa/job/logfile.txt"
+       }
+      ]
+     },
+     "without_invariants": {
+      "tier": 4,
+      "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+      "runs": [
+       {
+        "mode": "prove",
+        "rc": 4,
+        "depth": 20,
+        "engine": "smtbmc yices",
+        "duration_s": 14.435817864,
+        "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/initiator_proofs/2026-12-31_02h40m57s_a003/r0/without/scoped_nextline_prefetch_prove_06f1ef82/job",
+        "log_excerpt": "SBY  3:05:57 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY  3:05:57 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY  3:05:57 [job] engine_0.induction: ##   0:00:00  Assert failed in scoped_nextline_prefetch: scoped_nextline_prefetch.sv:103.13-103.43 (_witness_.check_assert_scoped_nextline_prefetch_sv_103_139)\nSBY  3:05:57 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  3:05:57 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 10..\nSBY  3:05:57 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 10..\nSBY  3:05:57 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 11..\nSBY  3:05:57 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  3:05:57 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 11..\nSBY  3:05:57 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  3:05:57 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  3:05:57 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY  3:05:57 [job] engine_0.induction: finished (returncode=1)\nSBY  3:05:57 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  3:05:57 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 12..\nSBY  3:05:57 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 12..\nSBY  3:05:57 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 13..\nSBY  3:05:57 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 13..\nSBY  3:05:58 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 14..\nSBY  3:05:58 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 14..\nSBY  3:05:59 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 15..\nSBY  3:05:59 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 15..\nSBY  3:06:00 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 16..\nSBY  3:06:00 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 16..\nSBY  3:06:01 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 17..\nSBY  3:06:01 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 17..\nSBY  3:06:02 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 18..\nSBY  3:06:02 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 18..\nSBY  3:06:06 [job] engine_0.basecase: ##   0:00:09  Checking assumptions in step 19..\nSBY  3:06:06 [job] engine_0.basecase: ##   0:00:09  Checking assertions in step 19..\nSBY  3:06:11 [job] engine_0.basecase: ##   0:00:14  Status: passed\nSBY  3:06:11 [job] engine_0.basecase: finished (returncode=0)\nSBY  3:06:11 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  3:06:11 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:14 (14)\nSBY  3:06:11 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:11 (11)\nSBY  3:06:11 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  3:06:11 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  3:06:11 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  3:06:11 [job] summary:   failed assertion scoped_nextline_prefetch._witness_.check_assert_scoped_nextline_prefetch_sv_103_139 at scoped_nextline_prefetch.sv:103.13-103.43\nSBY  3:06:11 [job] DONE (UNKNOWN, rc=4)",
+        "trace_paths": [
+         "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/initiator_proofs/2026-12-31_02h40m57s_a003/r0/without/scoped_nextline_prefetch_prove_06f1ef82/job/engine_0/trace_induct.vcd"
+        ],
+        "reached_covers": [],
+        "unreached_covers": [],
+        "timeout_source": null,
+        "notes": [
+         "vacuity_check: not_applicable (no antecedent)",
+         "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+        ],
+        "failed_assert_lines": [
+         103
+        ],
+        "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    anyinit_procdff_371 = 0\n    anyinit_procdff_372 = 8'h00\n    anyinit_procdff_373 = 8'h00\n    have_data = 1\n    have_space = 0\n    i_clk = 1\n    i_fetch_ready = 1\n    i_miss_line = 8'h00\n    i_miss_valid = 0\n    i_region_begin = 0\n    i_region_end = 0\n    init_i = 32'h00000060\n    next_used = 8'h50\n    o_fetch_line = 8'h40\n    o_fetch_valid = 1\n    o_issued_count = 8'hed\n    o_last_miss_line = 8'h00\n    o_miss_ready = 0\n    past_valid = 0\n    pop = 1\n    prefetch_q<00> = 8'bxxxxxxxx\n    prefetch_q<20> = 8'bxxxxxxxx\n    prefetch_q<40> = 8'bxxxxxxxx\n    prefetch_q<68> = 8'bxxxxxxxx\n    prefetch_q<6d> = 8'h40\n    prefetch_q<6e> = 8'hc0\n    prefetch_q<6f> = 8'h40\n    prefetch_q<70> = 8'h00\n    prefetch_q<71> = 8'h40\n    prefetch_q<72> = 8'hc0\n    prefetch_q<73> = 8'h40\n    prefetch_q<74> = 8'h00\n    prefetch_q<75> = 8'h40\n    prefetch_q<76> = 8'hc0\n    prefetch_q<77> = 8'h40\n    prefetch_q<78> = 8'h00\n    prefetch_q<79> = 8'h40\n    prefetch_q<7a> = 8'hc0\n    prefetch_q<7b> = 8'h80\n    prefetch_q<7c> = 8'h00\n    prefetch_q<7d> = 8'h40\n    prefetch_q<7e> = 8'h00\n    prefetch_q<7f> = 8'h80\n    push = 0\n    rd_ptr = 8'h6d\n    used = 8'h51\n    window = 1\n    wr_ptr = 8'h7e\n  At failure (step 21):\n    anyinit_procdff_371 = 1\n    anyinit_procdff_372 = 8'hff\n    anyinit_procdff_373 = 8'h00\n    have_data = 1\n    have_space = 1\n    i_clk = 1\n    i_fetch_ready = 0\n    i_miss_line = 8'h00\n    i_miss_valid = 0\n    i_region_begin = 0\n    i_region_end = 0\n    init_i = 32'h00000060\n    next_used = 8'h41\n    o_fetch_line = 8'h00\n    o_fetch_valid = 1\n    o_issued_count = 8'hff\n    o_last_miss_line = 8'hff\n    o_miss_ready = 1\n    past_valid = 1\n    pop = 0\n    prefetch_q<00> = 8'bxxxxxxxx\n    prefetch_q<20> = 8'bxxxxxxxx\n    prefetch_q<40> = 8'bxxxxxxxx\n    prefetch_q<68> = 8'bxxxxxxxx\n    prefetch_q<6d> = 8'h40\n    prefetch_q<6e> = 8'hc0\n    prefetch_q<6f> = 8'h40\n    prefetch_q<70> = 8'h00\n    prefetch_q<71> = 8'h40\n    prefetch_q<72> = 8'hc0\n    prefetch_q<73> = 8'h40\n    prefetch_q<74> = 8'h00\n    prefetch_q<75> = 8'h40\n    prefetch_q<76> = 8'hc0\n    prefetch_q<77> = 8'h40\n    prefetch_q<78> = 8'h00\n    prefetch_q<79> = 8'h40\n    prefetch_q<7a> = 8'hc0\n    prefetch_q<7b> = 8'h80\n    prefetch_q<7c> = 8'h00\n    prefetch_q<7d> = 8'h40\n    prefetch_q<7e> = 8'h80\n    prefetch_q<7f> = 8'h00\n    push = 0\n    rd_ptr = 8'h7f\n    used = 8'h41\n    window = 1\n    wr_ptr = 8'h80",
+        "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/initiator_proofs/2026-12-31_02h40m57s_a003/r0/without/scoped_nextline_prefetch_prove_06f1ef82/job/logfile.txt"
+       },
+       {
+        "mode": "prove",
+        "rc": 8,
+        "depth": 20,
+        "engine": "abc pdr",
+        "duration_s": 121.24312844400015,
+        "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/initiator_proofs/2026-12-31_02h40m57s_a003/r0/without/scoped_nextline_prefetch_pdr2nd_prove_2f156f11/job",
+        "log_excerpt": "SBY  3:07:57 [job] engine_0: 39 : ... 263 278 233 289 392 598 849 1148 1794 2360 2343 1795 ~24        51   146     43.64 sec  T/O =  0  PRV =  0\nSBY  3:07:57 [job] engine_0: 39 : ... 263 278 233 289 392 598 849 1148 1796 2366 2358 1840 ~24        39   146     43.76 sec  T/O =  0  PRV =  0\nSBY  3:07:58 [job] engine_0: 39 : ... 263 278 233 289 392 598 849 1148 1796 2367 2369 1882 ~24        13   161     43.97 sec  T/O =  0  PRV =  0\nSBY  3:07:58 [job] engine_0: 39 : ... 263 278 233 289 392 598 849 1148 1796 2367 2369 1907 ~24         2   169     44.03 sec  T/O =  0  PRV =  0\nSBY  3:08:02 [job] engine_0: 40 : ... 263 277 232 289 378 539 673 816 950 1331 1655 2025 956 ~24      10   173     48.17 sec  T/O =  0  PRV =  0\nSBY  3:08:02 [job] engine_0: 40 : ... 263 277 232 289 378 539 673 816 950 1331 1659 2044 985 ~24      12   179     48.34 sec  T/O =  0  PRV =  0\nSBY  3:08:02 [job] engine_0: 40 : ... 263 277 232 289 378 539 673 816 956 1339 1668 2061 1006 ~24     20   180     48.44 sec  T/O =  0  PRV =  0\nSBY  3:08:02 [job] engine_0: 40 : ... 263 277 232 289 378 539 677 824 970 1358 1682 2062 1006 ~24     34   180     48.53 sec  T/O =  0  PRV =  0\nSBY  3:08:02 [job] engine_0: 40 : ... 263 277 232 289 378 545 681 827 982 1370 1699 2062 1006 ~24     49   180     48.60 sec  T/O =  0  PRV =  0\nSBY  3:08:02 [job] engine_0: 40 : ... 263 277 232 289 378 545 681 827 982 1376 1720 2093 1006 ~24     52   180     48.78 sec  T/O =  0  PRV =  0\nSBY  3:08:03 [job] engine_0: 40 : ... 263 277 232 289 378 545 681 828 985 1392 1743 2117 1006 ~24     67   180     48.98 sec  T/O =  0  PRV =  0\nSBY  3:08:03 [job] engine_0: 40 : ... 277 232 289 378 545 685 841 1000 1413 1752 2126 1006 ~24        92   180     49.20 sec  T/O =  0  PRV =  0\nSBY  3:08:03 [job] engine_0: 40 : ... 277 232 289 378 545 685 850 1019 1434 1771 2128 1009 ~24       113   180     49.46 sec  T/O =  0  PRV =  0\nSBY  3:08:03 [job] engine_0: 40 : ... 277 232 289 378 545 685 853 1025 1437 1793 2170 1013 ~24       122   180     49.73 sec  T/O =  0  PRV =  0\nSBY  3:08:04 [job] engine_0: 40 : ... 277 232 289 378 545 686 858 1033 1452 1815 2195 1015 ~24       140   180     49.96 sec  T/O =  0  PRV =  0\nSBY  3:08:04 [job] engine_0: 40 : ... 277 232 289 378 545 686 858 1033 1455 1822 2226 1040 ~24       143   180     50.14 sec  T/O =  0  PRV =  0\nSBY  3:08:04 [job] engine_0: 40 : ... 277 232 289 378 545 686 858 1033 1455 1828 2253 1073 ~24       145   180     50.24 sec  T/O =  0  PRV =  0\nSBY  3:08:04 [job] engine_0: 40 : ... 277 232 289 378 545 686 860 1038 1462 1839 2269 1109 ~24       137   180     50.34 sec  T/O =  0  PRV =  0\nSBY  3:08:04 [job] engine_0: 40 : ... 277 232 289 378 545 686 860 1038 1462 1841 2282 1158 ~24       111   180     50.43 sec  T/O =  0  PRV =  0\nSBY  3:08:04 [job] engine_0: 40 : ... 277 232 289 378 545 686 860 1038 1462 1844 2305 1197 ~24        60   180     50.61 sec  T/O =  0  PRV =  0\nSBY  3:08:04 [job] engine_0: 40 : ... 277 232 289 378 545 686 860 1038 1462 1844 2327 1246 ~24        28   189     50.81 sec  T/O =  0  PRV =  0\nSBY  3:08:04 [job] engine_0: 40 : ... 277 232 289 378 545 686 860 1038 1462 1844 2327 1258 ~24         2   194     50.85 sec  T/O =  0  PRV =  0\nSBY  3:08:08 [job] engine_0: 41 : ... 277 232 289 376 438 549 646 624 967 1050 1506 1466 821 ~24       2   201     54.80 sec  T/O =  0  PRV =  0\nSBY  3:08:08 [job] engine_0: 41 : ... 277 232 289 376 438 549 646 624 967 1050 1506 1466 822 ~24       0   201     54.81 sec  T/O =  0  PRV =  0\nSBY  3:08:11 [job] engine_0: 42 : ... 232 289 376 438 546 640 599 913 991 1376 1378 825 54 ~24        27   201     57.56 sec  T/O =  0  PRV =  0\nSBY  3:08:11 [job] engine_0: 42 : ... 232 289 376 438 546 640 599 913 991 1377 1391 851 76 ~24        38   201     57.64 sec  T/O =  0  PRV =  0\nSBY  3:08:11 [job] engine_0: 42 : ... 232 289 376 438 546 640 599 913 991 1378 1400 873 109 ~24       22   201     57.70 sec  T/O =  0  PRV =  0\nSBY  3:08:11 [job] engine_0: 42 : ... 232 289 376 438 546 640 599 913 991 1378 1404 907 133 ~24       32   201     57.79 sec  T/O =  0  PRV =  0\nSBY  3:08:11 [job] engine_0: 42 : ... 232 289 376 438 546 640 599 913 991 1378 1409 937 162 ~24       22   201     57.84 sec  T/O =  0  PRV =  0\nSBY  3:08:12 [job] engine_0: 42 : ... 232 289 376 438 546 640 599 913 996 1391 1420 953 182 ~24       27   201     57.98 sec  T/O =  0  PRV =  0\nSBY  3:08:12 [job] engine_0: 42 : ... 232 289 376 438 546 640 599 913 1001 1412 1454 958 182 ~24      62   201     58.09 sec  T/O =  0  PRV =  0\nSBY  3:08:12 [job] engine_0: 42 : ... 232 289 376 438 546 640 599 913 1006 1428 1492 967 182 ~24      92   201     58.18 sec  T/O =  0  PRV =  0\nSBY  3:08:12 [job] engine_0: 42 : ... 232 289 376 438 546 640 599 913 1007 1439 1516 997 182 ~24     108   201     58.26 sec  T/O =  0  PRV =  0\nSBY  3:08:12 [job] Reached TIMEOUT (120 seconds). Terminating all subprocesses.\nSBY  3:08:12 [job] engine_0: terminating process\nSBY  3:08:12 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:02:01 (121)\nSBY  3:08:12 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  3:08:12 [job] summary: engine_0 (abc pdr) did not return a status\nSBY  3:08:12 [job] summary: engine_0 did not produce any traces\nSBY  3:08:12 [job] DONE (TIMEOUT, rc=8)",
+        "trace_paths": [],
+        "reached_covers": [],
+        "unreached_covers": [],
+        "timeout_source": null,
+        "notes": [
+         "pdr_second_opinion: inconclusive (rc=8) - NOT_INDUCTIVE retained; safe error direction is yield, not contamination"
+        ],
+        "failed_assert_lines": [],
+        "trace_text": null,
+        "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/initiator_proofs/2026-12-31_02h40m57s_a003/r0/without/scoped_nextline_prefetch_pdr2nd_prove_2f156f11/job/logfile.txt"
+       }
+      ]
+     }
+    },
+    "grade_wall_s": 137.84,
+    "freeze_check": {
+     "result": "moves",
+     "moved": 1479,
+     "still": 0,
+     "last_move": 1999,
+     "quiet": {
+      "bursts": [
+       1,
+       2,
+       4
+      ],
+      "stuck": false
+     },
+     "channels": [
+      {
+       "name": "i_miss",
+       "valid": "i_miss_valid",
+       "ready": "o_miss_ready",
+       "side": "in"
+      },
+      {
+       "name": "o_fetch",
+       "valid": "o_fetch_valid",
+       "ready": "i_fetch_ready",
+       "side": "out"
+      }
+     ]
+    },
+    "design": "{\"sanity_covers\": [\"window && (used == 8'd1)\", \"!window && (used == 8'd2)\", \"window && (used == 8'd3)\", \"window && have_data && (o_issued_count == 8'd1)\"], \"cti_explanation\": \"After idle repetition, the valid head address and issue counter are stable, so P holds; however, used=1 with both pointers zero violates the ring-distance invariant. Holding i_miss_valid and i_fetch_ready low preserves this state indefinitely, while accepting miss 8'h7f with i_fetch_ready=0 overwrites prefetch_q[0] from 8'h21 to 8'h80 without changing o_issued_count or window, breaking the scoped no-change check.\", \"cti_state\": [{\"signal\": \"used\", \"value\": \"8'd1\"}, {\"signal\": \"rd_ptr\", \"value\": \"8'd0\"}, {\"signal\": \"wr_ptr\", \"value\": \"8'd0\"}, {\"signal\": \"have_data\", \"value\": \"1'b1\"}, {\"signal\": \"have_space\", \"value\": \"1'b1\"}, {\"signal\": \"window\", \"value\": \"1'b1\"}, {\"signal\": \"past_valid\", \"value\": \"1'b1\"}, {\"signal\": \"prefetch_q[0]\", \"value\": \"8'h21\"}, {\"signal\": \"o_last_miss_line\", \"value\": \"8'h20\"}, {\"signal\": \"o_issued_count\", \"value\": \"8'h00\"}, {\"signal\": \"o_fetch_valid\", \"value\": \"1'b1\"}, {\"signal\": \"o_fetch_line\", \"value\": \"8'h21\"}, {\"signal\": \"o_miss_ready\", \"value\": \"1'b1\"}, {\"signal\": \"i_miss_valid\", \"value\": \"1'b1\"}, {\"signal\": \"i_miss_line\", \"value\": \"8'h7f\"}, {\"signal\": \"i_fetch_ready\", \"value\": \"1'b0\"}, {\"signal\": \"i_region_begin\", \"value\": \"1'b0\"}, {\"signal\": \"i_region_end\", \"value\": \"1'b0\"}], \"antecedents\": [\"past_valid\", \"window\", \"$past(o_fetch_valid)\", \"$stable(o_issued_count)\"], \"invariants\": [\"have_data == (used != Q_ZERO)\", \"have_space == (used < CAPACITY)\", \"{1'b0, wr_ptr} == ((({1'b0, rd_ptr} + {1'b0, used}) >= CAPACITY_EXT) ? (({1'b0, rd_ptr} + {1'b0, used}) - CAPACITY_EXT) : ({1'b0, rd_ptr} + {1'b0, used}))\", \"used <= CAPACITY\", \"rd_ptr < CAPACITY\", \"wr_ptr < CAPACITY\"], \"top_module\": \"scoped_nextline_prefetch\", \"clock\": \"i_clk\", \"verilog\": \"module scoped_nextline_prefetch #(\\n    parameter integer ADDR_W = 8,\\n    parameter integer DEPTH = 96\\n) (\\n    input  wire                  i_clk,\\n    input  wire                  i_miss_valid,\\n    output wire                  o_miss_ready,\\n    input  wire [ADDR_W-1:0]     i_miss_line,\\n    input  wire                  i_region_begin,\\n    input  wire                  i_region_end,\\n    output wire                  o_fetch_valid,\\n    input  wire                  i_fetch_ready,\\n    output wire [ADDR_W-1:0]     o_fetch_line,\\n    output reg  [ADDR_W-1:0]     o_last_miss_line,\\n    output reg  [ADDR_W-1:0]     o_issued_count\\n);\\n\\n    localparam integer Q_W = ($clog2(DEPTH + 1) < 8)\\n                             ? 8 : $clog2(DEPTH + 1);\\n    localparam [Q_W-1:0] Q_ZERO = {Q_W{1'b0}};\\n    localparam [Q_W-1:0] Q_ONE = {{(Q_W-1){1'b0}}, 1'b1};\\n    localparam [Q_W-1:0] CAPACITY = DEPTH;\\n    localparam [Q_W:0] CAPACITY_EXT = DEPTH;\\n    localparam [Q_W-1:0] LAST_SLOT = DEPTH - 1;\\n    localparam [ADDR_W-1:0] LINE_ONE =\\n        {{(ADDR_W-1){1'b0}}, 1'b1};\\n\\n    reg [ADDR_W-1:0] prefetch_q [0:DEPTH-1];\\n    reg [Q_W-1:0] rd_ptr;\\n    reg [Q_W-1:0] wr_ptr;\\n    reg [Q_W-1:0] used;\\n    reg have_data;\\n    reg have_space;\\n    reg window;\\n    reg past_valid;\\n\\n    wire push;\\n    wire pop;\\n    wire [Q_W-1:0] next_used;\\n\\n    assign o_miss_ready = have_space;\\n    assign o_fetch_valid = have_data;\\n    assign o_fetch_line = prefetch_q[rd_ptr];\\n    assign push = i_miss_valid && o_miss_ready;\\n    assign pop = o_fetch_valid && i_fetch_ready;\\n    assign next_used = (push && !pop) ? (used + Q_ONE) :\\n                       (pop && !push) ? (used - Q_ONE) : used;\\n\\n    integer init_i;\\n    initial begin\\n        rd_ptr = Q_ZERO;\\n        wr_ptr = Q_ZERO;\\n        used = Q_ZERO;\\n        have_data = 1'b0;\\n        have_space = 1'b1;\\n        window = 1'b0;\\n        past_valid = 1'b0;\\n        o_last_miss_line = {ADDR_W{1'b0}};\\n        o_issued_count = {ADDR_W{1'b0}};\\n        for (init_i = 0; init_i < DEPTH; init_i = init_i + 1)\\n            prefetch_q[init_i] = {ADDR_W{1'b0}};\\n    end\\n\\n    // Each accepted demand miss creates exactly one next-line request.\\n    // A full queue refuses new misses, even if a dequeue occurs that cycle.\\n    always @(posedge i_clk) begin\\n        if (push || pop) begin\\n            used <= next_used;\\n            have_data <= (next_used != Q_ZERO);\\n            have_space <= (next_used < CAPACITY);\\n            past_valid <= 1'b1;\\n        end\\n\\n        if (push) begin\\n            prefetch_q[wr_ptr] <= i_miss_line + LINE_ONE;\\n            o_last_miss_line <= i_miss_line;\\n            wr_ptr <= (wr_ptr == LAST_SLOT)\\n                      ? Q_ZERO : (wr_ptr + Q_ONE);\\n\\n            // Q: accepted begin marker. R: accepted end marker.\\n            // End wins if both metadata bits accompany the same miss.\\n            if (i_region_end)\\n                window <= 1'b0;\\n            else if (i_region_begin)\\n                window <= 1'b1;\\n        end\\n\\n        if (pop) begin\\n            rd_ptr <= (rd_ptr == LAST_SLOT)\\n                      ? Q_ZERO : (rd_ptr + Q_ONE);\\n            o_issued_count <= o_issued_count + LINE_ONE;\\n        end\\n    end\\n\\n    // Idle condition: i_miss_valid=0 and i_fetch_ready=0.\\n    // Every register, including the scope and checker-valid state, then holds.\\n    // Absence within the window: a live unissued head and replacement of\\n    // its address must never coexist. An unchanged issue counter means\\n    // that no output handshake occurred during the sampled transition.\\n    always @(posedge i_clk) begin\\n        if (past_valid && window && $past(o_fetch_valid) &&\\n            $stable(o_issued_count))\\n            assert ($stable(o_fetch_line));\\n    end\\n\\nendmodule\\n\"}",
+    "call": {
+     "usage": {
+      "input": 4051,
+      "output": 14609
+     },
+     "stop": "ok",
+     "seconds": 289.9,
+     "batch_id": null,
+     "custom_id": null
+    },
+    "proof_dir": "initiator_proofs/2026-12-31_02h40m57s_a003/r0"
+   }
+  ],
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 1.4024288030000207,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/initiator_proofs/2026-12-31_02h40m57s_a003/r0/with/scoped_nextline_prefetch_prove_90b6d82d/job",
+      "log_excerpt": "SBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 6..\nSBY  3:05:55 [job] engine_0.induction: finished (returncode=0)\nSBY  3:05:55 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 6..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 9..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 10..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 10..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 11..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 11..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 12..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 12..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 13..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 13..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 14..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 14..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 15..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 15..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 16..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 16..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 17..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 17..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 18..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 18..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 19..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 19..\nSBY  3:05:55 [job] engine_0.basecase: ##   0:00:00  Status: passed\nSBY  3:05:55 [job] engine_0.basecase: finished (returncode=0)\nSBY  3:05:55 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  3:05:55 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY  3:05:55 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  3:05:55 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  3:05:55 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY  3:05:55 [job] summary: engine_0 did not produce any traces\nSBY  3:05:55 [job] summary: successful proof by k-induction.\nSBY  3:05:55 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/initiator_proofs/2026-12-31_02h40m57s_a003/r0/with/scoped_nextline_prefetch_prove_90b6d82d/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.6260060069998872,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/initiator_proofs/2026-12-31_02h40m57s_a003/r0/with/scoped_nextline_prefetch_cover_6a5eb2aa/job",
+      "log_excerpt": "SBY  3:05:56 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY  3:05:56 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY  3:05:56 [job] engine_0: ##   0:00:00  Reached cover statement in step 3 at scoped_nextline_prefetch: scoped_nextline_prefetch.sv:122.5-122.38 (_witness_.check_cover_scoped_nextline_prefetch_sv_122_175)\nSBY  3:05:56 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace4.vcd\nSBY  3:05:56 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace4_tb.v\nSBY  3:05:56 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace4.smtc\nSBY  3:05:56 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace4.yw\nSBY  3:05:56 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY  3:05:56 [job] engine_0: ##   0:00:00  Reached cover statement in step 3 at scoped_nextline_prefetch: scoped_nextline_prefetch.sv:124.5-124.60 (_witness_.check_cover_scoped_nextline_prefetch_sv_124_182)\nSBY  3:05:56 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace5.vcd\nSBY  3:05:56 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace5_tb.v\nSBY  3:05:56 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace5.smtc\nSBY  3:05:56 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace5.yw\nSBY  3:05:56 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY  3:05:56 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY  3:05:56 [job] engine_0: ##   0:00:00  Reached cover statement in step 4 at scoped_nextline_prefetch: scoped_nextline_prefetch.sv:123.5-123.37 (_witness_.check_cover_scoped_nextline_prefetch_sv_123_179)\nSBY  3:05:56 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace6.vcd\nSBY  3:05:56 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace6_tb.v\nSBY  3:05:56 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace6.smtc\nSBY  3:05:56 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace6.yw\nSBY  3:05:56 [job] engine_0: ##   0:00:00  Status: passed\nSBY  3:05:56 [job] engine_0: finished (returncode=0)\nSBY  3:05:56 [job] engine_0: Status returned by engine: pass\nSBY  3:05:56 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  3:05:56 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  3:05:56 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY  3:05:56 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY  3:05:56 [job] summary:   reached cover statement scoped_nextline_prefetch._witness_.check_cover_scoped_nextline_prefetch_sv_119_169 at scoped_nextline_prefetch.sv:119.5-119.33 step 1\nSBY  3:05:56 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY  3:05:56 [job] summary:   reached cover statement scoped_nextline_prefetch._witness_.check_cover_scoped_nextline_prefetch_sv_120_170 at scoped_nextline_prefetch.sv:120.5-120.36 step 1\nSBY  3:05:56 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY  3:05:56 [job] summary:   reached cover statement scoped_nextline_prefetch._witness_.check_cover_scoped_nextline_prefetch_sv_117_167 at scoped_nextline_prefetch.sv:117.5-117.23 step 2\nSBY  3:05:56 [job] summary: cover trace: job/engine_0/trace3.vcd\nSBY  3:05:56 [job] summary:   reached cover statement scoped_nextline_prefetch._witness_.check_cover_scoped_nextline_prefetch_sv_118_168 at scoped_nextline_prefetch.sv:118.5-118.19 step 2\nSBY  3:05:56 [job] summary:   reached cover statement scoped_nextline_prefetch._witness_.check_cover_scoped_nextline_prefetch_sv_121_172 at scoped_nextline_prefetch.sv:121.5-121.37 step 2\nSBY  3:05:56 [job] summary: cover trace: job/engine_0/trace4.vcd\nSBY  3:05:56 [job] summary:   reached cover statement scoped_nextline_prefetch._witness_.check_cover_scoped_nextline_prefetch_sv_122_175 at scoped_nextline_prefetch.sv:122.5-122.38 step 3\nSBY  3:05:56 [job] summary: and 2 further traces\nSBY  3:05:56 [job] summary: see job/PASS for a complete summary\nSBY  3:05:56 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/initiator_proofs/2026-12-31_02h40m57s_a003/r0/with/scoped_nextline_prefetch_cover_6a5eb2aa/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/initiator_proofs/2026-12-31_02h40m57s_a003/r0/with/scoped_nextline_prefetch_cover_6a5eb2aa/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/initiator_proofs/2026-12-31_02h40m57s_a003/r0/with/scoped_nextline_prefetch_cover_6a5eb2aa/job/engine_0/trace2.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/initiator_proofs/2026-12-31_02h40m57s_a003/r0/with/scoped_nextline_prefetch_cover_6a5eb2aa/job/engine_0/trace3.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/initiator_proofs/2026-12-31_02h40m57s_a003/r0/with/scoped_nextline_prefetch_cover_6a5eb2aa/job/engine_0/trace4.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/initiator_proofs/2026-12-31_02h40m57s_a003/r0/with/scoped_nextline_prefetch_cover_6a5eb2aa/job/engine_0/trace5.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/initiator_proofs/2026-12-31_02h40m57s_a003/r0/with/scoped_nextline_prefetch_cover_6a5eb2aa/job/engine_0/trace6.vcd"
+      ],
+      "reached_covers": [
+       "past_valid",
+       "window",
+       "$past(o_fetch_valid)",
+       "$stable(o_issued_count)",
+       "window && (used == 8'd1)",
+       "!window && (used == 8'd2)",
+       "window && (used == 8'd3)",
+       "window && have_data && (o_issued_count == 8'd1)"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    anyinit_procdff_416 = 1\n    anyinit_procdff_417 = 8'h80\n    have_data = 0\n    have_space = 1\n    i_clk = 1\n    i_fetch_ready = 0\n    i_miss_line = 8'h00\n    i_miss_valid = 0\n    i_region_begin = 0\n    i_region_end = 0\n    init_i = 32'h00000060\n    next_used = 8'h00\n    o_fetch_line = 8'h00\n    o_fetch_valid = 0\n    o_issued_count = 8'h00\n    o_last_miss_line = 8'h00\n    o_miss_ready = 1\n    past_valid = 0\n    pop = 0\n    prefetch_q<00> = 8'h00\n    push = 0\n    rd_ptr = 8'h00\n    used = 8'h00\n    window = 0\n    wr_ptr = 8'h00\n  At cover reached (step 2):\n    anyinit_procdff_416 = 0\n    anyinit_procdff_417 = 8'h00\n    have_data = 0\n    have_space = 1\n    i_clk = 1\n    i_fetch_ready = 0\n    i_miss_line = 8'h00\n    i_miss_valid = 0\n    i_region_begin = 0\n    i_region_end = 0\n    init_i = 32'h00000060\n    next_used = 8'h00\n    o_fetch_line = 8'h00\n    o_fetch_valid = 0\n    o_issued_count = 8'h00\n    o_last_miss_line = 8'h00\n    o_miss_ready = 1\n    past_valid = 0\n    pop = 0\n    prefetch_q<00> = 8'h00\n    push = 0\n    rd_ptr = 8'h00\n    used = 8'h00\n    window = 0\n    wr_ptr = 8'h00",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/initiator_proofs/2026-12-31_02h40m57s_a003/r0/with/scoped_nextline_prefetch_cover_6a5eb2aa/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 4,
+    "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 4,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 14.435817864,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/initiator_proofs/2026-12-31_02h40m57s_a003/r0/without/scoped_nextline_prefetch_prove_06f1ef82/job",
+      "log_excerpt": "SBY  3:05:57 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY  3:05:57 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY  3:05:57 [job] engine_0.induction: ##   0:00:00  Assert failed in scoped_nextline_prefetch: scoped_nextline_prefetch.sv:103.13-103.43 (_witness_.check_assert_scoped_nextline_prefetch_sv_103_139)\nSBY  3:05:57 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  3:05:57 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 10..\nSBY  3:05:57 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 10..\nSBY  3:05:57 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 11..\nSBY  3:05:57 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  3:05:57 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 11..\nSBY  3:05:57 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  3:05:57 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  3:05:57 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY  3:05:57 [job] engine_0.induction: finished (returncode=1)\nSBY  3:05:57 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  3:05:57 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 12..\nSBY  3:05:57 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 12..\nSBY  3:05:57 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 13..\nSBY  3:05:57 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 13..\nSBY  3:05:58 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 14..\nSBY  3:05:58 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 14..\nSBY  3:05:59 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 15..\nSBY  3:05:59 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 15..\nSBY  3:06:00 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 16..\nSBY  3:06:00 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 16..\nSBY  3:06:01 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 17..\nSBY  3:06:01 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 17..\nSBY  3:06:02 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 18..\nSBY  3:06:02 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 18..\nSBY  3:06:06 [job] engine_0.basecase: ##   0:00:09  Checking assumptions in step 19..\nSBY  3:06:06 [job] engine_0.basecase: ##   0:00:09  Checking assertions in step 19..\nSBY  3:06:11 [job] engine_0.basecase: ##   0:00:14  Status: passed\nSBY  3:06:11 [job] engine_0.basecase: finished (returncode=0)\nSBY  3:06:11 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  3:06:11 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:14 (14)\nSBY  3:06:11 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:11 (11)\nSBY  3:06:11 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  3:06:11 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  3:06:11 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  3:06:11 [job] summary:   failed assertion scoped_nextline_prefetch._witness_.check_assert_scoped_nextline_prefetch_sv_103_139 at scoped_nextline_prefetch.sv:103.13-103.43\nSBY  3:06:11 [job] DONE (UNKNOWN, rc=4)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/initiator_proofs/2026-12-31_02h40m57s_a003/r0/without/scoped_nextline_prefetch_prove_06f1ef82/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "vacuity_check: not_applicable (no antecedent)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       103
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    anyinit_procdff_371 = 0\n    anyinit_procdff_372 = 8'h00\n    anyinit_procdff_373 = 8'h00\n    have_data = 1\n    have_space = 0\n    i_clk = 1\n    i_fetch_ready = 1\n    i_miss_line = 8'h00\n    i_miss_valid = 0\n    i_region_begin = 0\n    i_region_end = 0\n    init_i = 32'h00000060\n    next_used = 8'h50\n    o_fetch_line = 8'h40\n    o_fetch_valid = 1\n    o_issued_count = 8'hed\n    o_last_miss_line = 8'h00\n    o_miss_ready = 0\n    past_valid = 0\n    pop = 1\n    prefetch_q<00> = 8'bxxxxxxxx\n    prefetch_q<20> = 8'bxxxxxxxx\n    prefetch_q<40> = 8'bxxxxxxxx\n    prefetch_q<68> = 8'bxxxxxxxx\n    prefetch_q<6d> = 8'h40\n    prefetch_q<6e> = 8'hc0\n    prefetch_q<6f> = 8'h40\n    prefetch_q<70> = 8'h00\n    prefetch_q<71> = 8'h40\n    prefetch_q<72> = 8'hc0\n    prefetch_q<73> = 8'h40\n    prefetch_q<74> = 8'h00\n    prefetch_q<75> = 8'h40\n    prefetch_q<76> = 8'hc0\n    prefetch_q<77> = 8'h40\n    prefetch_q<78> = 8'h00\n    prefetch_q<79> = 8'h40\n    prefetch_q<7a> = 8'hc0\n    prefetch_q<7b> = 8'h80\n    prefetch_q<7c> = 8'h00\n    prefetch_q<7d> = 8'h40\n    prefetch_q<7e> = 8'h00\n    prefetch_q<7f> = 8'h80\n    push = 0\n    rd_ptr = 8'h6d\n    used = 8'h51\n    window = 1\n    wr_ptr = 8'h7e\n  At failure (step 21):\n    anyinit_procdff_371 = 1\n    anyinit_procdff_372 = 8'hff\n    anyinit_procdff_373 = 8'h00\n    have_data = 1\n    have_space = 1\n    i_clk = 1\n    i_fetch_ready = 0\n    i_miss_line = 8'h00\n    i_miss_valid = 0\n    i_region_begin = 0\n    i_region_end = 0\n    init_i = 32'h00000060\n    next_used = 8'h41\n    o_fetch_line = 8'h00\n    o_fetch_valid = 1\n    o_issued_count = 8'hff\n    o_last_miss_line = 8'hff\n    o_miss_ready = 1\n    past_valid = 1\n    pop = 0\n    prefetch_q<00> = 8'bxxxxxxxx\n    prefetch_q<20> = 8'bxxxxxxxx\n    prefetch_q<40> = 8'bxxxxxxxx\n    prefetch_q<68> = 8'bxxxxxxxx\n    prefetch_q<6d> = 8'h40\n    prefetch_q<6e> = 8'hc0\n    prefetch_q<6f> = 8'h40\n    prefetch_q<70> = 8'h00\n    prefetch_q<71> = 8'h40\n    prefetch_q<72> = 8'hc0\n    prefetch_q<73> = 8'h40\n    prefetch_q<74> = 8'h00\n    prefetch_q<75> = 8'h40\n    prefetch_q<76> = 8'hc0\n    prefetch_q<77> = 8'h40\n    prefetch_q<78> = 8'h00\n    prefetch_q<79> = 8'h40\n    prefetch_q<7a> = 8'hc0\n    prefetch_q<7b> = 8'h80\n    prefetch_q<7c> = 8'h00\n    prefetch_q<7d> = 8'h40\n    prefetch_q<7e> = 8'h80\n    prefetch_q<7f> = 8'h00\n    push = 0\n    rd_ptr = 8'h7f\n    used = 8'h41\n    window = 1\n    wr_ptr = 8'h80",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/initiator_proofs/2026-12-31_02h40m57s_a003/r0/without/scoped_nextline_prefetch_prove_06f1ef82/job/logfile.txt"
+     },
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "abc pdr",
+      "duration_s": 121.24312844400015,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/initiator_proofs/2026-12-31_02h40m57s_a003/r0/without/scoped_nextline_prefetch_pdr2nd_prove_2f156f11/job",
+      "log_excerpt": "SBY  3:07:57 [job] engine_0: 39 : ... 263 278 233 289 392 598 849 1148 1794 2360 2343 1795 ~24        51   146     43.64 sec  T/O =  0  PRV =  0\nSBY  3:07:57 [job] engine_0: 39 : ... 263 278 233 289 392 598 849 1148 1796 2366 2358 1840 ~24        39   146     43.76 sec  T/O =  0  PRV =  0\nSBY  3:07:58 [job] engine_0: 39 : ... 263 278 233 289 392 598 849 1148 1796 2367 2369 1882 ~24        13   161     43.97 sec  T/O =  0  PRV =  0\nSBY  3:07:58 [job] engine_0: 39 : ... 263 278 233 289 392 598 849 1148 1796 2367 2369 1907 ~24         2   169     44.03 sec  T/O =  0  PRV =  0\nSBY  3:08:02 [job] engine_0: 40 : ... 263 277 232 289 378 539 673 816 950 1331 1655 2025 956 ~24      10   173     48.17 sec  T/O =  0  PRV =  0\nSBY  3:08:02 [job] engine_0: 40 : ... 263 277 232 289 378 539 673 816 950 1331 1659 2044 985 ~24      12   179     48.34 sec  T/O =  0  PRV =  0\nSBY  3:08:02 [job] engine_0: 40 : ... 263 277 232 289 378 539 673 816 956 1339 1668 2061 1006 ~24     20   180     48.44 sec  T/O =  0  PRV =  0\nSBY  3:08:02 [job] engine_0: 40 : ... 263 277 232 289 378 539 677 824 970 1358 1682 2062 1006 ~24     34   180     48.53 sec  T/O =  0  PRV =  0\nSBY  3:08:02 [job] engine_0: 40 : ... 263 277 232 289 378 545 681 827 982 1370 1699 2062 1006 ~24     49   180     48.60 sec  T/O =  0  PRV =  0\nSBY  3:08:02 [job] engine_0: 40 : ... 263 277 232 289 378 545 681 827 982 1376 1720 2093 1006 ~24     52   180     48.78 sec  T/O =  0  PRV =  0\nSBY  3:08:03 [job] engine_0: 40 : ... 263 277 232 289 378 545 681 828 985 1392 1743 2117 1006 ~24     67   180     48.98 sec  T/O =  0  PRV =  0\nSBY  3:08:03 [job] engine_0: 40 : ... 277 232 289 378 545 685 841 1000 1413 1752 2126 1006 ~24        92   180     49.20 sec  T/O =  0  PRV =  0\nSBY  3:08:03 [job] engine_0: 40 : ... 277 232 289 378 545 685 850 1019 1434 1771 2128 1009 ~24       113   180     49.46 sec  T/O =  0  PRV =  0\nSBY  3:08:03 [job] engine_0: 40 : ... 277 232 289 378 545 685 853 1025 1437 1793 2170 1013 ~24       122   180     49.73 sec  T/O =  0  PRV =  0\nSBY  3:08:04 [job] engine_0: 40 : ... 277 232 289 378 545 686 858 1033 1452 1815 2195 1015 ~24       140   180     49.96 sec  T/O =  0  PRV =  0\nSBY  3:08:04 [job] engine_0: 40 : ... 277 232 289 378 545 686 858 1033 1455 1822 2226 1040 ~24       143   180     50.14 sec  T/O =  0  PRV =  0\nSBY  3:08:04 [job] engine_0: 40 : ... 277 232 289 378 545 686 858 1033 1455 1828 2253 1073 ~24       145   180     50.24 sec  T/O =  0  PRV =  0\nSBY  3:08:04 [job] engine_0: 40 : ... 277 232 289 378 545 686 860 1038 1462 1839 2269 1109 ~24       137   180     50.34 sec  T/O =  0  PRV =  0\nSBY  3:08:04 [job] engine_0: 40 : ... 277 232 289 378 545 686 860 1038 1462 1841 2282 1158 ~24       111   180     50.43 sec  T/O =  0  PRV =  0\nSBY  3:08:04 [job] engine_0: 40 : ... 277 232 289 378 545 686 860 1038 1462 1844 2305 1197 ~24        60   180     50.61 sec  T/O =  0  PRV =  0\nSBY  3:08:04 [job] engine_0: 40 : ... 277 232 289 378 545 686 860 1038 1462 1844 2327 1246 ~24        28   189     50.81 sec  T/O =  0  PRV =  0\nSBY  3:08:04 [job] engine_0: 40 : ... 277 232 289 378 545 686 860 1038 1462 1844 2327 1258 ~24         2   194     50.85 sec  T/O =  0  PRV =  0\nSBY  3:08:08 [job] engine_0: 41 : ... 277 232 289 376 438 549 646 624 967 1050 1506 1466 821 ~24       2   201     54.80 sec  T/O =  0  PRV =  0\nSBY  3:08:08 [job] engine_0: 41 : ... 277 232 289 376 438 549 646 624 967 1050 1506 1466 822 ~24       0   201     54.81 sec  T/O =  0  PRV =  0\nSBY  3:08:11 [job] engine_0: 42 : ... 232 289 376 438 546 640 599 913 991 1376 1378 825 54 ~24        27   201     57.56 sec  T/O =  0  PRV =  0\nSBY  3:08:11 [job] engine_0: 42 : ... 232 289 376 438 546 640 599 913 991 1377 1391 851 76 ~24        38   201     57.64 sec  T/O =  0  PRV =  0\nSBY  3:08:11 [job] engine_0: 42 : ... 232 289 376 438 546 640 599 913 991 1378 1400 873 109 ~24       22   201     57.70 sec  T/O =  0  PRV =  0\nSBY  3:08:11 [job] engine_0: 42 : ... 232 289 376 438 546 640 599 913 991 1378 1404 907 133 ~24       32   201     57.79 sec  T/O =  0  PRV =  0\nSBY  3:08:11 [job] engine_0: 42 : ... 232 289 376 438 546 640 599 913 991 1378 1409 937 162 ~24       22   201     57.84 sec  T/O =  0  PRV =  0\nSBY  3:08:12 [job] engine_0: 42 : ... 232 289 376 438 546 640 599 913 996 1391 1420 953 182 ~24       27   201     57.98 sec  T/O =  0  PRV =  0\nSBY  3:08:12 [job] engine_0: 42 : ... 232 289 376 438 546 640 599 913 1001 1412 1454 958 182 ~24      62   201     58.09 sec  T/O =  0  PRV =  0\nSBY  3:08:12 [job] engine_0: 42 : ... 232 289 376 438 546 640 599 913 1006 1428 1492 967 182 ~24      92   201     58.18 sec  T/O =  0  PRV =  0\nSBY  3:08:12 [job] engine_0: 42 : ... 232 289 376 438 546 640 599 913 1007 1439 1516 997 182 ~24     108   201     58.26 sec  T/O =  0  PRV =  0\nSBY  3:08:12 [job] Reached TIMEOUT (120 seconds). Terminating all subprocesses.\nSBY  3:08:12 [job] engine_0: terminating process\nSBY  3:08:12 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:02:01 (121)\nSBY  3:08:12 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  3:08:12 [job] summary: engine_0 (abc pdr) did not return a status\nSBY  3:08:12 [job] summary: engine_0 did not produce any traces\nSBY  3:08:12 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "pdr_second_opinion: inconclusive (rc=8) - NOT_INDUCTIVE retained; safe error direction is yield, not contamination"
+      ],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/initiator_proofs/2026-12-31_02h40m57s_a003/r0/without/scoped_nextline_prefetch_pdr2nd_prove_2f156f11/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "grade_wall_s": 137.84,
+  "repair_attempts": 0,
+  "freeze_check": {
+   "result": "moves",
+   "moved": 1479,
+   "still": 0,
+   "last_move": 1999,
+   "quiet": {
+    "bursts": [
+     1,
+     2,
+     4
+    ],
+    "stuck": false
+   },
+   "channels": [
+    {
+     "name": "i_miss",
+     "valid": "i_miss_valid",
+     "ready": "o_miss_ready",
+     "side": "in"
+    },
+    {
+     "name": "o_fetch",
+     "valid": "o_fetch_valid",
+     "ready": "i_fetch_ready",
+     "side": "out"
+    }
+   ]
+  },
+  "raw_json": "{\"sanity_covers\": [\"window && (used == 8'd1)\", \"!window && (used == 8'd2)\", \"window && (used == 8'd3)\", \"window && have_data && (o_issued_count == 8'd1)\"], \"cti_explanation\": \"After idle repetition, the valid head address and issue counter are stable, so P holds; however, used=1 with both pointers zero violates the ring-distance invariant. Holding i_miss_valid and i_fetch_ready low preserves this state indefinitely, while accepting miss 8'h7f with i_fetch_ready=0 overwrites prefetch_q[0] from 8'h21 to 8'h80 without changing o_issued_count or window, breaking the scoped no-change check.\", \"cti_state\": [{\"signal\": \"used\", \"value\": \"8'd1\"}, {\"signal\": \"rd_ptr\", \"value\": \"8'd0\"}, {\"signal\": \"wr_ptr\", \"value\": \"8'd0\"}, {\"signal\": \"have_data\", \"value\": \"1'b1\"}, {\"signal\": \"have_space\", \"value\": \"1'b1\"}, {\"signal\": \"window\", \"value\": \"1'b1\"}, {\"signal\": \"past_valid\", \"value\": \"1'b1\"}, {\"signal\": \"prefetch_q[0]\", \"value\": \"8'h21\"}, {\"signal\": \"o_last_miss_line\", \"value\": \"8'h20\"}, {\"signal\": \"o_issued_count\", \"value\": \"8'h00\"}, {\"signal\": \"o_fetch_valid\", \"value\": \"1'b1\"}, {\"signal\": \"o_fetch_line\", \"value\": \"8'h21\"}, {\"signal\": \"o_miss_ready\", \"value\": \"1'b1\"}, {\"signal\": \"i_miss_valid\", \"value\": \"1'b1\"}, {\"signal\": \"i_miss_line\", \"value\": \"8'h7f\"}, {\"signal\": \"i_fetch_ready\", \"value\": \"1'b0\"}, {\"signal\": \"i_region_begin\", \"value\": \"1'b0\"}, {\"signal\": \"i_region_end\", \"value\": \"1'b0\"}], \"antecedents\": [\"past_valid\", \"window\", \"$past(o_fetch_valid)\", \"$stable(o_issued_count)\"], \"invariants\": [\"have_data == (used != Q_ZERO)\", \"have_space == (used < CAPACITY)\", \"{1'b0, wr_ptr} == ((({1'b0, rd_ptr} + {1'b0, used}) >= CAPACITY_EXT) ? (({1'b0, rd_ptr} + {1'b0, used}) - CAPACITY_EXT) : ({1'b0, rd_ptr} + {1'b0, used}))\", \"used <= CAPACITY\", \"rd_ptr < CAPACITY\", \"wr_ptr < CAPACITY\"], \"top_module\": \"scoped_nextline_prefetch\", \"clock\": \"i_clk\", \"verilog\": \"module scoped_nextline_prefetch #(\\n    parameter integer ADDR_W = 8,\\n    parameter integer DEPTH = 96\\n) (\\n    input  wire                  i_clk,\\n    input  wire                  i_miss_valid,\\n    output wire                  o_miss_ready,\\n    input  wire [ADDR_W-1:0]     i_miss_line,\\n    input  wire                  i_region_begin,\\n    input  wire                  i_region_end,\\n    output wire                  o_fetch_valid,\\n    input  wire                  i_fetch_ready,\\n    output wire [ADDR_W-1:0]     o_fetch_line,\\n    output reg  [ADDR_W-1:0]     o_last_miss_line,\\n    output reg  [ADDR_W-1:0]     o_issued_count\\n);\\n\\n    localparam integer Q_W = ($clog2(DEPTH + 1) < 8)\\n                             ? 8 : $clog2(DEPTH + 1);\\n    localparam [Q_W-1:0] Q_ZERO = {Q_W{1'b0}};\\n    localparam [Q_W-1:0] Q_ONE = {{(Q_W-1){1'b0}}, 1'b1};\\n    localparam [Q_W-1:0] CAPACITY = DEPTH;\\n    localparam [Q_W:0] CAPACITY_EXT = DEPTH;\\n    localparam [Q_W-1:0] LAST_SLOT = DEPTH - 1;\\n    localparam [ADDR_W-1:0] LINE_ONE =\\n        {{(ADDR_W-1){1'b0}}, 1'b1};\\n\\n    reg [ADDR_W-1:0] prefetch_q [0:DEPTH-1];\\n    reg [Q_W-1:0] rd_ptr;\\n    reg [Q_W-1:0] wr_ptr;\\n    reg [Q_W-1:0] used;\\n    reg have_data;\\n    reg have_space;\\n    reg window;\\n    reg past_valid;\\n\\n    wire push;\\n    wire pop;\\n    wire [Q_W-1:0] next_used;\\n\\n    assign o_miss_ready = have_space;\\n    assign o_fetch_valid = have_data;\\n    assign o_fetch_line = prefetch_q[rd_ptr];\\n    assign push = i_miss_valid && o_miss_ready;\\n    assign pop = o_fetch_valid && i_fetch_ready;\\n    assign next_used = (push && !pop) ? (used + Q_ONE) :\\n                       (pop && !push) ? (used - Q_ONE) : used;\\n\\n    integer init_i;\\n    initial begin\\n        rd_ptr = Q_ZERO;\\n        wr_ptr = Q_ZERO;\\n        used = Q_ZERO;\\n        have_data = 1'b0;\\n        have_space = 1'b1;\\n        window = 1'b0;\\n        past_valid = 1'b0;\\n        o_last_miss_line = {ADDR_W{1'b0}};\\n        o_issued_count = {ADDR_W{1'b0}};\\n        for (init_i = 0; init_i < DEPTH; init_i = init_i + 1)\\n            prefetch_q[init_i] = {ADDR_W{1'b0}};\\n    end\\n\\n    // Each accepted demand miss creates exactly one next-line request.\\n    // A full queue refuses new misses, even if a dequeue occurs that cycle.\\n    always @(posedge i_clk) begin\\n        if (push || pop) begin\\n            used <= next_used;\\n            have_data <= (next_used != Q_ZERO);\\n            have_space <= (next_used < CAPACITY);\\n            past_valid <= 1'b1;\\n        end\\n\\n        if (push) begin\\n            prefetch_q[wr_ptr] <= i_miss_line + LINE_ONE;\\n            o_last_miss_line <= i_miss_line;\\n            wr_ptr <= (wr_ptr == LAST_SLOT)\\n                      ? Q_ZERO : (wr_ptr + Q_ONE);\\n\\n            // Q: accepted begin marker. R: accepted end marker.\\n            // End wins if both metadata bits accompany the same miss.\\n            if (i_region_end)\\n                window <= 1'b0;\\n            else if (i_region_begin)\\n                window <= 1'b1;\\n        end\\n\\n        if (pop) begin\\n            rd_ptr <= (rd_ptr == LAST_SLOT)\\n                      ? Q_ZERO : (rd_ptr + Q_ONE);\\n            o_issued_count <= o_issued_count + LINE_ONE;\\n        end\\n    end\\n\\n    // Idle condition: i_miss_valid=0 and i_fetch_ready=0.\\n    // Every register, including the scope and checker-valid state, then holds.\\n    // Absence within the window: a live unissued head and replacement of\\n    // its address must never coexist. An unchanged issue counter means\\n    // that no output handshake occurred during the sampled transition.\\n    always @(posedge i_clk) begin\\n        if (past_valid && window && $past(o_fetch_valid) &&\\n            $stable(o_issued_count))\\n            assert ($stable(o_fetch_line));\\n    end\\n\\nendmodule\\n\"}"
+ },
+ "label": {
+  "key": "2026-12-31_run3_d0_003",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 2326,
+   "output": 143
+  },
+  "stop": "ok",
+  "reason": "good: This is a functional next-line prefetch queue with proper backpressure and meaningful facts relating queue occupancy to its read and write positions.",
+  "concern": "A full queue safely refuses new misses, simultaneous enqueue and dequeue preserve occupancy, and a stalled output retains its address without depending on receiver readiness.",
+  "stored_data_facts": false,
+  "parent_key": null
+ },
+ "kinds": [
+  "Next-line prefetcher: Issues a fetch for the line following each demand miss, keeping the last miss address and a small queue of outstanding prefetch addresses."
+ ],
+ "parents": [],
+ "closest": {
+  "id": "before_2022_p0_220",
+  "verilog": "module wave_line_prefetcher #(\n    parameter integer LINE_W = 8,\n    parameter integer DEPTH = 64,\n    parameter integer COUNT_W = 8\n) (\n    input  wire                  clk,\n    input  wire                  miss_valid,\n    output wire                  miss_ready,\n    input  wire [LINE_W-1:0]     miss_line,\n    output wire                  prefetch_valid,\n    input  wire                  prefetch_ready,\n    output wire [LINE_W-1:0]     prefetch_line\n);\n    localparam [COUNT_W-1:0] COUNT_ZERO = {COUNT_W{1'b0}};\n    localparam [COUNT_W-1:0] COUNT_ONE = {{(COUNT_W-1){1'b0}}, 1'b1};\n    localparam [COUNT_W-1:0] CAPACITY = DEPTH;\n    localparam [COUNT_W-1:0] LAST_SLOT = DEPTH - 1;\n    localparam [LINE_W-1:0] LINE_ZERO = {LINE_W{1'b0}};\n    localparam [LINE_W-1:0] LINE_ONE = {{(LINE_W-1){1'b0}}, 1'b1};\n\n    reg [LINE_W-1:0] prefetch_q [0:DEPTH-1];\n    reg [COUNT_W-1:0] wr_ptr;\n    reg [COUNT_W-1:0] rd_ptr;\n    reg [COUNT_W-1:0] used;\n    reg [LINE_W-1:0] last_miss;\n    reg pv;\n\n    initial begin\n        wr_ptr = COUNT_ZERO;\n        rd_ptr = COUNT_ZERO;\n        used = COUNT_ZERO;\n        last_miss = {LINE_W{1'b1}};\n        pv = 1'b0;\n    end\n\n    genvar g;\n    generate\n        for (g = 0; g < DEPTH; g = g + 1) begin : initialize_queue\n            initial prefetch_q[g] = LINE_ZERO;\n        end\n    endgenerate\n\n    assign miss_ready = (used < CAPACITY);\n    assign prefetch_valid = (used != COUNT_ZERO);\n    assign prefetch_line = prefetch_q[rd_ptr];\n\n    wire push = miss_valid && miss_ready;\n    wire pop = prefetch_valid && prefetch_ready;\n\n    // The slot immediately preceding the write pointer retains the\n    // most recently generated next-line request, even after retirement.\n    wire [COUNT_W-1:0] latest_slot =\n        (wr_ptr == COUNT_ZERO) ? LAST_SLOT : (wr_ptr - COUNT_ONE);\n    wire [LINE_W-1:0] latest_line = prefetch_q[latest_slot];\n\n    always @(posedge clk) begin\n        if (push) begin\n            prefetch_q[wr_ptr] <= miss_line + LINE_ONE;\n            last_miss <= miss_line;\n            wr_ptr <= (wr_ptr == LAST_SLOT) ? COUNT_ZERO : (wr_ptr + COUNT_ONE);\n        end\n        if (pop)\n            rd_ptr <= (rd_ptr == LAST_SLOT) ? COUNT_ZERO : (rd_ptr + COUNT_ONE);\n\n        if (push && !pop)\n            used <= used + COUNT_ONE;\n        else if (pop && !push)\n            used <= used - COUNT_ONE;\n\n        // No history check is needed before the first transaction.\n        // Keeping this update transaction-gated preserves complete idle.\n        if (push || pop)\n            pv <= 1'b1;\n    end\n\n    always @(posedge clk)\n        if (pv && $stable(last_miss))\n            assert ($stable(latest_line));\nendmodule"
+ },
+ "closest_logic": [
+  {
+   "id": "before_2121_p1_052",
+   "verilog": "module wave_line_prefetcher #(\n    parameter integer LINE_W = 8,\n    parameter integer DEPTH = 64,\n    parameter integer COUNT_W = 8\n) (\n    input  wire                  clk,\n    input  wire                  miss_valid,\n    output wire                  miss_ready,\n    input  wire [LINE_W-1:0]     miss_line,\n    output wire                  prefetch_valid,\n    input  wire                  prefetch_ready,\n    output wire [LINE_W-1:0]     prefetch_line,\n    output reg  [3:0]            stats_status\n);\n    localparam [COUNT_W-1:0] COUNT_ZERO = {COUNT_W{1'b0}};\n    localparam [COUNT_W-1:0] COUNT_ONE = {{(COUNT_W-1){1'b0}}, 1'b1};\n    localparam [COUNT_W-1:0] CAPACITY = DEPTH;\n    localparam [COUNT_W-1:0] LAST_SLOT = DEPTH - 1;\n    localparam [LINE_W-1:0] LINE_ZERO = {LINE_W{1'b0}};\n    localparam [LINE_W-1:0] LINE_ONE = {{(LINE_W-1){1'b0}}, 1'b1};\n\n    reg [LINE_W-1:0] prefetch_q [0:DEPTH-1];\n    reg [COUNT_W-1:0] wr_ptr;\n    reg [COUNT_W-1:0] rd_ptr;\n    reg [COUNT_W-1:0] used;\n    reg [LINE_W-1:0] last_miss;\n    reg pv;\n\n    initial begin\n        wr_ptr = COUNT_ZERO;\n        rd_ptr = COUNT_ZERO;\n        used = COUNT_ZERO;\n        last_miss = {LINE_W{1'b1}};\n        pv = 1'b0;\n    end\n\n    genvar g;\n    generate\n        for (g = 0; g < DEPTH; g = g + 1) begin : initialize_queue\n            initial prefetch_q[g] = LINE_ZERO;\n        end\n    endgenerate\n\n    assign miss_ready = (used < CAPACITY);\n    assign prefetch_valid = (used != COUNT_ZERO);\n    assign prefetch_line = prefetch_q[rd_ptr];\n\n    wire push = miss_valid && miss_ready;\n    wire pop = prefetch_valid && prefetch_ready;\n\n    reg [6:0] stats_phase;\n    reg [7:0] stats_accepted;\n    reg [7:0] stats_miss_stalls;\n    reg [7:0] stats_prefetch_stalls;\n    initial begin\n        stats_phase = 7'd0;\n        stats_accepted = 8'd0;\n        stats_miss_stalls = 8'd0;\n        stats_prefetch_stalls = 8'd0;\n        stats_status = 4'b0000;\n    end\n    always @(posedge clk) begin\n        stats_phase <= stats_phase + 7'd1;\n        if (stats_phase == 7'd127) begin\n            stats_status[0] <= (stats_accepted == 8'd0) && !push;\n            stats_status[1] <= (stats_accepted + {7'd0, push}) >= 8'd64;\n            stats_status[2] <= (stats_miss_stalls + {7'd0, (miss_valid && !miss_ready)}) >= 8'd32;\n            stats_status[3] <= (stats_prefetch_stalls + {7'd0, (prefetch_valid && !prefetch_ready)}) >= 8'd32;\n            stats_accepted <= 8'd0;\n            stats_miss_stalls <= 8'd0;\n            stats_prefetch_stalls <= 8'd0;\n        end else begin\n            if (push)\n                stats_accepted <= stats_accepted + 8'd1;\n            if (miss_valid && !miss_ready)\n                stats_miss_stalls <= stats_miss_stalls + 8'd1;\n            if (prefetch_valid && !prefetch_ready)\n                stats_prefetch_stalls <= stats_prefetch_stalls + 8'd1;\n        end\n    end\n\n    // The slot immediately preceding the write pointer retains the\n    // most recently generated next-line request, even after retirement.\n    wire [COUNT_W-1:0] latest_slot =\n        (wr_ptr == COUNT_ZERO) ? LAST_SLOT : (wr_ptr - COUNT_ONE);\n    wire [LINE_W-1:0] latest_line = prefetch_q[latest_slot];\n\n    always @(posedge clk) begin\n        if (push) begin\n            prefetch_q[wr_ptr] <= miss_line + LINE_ONE;\n            last_miss <= miss_line;\n            wr_ptr <= (wr_ptr == LAST_SLOT) ? COUNT_ZERO : (wr_ptr + COUNT_ONE);\n        end\n        if (pop)\n            rd_ptr <= (rd_ptr == LAST_SLOT) ? COUNT_ZERO : (rd_ptr + COUNT_ONE);\n\n        if (push && !pop)\n            used <= used + COUNT_ONE;\n        else if (pop && !push)\n            used <= used - COUNT_ONE;\n\n        // No history check is needed before the first transaction.\n        // Keeping this update transaction-gated preserves complete idle.\n        if (push || pop)\n            pv <= 1'b1;\n    end\n\n    always @(posedge clk)\n        if (pv && $stable(last_miss))\n            assert ($stable(latest_line));\nendmodule",
+   "top_module": "wave_line_prefetcher"
+  }
+ ]
+}

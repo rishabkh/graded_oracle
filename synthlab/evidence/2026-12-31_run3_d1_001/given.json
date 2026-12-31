@@ -1,0 +1,517 @@
+{
+ "row": {
+  "id": "2026-12-31_run3_d1_001",
+  "generation": 1,
+  "parent": "2026-12-31_run3_d0_003",
+  "parent2": null,
+  "source_extension_id": "2026-12-31_04h04m34s_t003",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "added": "Add an eight-bank occupancy telemetry subunit. Its bins increment on push at wr_ptr's bank and decrement on pop at rd_ptr's bank.",
+  "content_hash": "a86d3f69c7a7a8880d8a8906d02d3ff70cd54f9a7a19385cff14f4a810cd9f79",
+  "top_module": "scoped_nextline_prefetch",
+  "clock": "i_clk",
+  "antecedents": [
+   "past_valid",
+   "window",
+   "$past(o_fetch_valid)",
+   "$stable(o_issued_count)"
+  ],
+  "sanity_covers": [
+   "window && (used == 8'd1)",
+   "!window && (used == 8'd2)",
+   "window && (used == 8'd3)",
+   "window && have_data && (o_issued_count == 8'd1)"
+  ],
+  "verilog": "module prefetch_bank_survey #(\n    parameter integer DEPTH = 96, BANKS = 8,\n    parameter integer INDEX_W = $clog2(BANKS),\n    parameter integer BIN_W = $clog2((DEPTH + BANKS - 1) / BANKS + 1),\n    parameter integer COUNT_W = $clog2(DEPTH + 1)\n) (\n    input wire i_clk,\n    input wire i_push, i_pop,\n    input wire [INDEX_W-1:0] i_write_bank, i_read_bank,\n    output wire [BANKS*BIN_W-1:0] o_bins,\n    output reg [INDEX_W-1:0] o_scan_index,\n    output reg [COUNT_W-1:0] o_scan_acc,\n    output reg [COUNT_W-1:0] o_total,\n    output reg o_report_valid\n);\n    reg [BIN_W-1:0] bins [0:BANKS-1];\n    wire [COUNT_W:0] folded;\n    assign folded = {1'b0, o_scan_acc} + bins[o_scan_index]\n                  + ((i_push && i_write_bank <= o_scan_index) ? 1'b1 : 1'b0)\n                  - ((i_pop && i_read_bank <= o_scan_index) ? 1'b1 : 1'b0);\n\n    genvar b;\n    generate for (b = 0; b < BANKS; b = b + 1) begin: export_bins\n        assign o_bins[b*BIN_W +: BIN_W] = bins[b];\n    end endgenerate\n\n    integer n;\n    initial begin\n        o_scan_index = {INDEX_W{1'b0}};\n        o_scan_acc = {COUNT_W{1'b0}};\n        o_total = {COUNT_W{1'b0}};\n        o_report_valid = 1'b0;\n        for (n = 0; n < BANKS; n = n + 1)\n            bins[n] = {BIN_W{1'b0}};\n    end\n\n    always @(posedge i_clk) begin\n        o_report_valid <= 1'b0;\n        for (n = 0; n < BANKS; n = n + 1) begin\n            case ({(i_push && i_write_bank == n),\n                   (i_pop && i_read_bank == n)})\n                2'b10: bins[n] <= bins[n] + 1'b1;\n                2'b01: bins[n] <= bins[n] - 1'b1;\n                default: begin end\n            endcase\n        end\n        if (i_push || i_pop) begin\n            if (o_scan_index == BANKS - 1) begin\n                o_total <= folded[COUNT_W-1:0];\n                o_report_valid <= 1'b1;\n                o_scan_index <= {INDEX_W{1'b0}};\n                o_scan_acc <= {COUNT_W{1'b0}};\n            end else begin\n                o_scan_index <= o_scan_index + 1'b1;\n                o_scan_acc <= folded[COUNT_W-1:0];\n            end\n        end\n    end\nendmodule\n\nmodule scoped_nextline_prefetch #(\n    parameter integer ADDR_W = 8,\n    parameter integer DEPTH = 96,\n    parameter integer SURVEY_BANKS = 8\n) (\n    input  wire                  i_clk,\n    input  wire                  i_miss_valid,\n    output wire                  o_miss_ready,\n    input  wire [ADDR_W-1:0]     i_miss_line,\n    input  wire                  i_region_begin,\n    input  wire                  i_region_end,\n    output wire                  o_fetch_valid,\n    input  wire                  i_fetch_ready,\n    output wire [ADDR_W-1:0]     o_fetch_line,\n    output reg  [ADDR_W-1:0]     o_last_miss_line,\n    output reg  [ADDR_W-1:0]     o_issued_count,\n    output wire [SURVEY_BANKS*$clog2((DEPTH+SURVEY_BANKS-1)/SURVEY_BANKS+1)-1:0] o_bank_occupancy,\n    output wire [$clog2(DEPTH+1)-1:0] o_bank_total,\n    output wire o_bank_report_valid\n);\n\n    localparam integer Q_W = ($clog2(DEPTH + 1) < 8)\n                             ? 8 : $clog2(DEPTH + 1);\n    localparam [Q_W-1:0] Q_ZERO = {Q_W{1'b0}};\n    localparam [Q_W-1:0] Q_ONE = {{(Q_W-1){1'b0}}, 1'b1};\n    localparam [Q_W-1:0] CAPACITY = DEPTH;\n    localparam [Q_W:0] CAPACITY_EXT = DEPTH;\n    localparam [Q_W-1:0] LAST_SLOT = DEPTH - 1;\n    localparam [ADDR_W-1:0] LINE_ONE =\n        {{(ADDR_W-1){1'b0}}, 1'b1};\n\n    reg [ADDR_W-1:0] prefetch_q [0:DEPTH-1];\n    reg [Q_W-1:0] rd_ptr;\n    reg [Q_W-1:0] wr_ptr;\n    reg [Q_W-1:0] used;\n    reg have_data;\n    reg have_space;\n    reg window;\n    reg past_valid;\n\n    wire push;\n    wire pop;\n    wire [Q_W-1:0] next_used;\n    localparam integer SURVEY_INDEX_W = $clog2(SURVEY_BANKS);\n    localparam integer SURVEY_BIN_W = $clog2((DEPTH+SURVEY_BANKS-1)/SURVEY_BANKS+1);\n    localparam integer SURVEY_COUNT_W = $clog2(DEPTH+1);\n    wire [SURVEY_INDEX_W-1:0] survey_index;\n    wire [SURVEY_COUNT_W-1:0] survey_acc;\n    wire [SURVEY_INDEX_W-1:0] survey_write_bank, survey_read_bank;\n    assign survey_write_bank = wr_ptr % SURVEY_BANKS;\n    assign survey_read_bank = rd_ptr % SURVEY_BANKS;\n\n    prefetch_bank_survey #(\n        .DEPTH(DEPTH), .BANKS(SURVEY_BANKS)\n    ) bank_survey (\n        .i_clk(i_clk), .i_push(push), .i_pop(pop),\n        .i_write_bank(survey_write_bank), .i_read_bank(survey_read_bank),\n        .o_bins(o_bank_occupancy), .o_scan_index(survey_index),\n        .o_scan_acc(survey_acc), .o_total(o_bank_total),\n        .o_report_valid(o_bank_report_valid)\n    );\n\n    always @(posedge i_clk) begin\n        if (o_bank_report_valid)\n            assert (o_bank_total == used);\n    end\n\n    assign o_miss_ready = have_space;\n    assign o_fetch_valid = have_data;\n    assign o_fetch_line = prefetch_q[rd_ptr];\n    assign push = i_miss_valid && o_miss_ready;\n    assign pop = o_fetch_valid && i_fetch_ready;\n    assign next_used = (push && !pop) ? (used + Q_ONE) :\n                       (pop && !push) ? (used - Q_ONE) : used;\n\n    integer init_i;\n    initial begin\n        rd_ptr = Q_ZERO;\n        wr_ptr = Q_ZERO;\n        used = Q_ZERO;\n        have_data = 1'b0;\n        have_space = 1'b1;\n        window = 1'b0;\n        past_valid = 1'b0;\n        o_last_miss_line = {ADDR_W{1'b0}};\n        o_issued_count = {ADDR_W{1'b0}};\n        for (init_i = 0; init_i < DEPTH; init_i = init_i + 1)\n            prefetch_q[init_i] = {ADDR_W{1'b0}};\n    end\n\n    // Each accepted demand miss creates exactly one next-line request.\n    // A full queue refuses new misses, even if a dequeue occurs that cycle.\n    always @(posedge i_clk) begin\n        if (push || pop) begin\n            used <= next_used;\n            have_data <= (next_used != Q_ZERO);\n            have_space <= (next_used < CAPACITY);\n            past_valid <= 1'b1;\n        end\n\n        if (push) begin\n            prefetch_q[wr_ptr] <= i_miss_line + LINE_ONE;\n            o_last_miss_line <= i_miss_line;\n            wr_ptr <= (wr_ptr == LAST_SLOT)\n                      ? Q_ZERO : (wr_ptr + Q_ONE);\n\n            // Q: accepted begin marker. R: accepted end marker.\n            // End wins if both metadata bits accompany the same miss.\n            if (i_region_end)\n                window <= 1'b0;\n            else if (i_region_begin)\n                window <= 1'b1;\n        end\n\n        if (pop) begin\n            rd_ptr <= (rd_ptr == LAST_SLOT)\n                      ? Q_ZERO : (rd_ptr + Q_ONE);\n            o_issued_count <= o_issued_count + LINE_ONE;\n        end\n    end\n\n    // Idle condition: i_miss_valid=0 and i_fetch_ready=0.\n    // Every register, including the scope and checker-valid state, then holds.\n    // Absence within the window: a live unissued head and replacement of\n    // its address must never coexist. An unchanged issue counter means\n    // that no output handshake occurred during the sampled transition.\n    always @(posedge i_clk) begin\n        if (past_valid && window && $past(o_fetch_valid) &&\n            $stable(o_issued_count))\n            assert ($stable(o_fetch_line));\n    end\n\nendmodule\n",
+  "property": [
+   "o_bank_total == used",
+   "$stable(o_fetch_line)"
+  ],
+  "invariants": [
+   "have_data == (used != Q_ZERO)",
+   "have_space == (used < CAPACITY)",
+   "{1'b0, wr_ptr} == ((({1'b0, rd_ptr} + {1'b0, used}) >= CAPACITY_EXT) ? (({1'b0, rd_ptr} + {1'b0, used}) - CAPACITY_EXT) : ({1'b0, rd_ptr} + {1'b0, used}))",
+   "used <= CAPACITY",
+   "rd_ptr < CAPACITY",
+   "wr_ptr < CAPACITY",
+   "o_bank_occupancy[0*SURVEY_BIN_W +: SURVEY_BIN_W] <= ((DEPTH + SURVEY_BANKS - 1 - 0) / SURVEY_BANKS)",
+   "o_bank_occupancy[1*SURVEY_BIN_W +: SURVEY_BIN_W] <= ((DEPTH + SURVEY_BANKS - 1 - 1) / SURVEY_BANKS)",
+   "o_bank_occupancy[2*SURVEY_BIN_W +: SURVEY_BIN_W] <= ((DEPTH + SURVEY_BANKS - 1 - 2) / SURVEY_BANKS)",
+   "o_bank_occupancy[3*SURVEY_BIN_W +: SURVEY_BIN_W] <= ((DEPTH + SURVEY_BANKS - 1 - 3) / SURVEY_BANKS)",
+   "o_bank_occupancy[4*SURVEY_BIN_W +: SURVEY_BIN_W] <= ((DEPTH + SURVEY_BANKS - 1 - 4) / SURVEY_BANKS)",
+   "o_bank_occupancy[5*SURVEY_BIN_W +: SURVEY_BIN_W] <= ((DEPTH + SURVEY_BANKS - 1 - 5) / SURVEY_BANKS)",
+   "o_bank_occupancy[6*SURVEY_BIN_W +: SURVEY_BIN_W] <= ((DEPTH + SURVEY_BANKS - 1 - 6) / SURVEY_BANKS)",
+   "o_bank_occupancy[7*SURVEY_BIN_W +: SURVEY_BIN_W] <= ((DEPTH + SURVEY_BANKS - 1 - 7) / SURVEY_BANKS)",
+   "o_bank_occupancy[0*SURVEY_BIN_W +: SURVEY_BIN_W] == ((((wr_ptr < rd_ptr) || (used == CAPACITY)) ? ((DEPTH + SURVEY_BANKS - 1 - 0) / SURVEY_BANKS) : 0) + (wr_ptr / SURVEY_BANKS) + (((wr_ptr % SURVEY_BANKS) > 0) ? 1 : 0) - (rd_ptr / SURVEY_BANKS) - (((rd_ptr % SURVEY_BANKS) > 0) ? 1 : 0))",
+   "o_bank_occupancy[1*SURVEY_BIN_W +: SURVEY_BIN_W] == ((((wr_ptr < rd_ptr) || (used == CAPACITY)) ? ((DEPTH + SURVEY_BANKS - 1 - 1) / SURVEY_BANKS) : 0) + (wr_ptr / SURVEY_BANKS) + (((wr_ptr % SURVEY_BANKS) > 1) ? 1 : 0) - (rd_ptr / SURVEY_BANKS) - (((rd_ptr % SURVEY_BANKS) > 1) ? 1 : 0))",
+   "o_bank_occupancy[2*SURVEY_BIN_W +: SURVEY_BIN_W] == ((((wr_ptr < rd_ptr) || (used == CAPACITY)) ? ((DEPTH + SURVEY_BANKS - 1 - 2) / SURVEY_BANKS) : 0) + (wr_ptr / SURVEY_BANKS) + (((wr_ptr % SURVEY_BANKS) > 2) ? 1 : 0) - (rd_ptr / SURVEY_BANKS) - (((rd_ptr % SURVEY_BANKS) > 2) ? 1 : 0))",
+   "o_bank_occupancy[3*SURVEY_BIN_W +: SURVEY_BIN_W] == ((((wr_ptr < rd_ptr) || (used == CAPACITY)) ? ((DEPTH + SURVEY_BANKS - 1 - 3) / SURVEY_BANKS) : 0) + (wr_ptr / SURVEY_BANKS) + (((wr_ptr % SURVEY_BANKS) > 3) ? 1 : 0) - (rd_ptr / SURVEY_BANKS) - (((rd_ptr % SURVEY_BANKS) > 3) ? 1 : 0))",
+   "o_bank_occupancy[4*SURVEY_BIN_W +: SURVEY_BIN_W] == ((((wr_ptr < rd_ptr) || (used == CAPACITY)) ? ((DEPTH + SURVEY_BANKS - 1 - 4) / SURVEY_BANKS) : 0) + (wr_ptr / SURVEY_BANKS) + (((wr_ptr % SURVEY_BANKS) > 4) ? 1 : 0) - (rd_ptr / SURVEY_BANKS) - (((rd_ptr % SURVEY_BANKS) > 4) ? 1 : 0))",
+   "o_bank_occupancy[5*SURVEY_BIN_W +: SURVEY_BIN_W] == ((((wr_ptr < rd_ptr) || (used == CAPACITY)) ? ((DEPTH + SURVEY_BANKS - 1 - 5) / SURVEY_BANKS) : 0) + (wr_ptr / SURVEY_BANKS) + (((wr_ptr % SURVEY_BANKS) > 5) ? 1 : 0) - (rd_ptr / SURVEY_BANKS) - (((rd_ptr % SURVEY_BANKS) > 5) ? 1 : 0))",
+   "o_bank_occupancy[6*SURVEY_BIN_W +: SURVEY_BIN_W] == ((((wr_ptr < rd_ptr) || (used == CAPACITY)) ? ((DEPTH + SURVEY_BANKS - 1 - 6) / SURVEY_BANKS) : 0) + (wr_ptr / SURVEY_BANKS) + (((wr_ptr % SURVEY_BANKS) > 6) ? 1 : 0) - (rd_ptr / SURVEY_BANKS) - (((rd_ptr % SURVEY_BANKS) > 6) ? 1 : 0))",
+   "o_bank_occupancy[7*SURVEY_BIN_W +: SURVEY_BIN_W] == ((((wr_ptr < rd_ptr) || (used == CAPACITY)) ? ((DEPTH + SURVEY_BANKS - 1 - 7) / SURVEY_BANKS) : 0) + (wr_ptr / SURVEY_BANKS) + (((wr_ptr % SURVEY_BANKS) > 7) ? 1 : 0) - (rd_ptr / SURVEY_BANKS) - (((rd_ptr % SURVEY_BANKS) > 7) ? 1 : 0))",
+   "survey_acc <= CAPACITY",
+   "o_bank_total <= CAPACITY",
+   "survey_acc == ((survey_index > 0 ? o_bank_occupancy[0*SURVEY_BIN_W +: SURVEY_BIN_W] : 0) + (survey_index > 1 ? o_bank_occupancy[1*SURVEY_BIN_W +: SURVEY_BIN_W] : 0) + (survey_index > 2 ? o_bank_occupancy[2*SURVEY_BIN_W +: SURVEY_BIN_W] : 0) + (survey_index > 3 ? o_bank_occupancy[3*SURVEY_BIN_W +: SURVEY_BIN_W] : 0) + (survey_index > 4 ? o_bank_occupancy[4*SURVEY_BIN_W +: SURVEY_BIN_W] : 0) + (survey_index > 5 ? o_bank_occupancy[5*SURVEY_BIN_W +: SURVEY_BIN_W] : 0) + (survey_index > 6 ? o_bank_occupancy[6*SURVEY_BIN_W +: SURVEY_BIN_W] : 0))",
+   "!o_bank_report_valid || (o_bank_total == (0 + o_bank_occupancy[0*SURVEY_BIN_W +: SURVEY_BIN_W] + o_bank_occupancy[1*SURVEY_BIN_W +: SURVEY_BIN_W] + o_bank_occupancy[2*SURVEY_BIN_W +: SURVEY_BIN_W] + o_bank_occupancy[3*SURVEY_BIN_W +: SURVEY_BIN_W] + o_bank_occupancy[4*SURVEY_BIN_W +: SURVEY_BIN_W] + o_bank_occupancy[5*SURVEY_BIN_W +: SURVEY_BIN_W] + o_bank_occupancy[6*SURVEY_BIN_W +: SURVEY_BIN_W] + o_bank_occupancy[7*SURVEY_BIN_W +: SURVEY_BIN_W]))"
+  ],
+  "metrics": {
+   "state_bits": 879,
+   "coi_ratio": 0.192,
+   "pdr_wall_s": null,
+   "engine_alone": "not_tried",
+   "without_main_s": 301.3509967980008,
+   "clause_count": 26,
+   "invariant_templates": [
+    "id == ( id != id )",
+    "id == ( id < id )",
+    "id == ( ( ( id + id ) >= id ) ? ( ( id + id ) - id ) : ( id + id ) )",
+    "id <= id",
+    "id < id",
+    "id < id",
+    "id [ N * id + : id ] <= ( ( id + id - N - N ) / id )",
+    "id [ N * id + : id ] <= ( ( id + id - N - N ) / id )",
+    "id [ N * id + : id ] <= ( ( id + id - N - N ) / id )",
+    "id [ N * id + : id ] <= ( ( id + id - N - N ) / id )",
+    "id [ N * id + : id ] <= ( ( id + id - N - N ) / id )",
+    "id [ N * id + : id ] <= ( ( id + id - N - N ) / id )",
+    "id [ N * id + : id ] <= ( ( id + id - N - N ) / id )",
+    "id [ N * id + : id ] <= ( ( id + id - N - N ) / id )",
+    "id [ N * id + : id ] == ( ( ( ( id < id ) || ( id == id ) ) ? ( ( id + id - N - N ) / id ) : N ) + ( id / id ) + ( ( ( id % id ) > N ) ? N : N ) - ( id / id ) - ( ( ( id % id ) > N ) ? N : N ) )",
+    "id [ N * id + : id ] == ( ( ( ( id < id ) || ( id == id ) ) ? ( ( id + id - N - N ) / id ) : N ) + ( id / id ) + ( ( ( id % id ) > N ) ? N : N ) - ( id / id ) - ( ( ( id % id ) > N ) ? N : N ) )",
+    "id [ N * id + : id ] == ( ( ( ( id < id ) || ( id == id ) ) ? ( ( id + id - N - N ) / id ) : N ) + ( id / id ) + ( ( ( id % id ) > N ) ? N : N ) - ( id / id ) - ( ( ( id % id ) > N ) ? N : N ) )",
+    "id [ N * id + : id ] == ( ( ( ( id < id ) || ( id == id ) ) ? ( ( id + id - N - N ) / id ) : N ) + ( id / id ) + ( ( ( id % id ) > N ) ? N : N ) - ( id / id ) - ( ( ( id % id ) > N ) ? N : N ) )",
+    "id [ N * id + : id ] == ( ( ( ( id < id ) || ( id == id ) ) ? ( ( id + id - N - N ) / id ) : N ) + ( id / id ) + ( ( ( id % id ) > N ) ? N : N ) - ( id / id ) - ( ( ( id % id ) > N ) ? N : N ) )",
+    "id [ N * id + : id ] == ( ( ( ( id < id ) || ( id == id ) ) ? ( ( id + id - N - N ) / id ) : N ) + ( id / id ) + ( ( ( id % id ) > N ) ? N : N ) - ( id / id ) - ( ( ( id % id ) > N ) ? N : N ) )",
+    "id [ N * id + : id ] == ( ( ( ( id < id ) || ( id == id ) ) ? ( ( id + id - N - N ) / id ) : N ) + ( id / id ) + ( ( ( id % id ) > N ) ? N : N ) - ( id / id ) - ( ( ( id % id ) > N ) ? N : N ) )",
+    "id [ N * id + : id ] == ( ( ( ( id < id ) || ( id == id ) ) ? ( ( id + id - N - N ) / id ) : N ) + ( id / id ) + ( ( ( id % id ) > N ) ? N : N ) - ( id / id ) - ( ( ( id % id ) > N ) ? N : N ) )",
+    "id <= id",
+    "id <= id",
+    "id == ( ( id > N ? id [ N * id + : id ] : N ) + ( id > N ? id [ N * id + : id ] : N ) + ( id > N ? id [ N * id + : id ] : N ) + ( id > N ? id [ N * id + : id ] : N ) + ( id > N ? id [ N * id + : id ] : N ) + ( id > N ? id [ N * id + : id ] : N ) + ( id > N ? id [ N * id + : id ] : N ) )",
+    "! id || ( id == ( N + id [ N * id + : id ] + id [ N * id + : id ] + id [ N * id + : id ] + id [ N * id + : id ] + id [ N * id + : id ] + id [ N * id + : id ] + id [ N * id + : id ] + id [ N * id + : id ] ) )"
+   ]
+  },
+  "invariants_compact": [
+   "have_data == (used != Q_ZERO)",
+   "have_space == (used < CAPACITY)",
+   "{1'b0, wr_ptr} == ((({1'b0, rd_ptr} + {1'b0, used}) >= CAPACITY_EXT) ? (({1'b0, rd_ptr} + {1'b0, used}) - CAPACITY_EXT) : ({1'b0, rd_ptr} + {1'b0, used}))",
+   "used <= CAPACITY",
+   "rd_ptr < CAPACITY",
+   "wr_ptr < CAPACITY",
+   "forall k in 0..7: o_bank_occupancy[k*SURVEY_BIN_W +: SURVEY_BIN_W] <= ((DEPTH + SURVEY_BANKS - 1 - k) / SURVEY_BANKS)",
+   "forall k in 0..7: o_bank_occupancy[k*SURVEY_BIN_W +: SURVEY_BIN_W] == ((((wr_ptr < rd_ptr) || (used == CAPACITY)) ? ((DEPTH + SURVEY_BANKS - 1 - k) / SURVEY_BANKS) : 0) + (wr_ptr / SURVEY_BANKS) + (((wr_ptr % SURVEY_BANKS) > k) ? 1 : 0) - (rd_ptr / SURVEY_BANKS) - (((rd_ptr % SURVEY_BANKS) > k) ? 1 : 0))",
+   "survey_acc <= CAPACITY",
+   "o_bank_total <= CAPACITY",
+   "survey_acc == ((survey_index > 0 ? o_bank_occupancy[0*SURVEY_BIN_W +: SURVEY_BIN_W] : 0) + (survey_index > 1 ? o_bank_occupancy[1*SURVEY_BIN_W +: SURVEY_BIN_W] : 0) + (survey_index > 2 ? o_bank_occupancy[2*SURVEY_BIN_W +: SURVEY_BIN_W] : 0) + (survey_index > 3 ? o_bank_occupancy[3*SURVEY_BIN_W +: SURVEY_BIN_W] : 0) + (survey_index > 4 ? o_bank_occupancy[4*SURVEY_BIN_W +: SURVEY_BIN_W] : 0) + (survey_index > 5 ? o_bank_occupancy[5*SURVEY_BIN_W +: SURVEY_BIN_W] : 0) + (survey_index > 6 ? o_bank_occupancy[6*SURVEY_BIN_W +: SURVEY_BIN_W] : 0))",
+   "!o_bank_report_valid || (o_bank_total == (0 + o_bank_occupancy[0*SURVEY_BIN_W +: SURVEY_BIN_W] + o_bank_occupancy[1*SURVEY_BIN_W +: SURVEY_BIN_W] + o_bank_occupancy[2*SURVEY_BIN_W +: SURVEY_BIN_W] + o_bank_occupancy[3*SURVEY_BIN_W +: SURVEY_BIN_W] + o_bank_occupancy[4*SURVEY_BIN_W +: SURVEY_BIN_W] + o_bank_occupancy[5*SURVEY_BIN_W +: SURVEY_BIN_W] + o_bank_occupancy[6*SURVEY_BIN_W +: SURVEY_BIN_W] + o_bank_occupancy[7*SURVEY_BIN_W +: SURVEY_BIN_W]))"
+  ]
+ },
+ "record": {
+  "extension_id": "2026-12-31_04h04m34s_t003",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "k": 1,
+  "parent_id": "2026-12-31_run3_d0_003",
+  "parent2_id": null,
+  "batch_task": 3,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "d7727903f584",
+  "usage": {
+   "input": 6499,
+   "output": 11721
+  },
+  "new_state": "Add an eight-bank occupancy telemetry subunit. Its bins increment on push at wr_ptr's bank and decrement on pop at rd_ptr's bank. A scan index and partial accumulator survey the bins, correcting the partial sum for concurrent changes to already visited banks. Each eight queue-activity cycles publish a coherent occupancy report. The bins, scan state, report value, and report-valid register have functional outputs. This side unit reads the existing wr_ptr, rd_ptr, push, and pop; it does not alter the original queue. One new top-level assertion checks that a newly published report equals used.",
+  "coupling": "Each histogram bin counts the live prefetch slots belonging to its bank, while the survey accumulator equals the sum of the bins already visited in the current activity-driven sweep.",
+  "induction_gap": "At the default parameters, take used=1, rd_ptr=0, wr_ptr=1, have_data=1, have_space=1, window=0, and past_valid=1. Let bank 0 contain 1 and every other bank contain 0, but set survey_index=7, survey_acc=0, o_bank_total=0, and o_bank_report_valid=0. All parent invariants hold. With i_miss_valid=0 and i_fetch_ready=0, this state holds indefinitely, including throughout twenty induction steps. Then assert i_miss_valid for one cycle while keeping i_fetch_ready=0. The accepted miss increments bank 1 and used becomes 2, but the corrupted partial accumulator publishes total 1. The new assertion fails at the next sampled edge.",
+  "why_parent_insufficient": "All six parent clauses constrain only the original queue's occupancy, flags, and pointers. They permit arbitrary histogram contents, scan position, partial sum, and published report. In particular, they cannot exclude an incorrect partial sum that produces an incorrect report on the next queue activity.",
+  "patch": "+ module prefetch_bank_survey #(\n+     parameter integer DEPTH = 96, BANKS = 8,\n+     parameter integer INDEX_W = $clog2(BANKS),\n+     parameter integer BIN_W = $clog2((DEPTH + BANKS - 1) / BANKS + 1),\n+     parameter integer COUNT_W = $clog2(DEPTH + 1)\n+ ) (\n+     input wire i_clk,\n+     input wire i_push, i_pop,\n+     input wire [INDEX_W-1:0] i_write_bank, i_read_bank,\n+     output wire [BANKS*BIN_W-1:0] o_bins,\n+     output reg [INDEX_W-1:0] o_scan_index,\n+     output reg [COUNT_W-1:0] o_scan_acc,\n+     output reg [COUNT_W-1:0] o_total,\n+     output reg o_report_valid\n+ );\n+     reg [BIN_W-1:0] bins [0:BANKS-1];\n+     wire [COUNT_W:0] folded;\n+     assign folded = {1'b0, o_scan_acc} + bins[o_scan_index]\n+                   + ((i_push && i_write_bank <= o_scan_index) ? 1'b1 : 1'b0)\n+                   - ((i_pop && i_read_bank <= o_scan_index) ? 1'b1 : 1'b0);\n+\n+     genvar b;\n+     generate for (b = 0; b < BANKS; b = b + 1) begin: export_bins\n+         assign o_bins[b*BIN_W +: BIN_W] = bins[b];\n+     end endgenerate\n+\n+     integer n;\n+     initial begin\n+         o_scan_index = {INDEX_W{1'b0}};\n+         o_scan_acc = {COUNT_W{1'b0}};\n+         o_total = {COUNT_W{1'b0}};\n+         o_report_valid = 1'b0;\n+         for (n = 0; n < BANKS; n = n + 1)\n+             bins[n] = {BIN_W{1'b0}};\n+     end\n+\n+     always @(posedge i_clk) begin\n+         o_report_valid <= 1'b0;\n+         for (n = 0; n < BANKS; n = n + 1) begin\n+             case ({(i_push && i_write_bank == n),\n+                    (i_pop && i_read_bank == n)})\n+                 2'b10: bins[n] <= bins[n] + 1'b1;\n+                 2'b01: bins[n] <= bins[n] - 1'b1;\n+                 default: begin end\n+             endcase\n+         end\n+         if (i_push || i_pop) begin\n+             if (o_scan_index == BANKS - 1) begin\n+                 o_total <= folded[COUNT_W-1:0];\n+                 o_report_valid <= 1'b1;\n+                 o_scan_index <= {INDEX_W{1'b0}};\n+                 o_scan_acc <= {COUNT_W{1'b0}};\n+             end else begin\n+                 o_scan_index <= o_scan_index + 1'b1;\n+                 o_scan_acc <= folded[COUNT_W-1:0];\n+             end\n+         end\n+     end\n+ endmodule\n+\n@@ module scoped_nextline_prefetch #( @@\n=     parameter integer ADDR_W = 8,\n-     parameter integer DEPTH = 96\n+     parameter integer DEPTH = 96,\n+     parameter integer SURVEY_BANKS = 8\n@@     output reg  [ADDR_W-1:0]     o_last_miss_line, @@\n-     output reg  [ADDR_W-1:0]     o_issued_count\n+     output reg  [ADDR_W-1:0]     o_issued_count,\n+     output wire [SURVEY_BANKS*$clog2((DEPTH+SURVEY_BANKS-1)/SURVEY_BANKS+1)-1:0] o_bank_occupancy,\n+     output wire [$clog2(DEPTH+1)-1:0] o_bank_total,\n+     output wire o_bank_report_valid\n@@     wire [Q_W-1:0] next_used; @@\n+     localparam integer SURVEY_INDEX_W = $clog2(SURVEY_BANKS);\n+     localparam integer SURVEY_BIN_W = $clog2((DEPTH+SURVEY_BANKS-1)/SURVEY_BANKS+1);\n+     localparam integer SURVEY_COUNT_W = $clog2(DEPTH+1);\n+     wire [SURVEY_INDEX_W-1:0] survey_index;\n+     wire [SURVEY_COUNT_W-1:0] survey_acc;\n+     wire [SURVEY_INDEX_W-1:0] survey_write_bank, survey_read_bank;\n+     assign survey_write_bank = wr_ptr % SURVEY_BANKS;\n+     assign survey_read_bank = rd_ptr % SURVEY_BANKS;\n+\n+     prefetch_bank_survey #(\n+         .DEPTH(DEPTH), .BANKS(SURVEY_BANKS)\n+     ) bank_survey (\n+         .i_clk(i_clk), .i_push(push), .i_pop(pop),\n+         .i_write_bank(survey_write_bank), .i_read_bank(survey_read_bank),\n+         .o_bins(o_bank_occupancy), .o_scan_index(survey_index),\n+         .o_scan_acc(survey_acc), .o_total(o_bank_total),\n+         .o_report_valid(o_bank_report_valid)\n+     );\n+\n+     always @(posedge i_clk) begin\n+         if (o_bank_report_valid)\n+             assert (o_bank_total == used);\n+     end",
+  "dispositions": [
+   {
+    "reason": "The original queue occupancy and valid logic are unchanged.",
+    "status": "kept",
+    "clause": "have_data == (used != Q_ZERO)",
+    "replaced_by": []
+   },
+   {
+    "reason": "The original queue admission logic is unchanged.",
+    "status": "kept",
+    "clause": "have_space == (used < CAPACITY)",
+    "replaced_by": []
+   },
+   {
+    "reason": "The original queue pointers and their updates are unchanged.",
+    "status": "kept",
+    "clause": "{1'b0, wr_ptr} == ((({1'b0, rd_ptr} + {1'b0, used}) >= CAPACITY_EXT) ? (({1'b0, rd_ptr} + {1'b0, used}) - CAPACITY_EXT) : ({1'b0, rd_ptr} + {1'b0, used}))",
+    "replaced_by": []
+   },
+   {
+    "reason": "Queue capacity is unchanged.",
+    "status": "kept",
+    "clause": "used <= CAPACITY",
+    "replaced_by": []
+   },
+   {
+    "reason": "The read pointer is unchanged.",
+    "status": "kept",
+    "clause": "rd_ptr < CAPACITY",
+    "replaced_by": []
+   },
+   {
+    "reason": "The write pointer is unchanged.",
+    "status": "kept",
+    "clause": "wr_ptr < CAPACITY",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "(push ? 2'd1 : 2'd0) + (pop ? 2'd1 : 2'd0)",
+    "held": "0",
+    "inputs": [
+     {
+      "offer": "i_miss_valid",
+      "ready": "o_miss_ready"
+     },
+     {
+      "offer": "o_fetch_valid",
+      "ready": "i_fetch_ready"
+     }
+    ],
+    "flush": "",
+    "name": "immediately processed occupancy updates"
+   }
+  ],
+  "invariants": [
+   "have_data == (used != Q_ZERO)",
+   "have_space == (used < CAPACITY)",
+   "{1'b0, wr_ptr} == ((({1'b0, rd_ptr} + {1'b0, used}) >= CAPACITY_EXT) ? (({1'b0, rd_ptr} + {1'b0, used}) - CAPACITY_EXT) : ({1'b0, rd_ptr} + {1'b0, used}))",
+   "used <= CAPACITY",
+   "rd_ptr < CAPACITY",
+   "wr_ptr < CAPACITY",
+   "o_bank_occupancy[0*SURVEY_BIN_W +: SURVEY_BIN_W] <= ((DEPTH + SURVEY_BANKS - 1 - 0) / SURVEY_BANKS)",
+   "o_bank_occupancy[1*SURVEY_BIN_W +: SURVEY_BIN_W] <= ((DEPTH + SURVEY_BANKS - 1 - 1) / SURVEY_BANKS)",
+   "o_bank_occupancy[2*SURVEY_BIN_W +: SURVEY_BIN_W] <= ((DEPTH + SURVEY_BANKS - 1 - 2) / SURVEY_BANKS)",
+   "o_bank_occupancy[3*SURVEY_BIN_W +: SURVEY_BIN_W] <= ((DEPTH + SURVEY_BANKS - 1 - 3) / SURVEY_BANKS)",
+   "o_bank_occupancy[4*SURVEY_BIN_W +: SURVEY_BIN_W] <= ((DEPTH + SURVEY_BANKS - 1 - 4) / SURVEY_BANKS)",
+   "o_bank_occupancy[5*SURVEY_BIN_W +: SURVEY_BIN_W] <= ((DEPTH + SURVEY_BANKS - 1 - 5) / SURVEY_BANKS)",
+   "o_bank_occupancy[6*SURVEY_BIN_W +: SURVEY_BIN_W] <= ((DEPTH + SURVEY_BANKS - 1 - 6) / SURVEY_BANKS)",
+   "o_bank_occupancy[7*SURVEY_BIN_W +: SURVEY_BIN_W] <= ((DEPTH + SURVEY_BANKS - 1 - 7) / SURVEY_BANKS)",
+   "o_bank_occupancy[0*SURVEY_BIN_W +: SURVEY_BIN_W] == ((((wr_ptr < rd_ptr) || (used == CAPACITY)) ? ((DEPTH + SURVEY_BANKS - 1 - 0) / SURVEY_BANKS) : 0) + (wr_ptr / SURVEY_BANKS) + (((wr_ptr % SURVEY_BANKS) > 0) ? 1 : 0) - (rd_ptr / SURVEY_BANKS) - (((rd_ptr % SURVEY_BANKS) > 0) ? 1 : 0))",
+   "o_bank_occupancy[1*SURVEY_BIN_W +: SURVEY_BIN_W] == ((((wr_ptr < rd_ptr) || (used == CAPACITY)) ? ((DEPTH + SURVEY_BANKS - 1 - 1) / SURVEY_BANKS) : 0) + (wr_ptr / SURVEY_BANKS) + (((wr_ptr % SURVEY_BANKS) > 1) ? 1 : 0) - (rd_ptr / SURVEY_BANKS) - (((rd_ptr % SURVEY_BANKS) > 1) ? 1 : 0))",
+   "o_bank_occupancy[2*SURVEY_BIN_W +: SURVEY_BIN_W] == ((((wr_ptr < rd_ptr) || (used == CAPACITY)) ? ((DEPTH + SURVEY_BANKS - 1 - 2) / SURVEY_BANKS) : 0) + (wr_ptr / SURVEY_BANKS) + (((wr_ptr % SURVEY_BANKS) > 2) ? 1 : 0) - (rd_ptr / SURVEY_BANKS) - (((rd_ptr % SURVEY_BANKS) > 2) ? 1 : 0))",
+   "o_bank_occupancy[3*SURVEY_BIN_W +: SURVEY_BIN_W] == ((((wr_ptr < rd_ptr) || (used == CAPACITY)) ? ((DEPTH + SURVEY_BANKS - 1 - 3) / SURVEY_BANKS) : 0) + (wr_ptr / SURVEY_BANKS) + (((wr_ptr % SURVEY_BANKS) > 3) ? 1 : 0) - (rd_ptr / SURVEY_BANKS) - (((rd_ptr % SURVEY_BANKS) > 3) ? 1 : 0))",
+   "o_bank_occupancy[4*SURVEY_BIN_W +: SURVEY_BIN_W] == ((((wr_ptr < rd_ptr) || (used == CAPACITY)) ? ((DEPTH + SURVEY_BANKS - 1 - 4) / SURVEY_BANKS) : 0) + (wr_ptr / SURVEY_BANKS) + (((wr_ptr % SURVEY_BANKS) > 4) ? 1 : 0) - (rd_ptr / SURVEY_BANKS) - (((rd_ptr % SURVEY_BANKS) > 4) ? 1 : 0))",
+   "o_bank_occupancy[5*SURVEY_BIN_W +: SURVEY_BIN_W] == ((((wr_ptr < rd_ptr) || (used == CAPACITY)) ? ((DEPTH + SURVEY_BANKS - 1 - 5) / SURVEY_BANKS) : 0) + (wr_ptr / SURVEY_BANKS) + (((wr_ptr % SURVEY_BANKS) > 5) ? 1 : 0) - (rd_ptr / SURVEY_BANKS) - (((rd_ptr % SURVEY_BANKS) > 5) ? 1 : 0))",
+   "o_bank_occupancy[6*SURVEY_BIN_W +: SURVEY_BIN_W] == ((((wr_ptr < rd_ptr) || (used == CAPACITY)) ? ((DEPTH + SURVEY_BANKS - 1 - 6) / SURVEY_BANKS) : 0) + (wr_ptr / SURVEY_BANKS) + (((wr_ptr % SURVEY_BANKS) > 6) ? 1 : 0) - (rd_ptr / SURVEY_BANKS) - (((rd_ptr % SURVEY_BANKS) > 6) ? 1 : 0))",
+   "o_bank_occupancy[7*SURVEY_BIN_W +: SURVEY_BIN_W] == ((((wr_ptr < rd_ptr) || (used == CAPACITY)) ? ((DEPTH + SURVEY_BANKS - 1 - 7) / SURVEY_BANKS) : 0) + (wr_ptr / SURVEY_BANKS) + (((wr_ptr % SURVEY_BANKS) > 7) ? 1 : 0) - (rd_ptr / SURVEY_BANKS) - (((rd_ptr % SURVEY_BANKS) > 7) ? 1 : 0))",
+   "survey_acc <= CAPACITY",
+   "o_bank_total <= CAPACITY",
+   "survey_acc == ((survey_index > 0 ? o_bank_occupancy[0*SURVEY_BIN_W +: SURVEY_BIN_W] : 0) + (survey_index > 1 ? o_bank_occupancy[1*SURVEY_BIN_W +: SURVEY_BIN_W] : 0) + (survey_index > 2 ? o_bank_occupancy[2*SURVEY_BIN_W +: SURVEY_BIN_W] : 0) + (survey_index > 3 ? o_bank_occupancy[3*SURVEY_BIN_W +: SURVEY_BIN_W] : 0) + (survey_index > 4 ? o_bank_occupancy[4*SURVEY_BIN_W +: SURVEY_BIN_W] : 0) + (survey_index > 5 ? o_bank_occupancy[5*SURVEY_BIN_W +: SURVEY_BIN_W] : 0) + (survey_index > 6 ? o_bank_occupancy[6*SURVEY_BIN_W +: SURVEY_BIN_W] : 0))",
+   "!o_bank_report_valid || (o_bank_total == (0 + o_bank_occupancy[0*SURVEY_BIN_W +: SURVEY_BIN_W] + o_bank_occupancy[1*SURVEY_BIN_W +: SURVEY_BIN_W] + o_bank_occupancy[2*SURVEY_BIN_W +: SURVEY_BIN_W] + o_bank_occupancy[3*SURVEY_BIN_W +: SURVEY_BIN_W] + o_bank_occupancy[4*SURVEY_BIN_W +: SURVEY_BIN_W] + o_bank_occupancy[5*SURVEY_BIN_W +: SURVEY_BIN_W] + o_bank_occupancy[6*SURVEY_BIN_W +: SURVEY_BIN_W] + o_bank_occupancy[7*SURVEY_BIN_W +: SURVEY_BIN_W]))"
+  ],
+  "invariants_compact": [
+   "have_data == (used != Q_ZERO)",
+   "have_space == (used < CAPACITY)",
+   "{1'b0, wr_ptr} == ((({1'b0, rd_ptr} + {1'b0, used}) >= CAPACITY_EXT) ? (({1'b0, rd_ptr} + {1'b0, used}) - CAPACITY_EXT) : ({1'b0, rd_ptr} + {1'b0, used}))",
+   "used <= CAPACITY",
+   "rd_ptr < CAPACITY",
+   "wr_ptr < CAPACITY",
+   "forall k in 0..7: o_bank_occupancy[k*SURVEY_BIN_W +: SURVEY_BIN_W] <= ((DEPTH + SURVEY_BANKS - 1 - k) / SURVEY_BANKS)",
+   "forall k in 0..7: o_bank_occupancy[k*SURVEY_BIN_W +: SURVEY_BIN_W] == ((((wr_ptr < rd_ptr) || (used == CAPACITY)) ? ((DEPTH + SURVEY_BANKS - 1 - k) / SURVEY_BANKS) : 0) + (wr_ptr / SURVEY_BANKS) + (((wr_ptr % SURVEY_BANKS) > k) ? 1 : 0) - (rd_ptr / SURVEY_BANKS) - (((rd_ptr % SURVEY_BANKS) > k) ? 1 : 0))",
+   "survey_acc <= CAPACITY",
+   "o_bank_total <= CAPACITY",
+   "survey_acc == ((survey_index > 0 ? o_bank_occupancy[0*SURVEY_BIN_W +: SURVEY_BIN_W] : 0) + (survey_index > 1 ? o_bank_occupancy[1*SURVEY_BIN_W +: SURVEY_BIN_W] : 0) + (survey_index > 2 ? o_bank_occupancy[2*SURVEY_BIN_W +: SURVEY_BIN_W] : 0) + (survey_index > 3 ? o_bank_occupancy[3*SURVEY_BIN_W +: SURVEY_BIN_W] : 0) + (survey_index > 4 ? o_bank_occupancy[4*SURVEY_BIN_W +: SURVEY_BIN_W] : 0) + (survey_index > 5 ? o_bank_occupancy[5*SURVEY_BIN_W +: SURVEY_BIN_W] : 0) + (survey_index > 6 ? o_bank_occupancy[6*SURVEY_BIN_W +: SURVEY_BIN_W] : 0))",
+   "!o_bank_report_valid || (o_bank_total == (0 + o_bank_occupancy[0*SURVEY_BIN_W +: SURVEY_BIN_W] + o_bank_occupancy[1*SURVEY_BIN_W +: SURVEY_BIN_W] + o_bank_occupancy[2*SURVEY_BIN_W +: SURVEY_BIN_W] + o_bank_occupancy[3*SURVEY_BIN_W +: SURVEY_BIN_W] + o_bank_occupancy[4*SURVEY_BIN_W +: SURVEY_BIN_W] + o_bank_occupancy[5*SURVEY_BIN_W +: SURVEY_BIN_W] + o_bank_occupancy[6*SURVEY_BIN_W +: SURVEY_BIN_W] + o_bank_occupancy[7*SURVEY_BIN_W +: SURVEY_BIN_W]))"
+  ],
+  "child_verilog": "module prefetch_bank_survey #(\n    parameter integer DEPTH = 96, BANKS = 8,\n    parameter integer INDEX_W = $clog2(BANKS),\n    parameter integer BIN_W = $clog2((DEPTH + BANKS - 1) / BANKS + 1),\n    parameter integer COUNT_W = $clog2(DEPTH + 1)\n) (\n    input wire i_clk,\n    input wire i_push, i_pop,\n    input wire [INDEX_W-1:0] i_write_bank, i_read_bank,\n    output wire [BANKS*BIN_W-1:0] o_bins,\n    output reg [INDEX_W-1:0] o_scan_index,\n    output reg [COUNT_W-1:0] o_scan_acc,\n    output reg [COUNT_W-1:0] o_total,\n    output reg o_report_valid\n);\n    reg [BIN_W-1:0] bins [0:BANKS-1];\n    wire [COUNT_W:0] folded;\n    assign folded = {1'b0, o_scan_acc} + bins[o_scan_index]\n                  + ((i_push && i_write_bank <= o_scan_index) ? 1'b1 : 1'b0)\n                  - ((i_pop && i_read_bank <= o_scan_index) ? 1'b1 : 1'b0);\n\n    genvar b;\n    generate for (b = 0; b < BANKS; b = b + 1) begin: export_bins\n        assign o_bins[b*BIN_W +: BIN_W] = bins[b];\n    end endgenerate\n\n    integer n;\n    initial begin\n        o_scan_index = {INDEX_W{1'b0}};\n        o_scan_acc = {COUNT_W{1'b0}};\n        o_total = {COUNT_W{1'b0}};\n        o_report_valid = 1'b0;\n        for (n = 0; n < BANKS; n = n + 1)\n            bins[n] = {BIN_W{1'b0}};\n    end\n\n    always @(posedge i_clk) begin\n        o_report_valid <= 1'b0;\n        for (n = 0; n < BANKS; n = n + 1) begin\n            case ({(i_push && i_write_bank == n),\n                   (i_pop && i_read_bank == n)})\n                2'b10: bins[n] <= bins[n] + 1'b1;\n                2'b01: bins[n] <= bins[n] - 1'b1;\n                default: begin end\n            endcase\n        end\n        if (i_push || i_pop) begin\n            if (o_scan_index == BANKS - 1) begin\n                o_total <= folded[COUNT_W-1:0];\n                o_report_valid <= 1'b1;\n                o_scan_index <= {INDEX_W{1'b0}};\n                o_scan_acc <= {COUNT_W{1'b0}};\n            end else begin\n                o_scan_index <= o_scan_index + 1'b1;\n                o_scan_acc <= folded[COUNT_W-1:0];\n            end\n        end\n    end\nendmodule\n\nmodule scoped_nextline_prefetch #(\n    parameter integer ADDR_W = 8,\n    parameter integer DEPTH = 96,\n    parameter integer SURVEY_BANKS = 8\n) (\n    input  wire                  i_clk,\n    input  wire                  i_miss_valid,\n    output wire                  o_miss_ready,\n    input  wire [ADDR_W-1:0]     i_miss_line,\n    input  wire                  i_region_begin,\n    input  wire                  i_region_end,\n    output wire                  o_fetch_valid,\n    input  wire                  i_fetch_ready,\n    output wire [ADDR_W-1:0]     o_fetch_line,\n    output reg  [ADDR_W-1:0]     o_last_miss_line,\n    output reg  [ADDR_W-1:0]     o_issued_count,\n    output wire [SURVEY_BANKS*$clog2((DEPTH+SURVEY_BANKS-1)/SURVEY_BANKS+1)-1:0] o_bank_occupancy,\n    output wire [$clog2(DEPTH+1)-1:0] o_bank_total,\n    output wire o_bank_report_valid\n);\n\n    localparam integer Q_W = ($clog2(DEPTH + 1) < 8)\n                             ? 8 : $clog2(DEPTH + 1);\n    localparam [Q_W-1:0] Q_ZERO = {Q_W{1'b0}};\n    localparam [Q_W-1:0] Q_ONE = {{(Q_W-1){1'b0}}, 1'b1};\n    localparam [Q_W-1:0] CAPACITY = DEPTH;\n    localparam [Q_W:0] CAPACITY_EXT = DEPTH;\n    localparam [Q_W-1:0] LAST_SLOT = DEPTH - 1;\n    localparam [ADDR_W-1:0] LINE_ONE =\n        {{(ADDR_W-1){1'b0}}, 1'b1};\n\n    reg [ADDR_W-1:0] prefetch_q [0:DEPTH-1];\n    reg [Q_W-1:0] rd_ptr;\n    reg [Q_W-1:0] wr_ptr;\n    reg [Q_W-1:0] used;\n    reg have_data;\n    reg have_space;\n    reg window;\n    reg past_valid;\n\n    wire push;\n    wire pop;\n    wire [Q_W-1:0] next_used;\n    localparam integer SURVEY_INDEX_W = $clog2(SURVEY_BANKS);\n    localparam integer SURVEY_BIN_W = $clog2((DEPTH+SURVEY_BANKS-1)/SURVEY_BANKS+1);\n    localparam integer SURVEY_COUNT_W = $clog2(DEPTH+1);\n    wire [SURVEY_INDEX_W-1:0] survey_index;\n    wire [SURVEY_COUNT_W-1:0] survey_acc;\n    wire [SURVEY_INDEX_W-1:0] survey_write_bank, survey_read_bank;\n    assign survey_write_bank = wr_ptr % SURVEY_BANKS;\n    assign survey_read_bank = rd_ptr % SURVEY_BANKS;\n\n    prefetch_bank_survey #(\n        .DEPTH(DEPTH), .BANKS(SURVEY_BANKS)\n    ) bank_survey (\n        .i_clk(i_clk), .i_push(push), .i_pop(pop),\n        .i_write_bank(survey_write_bank), .i_read_bank(survey_read_bank),\n        .o_bins(o_bank_occupancy), .o_scan_index(survey_index),\n        .o_scan_acc(survey_acc), .o_total(o_bank_total),\n        .o_report_valid(o_bank_report_valid)\n    );\n\n    always @(posedge i_clk) begin\n        if (o_bank_report_valid)\n            assert (o_bank_total == used);\n    end\n\n    assign o_miss_ready = have_space;\n    assign o_fetch_valid = have_data;\n    assign o_fetch_line = prefetch_q[rd_ptr];\n    assign push = i_miss_valid && o_miss_ready;\n    assign pop = o_fetch_valid && i_fetch_ready;\n    assign next_used = (push && !pop) ? (used + Q_ONE) :\n                       (pop && !push) ? (used - Q_ONE) : used;\n\n    integer init_i;\n    initial begin\n        rd_ptr = Q_ZERO;\n        wr_ptr = Q_ZERO;\n        used = Q_ZERO;\n        have_data = 1'b0;\n        have_space = 1'b1;\n        window = 1'b0;\n        past_valid = 1'b0;\n        o_last_miss_line = {ADDR_W{1'b0}};\n        o_issued_count = {ADDR_W{1'b0}};\n        for (init_i = 0; init_i < DEPTH; init_i = init_i + 1)\n            prefetch_q[init_i] = {ADDR_W{1'b0}};\n    end\n\n    // Each accepted demand miss creates exactly one next-line request.\n    // A full queue refuses new misses, even if a dequeue occurs that cycle.\n    always @(posedge i_clk) begin\n        if (push || pop) begin\n            used <= next_used;\n            have_data <= (next_used != Q_ZERO);\n            have_space <= (next_used < CAPACITY);\n            past_valid <= 1'b1;\n        end\n\n        if (push) begin\n            prefetch_q[wr_ptr] <= i_miss_line + LINE_ONE;\n            o_last_miss_line <= i_miss_line;\n            wr_ptr <= (wr_ptr == LAST_SLOT)\n                      ? Q_ZERO : (wr_ptr + Q_ONE);\n\n            // Q: accepted begin marker. R: accepted end marker.\n            // End wins if both metadata bits accompany the same miss.\n            if (i_region_end)\n                window <= 1'b0;\n            else if (i_region_begin)\n                window <= 1'b1;\n        end\n\n        if (pop) begin\n            rd_ptr <= (rd_ptr == LAST_SLOT)\n                      ? Q_ZERO : (rd_ptr + Q_ONE);\n            o_issued_count <= o_issued_count + LINE_ONE;\n        end\n    end\n\n    // Idle condition: i_miss_valid=0 and i_fetch_ready=0.\n    // Every register, including the scope and checker-valid state, then holds.\n    // Absence within the window: a live unissued head and replacement of\n    // its address must never coexist. An unchanged issue counter means\n    // that no output handshake occurred during the sampled transition.\n    always @(posedge i_clk) begin\n        if (past_valid && window && $past(o_fetch_valid) &&\n            $stable(o_issued_count))\n            assert ($stable(o_fetch_line));\n    end\n\nendmodule\n",
+  "new_inputs": [],
+  "own_property": "o_bank_total == used",
+  "p2_new_ids": [
+   "o_bank_total",
+   "used"
+  ],
+  "parent_state_bits": 829,
+  "child_state_bits": 879,
+  "state_grew": true,
+  "new_identifiers": [
+   "BANKS",
+   "BIN_W",
+   "COUNT_W",
+   "INDEX_W",
+   "SURVEY_BANKS",
+   "SURVEY_BIN_W",
+   "SURVEY_COUNT_W",
+   "SURVEY_INDEX_W",
+   "b",
+   "bank_survey",
+   "bins",
+   "export_bins",
+   "folded",
+   "i_pop",
+   "i_push",
+   "i_read_bank",
+   "i_write_bank",
+   "n",
+   "o_bank_occupancy",
+   "o_bank_report_valid",
+   "o_bank_total",
+   "o_bins",
+   "o_report_valid",
+   "o_scan_acc",
+   "o_scan_index",
+   "o_total",
+   "prefetch_bank_survey",
+   "survey_acc",
+   "survey_index",
+   "survey_read_bank",
+   "survey_write_bank"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2026-12-31_04h04m34s_t003_d0_003_c4d343",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 0.4,
+   "reset": null,
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/grow/proofs/2026-12-31_04h04m34s_t003_d0_003_c4d343/nothing_lost/nothing_lost_bmc_3be768a7/job"
+  },
+  "freeze_check": {
+   "result": "moves",
+   "moved": 1479,
+   "still": 0,
+   "last_move": 1999,
+   "quiet": {
+    "bursts": [
+     1,
+     2,
+     4
+    ],
+    "stuck": false
+   },
+   "channels": [
+    {
+     "name": "i_miss",
+     "valid": "i_miss_valid",
+     "ready": "o_miss_ready",
+     "side": "in"
+    },
+    {
+     "name": "o_fetch",
+     "valid": "o_fetch_valid",
+     "ready": "i_fetch_ready",
+     "side": "out"
+    }
+   ]
+  },
+  "p2_unaided_tier": "NOT_INDUCTIVE",
+  "p2_unaided_result": {
+   "tier": 4,
+   "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+   "runs": [
+    {
+     "mode": "prove",
+     "rc": 4,
+     "depth": 20,
+     "engine": "smtbmc yices",
+     "duration_s": 115.63696244699986,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/grow/proofs/2026-12-31_04h04m34s_t003_d0_003_c4d343/p2_alone/scoped_nextline_prefetch_prove_7bd33f39/job",
+     "log_excerpt": "SBY  4:09:14 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY  4:09:14 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY  4:09:14 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY  4:09:14 [job] engine_0.induction: ##   0:00:00  Assert failed in scoped_nextline_prefetch: scoped_nextline_prefetch.sv:125.13-125.42 (_witness_.check_assert_scoped_nextline_prefetch_sv_125_106)\nSBY  4:09:14 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  4:09:14 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 11..\nSBY  4:09:14 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 11..\nSBY  4:09:14 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  4:09:14 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  4:09:14 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  4:09:14 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY  4:09:14 [job] engine_0.induction: finished (returncode=1)\nSBY  4:09:14 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  4:09:15 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 12..\nSBY  4:09:15 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 12..\nSBY  4:09:15 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 13..\nSBY  4:09:15 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 13..\nSBY  4:09:16 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 14..\nSBY  4:09:16 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 14..\nSBY  4:09:17 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 15..\nSBY  4:09:17 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 15..\nSBY  4:09:19 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 16..\nSBY  4:09:19 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 16..\nSBY  4:09:23 [job] engine_0.basecase: ##   0:00:08  Checking assumptions in step 17..\nSBY  4:09:23 [job] engine_0.basecase: ##   0:00:08  Checking assertions in step 17..\nSBY  4:09:31 [job] engine_0.basecase: ##   0:00:16  Checking assumptions in step 18..\nSBY  4:09:31 [job] engine_0.basecase: ##   0:00:16  Checking assertions in step 18..\nSBY  4:09:59 [job] engine_0.basecase: ##   0:00:44  Checking assumptions in step 19..\nSBY  4:09:59 [job] engine_0.basecase: ##   0:00:44  Checking assertions in step 19..\nSBY  4:10:59 [job] engine_0.basecase: ##   0:01:44  waiting for solver (1 minute)\nSBY  4:11:10 [job] engine_0.basecase: ##   0:01:55  Status: passed\nSBY  4:11:10 [job] engine_0.basecase: finished (returncode=0)\nSBY  4:11:10 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  4:11:10 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:01:55 (115)\nSBY  4:11:10 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:01:52 (112)\nSBY  4:11:10 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  4:11:10 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  4:11:10 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  4:11:10 [job] summary:   failed assertion scoped_nextline_prefetch._witness_.check_assert_scoped_nextline_prefetch_sv_125_106 at scoped_nextline_prefetch.sv:125.13-125.42\nSBY  4:11:10 [job] DONE (UNKNOWN, rc=4)",
+     "trace_paths": [
+      "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/grow/proofs/2026-12-31_04h04m34s_t003_d0_003_c4d343/p2_alone/scoped_nextline_prefetch_prove_7bd33f39/job/engine_0/trace_induct.vcd"
+     ],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": null,
+     "notes": [
+      "vacuity_check: not_applicable (no antecedent)"
+     ],
+     "failed_assert_lines": [
+      125
+     ],
+     "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    bins<0> = 4'h0\n    bins<1> = 4'h0\n    bins<2> = 4'h0\n    bins<3> = 4'h0\n    bins<4> = 4'h0\n    bins<5> = 4'h0\n    bins<6> = 4'h0\n    bins<7> = 4'h0\n    folded = 7'h7f\n    i_clk = 1\n    i_pop = 0\n    i_push = 0\n    i_read_bank = 3'h0\n    i_write_bank = 3'h0\n    o_bins = 32'h00000000\n    o_report_valid = 0\n    o_scan_acc = 7'h7f\n    o_scan_index = 3'h7\n    o_total = 7'h00\n    have_data = 0\n    have_space = 1\n    i_clk = 1\n    i_fetch_ready = 1\n    i_miss_line = 8'h00\n    i_miss_valid = 0\n    i_region_begin = 0\n    i_region_end = 0\n    init_i = 32'h00000060\n    next_used = 8'h7f\n    o_bank_occupancy = 32'h00000000\n    o_bank_report_valid = 0\n    o_bank_total = 7'h00\n    o_fetch_line = 8'h00\n    o_fetch_valid = 0\n    o_issued_count = 8'h00\n    o_last_miss_line = 8'h00\n    o_miss_ready = 1\n    pop = 0\n    prefetch_q<00> = 8'h00\n    push = 0\n    rd_ptr = 8'h00\n    survey_acc = 7'h7f\n    survey_index = 3'h7\n    survey_read_bank = 3'h0\n    survey_write_bank = 3'h0\n    used = 8'h7f\n    wr_ptr = 8'h00\n  At failure (step 21):\n    bins<0> = 4'h1\n    bins<1> = 4'h0\n    bins<2> = 4'h0\n    bins<3> = 4'h0\n    bins<4> = 4'h0\n    bins<5> = 4'h0\n    bins<6> = 4'h0\n    bins<7> = 4'h0\n    folded = 7'h01\n    i_clk = 1\n    i_pop = 0\n    i_push = 0\n    i_read_bank = 3'h0\n    i_write_bank = 3'h1\n    o_bins = 32'h00000001\n    o_report_valid = 0\n    o_scan_acc = 7'h00\n    o_scan_index = 3'h0\n    o_total = 7'h00\n    have_data = 1\n    have_space = 0\n    i_clk = 1\n    i_fetch_ready = 0\n    i_miss_line = 8'h00\n    i_miss_valid = 0\n    i_region_begin = 0\n    i_region_end = 0\n    init_i = 32'h00000060\n    next_used = 8'h80\n    o_bank_occupancy = 32'h00000001\n    o_bank_report_valid = 0\n    o_bank_total = 7'h00\n    o_fetch_line = 8'h01\n    o_fetch_valid = 1\n    o_issued_count = 8'h00\n    o_last_miss_line = 8'h00\n    o_miss_ready = 0\n    pop = 0\n    prefetch_q<00> = 8'h01\n    push = 0\n    rd_ptr = 8'h00\n    survey_acc = 7'h00\n    survey_index = 3'h0\n    survey_read_bank = 3'h0\n    survey_write_bank = 3'h1\n    used = 8'h80\n    wr_ptr = 8'h01",
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/grow/proofs/2026-12-31_04h04m34s_t003_d0_003_c4d343/p2_alone/scoped_nextline_prefetch_prove_7bd33f39/job/logfile.txt"
+    },
+    {
+     "mode": "prove",
+     "rc": 8,
+     "depth": 20,
+     "engine": "abc pdr",
+     "duration_s": 121.10483811999984,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/grow/proofs/2026-12-31_04h04m34s_t003_d0_003_c4d343/p2_alone/scoped_nextline_prefetch_pdr2nd_prove_f12fa180/job",
+     "log_excerpt": "SBY  4:13:05 [job] engine_0: 21 : ... 12 10 13 29 34 67 108 349 456 1228 1738 3373 2447 1592 ~62      37    52     27.53 sec  T/O =  0  PRV =  0\nSBY  4:13:05 [job] engine_0: 21 : ... 12 10 13 29 34 67 108 349 456 1228 1738 3380 2474 1625 ~62      37    52     27.70 sec  T/O =  0  PRV =  0\nSBY  4:13:05 [job] engine_0: 21 : ... 12 10 13 29 34 67 108 349 456 1228 1738 3381 2506 1655 ~62      32    53     27.80 sec  T/O =  0  PRV =  0\nSBY  4:13:05 [job] engine_0: 21 : ... 12 10 13 29 34 67 108 349 456 1228 1739 3389 2537 1683 ~62      31    53     27.98 sec  T/O =  0  PRV =  0\nSBY  4:13:05 [job] engine_0: 21 : ... 12 10 13 29 34 67 108 349 456 1228 1741 3401 2566 1711 ~62      32    53     28.14 sec  T/O =  0  PRV =  0\nSBY  4:13:05 [job] engine_0: 21 : ... 12 10 13 29 34 67 108 349 456 1228 1741 3404 2598 1743 ~62      30    53     28.29 sec  T/O =  0  PRV =  0\nSBY  4:13:06 [job] engine_0: 21 : ... 12 10 13 29 34 67 108 349 456 1228 1744 3411 2625 1769 ~62      34    53     28.48 sec  T/O =  0  PRV =  0\nSBY  4:13:06 [job] engine_0: 21 : ... 12 10 13 29 34 67 108 349 456 1228 1744 3420 2657 1797 ~62      34    55     28.63 sec  T/O =  0  PRV =  0\nSBY  4:13:06 [job] engine_0: 21 : ... 12 10 13 29 34 67 108 349 456 1228 1744 3430 2686 1825 ~62      30    55     28.83 sec  T/O =  0  PRV =  0\nSBY  4:13:06 [job] engine_0: 21 : ... 12 10 13 29 34 67 108 349 456 1228 1744 3438 2718 1853 ~62      33    55     29.03 sec  T/O =  0  PRV =  0\nSBY  4:13:06 [job] engine_0: 21 : ... 12 10 13 29 34 67 108 349 456 1228 1744 3445 2748 1884 ~62      31    55     29.26 sec  T/O =  0  PRV =  0\nSBY  4:13:07 [job] engine_0: 21 : ... 12 10 13 29 34 67 108 349 456 1228 1745 3454 2777 1911 ~62      35    55     29.47 sec  T/O =  0  PRV =  0\nSBY  4:13:07 [job] engine_0: 21 : ... 12 10 13 29 34 67 108 349 456 1228 1745 3464 2804 1942 ~62      31    55     29.71 sec  T/O =  0  PRV =  0\nSBY  4:13:07 [job] engine_0: 21 : ... 12 10 13 29 34 67 108 349 456 1228 1745 3472 2835 1972 ~62      30    55     29.85 sec  T/O =  0  PRV =  0\nSBY  4:13:07 [job] engine_0: 21 : ... 12 10 13 29 34 67 108 349 456 1229 1750 3481 2861 2002 ~62      32    55     30.06 sec  T/O =  0  PRV =  0\nSBY  4:13:07 [job] engine_0: 21 : ... 12 10 13 29 34 67 108 349 456 1229 1751 3485 2892 2035 ~62      29    55     30.23 sec  T/O =  0  PRV =  0\nSBY  4:13:08 [job] engine_0: 21 : ... 12 10 13 29 34 67 108 349 460 1236 1761 3498 2912 2048 ~62      32    56     30.57 sec  T/O =  0  PRV =  0\nSBY  4:13:08 [job] engine_0: 21 : ... 12 10 13 29 34 67 108 349 460 1238 1765 3508 2939 2080 ~62      39    56     30.74 sec  T/O =  0  PRV =  0\nSBY  4:13:08 [job] engine_0: 21 : ... 12 10 13 29 34 67 108 350 462 1244 1773 3521 2959 2093 ~62      34    56     30.87 sec  T/O =  0  PRV =  0\nSBY  4:13:08 [job] engine_0: 21 : ... 12 10 13 29 34 67 108 350 462 1244 1777 3532 2983 2122 ~62      33    56     31.09 sec  T/O =  0  PRV =  0\nSBY  4:13:08 [job] engine_0: 21 : ... 12 10 13 29 34 67 108 350 462 1244 1784 3547 3008 2147 ~62      29    56     31.27 sec  T/O =  0  PRV =  0\nSBY  4:13:09 [job] engine_0: 21 : ... 12 10 13 29 34 67 108 350 463 1246 1787 3560 3033 2176 ~62      33    56     31.42 sec  T/O =  0  PRV =  0\nSBY  4:13:09 [job] engine_0: 21 : ... 12 10 13 29 34 67 108 350 463 1246 1788 3567 3058 2208 ~62      14    56     31.60 sec  T/O =  0  PRV =  0\nSBY  4:13:09 [job] engine_0: 21 : ... 12 10 13 29 34 67 108 350 463 1246 1789 3576 3089 2233 ~62      16    56     31.74 sec  T/O =  0  PRV =  0\nSBY  4:13:09 [job] engine_0: 21 : ... 12 10 13 29 34 67 108 350 463 1246 1794 3591 3110 2254 ~62      14    56     32.03 sec  T/O =  0  PRV =  0\nSBY  4:13:09 [job] engine_0: 21 : ... 12 10 13 29 34 67 108 350 463 1246 1797 3605 3143 2273 ~62      24    58     32.21 sec  T/O =  0  PRV =  0\nSBY  4:13:10 [job] engine_0: 21 : ... 12 10 13 29 34 67 108 350 463 1247 1802 3620 3172 2295 ~62      31    58     32.41 sec  T/O =  0  PRV =  0\nSBY  4:13:10 [job] engine_0: 21 : ... 12 10 13 29 34 67 108 350 463 1247 1803 3627 3198 2330 ~62      31    58     32.61 sec  T/O =  0  PRV =  0\nSBY  4:13:10 [job] engine_0: 21 : ... 12 10 13 29 34 67 108 350 463 1247 1809 3642 3223 2352 ~62      26    58     32.79 sec  T/O =  0  PRV =  0\nSBY  4:13:10 [job] engine_0: 21 : ... 12 10 13 29 34 67 108 350 463 1247 1811 3652 3250 2382 ~62      24    58     32.98 sec  T/O =  0  PRV =  0\nSBY  4:13:10 [job] engine_0: 21 : ... 12 10 13 29 34 67 108 350 464 1250 1817 3662 3275 2409 ~62      25    58     33.22 sec  T/O =  0  PRV =  0\nSBY  4:13:11 [job] engine_0: 21 : ... 12 10 13 29 34 67 108 350 464 1250 1818 3675 3304 2439 ~62      26    58     33.47 sec  T/O =  0  PRV =  0\nSBY  4:13:11 [job] engine_0: 21 : ... 12 10 13 29 34 67 108 350 464 1250 1820 3685 3333 2467 ~62      25    58     33.65 sec  T/O =  0  PRV =  0\nSBY  4:13:11 [job] Reached TIMEOUT (120 seconds). Terminating all subprocesses.\nSBY  4:13:11 [job] engine_0: terminating process\nSBY  4:13:11 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:02:01 (121)\nSBY  4:13:11 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  4:13:11 [job] summary: engine_0 (abc pdr) did not return a status\nSBY  4:13:11 [job] summary: engine_0 did not produce any traces\nSBY  4:13:11 [job] DONE (TIMEOUT, rc=8)",
+     "trace_paths": [],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": null,
+     "notes": [
+      "pdr_second_opinion: inconclusive (rc=8) - NOT_INDUCTIVE retained; safe error direction is yield, not contamination"
+     ],
+     "failed_assert_lines": [],
+     "trace_text": null,
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/grow/proofs/2026-12-31_04h04m34s_t003_d0_003_c4d343/p2_alone/scoped_nextline_prefetch_pdr2nd_prove_f12fa180/job/logfile.txt"
+    }
+   ]
+  },
+  "grade_wall_s": 333.9,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 31.555382729000485,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/grow/proofs/2026-12-31_04h04m34s_t003_d0_003_c4d343/with/scoped_nextline_prefetch_prove_8bd4d2f7/job",
+      "log_excerpt": "SBY  4:13:12 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY  4:13:12 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY  4:13:12 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY  4:13:12 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY  4:13:12 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY  4:13:12 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 9..\nSBY  4:13:14 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 10..\nSBY  4:13:14 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 10..\nSBY  4:13:14 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 11..\nSBY  4:13:14 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 11..\nSBY  4:13:15 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 12..\nSBY  4:13:15 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 12..\nSBY  4:13:17 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 13..\nSBY  4:13:17 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 13..\nSBY  4:13:17 [job] engine_0.induction: ##   0:00:05  Temporal induction successful.\nSBY  4:13:17 [job] engine_0.induction: ##   0:00:05  Status: passed\nSBY  4:13:17 [job] engine_0.induction: finished (returncode=0)\nSBY  4:13:17 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY  4:13:18 [job] engine_0.basecase: ##   0:00:06  Checking assumptions in step 14..\nSBY  4:13:18 [job] engine_0.basecase: ##   0:00:06  Checking assertions in step 14..\nSBY  4:13:21 [job] engine_0.basecase: ##   0:00:09  Checking assumptions in step 15..\nSBY  4:13:21 [job] engine_0.basecase: ##   0:00:09  Checking assertions in step 15..\nSBY  4:13:25 [job] engine_0.basecase: ##   0:00:13  Checking assumptions in step 16..\nSBY  4:13:25 [job] engine_0.basecase: ##   0:00:13  Checking assertions in step 16..\nSBY  4:13:30 [job] engine_0.basecase: ##   0:00:18  Checking assumptions in step 17..\nSBY  4:13:30 [job] engine_0.basecase: ##   0:00:18  Checking assertions in step 17..\nSBY  4:13:34 [job] engine_0.basecase: ##   0:00:22  Checking assumptions in step 18..\nSBY  4:13:34 [job] engine_0.basecase: ##   0:00:23  Checking assertions in step 18..\nSBY  4:13:36 [job] engine_0.basecase: ##   0:00:24  Checking assumptions in step 19..\nSBY  4:13:36 [job] engine_0.basecase: ##   0:00:24  Checking assertions in step 19..\nSBY  4:13:42 [job] engine_0.basecase: ##   0:00:30  Status: passed\nSBY  4:13:42 [job] engine_0.basecase: finished (returncode=0)\nSBY  4:13:42 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  4:13:42 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:31 (31)\nSBY  4:13:42 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:27 (27)\nSBY  4:13:42 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  4:13:42 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY  4:13:42 [job] summary: engine_0 did not produce any traces\nSBY  4:13:42 [job] summary: successful proof by k-induction.\nSBY  4:13:42 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/grow/proofs/2026-12-31_04h04m34s_t003_d0_003_c4d343/with/scoped_nextline_prefetch_prove_8bd4d2f7/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.49652643999979773,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/grow/proofs/2026-12-31_04h04m34s_t003_d0_003_c4d343/with/scoped_nextline_prefetch_cover_749f9792/job",
+      "log_excerpt": "SBY  4:13:43 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY  4:13:43 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY  4:13:43 [job] engine_0: ##   0:00:00  Reached cover statement in step 3 at scoped_nextline_prefetch: scoped_nextline_prefetch.sv:229.5-229.38 (_witness_.check_cover_scoped_nextline_prefetch_sv_229_387)\nSBY  4:13:43 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace4.vcd\nSBY  4:13:43 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace4_tb.v\nSBY  4:13:43 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace4.smtc\nSBY  4:13:43 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace4.yw\nSBY  4:13:43 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY  4:13:43 [job] engine_0: ##   0:00:00  Reached cover statement in step 3 at scoped_nextline_prefetch: scoped_nextline_prefetch.sv:231.5-231.60 (_witness_.check_cover_scoped_nextline_prefetch_sv_231_394)\nSBY  4:13:43 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace5.vcd\nSBY  4:13:43 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace5_tb.v\nSBY  4:13:43 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace5.smtc\nSBY  4:13:43 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace5.yw\nSBY  4:13:43 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY  4:13:43 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY  4:13:43 [job] engine_0: ##   0:00:00  Reached cover statement in step 4 at scoped_nextline_prefetch: scoped_nextline_prefetch.sv:230.5-230.37 (_witness_.check_cover_scoped_nextline_prefetch_sv_230_391)\nSBY  4:13:43 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace6.vcd\nSBY  4:13:43 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace6_tb.v\nSBY  4:13:43 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace6.smtc\nSBY  4:13:43 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace6.yw\nSBY  4:13:43 [job] engine_0: ##   0:00:00  Status: passed\nSBY  4:13:43 [job] engine_0: finished (returncode=0)\nSBY  4:13:43 [job] engine_0: Status returned by engine: pass\nSBY  4:13:43 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  4:13:43 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  4:13:43 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY  4:13:43 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY  4:13:43 [job] summary:   reached cover statement scoped_nextline_prefetch._witness_.check_cover_scoped_nextline_prefetch_sv_226_381 at scoped_nextline_prefetch.sv:226.5-226.33 step 1\nSBY  4:13:43 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY  4:13:43 [job] summary:   reached cover statement scoped_nextline_prefetch._witness_.check_cover_scoped_nextline_prefetch_sv_227_382 at scoped_nextline_prefetch.sv:227.5-227.36 step 1\nSBY  4:13:43 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY  4:13:43 [job] summary:   reached cover statement scoped_nextline_prefetch._witness_.check_cover_scoped_nextline_prefetch_sv_224_379 at scoped_nextline_prefetch.sv:224.5-224.23 step 2\nSBY  4:13:43 [job] summary: cover trace: job/engine_0/trace3.vcd\nSBY  4:13:43 [job] summary:   reached cover statement scoped_nextline_prefetch._witness_.check_cover_scoped_nextline_prefetch_sv_225_380 at scoped_nextline_prefetch.sv:225.5-225.19 step 2\nSBY  4:13:43 [job] summary:   reached cover statement scoped_nextline_prefetch._witness_.check_cover_scoped_nextline_prefetch_sv_228_384 at scoped_nextline_prefetch.sv:228.5-228.37 step 2\nSBY  4:13:43 [job] summary: cover trace: job/engine_0/trace4.vcd\nSBY  4:13:43 [job] summary:   reached cover statement scoped_nextline_prefetch._witness_.check_cover_scoped_nextline_prefetch_sv_229_387 at scoped_nextline_prefetch.sv:229.5-229.38 step 3\nSBY  4:13:43 [job] summary: and 2 further traces\nSBY  4:13:43 [job] summary: see job/PASS for a complete summary\nSBY  4:13:43 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/grow/proofs/2026-12-31_04h04m34s_t003_d0_003_c4d343/with/scoped_nextline_prefetch_cover_749f9792/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/grow/proofs/2026-12-31_04h04m34s_t003_d0_003_c4d343/with/scoped_nextline_prefetch_cover_749f9792/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/grow/proofs/2026-12-31_04h04m34s_t003_d0_003_c4d343/with/scoped_nextline_prefetch_cover_749f9792/job/engine_0/trace2.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/grow/proofs/2026-12-31_04h04m34s_t003_d0_003_c4d343/with/scoped_nextline_prefetch_cover_749f9792/job/engine_0/trace3.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/grow/proofs/2026-12-31_04h04m34s_t003_d0_003_c4d343/with/scoped_nextline_prefetch_cover_749f9792/job/engine_0/trace4.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/grow/proofs/2026-12-31_04h04m34s_t003_d0_003_c4d343/with/scoped_nextline_prefetch_cover_749f9792/job/engine_0/trace5.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/grow/proofs/2026-12-31_04h04m34s_t003_d0_003_c4d343/with/scoped_nextline_prefetch_cover_749f9792/job/engine_0/trace6.vcd"
+      ],
+      "reached_covers": [
+       "past_valid",
+       "window",
+       "$past(o_fetch_valid)",
+       "$stable(o_issued_count)",
+       "window && (used == 8'd1)",
+       "!window && (used == 8'd2)",
+       "window && (used == 8'd3)",
+       "window && have_data && (o_issued_count == 8'd1)"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    anyinit_procdff_762 = 1\n    anyinit_procdff_763 = 8'h80\n    bins<0> = 4'h0\n    bins<1> = 4'h0\n    bins<2> = 4'h0\n    bins<3> = 4'h0\n    bins<4> = 4'h0\n    bins<5> = 4'h0\n    bins<6> = 4'h0\n    bins<7> = 4'h0\n    folded = 7'h00\n    i_clk = 1\n    i_pop = 0\n    i_push = 0\n    i_read_bank = 3'h0\n    i_write_bank = 3'h0\n    o_bins = 32'h00000000\n    o_report_valid = 0\n    o_scan_acc = 7'h00\n    o_scan_index = 3'h0\n    o_total = 7'h00\n    have_data = 0\n    have_space = 1\n    i_clk = 1\n    i_fetch_ready = 0\n    i_miss_line = 8'h00\n    i_miss_valid = 0\n    i_region_begin = 0\n    i_region_end = 0\n    init_i = 32'h00000060\n    next_used = 8'h00\n    o_bank_occupancy = 32'h00000000\n    o_bank_report_valid = 0\n    o_bank_total = 7'h00\n    o_fetch_line = 8'h00\n    o_fetch_valid = 0\n    o_issued_count = 8'h00\n    o_last_miss_line = 8'h00\n    o_miss_ready = 1\n    past_valid = 0\n    pop = 0\n    prefetch_q<00> = 8'h00\n    push = 0\n    rd_ptr = 8'h00\n    survey_acc = 7'h00\n    survey_index = 3'h0\n    survey_read_bank = 3'h0\n    survey_write_bank = 3'h0\n    used = 8'h00\n    window = 0\n    wr_ptr = 8'h00\n  At cover reached (step 2):\n    anyinit_procdff_762 = 0\n    anyinit_procdff_763 = 8'h00\n    bins<0> = 4'h0\n    bins<1> = 4'h0\n    bins<2> = 4'h0\n    bins<3> = 4'h0\n    bins<4> = 4'h0\n    bins<5> = 4'h0\n    bins<6> = 4'h0\n    bins<7> = 4'h0\n    folded = 7'h00\n    i_clk = 1\n    i_pop = 0\n    i_push = 0\n    i_read_bank = 3'h0\n    i_write_bank = 3'h0\n    o_bins = 32'h00000000\n    o_report_valid = 0\n    o_scan_acc = 7'h00\n    o_scan_index = 3'h0\n    o_total = 7'h00\n    have_data = 0\n    have_space = 1\n    i_clk = 1\n    i_fetch_ready = 0\n    i_miss_line = 8'h00\n    i_miss_valid = 0\n    i_region_begin = 0\n    i_region_end = 0\n    init_i = 32'h00000060\n    next_used = 8'h00\n    o_bank_occupancy = 32'h00000000\n    o_bank_report_valid = 0\n    o_bank_total = 7'h00\n    o_fetch_line = 8'h00\n    o_fetch_valid = 0\n    o_issued_count = 8'h00\n    o_last_miss_line = 8'h00\n    o_miss_ready = 1\n    past_valid = 0\n    pop = 0\n    prefetch_q<00> = 8'h00\n    push = 0\n    rd_ptr = 8'h00\n    survey_acc = 7'h00\n    survey_index = 3'h0\n    survey_read_bank = 3'h0\n    survey_write_bank = 3'h0\n    used = 8'h00\n    window = 0\n    wr_ptr = 8'h00",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/grow/proofs/2026-12-31_04h04m34s_t003_d0_003_c4d343/with/scoped_nextline_prefetch_cover_749f9792/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 1,
+    "reason": "prove run hit sby timeout (300s)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 301.3509967980008,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/grow/proofs/2026-12-31_04h04m34s_t003_d0_003_c4d343/without/scoped_nextline_prefetch_prove_7e0b4fff/job",
+      "log_excerpt": "SBY  4:13:44 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY  4:13:44 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY  4:13:44 [job] engine_0.induction: ##   0:00:00  Assert failed in scoped_nextline_prefetch: scoped_nextline_prefetch.sv:125.13-125.42 (_witness_.check_assert_scoped_nextline_prefetch_sv_125_107)\nSBY  4:13:44 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 10..\nSBY  4:13:44 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  4:13:44 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 10..\nSBY  4:13:44 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  4:13:44 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  4:13:44 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  4:13:44 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY  4:13:44 [job] engine_0.induction: finished (returncode=1)\nSBY  4:13:44 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  4:13:44 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 11..\nSBY  4:13:44 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 11..\nSBY  4:13:46 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 12..\nSBY  4:13:46 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 12..\nSBY  4:13:50 [job] engine_0.basecase: ##   0:00:06  Checking assumptions in step 13..\nSBY  4:13:50 [job] engine_0.basecase: ##   0:00:06  Checking assertions in step 13..\nSBY  4:13:59 [job] engine_0.basecase: ##   0:00:15  Checking assumptions in step 14..\nSBY  4:13:59 [job] engine_0.basecase: ##   0:00:15  Checking assertions in step 14..\nSBY  4:14:13 [job] engine_0.basecase: ##   0:00:28  Checking assumptions in step 15..\nSBY  4:14:13 [job] engine_0.basecase: ##   0:00:28  Checking assertions in step 15..\nSBY  4:14:31 [job] engine_0.basecase: ##   0:00:46  Checking assumptions in step 16..\nSBY  4:14:31 [job] engine_0.basecase: ##   0:00:46  Checking assertions in step 16..\nSBY  4:14:43 [job] engine_0.basecase: ##   0:00:59  Checking assumptions in step 17..\nSBY  4:14:43 [job] engine_0.basecase: ##   0:00:59  Checking assertions in step 17..\nSBY  4:15:20 [job] engine_0.basecase: ##   0:01:36  Checking assumptions in step 18..\nSBY  4:15:20 [job] engine_0.basecase: ##   0:01:36  Checking assertions in step 18..\nSBY  4:16:20 [job] engine_0.basecase: ##   0:02:36  waiting for solver (1 minute)\nSBY  4:17:07 [job] engine_0.basecase: ##   0:03:22  Checking assumptions in step 19..\nSBY  4:17:07 [job] engine_0.basecase: ##   0:03:22  Checking assertions in step 19..\nSBY  4:18:07 [job] engine_0.basecase: ##   0:04:22  waiting for solver (1 minute)\nSBY  4:18:45 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY  4:18:45 [job] engine_0.basecase: terminating process\nSBY  4:18:45 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY  4:18:45 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  4:18:45 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  4:18:45 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  4:18:45 [job] summary:   failed assertion scoped_nextline_prefetch._witness_.check_assert_scoped_nextline_prefetch_sv_125_107 at scoped_nextline_prefetch.sv:125.13-125.42\nSBY  4:18:45 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/grow/proofs/2026-12-31_04h04m34s_t003_d0_003_c4d343/without/scoped_nextline_prefetch_prove_7e0b4fff/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": "sby",
+      "notes": [
+       "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       125
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    anyinit_procdff_512 = 0\n    anyinit_procdff_513 = 8'h00\n    anyinit_procdff_514 = 8'h80\n    bins<0> = 4'h0\n    bins<1> = 4'h0\n    bins<2> = 4'h1\n    bins<3> = 4'h1\n    bins<4> = 4'h1\n    bins<5> = 4'h0\n    bins<6> = 4'h0\n    bins<7> = 4'h0\n    folded = 7'h6f\n    i_clk = 1\n    i_pop = 0\n    i_push = 0\n    i_read_bank = 3'h2\n    i_write_bank = 3'h5\n    o_bins = 32'h00011100\n    o_report_valid = 0\n    o_scan_acc = 7'h6f\n    o_scan_index = 3'h0\n    o_total = 7'h00\n    have_data = 1\n    have_space = 0\n    i_clk = 1\n    i_fetch_ready = 0\n    i_miss_line = 8'h00\n    i_miss_valid = 1\n    i_region_begin = 0\n    i_region_end = 0\n    init_i = 32'h00000060\n    next_used = 8'h42\n    o_bank_occupancy = 32'h00011100\n    o_bank_report_valid = 0\n    o_bank_total = 7'h00\n    o_fetch_line = 8'h42\n    o_fetch_valid = 1\n    o_issued_count = 8'hfc\n    o_last_miss_line = 8'h00\n    o_miss_ready = 0\n    past_valid = 1\n    pop = 0\n    prefetch_q<00> = 8'bxxxxxxxx\n    prefetch_q<0f> = 8'bxxxxxxxx\n    prefetch_q<1a> = 8'h42\n    prefetch_q<1b> = 8'hc2\n    prefetch_q<1c> = 8'h80\n    prefetch_q<1d> = 8'h2f\n    prefetch_q<1e> = 8'h3f\n    prefetch_q<1f> = 8'h1f\n    prefetch_q<3d> = 8'bxxxxxxxx\n    prefetch_q<3e> = 8'bxxxxxxxx\n    prefetch_q<3f> = 8'bxxxxxxxx\n    prefetch_q<40> = 8'bxxxxxxxx\n    prefetch_q<6f> = 8'bxxxxxxxx\n    prefetch_q<7e> = 8'bxxxxxxxx\n    push = 0\n    rd_ptr = 8'h1a\n    survey_acc = 7'h6f\n    survey_index = 3'h0\n    survey_read_bank = 3'h2\n    survey_write_bank = 3'h5\n    used = 8'h42\n    window = 0\n    wr_ptr = 8'h3d\n  At failure (step 21):\n    anyinit_procdff_512 = 1\n    anyinit_procdff_513 = 8'h01\n    anyinit_procdff_514 = 8'h1f\n    bins<0> = 4'h0\n    bins<1> = 4'h0\n    bins<2> = 4'h0\n    bins<3> = 4'h0\n    bins<4> = 4'h0\n    bins<5> = 4'h0\n    bins<6> = 4'h0\n    bins<7> = 4'h1\n    folded = 7'h00\n    i_clk = 1\n    i_pop = 0\n    i_push = 0\n    i_read_bank = 3'h7\n    i_write_bank = 3'h0\n    o_bins = 32'h10000000\n    o_report_valid = 0\n    o_scan_acc = 7'h00\n    o_scan_index = 3'h0\n    o_total = 7'h00\n    have_data = 1\n    have_space = 1\n    i_clk = 1\n    i_fetch_ready = 0\n    i_miss_line = 8'h00\n    i_miss_valid = 0\n    i_region_begin = 0\n    i_region_end = 0\n    init_i = 32'h00000060\n    next_used = 8'h40\n    o_bank_occupancy = 32'h10000000\n    o_bank_report_valid = 0\n    o_bank_total = 7'h00\n    o_fetch_line = 8'h1f\n    o_fetch_valid = 1\n    o_issued_count = 8'h01\n    o_last_miss_line = 8'h2e\n    o_miss_ready = 1\n    past_valid = 1\n    pop = 0\n    prefetch_q<00> = 8'bxxxxxxxx\n    prefetch_q<0f> = 8'bxxxxxxxx\n    prefetch_q<1a> = 8'h42\n    prefetch_q<1b> = 8'hc2\n    prefetch_q<1c> = 8'h80\n    prefetch_q<1d> = 8'h2f\n    prefetch_q<1e> = 8'h3f\n    prefetch_q<1f> = 8'h1f\n    prefetch_q<3d> = 8'h3f\n    prefetch_q<3e> = 8'h2f\n    prefetch_q<3f> = 8'h2f\n    prefetch_q<40> = 8'bxxxxxxxx\n    prefetch_q<6f> = 8'bxxxxxxxx\n    prefetch_q<7e> = 8'bxxxxxxxx\n    push = 0\n    rd_ptr = 8'h1f\n    survey_acc = 7'h00\n    survey_index = 3'h0\n    survey_read_bank = 3'h7\n    survey_write_bank = 3'h0\n    used = 8'h40\n    window = 1\n    wr_ptr = 8'h40",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run3/grow/proofs/2026-12-31_04h04m34s_t003_d0_003_c4d343/without/scoped_nextline_prefetch_prove_7e0b4fff/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "new_shapes": [
+   "! id || ( id == ( N + id [ N * id + : id ] + id [ N * id + : id ] + id [ N * id + : id ] + id [ N * id + : id ] + id [ N * id + : id ] + id [ N * id + : id ] + id [ N * id + : id ] + id [ N * id + : id ] ) )",
+   "id == ( ( id > N ? id [ N * id + : id ] : N ) + ( id > N ? id [ N * id + : id ] : N ) + ( id > N ? id [ N * id + : id ] : N ) + ( id > N ? id [ N * id + : id ] : N ) + ( id > N ? id [ N * id + : id ] : N ) + ( id > N ? id [ N * id + : id ] : N ) + ( id > N ? id [ N * id + : id ] : N ) )",
+   "id [ N * id + : id ] <= ( ( id + id - N - N ) / id )",
+   "id [ N * id + : id ] == ( ( ( ( id < id ) || ( id == id ) ) ? ( ( id + id - N - N ) / id ) : N ) + ( id / id ) + ( ( ( id % id ) > N ) ? N : N ) - ( id / id ) - ( ( ( id % id ) > N ) ? N : N ) )"
+  ],
+  "grew_by": 0.829,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2026-12-31_run3_d1_001",
+  "label": "weak",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 7238,
+   "output": 166
+  },
+  "stop": "ok",
+  "parent_key": "2026-12-31_run3_d0_003",
+  "parent_label": "good",
+  "reason": "The added bank counters only monitor the existing queue, making this a telemetry-only extension rather than a substantial hardware feature.",
+  "concern": "Simultaneous pushes and pops update the appropriate bins correctly, and the scanned total is qualified by report-valid without changing the original queue handshakes.",
+  "stored_data_facts": false,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "Next-line prefetcher: Issues a fetch for the line following each demand miss, keeping the last miss address and a small queue of outstanding prefetch addresses."
+ ],
+ "parents": [
+  {
+   "id": "2026-12-31_run3_d0_003",
+   "invariants": [
+    "have_data == (used != Q_ZERO)",
+    "have_space == (used < CAPACITY)",
+    "{1'b0, wr_ptr} == ((({1'b0, rd_ptr} + {1'b0, used}) >= CAPACITY_EXT) ? (({1'b0, rd_ptr} + {1'b0, used}) - CAPACITY_EXT) : ({1'b0, rd_ptr} + {1'b0, used}))",
+    "used <= CAPACITY",
+    "rd_ptr < CAPACITY",
+    "wr_ptr < CAPACITY"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2026-12-31_run3_d0_003",
+  "verilog": "module scoped_nextline_prefetch #(\n    parameter integer ADDR_W = 8,\n    parameter integer DEPTH = 96\n) (\n    input  wire                  i_clk,\n    input  wire                  i_miss_valid,\n    output wire                  o_miss_ready,\n    input  wire [ADDR_W-1:0]     i_miss_line,\n    input  wire                  i_region_begin,\n    input  wire                  i_region_end,\n    output wire                  o_fetch_valid,\n    input  wire                  i_fetch_ready,\n    output wire [ADDR_W-1:0]     o_fetch_line,\n    output reg  [ADDR_W-1:0]     o_last_miss_line,\n    output reg  [ADDR_W-1:0]     o_issued_count\n);\n\n    localparam integer Q_W = ($clog2(DEPTH + 1) < 8)\n                             ? 8 : $clog2(DEPTH + 1);\n    localparam [Q_W-1:0] Q_ZERO = {Q_W{1'b0}};\n    localparam [Q_W-1:0] Q_ONE = {{(Q_W-1){1'b0}}, 1'b1};\n    localparam [Q_W-1:0] CAPACITY = DEPTH;\n    localparam [Q_W:0] CAPACITY_EXT = DEPTH;\n    localparam [Q_W-1:0] LAST_SLOT = DEPTH - 1;\n    localparam [ADDR_W-1:0] LINE_ONE =\n        {{(ADDR_W-1){1'b0}}, 1'b1};\n\n    reg [ADDR_W-1:0] prefetch_q [0:DEPTH-1];\n    reg [Q_W-1:0] rd_ptr;\n    reg [Q_W-1:0] wr_ptr;\n    reg [Q_W-1:0] used;\n    reg have_data;\n    reg have_space;\n    reg window;\n    reg past_valid;\n\n    wire push;\n    wire pop;\n    wire [Q_W-1:0] next_used;\n\n    assign o_miss_ready = have_space;\n    assign o_fetch_valid = have_data;\n    assign o_fetch_line = prefetch_q[rd_ptr];\n    assign push = i_miss_valid && o_miss_ready;\n    assign pop = o_fetch_valid && i_fetch_ready;\n    assign next_used = (push && !pop) ? (used + Q_ONE) :\n                       (pop && !push) ? (used - Q_ONE) : used;\n\n    integer init_i;\n    initial begin\n        rd_ptr = Q_ZERO;\n        wr_ptr = Q_ZERO;\n        used = Q_ZERO;\n        have_data = 1'b0;\n        have_space = 1'b1;\n        window = 1'b0;\n        past_valid = 1'b0;\n        o_last_miss_line = {ADDR_W{1'b0}};\n        o_issued_count = {ADDR_W{1'b0}};\n        for (init_i = 0; init_i < DEPTH; init_i = init_i + 1)\n            prefetch_q[init_i] = {ADDR_W{1'b0}};\n    end\n\n    // Each accepted demand miss creates exactly one next-line request.\n    // A full queue refuses new misses, even if a dequeue occurs that cycle.\n    always @(posedge i_clk) begin\n        if (push || pop) begin\n            used <= next_used;\n            have_data <= (next_used != Q_ZERO);\n            have_space <= (next_used < CAPACITY);\n            past_valid <= 1'b1;\n        end\n\n        if (push) begin\n            prefetch_q[wr_ptr] <= i_miss_line + LINE_ONE;\n            o_last_miss_line <= i_miss_line;\n            wr_ptr <= (wr_ptr == LAST_SLOT)\n                      ? Q_ZERO : (wr_ptr + Q_ONE);\n\n            // Q: accepted begin marker. R: accepted end marker.\n            // End wins if both metadata bits accompany the same miss.\n            if (i_region_end)\n                window <= 1'b0;\n            else if (i_region_begin)\n                window <= 1'b1;\n        end\n\n        if (pop) begin\n            rd_ptr <= (rd_ptr == LAST_SLOT)\n                      ? Q_ZERO : (rd_ptr + Q_ONE);\n            o_issued_count <= o_issued_count + LINE_ONE;\n        end\n    end\n\n    // Idle condition: i_miss_valid=0 and i_fetch_ready=0.\n    // Every register, including the scope and checker-valid state, then holds.\n    // Absence within the window: a live unissued head and replacement of\n    // its address must never coexist. An unchanged issue counter means\n    // that no output handshake occurred during the sampled transition.\n    always @(posedge i_clk) begin\n        if (past_valid && window && $past(o_fetch_valid) &&\n            $stable(o_issued_count))\n            assert ($stable(o_fetch_line));\n    end\n\nendmodule\n"
+ },
+ "closest_logic": [
+  {
+   "id": "2026-12-31_run3_d0_003",
+   "verilog": "module scoped_nextline_prefetch #(\n    parameter integer ADDR_W = 8,\n    parameter integer DEPTH = 96\n) (\n    input  wire                  i_clk,\n    input  wire                  i_miss_valid,\n    output wire                  o_miss_ready,\n    input  wire [ADDR_W-1:0]     i_miss_line,\n    input  wire                  i_region_begin,\n    input  wire                  i_region_end,\n    output wire                  o_fetch_valid,\n    input  wire                  i_fetch_ready,\n    output wire [ADDR_W-1:0]     o_fetch_line,\n    output reg  [ADDR_W-1:0]     o_last_miss_line,\n    output reg  [ADDR_W-1:0]     o_issued_count\n);\n\n    localparam integer Q_W = ($clog2(DEPTH + 1) < 8)\n                             ? 8 : $clog2(DEPTH + 1);\n    localparam [Q_W-1:0] Q_ZERO = {Q_W{1'b0}};\n    localparam [Q_W-1:0] Q_ONE = {{(Q_W-1){1'b0}}, 1'b1};\n    localparam [Q_W-1:0] CAPACITY = DEPTH;\n    localparam [Q_W:0] CAPACITY_EXT = DEPTH;\n    localparam [Q_W-1:0] LAST_SLOT = DEPTH - 1;\n    localparam [ADDR_W-1:0] LINE_ONE =\n        {{(ADDR_W-1){1'b0}}, 1'b1};\n\n    reg [ADDR_W-1:0] prefetch_q [0:DEPTH-1];\n    reg [Q_W-1:0] rd_ptr;\n    reg [Q_W-1:0] wr_ptr;\n    reg [Q_W-1:0] used;\n    reg have_data;\n    reg have_space;\n    reg window;\n    reg past_valid;\n\n    wire push;\n    wire pop;\n    wire [Q_W-1:0] next_used;\n\n    assign o_miss_ready = have_space;\n    assign o_fetch_valid = have_data;\n    assign o_fetch_line = prefetch_q[rd_ptr];\n    assign push = i_miss_valid && o_miss_ready;\n    assign pop = o_fetch_valid && i_fetch_ready;\n    assign next_used = (push && !pop) ? (used + Q_ONE) :\n                       (pop && !push) ? (used - Q_ONE) : used;\n\n    integer init_i;\n    initial begin\n        rd_ptr = Q_ZERO;\n        wr_ptr = Q_ZERO;\n        used = Q_ZERO;\n        have_data = 1'b0;\n        have_space = 1'b1;\n        window = 1'b0;\n        past_valid = 1'b0;\n        o_last_miss_line = {ADDR_W{1'b0}};\n        o_issued_count = {ADDR_W{1'b0}};\n        for (init_i = 0; init_i < DEPTH; init_i = init_i + 1)\n            prefetch_q[init_i] = {ADDR_W{1'b0}};\n    end\n\n    // Each accepted demand miss creates exactly one next-line request.\n    // A full queue refuses new misses, even if a dequeue occurs that cycle.\n    always @(posedge i_clk) begin\n        if (push || pop) begin\n            used <= next_used;\n            have_data <= (next_used != Q_ZERO);\n            have_space <= (next_used < CAPACITY);\n            past_valid <= 1'b1;\n        end\n\n        if (push) begin\n            prefetch_q[wr_ptr] <= i_miss_line + LINE_ONE;\n            o_last_miss_line <= i_miss_line;\n            wr_ptr <= (wr_ptr == LAST_SLOT)\n                      ? Q_ZERO : (wr_ptr + Q_ONE);\n\n            // Q: accepted begin marker. R: accepted end marker.\n            // End wins if both metadata bits accompany the same miss.\n            if (i_region_end)\n                window <= 1'b0;\n            else if (i_region_begin)\n                window <= 1'b1;\n        end\n\n        if (pop) begin\n            rd_ptr <= (rd_ptr == LAST_SLOT)\n                      ? Q_ZERO : (rd_ptr + Q_ONE);\n            o_issued_count <= o_issued_count + LINE_ONE;\n        end\n    end\n\n    // Idle condition: i_miss_valid=0 and i_fetch_ready=0.\n    // Every register, including the scope and checker-valid state, then holds.\n    // Absence within the window: a live unissued head and replacement of\n    // its address must never coexist. An unchanged issue counter means\n    // that no output handshake occurred during the sampled transition.\n    always @(posedge i_clk) begin\n        if (past_valid && window && $past(o_fetch_valid) &&\n            $stable(o_issued_count))\n            assert ($stable(o_fetch_line));\n    end\n\nendmodule\n",
+   "top_module": "scoped_nextline_prefetch"
+  }
+ ]
+}
