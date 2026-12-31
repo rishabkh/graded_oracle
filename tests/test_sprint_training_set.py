@@ -20,6 +20,7 @@ for p in ("", "training", "extender", "initiator", "synthlab/done"):
 
 import checks                                                    # noqa: E402
 import kept_out_designs                                          # noqa: E402
+import leans_on                                                  # noqa: E402
 import sprint_training_set as S                                  # noqa: E402
 from solver_baseline import SOLVER_PROMPT                        # noqa: E402
 
@@ -204,8 +205,14 @@ def lines(path, rows):
     path.write_text("".join(json.dumps(r) + "\n" for r in rows))
 
 
+def leans(names, what="other"):
+    return [{"key": n, "leans_on": what, "wording": leans_on.wording()}
+            for n in names]
+
+
 def batch(lab, run, designs, scored):
     folder = lab / "synthlab" / "batches" / run
+    lines(folder / "leans_on.jsonl", leans(d["row"]["id"] for d in designs))
     lines(folder / "designs.jsonl", [d["row"] for d in designs])
     lines(folder / "labels.jsonl", [{"key": d["row"]["id"], "label": d["label"]}
                                     for d in designs])
@@ -238,6 +245,8 @@ def here(tmp_path):
                                    design("ccc", "2026-12-30_run4", "wrong")],
           "2026-12-30T21")
     batch(lab, "2026-12-31_run2", [design("dddd", "2026-12-31_run2")], None)
+    # asked on the laptop, before the runs asked it themselves
+    lines(lab / leans_on.EARLIER, leans(["2026-12-30_run1_d0_011"]))
     for name, hard in (("2026-12-30_run1_d0_011", True),
                        ("2026-12-30_run1_d0_012", False),
                        ("2026-12-30_run4_a", True)):
@@ -261,10 +270,54 @@ def test_it_reads_the_finished_batches_and_the_hard_designs_kept_before(here):
                         "2026-12-30_run4_ccc", "2026-12-31_run1_bb"]
     assert [d["label"] for d in got] == ["good", "good", "wrong", "good"]
     assert got[1]["shapes"] == [frozenset(["a"])]
+    assert [d["hard"] for d in got] == [True, False, False, False]
+    assert [d["leans_on"] for d in got] == ["other"] * 4
     # this copy of the repo stays where it was
     assert sh(here, "git", "branch", "--show-current").strip() == "main"
     kept, out = usable(got)
     assert len(kept) == 3 and list(out) == ["2026-12-30_run4_ccc"]
+
+
+# --- at most 40% memory designs --------------------------------------------
+
+def many(memory_hard, memory, other_hard, other):
+    """That many designs of each sort; the HARD ones are among the kept."""
+    out = []
+    for what, hard, n in (("memory", True, memory_hard),
+                          ("memory", False, memory - memory_hard),
+                          ("other", True, other_hard),
+                          ("other", False, other - other_hard)):
+        out += [{**design(f"{what}{hard}{i}", kinds=(f"kind {i % 7}: x",)),
+                 "hard": hard, "leans_on": what} for i in range(n)]
+    return out
+
+
+@pytest.mark.parametrize("counts, hard, kept", [
+    ((28, 60, 17, 110), 11, 60),        # HARD: 11 of 28; the kept are fine
+    ((28, 90, 17, 90), 11, 60),         # both are over
+    ((5, 90, 17, 90), 5, 60),           # only the kept are
+    ((5, 40, 17, 90), 5, 40),           # neither is: nothing is left out
+    ((3, 9, 0, 0), 0, 0)])              # with no others there is no room
+def test_memory_designs_are_at_most_40_percent_of_both(counts, hard, kept):
+    designs = many(*counts)
+    chosen, spare = S.cap_memory(designs)
+    of_memory = [d for d in chosen if d["leans_on"] == "memory"]
+    for of in (chosen, [d for d in chosen if d["hard"]]):
+        n = sum(d["leans_on"] == "memory" for d in of)
+        assert n <= 0.4 * len(of)
+    assert sum(d["hard"] for d in of_memory) == hard
+    assert len(of_memory) == min(kept, hard + counts[1] - counts[0])
+    # nothing is lost, nothing of another kind is left out, the order stays
+    assert ids([d for d in designs if d in chosen]) == ids(chosen)
+    assert len(chosen) + len(spare) == len(designs)
+    assert all(d["leans_on"] == "memory" for d in spare)
+
+
+def test_the_memory_designs_taken_are_of_many_kinds():
+    designs = many(0, 40, 0, 12)
+    chosen, _ = S.cap_memory(designs)
+    of_memory = [d["kinds"][0] for d in chosen if d["leans_on"] == "memory"]
+    assert len(of_memory) == 8 and len(set(of_memory)) == 7
 
 
 # --- the 1-step check ------------------------------------------------------
@@ -372,6 +425,36 @@ def test_it_never_writes_over_a_file(here, tmp_path):
     with pytest.raises(SystemExit, match="exists"):
         make(here, tmp_path, None)
     assert (tmp_path / "set.jsonl").read_text() == "mine"
+
+
+def test_the_file_is_capped_after_all_checks_and_the_spare_are_kept(
+        here, tmp_path, monkeypatch, capsys):
+    """A design of another kind that fails a check makes no room."""
+    designs = many(0, 6, 0, 7)
+    monkeypatch.setattr(S, "collect", lambda root: designs)
+    monkeypatch.setattr(S, "usable", lambda d, codes: (d, {}))
+    out = make(here, tmp_path, lambda row, *a, **k: {
+        "tier": "NOT_INDUCTIVE" if row["id"] == "r1_otherFalse0"
+        else "INDUCTIVE"})
+    assert len(out.read_text().splitlines()) == 2 + 6 + 4
+    spare = [json.loads(l) for l in Path(
+        str(out)[:-6] + "_memory_designs_kept_aside.jsonl"
+    ).read_text().splitlines()]
+    assert len(spare) == 2 and spare[0]["verilog"]
+    said = capsys.readouterr().out
+    assert "4 of 10 (40%)" in said and "2 more" in said
+
+
+def test_no_file_is_made_while_some_designs_have_no_answer(
+        here, tmp_path, monkeypatch):
+    designs = many(1, 2, 1, 5)
+    designs[0]["leans_on"] = None
+    monkeypatch.setattr(S, "collect", lambda root: designs)
+    monkeypatch.setattr(S, "usable", lambda d, codes: (d, {}))
+    with pytest.raises(SystemExit, match="1 of 7 designs.*leans_on.py --check"):
+        make(here, tmp_path, lambda *a, **k: {"tier": "INDUCTIVE"})
+    assert not (tmp_path / "set.jsonl").exists()
+    make(here, tmp_path, None, "--count")       # counting still works
 
 
 def test_it_says_how_much_of_the_answer_text_is_new(here, tmp_path, capsys):

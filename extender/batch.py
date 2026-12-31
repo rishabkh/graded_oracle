@@ -508,7 +508,8 @@ def retry_section(lesson):
 def run_loop(corpus_rows, executor, *, max_calls, max_gen=MAX_GEN,
              rng=None, on_task=None, on_fixer=None, workers=1,
              on_promote=None, order="shuffle", per_family=3,
-             start_ids=None, prefer_engine_hard=True):
+             start_ids=None, prefer_engine_hard=True,
+             most_from_one_start=None, steps_before=()):
     """The while loop, now a worker pool. `executor(task, corpus_rows) ->
     record` is injectable so tests run without API or sby. `workers`
     threads share one frontier under one lock; the executor runs
@@ -523,7 +524,11 @@ def run_loop(corpus_rows, executor, *, max_calls, max_gen=MAX_GEN,
     2026). With `prefer_engine_hard` (21 Oct 2026) the rows the engine
     could not prove alone go first (engine_rank): the starting rows, unless
     `start_ids` gives their order, and every row that rejoins the frontier;
-    a chased child still goes next. Returns promoted rows."""
+    a chased child still goes next. With `most_from_one_start` (31 Dec 2026)
+    a start whose family took that many steps lets the others go first;
+    `steps_before`: the parent of each step an earlier part of the run took.
+    When every family is at the limit the next in line is grown all the
+    same. Returns promoted rows."""
     rng = rng or random.Random()
     corpus_rows = list(corpus_rows)
     if start_ids:
@@ -553,6 +558,26 @@ def run_loop(corpus_rows, executor, *, max_calls, max_gen=MAX_GEN,
     state = {"calls": 0, "task_seq": 0}
     lock = threading.Lock()
 
+    def first_of(row_id):
+        """The start a design grew from."""
+        parents = {r["id"]: r.get("parent") for r in corpus_rows}
+        while parents.get(row_id):
+            row_id = parents[row_id]
+        return row_id
+
+    steps_of = Counter(first_of(i) for i in steps_before)
+
+    def next_parent():
+        """The next design in line whose start is under the limit, or the
+        next in line. Lock held by caller."""
+        if most_from_one_start:
+            for row in frontier:
+                if row["id"] not in dead_branches and \
+                        steps_of[first_of(row["id"])] < most_from_one_start:
+                    frontier.remove(row)
+                    return row
+        return frontier.popleft()
+
     def rejoin(row):
         """A row goes back in the frontier (join_frontier). Lock held by
         caller."""
@@ -563,12 +588,13 @@ def run_loop(corpus_rows, executor, *, max_calls, max_gen=MAX_GEN,
         while frontier:
             if state["calls"] >= max_calls:
                 return None
-            parent = frontier.popleft()
+            parent = next_parent()
             if parent["id"] in dead_branches:
                 continue
             task = sample_task(rng, parent, corpus_rows)
             if task is None:          # its family has used every kind
                 continue
+            steps_of[first_of(parent["id"])] += 1
             state["task_seq"] += 1
             task["task_id"] = state["task_seq"]
             task["attempt"] = 1
@@ -1087,6 +1113,9 @@ def main(argv=None):
                         "--order depth. Raise it to drive a single lineage "
                         "deep, which is the only way to see whether size "
                         "keeps growing past the generations we have")
+    p.add_argument("--most-from-one-start", type=int, default=None,
+                   metavar="N", help="a start whose family took N steps, those "
+                   "already in the log counted, lets the others go first")
     p.add_argument("--corpus", type=Path, default=CORPUS,
                    help="corpus to read and append to. Point it at a copy "
                         "to run a probe without writing into the corpus the "
@@ -1262,6 +1291,10 @@ def main(argv=None):
     # second check's limit, and the proofs next to the logs (21 Oct 2026:
     # nothing set PROOF_ROOT, so every run's proofs went to the shared
     # runs/ folder and a record's proof_dir was never written)
+    log = Path(distractor.OUT_LOG)
+    steps_before = [json.loads(l).get("parent_id") for l in
+                    log.read_text().splitlines() if l.strip()] \
+        if args.most_from_one_start and log.exists() else []
     before = distractor.PROOF_ROOT, distractor.RECHECK_TIMEOUT_S
     distractor.RECHECK_TIMEOUT_S = args.recheck_timeout_s
     freeze_before = freeze_check.ON
@@ -1284,7 +1317,9 @@ def main(argv=None):
                                 order=args.order, per_family=args.per_family,
                                 start_ids=(args.start.split(",")
                                            if args.start else None),
-                                prefer_engine_hard=prefer)
+                                prefer_engine_hard=prefer,
+                                most_from_one_start=args.most_from_one_start,
+                                steps_before=steps_before)
     finally:
         GRADE_SLOTS = None
         distractor.PROOF_ROOT, distractor.RECHECK_TIMEOUT_S = before

@@ -1,6 +1,7 @@
 """One run's batch (synthlab/done/make_batch.py): what is asked for, what
 happens after a stop, and what is saved (29 Dec 2026). The paid programs
 are stand-ins here."""
+import ast
 import json
 import sys
 import threading
@@ -14,6 +15,7 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "synthlab" / "done"))
 import checks                                                    # noqa: E402
+import leans_on                                                  # noqa: E402
 import make_batch                                                # noqa: E402
 import memory                                                    # noqa: E402
 import sprint                                                    # noqa: E402
@@ -212,6 +214,38 @@ def test_a_batch_is_made_in_two_parts_each_half_steps(run):
     assert Counter(map(memory.kind_is_memory, kinds))[True] == 7
 
 
+def test_a_batch_is_made_with_the_numbers_the_file_itself_has(root,
+                                                               monkeypatch):
+    """31 Dec 2026: the other tests set FIRST themselves, so none saw that
+    the file gave that name to two things, and a run stopped before its
+    first question."""
+    with open(root / make_batch.KINDS, "a") as fh:
+        fh.write("".join(f"\nGadget {i}: does" for i in range(30)))
+    monkeypatch.setattr(sprint, "save", lambda *a: None)
+    monkeypatch.setattr(sprint, "settle", lambda *a: {})
+    monkeypatch.setattr(Fake, "dies_at", None)
+    monkeypatch.setattr(Fake, "score", lambda self: (
+        self.save_batch(), {"tries": 84, "kept": 60, "hard": 9})[1])
+    r = Fake(claim(may_spend=10.66), root)
+    r.go()
+    plan = json.loads((r.work / "plan.json").read_text())
+    assert [len(part) for part in plan["starts"]] == [32, 10]
+    assert len(make_batch._lines(r.starts)) == 42
+    assert len(make_batch._lines(r.steps)) == 42
+
+
+@pytest.mark.parametrize("file", sorted(
+    p.name for p in (ROOT / "synthlab/done").glob("*.py")))
+def test_no_script_gives_one_name_to_two_things(file):
+    tree = ast.parse((ROOT / "synthlab/done" / file).read_text())
+    names = Counter(
+        name for node in tree.body for name in (
+            [node.name] if hasattr(node, "name") else
+            [n.id for t in getattr(node, "targets", [])
+             for n in ast.walk(t) if isinstance(n, ast.Name)]))
+    assert [n for n, k in names.items() if k > 1] == []
+
+
 def test_a_batch_is_half_starts_half_steps_and_fits_its_money():
     """What the pilot's questions cost: a start $0.086, a label $0.0087, a
     step $0.138 without those that add unneeded logic, $0.145 when most add a
@@ -270,6 +304,45 @@ def test_what_an_earlier_run_left_is_checked_beside_the_making(
     r.go()
     assert "checked ['an_earlier_run']" in said
     assert slots == [3, 3, 4, 4]        # one core is its, until it is over
+
+
+def test_what_the_proofs_lean_on_is_asked_once_the_question_is_checked(
+        run, root, monkeypatch):
+    """After the scoring, whose evidence names the facts a HARD design can't
+    do without, and before the batch is saved and judged. What an earlier run
+    got no answer for is asked too, after its own."""
+    asked = "synthlab/done/leans_on.py"
+    r = run()
+    r.go()
+    assert asked not in [c[0] for c in r.calls]
+    monkeypatch.setattr(leans_on, "is_checked", lambda root: True)
+    order = []
+    monkeypatch.setattr(Fake, "score", lambda self: (order.append("score"),
+        self.save_batch(), {"tries": 31, "kept": 22, "hard": 2})[2])
+    monkeypatch.setattr(sprint, "save", lambda *a: order.append("save"))
+
+    class Asks(Fake):
+        def call(self, *cmd, **more):
+            if cmd[0] == asked:
+                order.append("ask")
+                self.calls.append(cmd)
+                assert more["labels"]       # money is kept back for it
+                rows = make_batch._lines(cmd[cmd.index("--designs") + 1])
+                with open(cmd[cmd.index("--out") + 1], "a") as f:
+                    for row in rows[:14]:       # the others are lost
+                        f.write(json.dumps({
+                            "key": row["id"], "leans_on": "other",
+                            "wording": leans_on.wording()}) + "\n")
+                return 0
+            return super().call(*cmd, **more)
+    r = Asks(claim(run="2026-12-30_run7"), root)
+    r.go()
+    mine = {d["id"] for d in make_batch._lines(r.folder() / "designs.jsonl")}
+    before = {d["id"] for d in make_batch._lines(
+        root / f"synthlab/batches/{RUN}/designs.jsonl")}
+    assert order == ["score", *["ask"] * 3, "save"]
+    got = set(leans_on.known(root))
+    assert mine <= got and len(got & before) == 42 - len(mine)
 
 
 def test_a_finished_batch_is_not_made_again(run):
@@ -678,6 +751,19 @@ def test_only_designs_that_may_grow_are_named_as_parents(run):
         {"design": moves_check.key(rows[i]), "ok": ok}
         for i, ok in ((2, False), (3, None), (4, True))])
     assert r.may_grow() == ["d0_004", "d0_005", "d0_006"]
+
+
+def test_a_change_can_limit_the_steps_from_one_start(run, root):
+    sprint._write(root / "synthlab/changes/spread/change.json",
+                  {"what": "w", "why": "y",
+                   "batch": {"most_from_one_start": 3}})
+    for version, said in (([], None), (["spread"], 3)):
+        r = run(run=f"2026-12-30_run{8 + len(version)}", version=version)
+        r.go()
+        grown = [c for c in r.calls if c[0] == "extender/batch.py"]
+        assert grown and all(
+            (c[c.index("--most-from-one-start") + 1] if
+             "--most-from-one-start" in c else None) == said for c in grown)
 
 
 def test_designs_that_stand_still_are_not_grown(run):

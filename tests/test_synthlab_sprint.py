@@ -910,24 +910,43 @@ def test_no_step_of_the_sprint_adds_logic_the_property_does_not_need(
     assert 0.33 < drawn["STORAGE"] < 0.42
 
 
-def test_the_memory_change_makes_most_steps_add_a_memory(tmp_path):
-    name = "add-a-memory-more-often"
-    assert sprint.change_problems(ROOT, name, []) == []
-    drawn = steps_drawn(tmp_path, [name])
-    assert 0.6 < drawn["STORAGE"] < 0.72
-    assert drawn["SUBUNIT"] > drawn["PEER"] > 0.05
+def test_no_change_in_line_asks_for_more_steps_that_add_a_memory(tmp_path):
+    """31 Dec 2026, Rishab: memory designs are to be 30 to 40% of the HARD
+    ones, so add-a-memory-more-often left the line before its first try."""
+    names = [p.parent.name for p in
+             ROOT.glob("synthlab/changes/[!z]*/change.json")]
+    assert "add-a-memory-more-often" not in names
+    usual = steps_drawn(tmp_path, [])["STORAGE"]
+    for name in names:
+        if (sprint._json(ROOT / f"synthlab/changes/{name}/change.json").get(
+                "extender") or {}).get("settings"):
+            assert steps_drawn(tmp_path, [name])["STORAGE"] < usual + 0.03
 
 
-def test_day_1_has_the_four_changes_rishab_chose_in_line():
+def test_the_changes_rishab_chose_are_in_line_in_his_order():
+    """On 31 Dec one more went to the front, and the plain
+    tell-common-reasons behind everything, also what the runs write."""
     all_ = {p.parent.name: sprint._json(p)
             for p in ROOT.glob("synthlab/changes/[!z]*/change.json")}
-    line = sorted((n for n, c in all_.items() if c.get("by") == "Rishab"),
-                  key=lambda n: all_[n]["order"])
-    assert line == ["tell-common-reasons", "show-hard-designs",
-                    "ask-for-bigger-designs", "add-a-memory-more-often"]
-    assert sprint.BASELINES + len(line) == sprint.RUNS_A_DAY
-    assert all(c["order"] > all_[line[-1]]["order"]
-               for c in all_.values() if c.get("by") == "setup")
+    line = sorted(all_, key=lambda n: all_[n].get("order", 10))
+    chosen = [n for n in line if all_[n].get("by") == "Rishab"]
+    first = ["common-reasons-and-quick-proofs", "show-hard-designs",
+             "ask-for-bigger-designs"]
+    assert line[:3] == chosen[:3] == first
+    assert line[-1] == chosen[-1] == "tell-common-reasons"
+
+
+def test_the_quick_proofs_change_is_the_plain_one_and_words_for_both():
+    """It must do all that tell-common-reasons does, and reach both programs."""
+    name = "common-reasons-and-quick-proofs"
+    assert sprint.change_problems(ROOT, name, []) == []
+    ask, batch = sprint.together(ROOT, [name])
+    assert batch == sprint.together(ROOT, ["tell-common-reasons"])[1]
+    assert ask["extender"]["settings"] == sprint.STARTING_SETUP
+    for program in ("initiator", "extender"):
+        assert set(ask[program]) <= {"extra", "settings"}
+        assert "proof must also finish quickly" in ask[program]["extra"]
+    assert not sprint.asking.touches_assume(ask)
 
 
 @pytest.mark.parametrize("change, why", [
