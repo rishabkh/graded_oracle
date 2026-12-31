@@ -1,0 +1,438 @@
+{
+ "row": {
+  "id": "2026-12-31_run4_d1_011",
+  "generation": 1,
+  "parent": "2026-12-31_run4_d0_014",
+  "parent2": null,
+  "source_extension_id": "2026-12-31_08h07m57s_t013",
+  "ext_type": "structural",
+  "move": "STORAGE",
+  "added": "Each VC gains a four-entry ingress FIFO holding raw routes, predecoded destination ports, and payloads, with independent read and write pointers carrying an extra wrap bit. A prefetch register holds the next descriptor while the existing VC engine is occupied.",
+  "content_hash": "172986a0ac2bf40dfc79bb86ad3b15659637434be8a95659dece47c44261c6f4",
+  "top_module": "diagnostic_vc_table",
+  "clock": "clk",
+  "antecedents": [
+   "window"
+  ],
+  "sanity_covers": [
+   "window && (vc_state[0] == VC_ROUTING) && (vc_state[1] == VC_ROUTING)",
+   "window && (vc_state[0] == VC_WAITING) && (deadline[0] == 16'd1)",
+   "window && (vc_state[0] == VC_ACTIVE) && (vc_state[1] == VC_ACTIVE)"
+  ],
+  "verilog": "module diagnostic_vc_table #(\n    parameter integer VC_COUNT = 2,\n    parameter integer PORT_COUNT = 2,\nparameter integer DATA_WIDTH = 16,\nparameter integer QUEUE_DEPTH = 4\n) (\n    input  wire                           clk,\n    input  wire                           i_ce,\n    input  wire                           scope_begin,\n    input  wire                           scope_end,\n\n    input  wire [VC_COUNT-1:0]            in_valid,\n    output wire [VC_COUNT-1:0]            in_ready,\n    input  wire [VC_COUNT*16-1:0]         in_route,\n    input  wire [VC_COUNT*DATA_WIDTH-1:0] in_data,\n\n    output wire [VC_COUNT-1:0]            out_valid,\n    input  wire [VC_COUNT-1:0]            out_ready,\n    output wire [VC_COUNT*16-1:0]         out_port,\n    output wire [VC_COUNT*16-1:0]         out_vc,\noutput wire [VC_COUNT*DATA_WIDTH-1:0] out_data,\noutput wire [VC_COUNT*16-1:0]         out_route,\noutput wire [VC_COUNT*($clog2(QUEUE_DEPTH)+2)-1:0] pending_count\n);\n    // Supported configuration: 2 <= VC_COUNT <= 16,\n    // 1 <= PORT_COUNT <= 16, and DATA_WIDTH >= 1.\n    // All external array ports are flattened packed vectors.\n    // Entry e occupies the slice starting at e times its field width.\n    // Transfers and all state updates use the common clock enable.\n    localparam [15:0] PORT_MODULUS = PORT_COUNT;\n    localparam [1:0] VC_IDLE    = 2'd0;\n    localparam [1:0] VC_ROUTING = 2'd1;\n    localparam [1:0] VC_WAITING = 2'd2;\n    localparam [1:0] VC_ACTIVE  = 2'd3;\n\n// QUEUE_DEPTH is a power of two; each VC has an independent queue.\nlocalparam integer QUEUE_INDEX_BITS = $clog2(QUEUE_DEPTH);\nlocalparam integer QUEUE_PTR_BITS = QUEUE_INDEX_BITS + 1;\nlocalparam [QUEUE_PTR_BITS-1:0] QUEUE_WRAP = QUEUE_DEPTH;\nreg [15:0] queue_route [0:VC_COUNT-1][0:QUEUE_DEPTH-1];\nreg [15:0] queue_port [0:VC_COUNT-1][0:QUEUE_DEPTH-1];\nreg [DATA_WIDTH-1:0] queue_data [0:VC_COUNT-1][0:QUEUE_DEPTH-1];\nreg [QUEUE_PTR_BITS-1:0] queue_rd [0:VC_COUNT-1];\nreg [QUEUE_PTR_BITS-1:0] queue_wr [0:VC_COUNT-1];\nwire [QUEUE_PTR_BITS-1:0] queue_level [0:VC_COUNT-1];\nwire [VC_COUNT-1:0] queue_empty, queue_full;\nwire [VC_COUNT-1:0] queue_push, queue_pop, launch;\nreg [VC_COUNT-1:0] prefetch_valid;\nreg [15:0] prefetch_route [0:VC_COUNT-1], prefetch_port [0:VC_COUNT-1];\nreg [DATA_WIDTH-1:0] prefetch_data [0:VC_COUNT-1];\nreg [15:0] target_port [0:VC_COUNT-1];\nwire [QUEUE_PTR_BITS:0] pending_words [0:VC_COUNT-1];\n\n    reg [1:0] vc_state [0:VC_COUNT-1];\n    reg [15:0] deadline [0:VC_COUNT-1];\n    reg [15:0] route_header [0:VC_COUNT-1];\n    reg [15:0] computed_port [0:VC_COUNT-1];\n    reg [15:0] assigned_vc [0:VC_COUNT-1];\n    reg [DATA_WIDTH-1:0] payload [0:VC_COUNT-1];\n    reg window;\n\n    initial window = 1'b0;\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            if (scope_end)\n                window <= 1'b0;\n            else if (scope_begin)\n                window <= 1'b1;\n        end\n    end\n\n    genvar entry;\n    generate\n        for (entry = 0; entry < VC_COUNT; entry = entry + 1) begin : vc_entry\n            localparam [15:0] DEDICATED_VC = entry;\ninteger slot;\n\n            initial begin\n                vc_state[entry] = VC_IDLE;\n                deadline[entry] = 16'd0;\n                route_header[entry] = 16'd0;\n                computed_port[entry] = 16'd0;\n                assigned_vc[entry] = 16'd0;\n                payload[entry] = {DATA_WIDTH{1'b0}};\nqueue_rd[entry] = {QUEUE_PTR_BITS{1'b0}};\nqueue_wr[entry] = {QUEUE_PTR_BITS{1'b0}};\nprefetch_valid[entry] = 1'b0;\nprefetch_route[entry] = 16'd0;\nprefetch_port[entry] = 16'd0;\nprefetch_data[entry] = {DATA_WIDTH{1'b0}};\ntarget_port[entry] = 16'd0;\nfor (slot = 0; slot < QUEUE_DEPTH; slot = slot + 1) begin\n    queue_route[entry][slot] = 16'd0;\n    queue_port[entry][slot] = 16'd0;\n    queue_data[entry][slot] = {DATA_WIDTH{1'b0}};\nend\n            end\n\nassign queue_empty[entry] = (queue_wr[entry] == queue_rd[entry]);\nassign queue_full[entry] =\n    (queue_wr[entry] == (queue_rd[entry] ^ QUEUE_WRAP));\nassign queue_level[entry] = queue_wr[entry] - queue_rd[entry];\nassign queue_push[entry] = in_valid[entry] && in_ready[entry];\nassign launch[entry] = i_ce && prefetch_valid[entry]\n                     && (vc_state[entry] == VC_IDLE);\nassign queue_pop[entry] = i_ce && !queue_empty[entry]\n                        && (!prefetch_valid[entry] || launch[entry]);\nassign in_ready[entry] = i_ce && !queue_full[entry];\n            assign out_valid[entry] = i_ce\n                                    && (vc_state[entry] == VC_ACTIVE);\n            assign out_port[entry*16 +: 16] = computed_port[entry];\n            assign out_vc[entry*16 +: 16] = assigned_vc[entry];\n            assign out_data[entry*DATA_WIDTH +: DATA_WIDTH] = payload[entry];\nassign out_route[entry*16 +: 16] = route_header[entry];\nassign pending_words[entry] = {1'b0, queue_level[entry]}\n    + prefetch_valid[entry] + (vc_state[entry] != VC_IDLE);\nassign pending_count[entry*(QUEUE_PTR_BITS+1) +: (QUEUE_PTR_BITS+1)]\n    = pending_words[entry];\n\nalways @(posedge clk) begin\n    if (i_ce) begin\n        if (queue_push[entry]) begin\n            queue_route[entry][queue_wr[entry][QUEUE_INDEX_BITS-1:0]] <=\n                in_route[entry*16 +: 16];\n            queue_port[entry][queue_wr[entry][QUEUE_INDEX_BITS-1:0]] <=\n                in_route[entry*16 +: 16] % PORT_MODULUS;\n            queue_data[entry][queue_wr[entry][QUEUE_INDEX_BITS-1:0]] <=\n                in_data[entry*DATA_WIDTH +: DATA_WIDTH];\n            queue_wr[entry] <= queue_wr[entry] + 1'b1;\n        end\n        if (queue_pop[entry]) begin\n            prefetch_route[entry] <=\n                queue_route[entry][queue_rd[entry][QUEUE_INDEX_BITS-1:0]];\n            prefetch_port[entry] <=\n                queue_port[entry][queue_rd[entry][QUEUE_INDEX_BITS-1:0]];\n            prefetch_data[entry] <=\n                queue_data[entry][queue_rd[entry][QUEUE_INDEX_BITS-1:0]];\n            prefetch_valid[entry] <= 1'b1;\n            queue_rd[entry] <= queue_rd[entry] + 1'b1;\n        end else if (launch[entry])\n            prefetch_valid[entry] <= 1'b0;\n    end\nend\n\n            always @(posedge clk) begin\n                if (i_ce) begin\n                    case (vc_state[entry])\n                        VC_IDLE: begin\nif (launch[entry]) begin\n    route_header[entry] <= prefetch_route[entry];\n    payload[entry] <= prefetch_data[entry];\n    target_port[entry] <= prefetch_port[entry];\n    computed_port[entry] <= 16'd0;\n    deadline[entry] <= prefetch_port[entry] + 16'd2;\n                                vc_state[entry] <= VC_ROUTING;\n                            end\n                        end\n\n                        VC_ROUTING: begin\n                            deadline[entry] <= deadline[entry] - 16'd1;\n// Advance the port selector one position per setup cycle.\nif (computed_port[entry] == target_port[entry])\n    vc_state[entry] <= VC_WAITING;\nelse\n    computed_port[entry] <= computed_port[entry] + 16'd1;\n                        end\n\n                        VC_WAITING: begin\n                            assigned_vc[entry] <= DEDICATED_VC;\n                            deadline[entry] <= deadline[entry] - 16'd1;\n                            vc_state[entry] <= VC_ACTIVE;\n                        end\n\n                        VC_ACTIVE: begin\n                            // Retain the word until the output handshake.\n                            if (out_ready[entry])\n                                vc_state[entry] <= VC_IDLE;\n                        end\n                    endcase\n                end\n            end\n        end\n    endgenerate\n\n    // One property: neither monitored routing operation may have\n    // an expired deadline while the diagnostic window is open.\n    always @(posedge clk) begin\n        if (window) begin\n            assert (\n                ((vc_state[0] == VC_IDLE)\n                 || (vc_state[0] == VC_ACTIVE)\n                 || (deadline[0] != 16'd0))\n                &&\n                ((vc_state[1] == VC_IDLE)\n                 || (vc_state[1] == VC_ACTIVE)\n                 || (deadline[1] != 16'd0))\n            );\n        end\n    end\nendmodule\n",
+  "property": [
+   "((vc_state[0] == VC_IDLE)\n                 || (vc_state[0] == VC_ACTIVE)\n                 || (deadline[0] != 16'd0))\n                &&\n                ((vc_state[1] == VC_IDLE)\n                 || (vc_state[1] == VC_ACTIVE)\n                 || (deadline[1] != 16'd0))"
+  ],
+  "invariants": [
+   "deadline[0] == ((vc_state[0] == VC_ROUTING) ? (target_port[0] + 16'd2 - computed_port[0]) : ((vc_state[0] == VC_WAITING) ? 16'd1 : 16'd0))",
+   "deadline[1] == ((vc_state[1] == VC_ROUTING) ? (target_port[1] + 16'd2 - computed_port[1]) : ((vc_state[1] == VC_WAITING) ? 16'd1 : 16'd0))",
+   "computed_port[0] < PORT_COUNT",
+   "computed_port[1] < PORT_COUNT",
+   "assigned_vc[0] < VC_COUNT",
+   "assigned_vc[1] < VC_COUNT",
+   "queue_port[0][0] < PORT_COUNT",
+   "queue_port[0][1] < PORT_COUNT",
+   "queue_port[0][2] < PORT_COUNT",
+   "queue_port[0][3] < PORT_COUNT",
+   "queue_port[1][0] < PORT_COUNT",
+   "queue_port[1][1] < PORT_COUNT",
+   "queue_port[1][2] < PORT_COUNT",
+   "queue_port[1][3] < PORT_COUNT",
+   "prefetch_port[0] < PORT_COUNT",
+   "prefetch_port[1] < PORT_COUNT",
+   "target_port[0] < PORT_COUNT",
+   "target_port[1] < PORT_COUNT",
+   "(vc_state[0] != VC_ROUTING) || (computed_port[0] <= target_port[0])",
+   "(vc_state[1] != VC_ROUTING) || (computed_port[1] <= target_port[1])"
+  ],
+  "metrics": {
+   "state_bits": 480,
+   "coi_ratio": 0.204,
+   "pdr_wall_s": null,
+   "engine_alone": "not_tried",
+   "without_main_s": 301.82610475799993,
+   "clause_count": 20,
+   "invariant_templates": [
+    "id [ N ] == ( ( id [ N ] == id ) ? ( id [ N ] + N - id [ N ] ) : ( ( id [ N ] == id ) ? N : N ) )",
+    "id [ N ] == ( ( id [ N ] == id ) ? ( id [ N ] + N - id [ N ] ) : ( ( id [ N ] == id ) ? N : N ) )",
+    "id [ N ] < id",
+    "id [ N ] < id",
+    "id [ N ] < id",
+    "id [ N ] < id",
+    "id [ N ] [ N ] < id",
+    "id [ N ] [ N ] < id",
+    "id [ N ] [ N ] < id",
+    "id [ N ] [ N ] < id",
+    "id [ N ] [ N ] < id",
+    "id [ N ] [ N ] < id",
+    "id [ N ] [ N ] < id",
+    "id [ N ] [ N ] < id",
+    "id [ N ] < id",
+    "id [ N ] < id",
+    "id [ N ] < id",
+    "id [ N ] < id",
+    "( id [ N ] != id ) || ( id [ N ] <= id [ N ] )",
+    "( id [ N ] != id ) || ( id [ N ] <= id [ N ] )"
+   ]
+  },
+  "invariants_compact": [
+   "deadline[0] == ((vc_state[0] == VC_ROUTING) ? (target_port[0] + 16'd2 - computed_port[0]) : ((vc_state[0] == VC_WAITING) ? 16'd1 : 16'd0))",
+   "deadline[1] == ((vc_state[1] == VC_ROUTING) ? (target_port[1] + 16'd2 - computed_port[1]) : ((vc_state[1] == VC_WAITING) ? 16'd1 : 16'd0))",
+   "computed_port[0] < PORT_COUNT",
+   "computed_port[1] < PORT_COUNT",
+   "assigned_vc[0] < VC_COUNT",
+   "assigned_vc[1] < VC_COUNT",
+   "forall k in 0..1, m in 0..3: queue_port[k][m] < PORT_COUNT",
+   "forall k in 0..1: prefetch_port[k] < PORT_COUNT",
+   "forall k in 0..1: target_port[k] < PORT_COUNT",
+   "forall k in 0..1: (vc_state[k] != VC_ROUTING) || (computed_port[k] <= target_port[k])"
+  ]
+ },
+ "record": {
+  "extension_id": "2026-12-31_08h07m57s_t013",
+  "ext_type": "structural",
+  "move": "STORAGE",
+  "k": 1,
+  "parent_id": "2026-12-31_run4_d0_014",
+  "parent2_id": null,
+  "batch_task": 13,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "9933e38de688",
+  "usage": {
+   "input": 11393,
+   "output": 17720
+  },
+  "new_state": "Each VC gains a four-entry ingress FIFO holding raw routes, predecoded destination ports, and payloads, with independent read and write pointers carrying an extra wrap bit. A prefetch register holds the next descriptor while the existing VC engine is occupied. target_port holds the launched destination and controls the existing computed_port walk and routing-to-waiting transition; prefetch_port initializes the existing deadline. Buffered routes and payloads feed route_header and payload. New outputs expose the accepted route and total pending work. All new registers use initial initialization and the existing enable-qualified positive-edge clocking style.",
+  "coupling": "While a VC is routing, its deadline equals the distance from computed_port to the buffered target_port plus two, and computed_port never exceeds that target.",
+  "induction_gap": "Take the default configuration with window=1, both vc_state entries VC_IDLE, and both deadlines, computed ports, and assigned VCs zero. Set all queue pointers and queue words to zero, prefetch_valid[0]=1, prefetch_port[0]=16'hfffe, and all other new registers zero. Every parent invariant holds. With i_ce=0 this state persists indefinitely and the existing assertion passes, including throughout a twenty-step induction prefix. On one enabled cycle VC zero launches: its 16-bit deadline becomes 16'hfffe + 16'd2 = 16'd0 and its state becomes VC_ROUTING. The existing assertion fails at the next sample while window remains open. This state is unreachable because prefetch_port can only receive a bounded predecoded queue destination.",
+  "why_parent_insufficient": "Both parent deadline equalities hold in the proposed starting state because both VCs are idle. The four parent port and VC bounds also hold, but constrain neither queued destination words nor the prefetch and target registers. Consequently they cannot establish that launching a buffered descriptor initializes a nonzero deadline. The added stored-port bounds propagate through prefetch_port and target_port; the distance equality and selector-order fact then establish the routing deadline.",
+  "patch": "@@ parameter integer PORT_COUNT = 2, @@\n- parameter integer DATA_WIDTH = 16\n+ parameter integer DATA_WIDTH = 16,\n+ parameter integer QUEUE_DEPTH = 4\n@@ output wire [VC_COUNT*16-1:0]         out_vc, @@\n- output wire [VC_COUNT*DATA_WIDTH-1:0] out_data\n+ output wire [VC_COUNT*DATA_WIDTH-1:0] out_data,\n+ output wire [VC_COUNT*16-1:0]         out_route,\n+ output wire [VC_COUNT*($clog2(QUEUE_DEPTH)+2)-1:0] pending_count\n@@ localparam [1:0] VC_ACTIVE  = 2'd3; @@\n+ \n+ // QUEUE_DEPTH is a power of two; each VC has an independent queue.\n+ localparam integer QUEUE_INDEX_BITS = $clog2(QUEUE_DEPTH);\n+ localparam integer QUEUE_PTR_BITS = QUEUE_INDEX_BITS + 1;\n+ localparam [QUEUE_PTR_BITS-1:0] QUEUE_WRAP = QUEUE_DEPTH;\n+ reg [15:0] queue_route [0:VC_COUNT-1][0:QUEUE_DEPTH-1];\n+ reg [15:0] queue_port [0:VC_COUNT-1][0:QUEUE_DEPTH-1];\n+ reg [DATA_WIDTH-1:0] queue_data [0:VC_COUNT-1][0:QUEUE_DEPTH-1];\n+ reg [QUEUE_PTR_BITS-1:0] queue_rd [0:VC_COUNT-1];\n+ reg [QUEUE_PTR_BITS-1:0] queue_wr [0:VC_COUNT-1];\n+ wire [QUEUE_PTR_BITS-1:0] queue_level [0:VC_COUNT-1];\n+ wire [VC_COUNT-1:0] queue_empty, queue_full;\n+ wire [VC_COUNT-1:0] queue_push, queue_pop, launch;\n+ reg [VC_COUNT-1:0] prefetch_valid;\n+ reg [15:0] prefetch_route [0:VC_COUNT-1], prefetch_port [0:VC_COUNT-1];\n+ reg [DATA_WIDTH-1:0] prefetch_data [0:VC_COUNT-1];\n+ reg [15:0] target_port [0:VC_COUNT-1];\n+ wire [QUEUE_PTR_BITS:0] pending_words [0:VC_COUNT-1];\n@@ localparam [15:0] DEDICATED_VC = entry; @@\n+ integer slot;\n@@ payload[entry] = {DATA_WIDTH{1'b0}}; @@\n+ queue_rd[entry] = {QUEUE_PTR_BITS{1'b0}};\n+ queue_wr[entry] = {QUEUE_PTR_BITS{1'b0}};\n+ prefetch_valid[entry] = 1'b0;\n+ prefetch_route[entry] = 16'd0;\n+ prefetch_port[entry] = 16'd0;\n+ prefetch_data[entry] = {DATA_WIDTH{1'b0}};\n+ target_port[entry] = 16'd0;\n+ for (slot = 0; slot < QUEUE_DEPTH; slot = slot + 1) begin\n+     queue_route[entry][slot] = 16'd0;\n+     queue_port[entry][slot] = 16'd0;\n+     queue_data[entry][slot] = {DATA_WIDTH{1'b0}};\n+ end\n= end\n- assign in_ready[entry] = i_ce\n-                        && (vc_state[entry] == VC_IDLE);\n+ assign queue_empty[entry] = (queue_wr[entry] == queue_rd[entry]);\n+ assign queue_full[entry] =\n+     (queue_wr[entry] == (queue_rd[entry] ^ QUEUE_WRAP));\n+ assign queue_level[entry] = queue_wr[entry] - queue_rd[entry];\n+ assign queue_push[entry] = in_valid[entry] && in_ready[entry];\n+ assign launch[entry] = i_ce && prefetch_valid[entry]\n+                      && (vc_state[entry] == VC_IDLE);\n+ assign queue_pop[entry] = i_ce && !queue_empty[entry]\n+                         && (!prefetch_valid[entry] || launch[entry]);\n+ assign in_ready[entry] = i_ce && !queue_full[entry];\n@@ assign out_data[entry*DATA_WIDTH +: DATA_WIDTH] = payload[entry]; @@\n+ assign out_route[entry*16 +: 16] = route_header[entry];\n+ assign pending_words[entry] = {1'b0, queue_level[entry]}\n+     + prefetch_valid[entry] + (vc_state[entry] != VC_IDLE);\n+ assign pending_count[entry*(QUEUE_PTR_BITS+1) +: (QUEUE_PTR_BITS+1)]\n+     = pending_words[entry];\n+ \n+ always @(posedge clk) begin\n+     if (i_ce) begin\n+         if (queue_push[entry]) begin\n+             queue_route[entry][queue_wr[entry][QUEUE_INDEX_BITS-1:0]] <=\n+                 in_route[entry*16 +: 16];\n+             queue_port[entry][queue_wr[entry][QUEUE_INDEX_BITS-1:0]] <=\n+                 in_route[entry*16 +: 16] % PORT_MODULUS;\n+             queue_data[entry][queue_wr[entry][QUEUE_INDEX_BITS-1:0]] <=\n+                 in_data[entry*DATA_WIDTH +: DATA_WIDTH];\n+             queue_wr[entry] <= queue_wr[entry] + 1'b1;\n+         end\n+         if (queue_pop[entry]) begin\n+             prefetch_route[entry] <=\n+                 queue_route[entry][queue_rd[entry][QUEUE_INDEX_BITS-1:0]];\n+             prefetch_port[entry] <=\n+                 queue_port[entry][queue_rd[entry][QUEUE_INDEX_BITS-1:0]];\n+             prefetch_data[entry] <=\n+                 queue_data[entry][queue_rd[entry][QUEUE_INDEX_BITS-1:0]];\n+             prefetch_valid[entry] <= 1'b1;\n+             queue_rd[entry] <= queue_rd[entry] + 1'b1;\n+         end else if (launch[entry])\n+             prefetch_valid[entry] <= 1'b0;\n+     end\n+ end\n@@ case (vc_state[entry]) @@\n= VC_IDLE: begin\n- if (in_valid[entry]) begin\n- route_header[entry] <= in_route[entry*16 +: 16];\n- payload[entry] <= in_data[entry*DATA_WIDTH +: DATA_WIDTH];\n- deadline[entry] <= 16'd2;\n+ if (launch[entry]) begin\n+     route_header[entry] <= prefetch_route[entry];\n+     payload[entry] <= prefetch_data[entry];\n+     target_port[entry] <= prefetch_port[entry];\n+     computed_port[entry] <= 16'd0;\n+     deadline[entry] <= prefetch_port[entry] + 16'd2;\n= vc_state[entry] <= VC_ROUTING;\n@@ VC_ROUTING: begin @@\n- computed_port[entry] <= route_header[entry]\n-                       % PORT_MODULUS;\n= deadline[entry] <= deadline[entry] - 16'd1;\n- vc_state[entry] <= VC_WAITING;\n+ // Advance the port selector one position per setup cycle.\n+ if (computed_port[entry] == target_port[entry])\n+     vc_state[entry] <= VC_WAITING;\n+ else\n+     computed_port[entry] <= computed_port[entry] + 16'd1;",
+  "dispositions": [
+   {
+    "reason": "Routing now walks sequentially to the buffered destination instead of always taking one routing cycle.",
+    "status": "superseded",
+    "clause": "deadline[0] == ((vc_state[0] == VC_ROUTING) ? 16'd2 : ((vc_state[0] == VC_WAITING) ? 16'd1 : 16'd0))",
+    "replaced_by": [
+     "deadline[0] == ((vc_state[0] == VC_ROUTING) ? (target_port[0] + 16'd2 - computed_port[0]) : ((vc_state[0] == VC_WAITING) ? 16'd1 : 16'd0))",
+     "forall k in 0..1: (vc_state[k] != VC_ROUTING) || (computed_port[k] <= target_port[k])",
+     "forall k in 0..1: target_port[k] < PORT_COUNT"
+    ]
+   },
+   {
+    "reason": "Routing now walks sequentially to the buffered destination instead of always taking one routing cycle.",
+    "status": "superseded",
+    "clause": "deadline[1] == ((vc_state[1] == VC_ROUTING) ? 16'd2 : ((vc_state[1] == VC_WAITING) ? 16'd1 : 16'd0))",
+    "replaced_by": [
+     "deadline[1] == ((vc_state[1] == VC_ROUTING) ? (target_port[1] + 16'd2 - computed_port[1]) : ((vc_state[1] == VC_WAITING) ? 16'd1 : 16'd0))",
+     "forall k in 0..1: (vc_state[k] != VC_ROUTING) || (computed_port[k] <= target_port[k])",
+     "forall k in 0..1: target_port[k] < PORT_COUNT"
+    ]
+   },
+   {
+    "reason": "The sequential selector remains within the supported port range.",
+    "status": "kept",
+    "clause": "computed_port[0] < PORT_COUNT",
+    "replaced_by": []
+   },
+   {
+    "reason": "The sequential selector remains within the supported port range.",
+    "status": "kept",
+    "clause": "computed_port[1] < PORT_COUNT",
+    "replaced_by": []
+   },
+   {
+    "reason": "Dedicated VC assignment is unchanged.",
+    "status": "kept",
+    "clause": "assigned_vc[0] < VC_COUNT",
+    "replaced_by": []
+   },
+   {
+    "reason": "Dedicated VC assignment is unchanged.",
+    "status": "kept",
+    "clause": "assigned_vc[1] < VC_COUNT",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "out_valid[0] && out_ready[0]",
+    "held": "pending_words[0]",
+    "inputs": [
+     {
+      "offer": "i_ce && in_valid[0]",
+      "ready": "in_ready[0]"
+     }
+    ],
+    "flush": "",
+    "name": "VC zero buffered requests"
+   },
+   {
+    "delivered": "out_valid[1] && out_ready[1]",
+    "held": "pending_words[1]",
+    "inputs": [
+     {
+      "offer": "i_ce && in_valid[1]",
+      "ready": "in_ready[1]"
+     }
+    ],
+    "flush": "",
+    "name": "VC one buffered requests"
+   }
+  ],
+  "invariants": [
+   "deadline[0] == ((vc_state[0] == VC_ROUTING) ? (target_port[0] + 16'd2 - computed_port[0]) : ((vc_state[0] == VC_WAITING) ? 16'd1 : 16'd0))",
+   "deadline[1] == ((vc_state[1] == VC_ROUTING) ? (target_port[1] + 16'd2 - computed_port[1]) : ((vc_state[1] == VC_WAITING) ? 16'd1 : 16'd0))",
+   "computed_port[0] < PORT_COUNT",
+   "computed_port[1] < PORT_COUNT",
+   "assigned_vc[0] < VC_COUNT",
+   "assigned_vc[1] < VC_COUNT",
+   "queue_port[0][0] < PORT_COUNT",
+   "queue_port[0][1] < PORT_COUNT",
+   "queue_port[0][2] < PORT_COUNT",
+   "queue_port[0][3] < PORT_COUNT",
+   "queue_port[1][0] < PORT_COUNT",
+   "queue_port[1][1] < PORT_COUNT",
+   "queue_port[1][2] < PORT_COUNT",
+   "queue_port[1][3] < PORT_COUNT",
+   "prefetch_port[0] < PORT_COUNT",
+   "prefetch_port[1] < PORT_COUNT",
+   "target_port[0] < PORT_COUNT",
+   "target_port[1] < PORT_COUNT",
+   "(vc_state[0] != VC_ROUTING) || (computed_port[0] <= target_port[0])",
+   "(vc_state[1] != VC_ROUTING) || (computed_port[1] <= target_port[1])"
+  ],
+  "invariants_compact": [
+   "deadline[0] == ((vc_state[0] == VC_ROUTING) ? (target_port[0] + 16'd2 - computed_port[0]) : ((vc_state[0] == VC_WAITING) ? 16'd1 : 16'd0))",
+   "deadline[1] == ((vc_state[1] == VC_ROUTING) ? (target_port[1] + 16'd2 - computed_port[1]) : ((vc_state[1] == VC_WAITING) ? 16'd1 : 16'd0))",
+   "computed_port[0] < PORT_COUNT",
+   "computed_port[1] < PORT_COUNT",
+   "assigned_vc[0] < VC_COUNT",
+   "assigned_vc[1] < VC_COUNT",
+   "forall k in 0..1, m in 0..3: queue_port[k][m] < PORT_COUNT",
+   "forall k in 0..1: prefetch_port[k] < PORT_COUNT",
+   "forall k in 0..1: target_port[k] < PORT_COUNT",
+   "forall k in 0..1: (vc_state[k] != VC_ROUTING) || (computed_port[k] <= target_port[k])"
+  ],
+  "child_verilog": "module diagnostic_vc_table #(\n    parameter integer VC_COUNT = 2,\n    parameter integer PORT_COUNT = 2,\nparameter integer DATA_WIDTH = 16,\nparameter integer QUEUE_DEPTH = 4\n) (\n    input  wire                           clk,\n    input  wire                           i_ce,\n    input  wire                           scope_begin,\n    input  wire                           scope_end,\n\n    input  wire [VC_COUNT-1:0]            in_valid,\n    output wire [VC_COUNT-1:0]            in_ready,\n    input  wire [VC_COUNT*16-1:0]         in_route,\n    input  wire [VC_COUNT*DATA_WIDTH-1:0] in_data,\n\n    output wire [VC_COUNT-1:0]            out_valid,\n    input  wire [VC_COUNT-1:0]            out_ready,\n    output wire [VC_COUNT*16-1:0]         out_port,\n    output wire [VC_COUNT*16-1:0]         out_vc,\noutput wire [VC_COUNT*DATA_WIDTH-1:0] out_data,\noutput wire [VC_COUNT*16-1:0]         out_route,\noutput wire [VC_COUNT*($clog2(QUEUE_DEPTH)+2)-1:0] pending_count\n);\n    // Supported configuration: 2 <= VC_COUNT <= 16,\n    // 1 <= PORT_COUNT <= 16, and DATA_WIDTH >= 1.\n    // All external array ports are flattened packed vectors.\n    // Entry e occupies the slice starting at e times its field width.\n    // Transfers and all state updates use the common clock enable.\n    localparam [15:0] PORT_MODULUS = PORT_COUNT;\n    localparam [1:0] VC_IDLE    = 2'd0;\n    localparam [1:0] VC_ROUTING = 2'd1;\n    localparam [1:0] VC_WAITING = 2'd2;\n    localparam [1:0] VC_ACTIVE  = 2'd3;\n\n// QUEUE_DEPTH is a power of two; each VC has an independent queue.\nlocalparam integer QUEUE_INDEX_BITS = $clog2(QUEUE_DEPTH);\nlocalparam integer QUEUE_PTR_BITS = QUEUE_INDEX_BITS + 1;\nlocalparam [QUEUE_PTR_BITS-1:0] QUEUE_WRAP = QUEUE_DEPTH;\nreg [15:0] queue_route [0:VC_COUNT-1][0:QUEUE_DEPTH-1];\nreg [15:0] queue_port [0:VC_COUNT-1][0:QUEUE_DEPTH-1];\nreg [DATA_WIDTH-1:0] queue_data [0:VC_COUNT-1][0:QUEUE_DEPTH-1];\nreg [QUEUE_PTR_BITS-1:0] queue_rd [0:VC_COUNT-1];\nreg [QUEUE_PTR_BITS-1:0] queue_wr [0:VC_COUNT-1];\nwire [QUEUE_PTR_BITS-1:0] queue_level [0:VC_COUNT-1];\nwire [VC_COUNT-1:0] queue_empty, queue_full;\nwire [VC_COUNT-1:0] queue_push, queue_pop, launch;\nreg [VC_COUNT-1:0] prefetch_valid;\nreg [15:0] prefetch_route [0:VC_COUNT-1], prefetch_port [0:VC_COUNT-1];\nreg [DATA_WIDTH-1:0] prefetch_data [0:VC_COUNT-1];\nreg [15:0] target_port [0:VC_COUNT-1];\nwire [QUEUE_PTR_BITS:0] pending_words [0:VC_COUNT-1];\n\n    reg [1:0] vc_state [0:VC_COUNT-1];\n    reg [15:0] deadline [0:VC_COUNT-1];\n    reg [15:0] route_header [0:VC_COUNT-1];\n    reg [15:0] computed_port [0:VC_COUNT-1];\n    reg [15:0] assigned_vc [0:VC_COUNT-1];\n    reg [DATA_WIDTH-1:0] payload [0:VC_COUNT-1];\n    reg window;\n\n    initial window = 1'b0;\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            if (scope_end)\n                window <= 1'b0;\n            else if (scope_begin)\n                window <= 1'b1;\n        end\n    end\n\n    genvar entry;\n    generate\n        for (entry = 0; entry < VC_COUNT; entry = entry + 1) begin : vc_entry\n            localparam [15:0] DEDICATED_VC = entry;\ninteger slot;\n\n            initial begin\n                vc_state[entry] = VC_IDLE;\n                deadline[entry] = 16'd0;\n                route_header[entry] = 16'd0;\n                computed_port[entry] = 16'd0;\n                assigned_vc[entry] = 16'd0;\n                payload[entry] = {DATA_WIDTH{1'b0}};\nqueue_rd[entry] = {QUEUE_PTR_BITS{1'b0}};\nqueue_wr[entry] = {QUEUE_PTR_BITS{1'b0}};\nprefetch_valid[entry] = 1'b0;\nprefetch_route[entry] = 16'd0;\nprefetch_port[entry] = 16'd0;\nprefetch_data[entry] = {DATA_WIDTH{1'b0}};\ntarget_port[entry] = 16'd0;\nfor (slot = 0; slot < QUEUE_DEPTH; slot = slot + 1) begin\n    queue_route[entry][slot] = 16'd0;\n    queue_port[entry][slot] = 16'd0;\n    queue_data[entry][slot] = {DATA_WIDTH{1'b0}};\nend\n            end\n\nassign queue_empty[entry] = (queue_wr[entry] == queue_rd[entry]);\nassign queue_full[entry] =\n    (queue_wr[entry] == (queue_rd[entry] ^ QUEUE_WRAP));\nassign queue_level[entry] = queue_wr[entry] - queue_rd[entry];\nassign queue_push[entry] = in_valid[entry] && in_ready[entry];\nassign launch[entry] = i_ce && prefetch_valid[entry]\n                     && (vc_state[entry] == VC_IDLE);\nassign queue_pop[entry] = i_ce && !queue_empty[entry]\n                        && (!prefetch_valid[entry] || launch[entry]);\nassign in_ready[entry] = i_ce && !queue_full[entry];\n            assign out_valid[entry] = i_ce\n                                    && (vc_state[entry] == VC_ACTIVE);\n            assign out_port[entry*16 +: 16] = computed_port[entry];\n            assign out_vc[entry*16 +: 16] = assigned_vc[entry];\n            assign out_data[entry*DATA_WIDTH +: DATA_WIDTH] = payload[entry];\nassign out_route[entry*16 +: 16] = route_header[entry];\nassign pending_words[entry] = {1'b0, queue_level[entry]}\n    + prefetch_valid[entry] + (vc_state[entry] != VC_IDLE);\nassign pending_count[entry*(QUEUE_PTR_BITS+1) +: (QUEUE_PTR_BITS+1)]\n    = pending_words[entry];\n\nalways @(posedge clk) begin\n    if (i_ce) begin\n        if (queue_push[entry]) begin\n            queue_route[entry][queue_wr[entry][QUEUE_INDEX_BITS-1:0]] <=\n                in_route[entry*16 +: 16];\n            queue_port[entry][queue_wr[entry][QUEUE_INDEX_BITS-1:0]] <=\n                in_route[entry*16 +: 16] % PORT_MODULUS;\n            queue_data[entry][queue_wr[entry][QUEUE_INDEX_BITS-1:0]] <=\n                in_data[entry*DATA_WIDTH +: DATA_WIDTH];\n            queue_wr[entry] <= queue_wr[entry] + 1'b1;\n        end\n        if (queue_pop[entry]) begin\n            prefetch_route[entry] <=\n                queue_route[entry][queue_rd[entry][QUEUE_INDEX_BITS-1:0]];\n            prefetch_port[entry] <=\n                queue_port[entry][queue_rd[entry][QUEUE_INDEX_BITS-1:0]];\n            prefetch_data[entry] <=\n                queue_data[entry][queue_rd[entry][QUEUE_INDEX_BITS-1:0]];\n            prefetch_valid[entry] <= 1'b1;\n            queue_rd[entry] <= queue_rd[entry] + 1'b1;\n        end else if (launch[entry])\n            prefetch_valid[entry] <= 1'b0;\n    end\nend\n\n            always @(posedge clk) begin\n                if (i_ce) begin\n                    case (vc_state[entry])\n                        VC_IDLE: begin\nif (launch[entry]) begin\n    route_header[entry] <= prefetch_route[entry];\n    payload[entry] <= prefetch_data[entry];\n    target_port[entry] <= prefetch_port[entry];\n    computed_port[entry] <= 16'd0;\n    deadline[entry] <= prefetch_port[entry] + 16'd2;\n                                vc_state[entry] <= VC_ROUTING;\n                            end\n                        end\n\n                        VC_ROUTING: begin\n                            deadline[entry] <= deadline[entry] - 16'd1;\n// Advance the port selector one position per setup cycle.\nif (computed_port[entry] == target_port[entry])\n    vc_state[entry] <= VC_WAITING;\nelse\n    computed_port[entry] <= computed_port[entry] + 16'd1;\n                        end\n\n                        VC_WAITING: begin\n                            assigned_vc[entry] <= DEDICATED_VC;\n                            deadline[entry] <= deadline[entry] - 16'd1;\n                            vc_state[entry] <= VC_ACTIVE;\n                        end\n\n                        VC_ACTIVE: begin\n                            // Retain the word until the output handshake.\n                            if (out_ready[entry])\n                                vc_state[entry] <= VC_IDLE;\n                        end\n                    endcase\n                end\n            end\n        end\n    endgenerate\n\n    // One property: neither monitored routing operation may have\n    // an expired deadline while the diagnostic window is open.\n    always @(posedge clk) begin\n        if (window) begin\n            assert (\n                ((vc_state[0] == VC_IDLE)\n                 || (vc_state[0] == VC_ACTIVE)\n                 || (deadline[0] != 16'd0))\n                &&\n                ((vc_state[1] == VC_IDLE)\n                 || (vc_state[1] == VC_ACTIVE)\n                 || (deadline[1] != 16'd0))\n            );\n        end\n    end\nendmodule\n",
+  "new_inputs": [],
+  "parent_state_bits": 74,
+  "child_state_bits": 480,
+  "state_grew": true,
+  "new_identifiers": [
+   "QUEUE_DEPTH",
+   "QUEUE_INDEX_BITS",
+   "QUEUE_PTR_BITS",
+   "QUEUE_WRAP",
+   "clog2",
+   "launch",
+   "out_route",
+   "pending_count",
+   "pending_words",
+   "prefetch_data",
+   "prefetch_port",
+   "prefetch_route",
+   "prefetch_valid",
+   "queue_data",
+   "queue_empty",
+   "queue_full",
+   "queue_level",
+   "queue_pop",
+   "queue_port",
+   "queue_push",
+   "queue_rd",
+   "queue_route",
+   "queue_wr",
+   "slot",
+   "target_port"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2026-12-31_08h07m57s_t013_d0_014_3c9df7",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 78.0,
+   "reset": null,
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run4/grow/proofs/2026-12-31_08h07m57s_t013_d0_014_3c9df7/nothing_lost/nothing_lost_bmc_90aa2e9e/job"
+  },
+  "freeze_check": {
+   "result": "moves",
+   "moved": 615,
+   "still": 0,
+   "last_move": 1999,
+   "quiet": {
+    "bursts": [
+     1,
+     2,
+     4
+    ],
+    "stuck": false
+   },
+   "channels": [
+    {
+     "name": "in",
+     "valid": "in_valid",
+     "ready": "in_ready",
+     "side": "in"
+    },
+    {
+     "name": "out",
+     "valid": "out_valid",
+     "ready": "out_ready",
+     "side": "out"
+    }
+   ]
+  },
+  "grade_wall_s": 334.06,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 31.339366535999943,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run4/grow/proofs/2026-12-31_08h07m57s_t013_d0_014_3c9df7/with/diagnostic_vc_table_prove_a3517f7f/job",
+      "log_excerpt": "SBY  8:16:07 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 5..\nSBY  8:16:07 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 5..\nSBY  8:16:07 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 6..\nSBY  8:16:07 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 6..\nSBY  8:16:07 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY  8:16:07 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY  8:16:08 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 8..\nSBY  8:16:08 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 8..\nSBY  8:16:08 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 9..\nSBY  8:16:09 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 9..\nSBY  8:16:09 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 10..\nSBY  8:16:09 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 10..\nSBY  8:16:10 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 11..\nSBY  8:16:10 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 11..\nSBY  8:16:11 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 12..\nSBY  8:16:11 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 12..\nSBY  8:16:12 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 13..\nSBY  8:16:13 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 13..\nSBY  8:16:13 [job] engine_0.basecase: ##   0:00:06  Checking assumptions in step 14..\nSBY  8:16:14 [job] engine_0.basecase: ##   0:00:06  Checking assertions in step 14..\nSBY  8:16:15 [job] engine_0.basecase: ##   0:00:08  Checking assumptions in step 15..\nSBY  8:16:16 [job] engine_0.basecase: ##   0:00:08  Checking assertions in step 15..\nSBY  8:16:18 [job] engine_0.basecase: ##   0:00:11  Checking assumptions in step 16..\nSBY  8:16:18 [job] engine_0.basecase: ##   0:00:11  Checking assertions in step 16..\nSBY  8:16:22 [job] engine_0.basecase: ##   0:00:14  Checking assumptions in step 17..\nSBY  8:16:22 [job] engine_0.basecase: ##   0:00:15  Checking assertions in step 17..\nSBY  8:16:25 [job] engine_0.basecase: ##   0:00:18  Checking assumptions in step 18..\nSBY  8:16:25 [job] engine_0.basecase: ##   0:00:18  Checking assertions in step 18..\nSBY  8:16:29 [job] engine_0.basecase: ##   0:00:22  Checking assumptions in step 19..\nSBY  8:16:31 [job] engine_0.basecase: ##   0:00:23  Checking assertions in step 19..\nSBY  8:16:38 [job] engine_0.basecase: ##   0:00:30  Status: passed\nSBY  8:16:38 [job] engine_0.basecase: finished (returncode=0)\nSBY  8:16:38 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  8:16:38 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:31 (31)\nSBY  8:16:38 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:31 (31)\nSBY  8:16:38 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  8:16:38 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY  8:16:38 [job] summary: engine_0 did not produce any traces\nSBY  8:16:38 [job] summary: successful proof by k-induction.\nSBY  8:16:38 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run4/grow/proofs/2026-12-31_08h07m57s_t013_d0_014_3c9df7/with/diagnostic_vc_table_prove_a3517f7f/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.7211304410002413,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run4/grow/proofs/2026-12-31_08h07m57s_t013_d0_014_3c9df7/with/diagnostic_vc_table_cover_404392d5/job",
+      "log_excerpt": "SBY  8:16:38 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace0_tb.v\nSBY  8:16:38 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace0.smtc\nSBY  8:16:38 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace0.yw\nSBY  8:16:38 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY  8:16:38 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY  8:16:38 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY  8:16:38 [job] engine_0: ##   0:00:00  Reached cover statement in step 4 at diagnostic_vc_table: diagnostic_vc_table.sv:227.5-227.81 (_witness_.check_cover_diagnostic_vc_table_sv_227_113)\nSBY  8:16:38 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY  8:16:38 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY  8:16:38 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY  8:16:38 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY  8:16:38 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY  8:16:38 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY  8:16:38 [job] engine_0: ##   0:00:00  Reached cover statement in step 5 at diagnostic_vc_table: diagnostic_vc_table.sv:228.5-228.76 (_witness_.check_cover_diagnostic_vc_table_sv_228_118)\nSBY  8:16:38 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY  8:16:38 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY  8:16:38 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY  8:16:38 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY  8:16:38 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY  8:16:38 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY  8:16:38 [job] engine_0: ##   0:00:00  Reached cover statement in step 6 at diagnostic_vc_table: diagnostic_vc_table.sv:229.5-229.79 (_witness_.check_cover_diagnostic_vc_table_sv_229_123)\nSBY  8:16:38 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace3.vcd\nSBY  8:16:38 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace3_tb.v\nSBY  8:16:38 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace3.smtc\nSBY  8:16:38 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace3.yw\nSBY  8:16:38 [job] engine_0: ##   0:00:00  Status: passed\nSBY  8:16:38 [job] engine_0: finished (returncode=0)\nSBY  8:16:38 [job] engine_0: Status returned by engine: pass\nSBY  8:16:38 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  8:16:38 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  8:16:38 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY  8:16:38 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY  8:16:38 [job] summary:   reached cover statement diagnostic_vc_table._witness_.check_cover_diagnostic_vc_table_sv_226_112 at diagnostic_vc_table.sv:226.5-226.19 step 2\nSBY  8:16:38 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY  8:16:38 [job] summary:   reached cover statement diagnostic_vc_table._witness_.check_cover_diagnostic_vc_table_sv_227_113 at diagnostic_vc_table.sv:227.5-227.81 step 4\nSBY  8:16:38 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY  8:16:38 [job] summary:   reached cover statement diagnostic_vc_table._witness_.check_cover_diagnostic_vc_table_sv_228_118 at diagnostic_vc_table.sv:228.5-228.76 step 5\nSBY  8:16:38 [job] summary: cover trace: job/engine_0/trace3.vcd\nSBY  8:16:38 [job] summary:   reached cover statement diagnostic_vc_table._witness_.check_cover_diagnostic_vc_table_sv_229_123 at diagnostic_vc_table.sv:229.5-229.79 step 6\nSBY  8:16:38 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run4/grow/proofs/2026-12-31_08h07m57s_t013_d0_014_3c9df7/with/diagnostic_vc_table_cover_404392d5/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run4/grow/proofs/2026-12-31_08h07m57s_t013_d0_014_3c9df7/with/diagnostic_vc_table_cover_404392d5/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run4/grow/proofs/2026-12-31_08h07m57s_t013_d0_014_3c9df7/with/diagnostic_vc_table_cover_404392d5/job/engine_0/trace2.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run4/grow/proofs/2026-12-31_08h07m57s_t013_d0_014_3c9df7/with/diagnostic_vc_table_cover_404392d5/job/engine_0/trace3.vcd"
+      ],
+      "reached_covers": [
+       "window",
+       "window && (vc_state[0] == VC_ROUTING) && (vc_state[1] == VC_ROUTING)",
+       "window && (vc_state[0] == VC_WAITING) && (deadline[0] == 16'd1)",
+       "window && (vc_state[0] == VC_ACTIVE) && (vc_state[1] == VC_ACTIVE)"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    assigned_vc<0> = 16'h0000\n    assigned_vc<1> = 16'h0000\n    clk = 1\n    computed_port<0> = 16'h0000\n    computed_port<1> = 16'h0000\n    deadline<0> = 16'h0000\n    i_ce = 1\n    in_data = 32'h00000000\n    in_ready = 2'h3\n    in_route = 32'h00000000\n    in_valid = 2'h0\n    launch = 2'h0\n    out_data = 32'h00000000\n    out_port = 32'h00000000\n    out_ready = 2'h0\n    out_route = 32'h00000000\n    out_valid = 2'h0\n    out_vc = 32'h00000000\n    payload<0> = 16'h0000\n    payload<1> = 16'h0000\n    pending_count = 8'h00\n    pending_words<0> = 4'h0\n    pending_words<1> = 4'h0\n    prefetch_data<0> = 16'h0000\n    prefetch_data<1> = 16'h0000\n    prefetch_port<0> = 16'h0000\n    prefetch_port<1> = 16'h0000\n    prefetch_route<0> = 16'h0000\n    prefetch_route<1> = 16'h0000\n    prefetch_valid = 2'h0\n    queue_data<0> = 16'h0000\n    queue_data<4> = 16'h0000\n    queue_empty = 2'h3\n    queue_full = 2'h0\n    queue_level<0> = 3'h0\n    queue_level<1> = 3'h0\n    queue_pop = 2'h0\n    queue_port<0> = 16'h0000\n    queue_port<1> = 16'h0000\n    queue_port<2> = 16'h0000\n    queue_port<3> = 16'h0000\n    queue_port<4> = 16'h0000\n    queue_port<5> = 16'h0000\n    queue_port<6> = 16'h0000\n    queue_port<7> = 16'h0000\n    queue_push = 2'h0\n    queue_rd<0> = 3'h0\n    queue_rd<1> = 3'h0\n    queue_route<0> = 16'h0000\n    queue_route<4> = 16'h0000\n    queue_wr<0> = 3'h0\n    queue_wr<1> = 3'h0\n    route_header<0> = 16'h0000\n    route_header<1> = 16'h0000\n    scope_begin = 1\n    scope_end = 0\n    target_port<0> = 16'h0000\n    target_port<1> = 16'h0000\n    slot = 32'h00000004\n    slot = 32'h00000004\n    vc_state<0> = 2'h0\n    vc_state<1> = 2'h0\n    window = 0\n  At cover reached (step 3):\n    assigned_vc<0> = 16'h0000\n    assigned_vc<1> = 16'h0000\n    clk = 1\n    computed_port<0> = 16'h0000\n    computed_port<1> = 16'h0000\n    deadline<0> = 16'h0000\n    i_ce = 0\n    in_data = 32'h00000000\n    in_ready = 2'h0\n    in_route = 32'h00000000\n    in_valid = 2'h0\n    launch = 2'h0\n    out_data = 32'h00000000\n    out_port = 32'h00000000\n    out_ready = 2'h0\n    out_route = 32'h00000000\n    out_valid = 2'h0\n    out_vc = 32'h00000000\n    payload<0> = 16'h0000\n    payload<1> = 16'h0000\n    pending_count = 8'h00\n    pending_words<0> = 4'h0\n    pending_words<1> = 4'h0\n    prefetch_data<0> = 16'h0000\n    prefetch_data<1> = 16'h0000\n    prefetch_port<0> = 16'h0000\n    prefetch_port<1> = 16'h0000\n    prefetch_route<0> = 16'h0000\n    prefetch_route<1> = 16'h0000\n    prefetch_valid = 2'h0\n    queue_data<0> = 16'h0000\n    queue_data<4> = 16'h0000\n    queue_empty = 2'h3\n    queue_full = 2'h0\n    queue_level<0> = 3'h0\n    queue_level<1> = 3'h0\n    queue_pop = 2'h0\n    queue_port<0> = 16'h0000\n    queue_port<1> = 16'h0000\n    queue_port<2> = 16'h0000\n    queue_port<3> = 16'h0000\n    queue_port<4> = 16'h0000\n    queue_port<5> = 16'h0000\n    queue_port<6> = 16'h0000\n    queue_port<7> = 16'h0000\n    queue_push = 2'h0\n    queue_rd<0> = 3'h0\n    queue_rd<1> = 3'h0\n    queue_route<0> = 16'h0000\n    queue_route<4> = 16'h0000\n    queue_wr<0> = 3'h0\n    queue_wr<1> = 3'h0\n    route_header<0> = 16'h0000\n    route_header<1> = 16'h0000\n    scope_begin = 0\n    scope_end = 0\n    target_port<0> = 16'h0000\n    target_port<1> = 16'h0000\n    slot = 32'h00000004\n    slot = 32'h00000004\n    vc_state<0> = 2'h0\n    vc_state<1> = 2'h0\n    window = 1",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run4/grow/proofs/2026-12-31_08h07m57s_t013_d0_014_3c9df7/with/diagnostic_vc_table_cover_404392d5/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 1,
+    "reason": "prove run hit sby timeout (300s)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 301.82610475799993,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run4/grow/proofs/2026-12-31_08h07m57s_t013_d0_014_3c9df7/without/diagnostic_vc_table_prove_8d683e5e/job",
+      "log_excerpt": "SBY  8:16:40 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY  8:16:40 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 10..\nSBY  8:16:40 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY  8:16:40 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 10..\nSBY  8:16:40 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY  8:16:40 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY  8:16:40 [job] engine_0.induction: ##   0:00:01  Trying induction in step 0..\nSBY  8:16:40 [job] engine_0.induction: ##   0:00:01  Temporal induction failed!\nSBY  8:16:40 [job] engine_0.induction: ##   0:00:01  Assert failed in diagnostic_vc_table: diagnostic_vc_table.sv:190.13-198.14 (_witness_.check_assert_diagnostic_vc_table_sv_190_34)\nSBY  8:16:40 [job] engine_0.induction: ##   0:00:01  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  8:16:40 [job] engine_0.induction: ##   0:00:01  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  8:16:40 [job] engine_0.induction: ##   0:00:01  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  8:16:40 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 11..\nSBY  8:16:40 [job] engine_0.induction: ##   0:00:01  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  8:16:40 [job] engine_0.induction: ##   0:00:01  Status: failed\nSBY  8:16:41 [job] engine_0.induction: finished (returncode=1)\nSBY  8:16:41 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  8:16:41 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 11..\nSBY  8:16:42 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 12..\nSBY  8:16:42 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 12..\nSBY  8:16:45 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 13..\nSBY  8:16:45 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 13..\nSBY  8:16:50 [job] engine_0.basecase: ##   0:00:11  Checking assumptions in step 14..\nSBY  8:16:51 [job] engine_0.basecase: ##   0:00:11  Checking assertions in step 14..\nSBY  8:17:05 [job] engine_0.basecase: ##   0:00:26  Checking assumptions in step 15..\nSBY  8:17:06 [job] engine_0.basecase: ##   0:00:26  Checking assertions in step 15..\nSBY  8:17:41 [job] engine_0.basecase: ##   0:01:02  Checking assumptions in step 16..\nSBY  8:17:42 [job] engine_0.basecase: ##   0:01:02  Checking assertions in step 16..\nSBY  8:18:42 [job] engine_0.basecase: ##   0:02:02  waiting for solver (1 minute)\nSBY  8:19:38 [job] engine_0.basecase: ##   0:02:58  Checking assumptions in step 17..\nSBY  8:19:38 [job] engine_0.basecase: ##   0:02:59  Checking assertions in step 17..\nSBY  8:20:38 [job] engine_0.basecase: ##   0:03:59  waiting for solver (1 minute)\nSBY  8:21:40 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY  8:21:40 [job] engine_0.basecase: terminating process\nSBY  8:21:40 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY  8:21:40 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY  8:21:40 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  8:21:40 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  8:21:40 [job] summary:   failed assertion diagnostic_vc_table._witness_.check_assert_diagnostic_vc_table_sv_190_34 at diagnostic_vc_table.sv:190.13-198.14\nSBY  8:21:40 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run4/grow/proofs/2026-12-31_08h07m57s_t013_d0_014_3c9df7/without/diagnostic_vc_table_prove_8d683e5e/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": "sby",
+      "notes": [
+       "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       190
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    assigned_vc<0> = 16'h0000\n    assigned_vc<1> = 16'h0000\n    clk = 1\n    computed_port<0> = 16'h8000\n    computed_port<1> = 16'h0001\n    deadline<0> = 16'h0000\n    deadline<1> = 16'h0003\n    i_ce = 0\n    in_data = 32'h00000000\n    in_ready = 2'h0\n    in_route = 32'h00000000\n    in_valid = 2'h0\n    launch = 2'h0\n    out_data = 32'h00000000\n    out_port = 32'h00018000\n    out_ready = 2'h2\n    out_route = 32'h00000000\n    out_valid = 2'h0\n    out_vc = 32'h00000000\n    payload<0> = 16'h0000\n    payload<1> = 16'h0000\n    pending_count = 8'h21\n    pending_words<0> = 4'h1\n    pending_words<1> = 4'h2\n    prefetch_data<0> = 16'h0000\n    prefetch_data<1> = 16'h0000\n    prefetch_port<0> = 16'h8000\n    prefetch_port<1> = 16'h0000\n    prefetch_route<0> = 16'h0000\n    prefetch_route<1> = 16'h0000\n    prefetch_valid = 2'h1\n    queue_data<0> = 16'bxxxxxxxxxxxxxxxx\n    queue_data<1> = 16'h0000\n    queue_data<2> = 16'bxxxxxxxxxxxxxxxx\n    queue_data<3> = 16'bxxxxxxxxxxxxxxxx\n    queue_data<4> = 16'h0000\n    queue_data<5> = 16'h0000\n    queue_data<6> = 16'bxxxxxxxxxxxxxxxx\n    queue_empty = 2'h1\n    queue_full = 2'h0\n    queue_level<0> = 3'h0\n    queue_level<1> = 3'h1\n    queue_pop = 2'h0\n    queue_port<0> = 16'bxxxxxxxxxxxxxxxx\n    queue_port<1> = 16'h7fff\n    queue_port<2> = 16'bxxxxxxxxxxxxxxxx\n    queue_port<3> = 16'bxxxxxxxxxxxxxxxx\n    queue_port<4> = 16'h0003\n    queue_port<5> = 16'h7fff\n    queue_port<6> = 16'bxxxxxxxxxxxxxxxx\n    queue_push = 2'h0\n    queue_rd<0> = 3'h1\n    queue_rd<1> = 3'h0\n    queue_route<0> = 16'bxxxxxxxxxxxxxxxx\n    queue_route<1> = 16'h0000\n    queue_route<2> = 16'bxxxxxxxxxxxxxxxx\n    queue_route<3> = 16'bxxxxxxxxxxxxxxxx\n    queue_route<4> = 16'h0000\n    queue_route<5> = 16'h0000\n    queue_route<6> = 16'bxxxxxxxxxxxxxxxx\n    queue_wr<0> = 3'h1\n    queue_wr<1> = 3'h1\n    route_header<0> = 16'h0000\n    route_header<1> = 16'h0000\n    scope_begin = 0\n    scope_end = 0\n    target_port<0> = 16'h0000\n    target_port<1> = 16'h0000\n    slot = 32'h00000004\n    slot = 32'h00000004\n    vc_state<0> = 2'h0\n    vc_state<1> = 2'h1\n    window = 0\n  At failure (step 21):\n    assigned_vc<0> = 16'h0000\n    assigned_vc<1> = 16'h0000\n    clk = 1\n    computed_port<0> = 16'h0002\n    computed_port<1> = 16'h0004\n    deadline<0> = 16'h8000\n    deadline<1> = 16'h0000\n    i_ce = 0\n    in_data = 32'h00000000\n    in_ready = 2'h0\n    in_route = 32'h00000000\n    in_valid = 2'h0\n    launch = 2'h0\n    out_data = 32'h00000000\n    out_port = 32'h00040002\n    out_ready = 2'h0\n    out_route = 32'h00000000\n    out_valid = 2'h0\n    out_vc = 32'h00000000\n    payload<0> = 16'h0000\n    payload<1> = 16'h0000\n    pending_count = 8'h21\n    pending_words<0> = 4'h1\n    pending_words<1> = 4'h2\n    prefetch_data<0> = 16'h0000\n    prefetch_data<1> = 16'h0000\n    prefetch_port<0> = 16'h8000\n    prefetch_port<1> = 16'h0003\n    prefetch_route<0> = 16'h0000\n    prefetch_route<1> = 16'h0000\n    prefetch_valid = 2'h2\n    queue_data<0> = 16'bxxxxxxxxxxxxxxxx\n    queue_data<1> = 16'h0000\n    queue_data<2> = 16'bxxxxxxxxxxxxxxxx\n    queue_data<3> = 16'bxxxxxxxxxxxxxxxx\n    queue_data<4> = 16'h0000\n    queue_data<5> = 16'h0000\n    queue_data<6> = 16'bxxxxxxxxxxxxxxxx\n    queue_empty = 2'h3\n    queue_full = 2'h0\n    queue_level<0> = 3'h0\n    queue_level<1> = 3'h0\n    queue_pop = 2'h0\n    queue_port<0> = 16'bxxxxxxxxxxxxxxxx\n    queue_port<1> = 16'h7fff\n    queue_port<2> = 16'bxxxxxxxxxxxxxxxx\n    queue_port<3> = 16'bxxxxxxxxxxxxxxxx\n    queue_port<4> = 16'h0003\n    queue_port<5> = 16'h7fff\n    queue_port<6> = 16'bxxxxxxxxxxxxxxxx\n    queue_push = 2'h0\n    queue_rd<0> = 3'h1\n    queue_rd<1> = 3'h1\n    queue_route<0> = 16'bxxxxxxxxxxxxxxxx\n    queue_route<1> = 16'h0000\n    queue_route<2> = 16'bxxxxxxxxxxxxxxxx\n    queue_route<3> = 16'bxxxxxxxxxxxxxxxx\n    queue_route<4> = 16'h0000\n    queue_route<5> = 16'h0000\n    queue_route<6> = 16'bxxxxxxxxxxxxxxxx\n    queue_wr<0> = 3'h1\n    queue_wr<1> = 3'h1\n    route_header<0> = 16'h0000\n    route_header<1> = 16'h0000\n    scope_begin = 0\n    scope_end = 0\n    target_port<0> = 16'h8000\n    target_port<1> = 16'h0000\n    slot = 32'h00000004\n    slot = 32'h00000004\n    vc_state<0> = 2'h1\n    vc_state<1> = 2'h1\n    window = 1",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run4/grow/proofs/2026-12-31_08h07m57s_t013_d0_014_3c9df7/without/diagnostic_vc_table_prove_8d683e5e/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "new_shapes": [
+   "( id [ N ] != id ) || ( id [ N ] <= id [ N ] )",
+   "id [ N ] == ( ( id [ N ] == id ) ? ( id [ N ] + N - id [ N ] ) : ( ( id [ N ] == id ) ? N : N ) )",
+   "id [ N ] [ N ] < id"
+  ],
+  "grew_by": 5.486,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2026-12-31_run4_d1_011",
+  "label": "weak",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 6184,
+   "output": 373
+  },
+  "stop": "ok",
+  "parent_key": "2026-12-31_run4_d0_014",
+  "parent_label": "weak",
+  "reason": "The step mainly adds buffering on the existing path, while its helper facts describe field bounds and a routing countdown rather than meaningful queue relationships.",
+  "concern": "Full queues backpressure inputs, and simultaneous prefetch consumption and refill preserve item order; no concrete data-loss bug was found.",
+  "stored_data_facts": false,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "Virtual-channel state table: Tracks per-input-VC progress through the router pipeline, holding for each VC a state field (idle, routing, waiting for VC, active), the computed output port and the assigned output VC."
+ ],
+ "parents": [
+  {
+   "id": "2026-12-31_run4_d0_014",
+   "invariants": [
+    "deadline[0] == ((vc_state[0] == VC_ROUTING) ? 16'd2 : ((vc_state[0] == VC_WAITING) ? 16'd1 : 16'd0))",
+    "deadline[1] == ((vc_state[1] == VC_ROUTING) ? 16'd2 : ((vc_state[1] == VC_WAITING) ? 16'd1 : 16'd0))",
+    "computed_port[0] < PORT_COUNT",
+    "computed_port[1] < PORT_COUNT",
+    "assigned_vc[0] < VC_COUNT",
+    "assigned_vc[1] < VC_COUNT"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2026-12-31_run4_d0_014",
+  "verilog": "module diagnostic_vc_table #(\n    parameter integer VC_COUNT = 2,\n    parameter integer PORT_COUNT = 2,\n    parameter integer DATA_WIDTH = 16\n) (\n    input  wire                           clk,\n    input  wire                           i_ce,\n    input  wire                           scope_begin,\n    input  wire                           scope_end,\n\n    input  wire [VC_COUNT-1:0]            in_valid,\n    output wire [VC_COUNT-1:0]            in_ready,\n    input  wire [VC_COUNT*16-1:0]         in_route,\n    input  wire [VC_COUNT*DATA_WIDTH-1:0] in_data,\n\n    output wire [VC_COUNT-1:0]            out_valid,\n    input  wire [VC_COUNT-1:0]            out_ready,\n    output wire [VC_COUNT*16-1:0]         out_port,\n    output wire [VC_COUNT*16-1:0]         out_vc,\n    output wire [VC_COUNT*DATA_WIDTH-1:0] out_data\n);\n    // Supported configuration: 2 <= VC_COUNT <= 16,\n    // 1 <= PORT_COUNT <= 16, and DATA_WIDTH >= 1.\n    // All external array ports are flattened packed vectors.\n    // Entry e occupies the slice starting at e times its field width.\n    // Transfers and all state updates use the common clock enable.\n    localparam [15:0] PORT_MODULUS = PORT_COUNT;\n    localparam [1:0] VC_IDLE    = 2'd0;\n    localparam [1:0] VC_ROUTING = 2'd1;\n    localparam [1:0] VC_WAITING = 2'd2;\n    localparam [1:0] VC_ACTIVE  = 2'd3;\n\n    reg [1:0] vc_state [0:VC_COUNT-1];\n    reg [15:0] deadline [0:VC_COUNT-1];\n    reg [15:0] route_header [0:VC_COUNT-1];\n    reg [15:0] computed_port [0:VC_COUNT-1];\n    reg [15:0] assigned_vc [0:VC_COUNT-1];\n    reg [DATA_WIDTH-1:0] payload [0:VC_COUNT-1];\n    reg window;\n\n    initial window = 1'b0;\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            if (scope_end)\n                window <= 1'b0;\n            else if (scope_begin)\n                window <= 1'b1;\n        end\n    end\n\n    genvar entry;\n    generate\n        for (entry = 0; entry < VC_COUNT; entry = entry + 1) begin : vc_entry\n            localparam [15:0] DEDICATED_VC = entry;\n\n            initial begin\n                vc_state[entry] = VC_IDLE;\n                deadline[entry] = 16'd0;\n                route_header[entry] = 16'd0;\n                computed_port[entry] = 16'd0;\n                assigned_vc[entry] = 16'd0;\n                payload[entry] = {DATA_WIDTH{1'b0}};\n            end\n\n            assign in_ready[entry] = i_ce\n                                   && (vc_state[entry] == VC_IDLE);\n            assign out_valid[entry] = i_ce\n                                    && (vc_state[entry] == VC_ACTIVE);\n            assign out_port[entry*16 +: 16] = computed_port[entry];\n            assign out_vc[entry*16 +: 16] = assigned_vc[entry];\n            assign out_data[entry*DATA_WIDTH +: DATA_WIDTH] = payload[entry];\n\n            always @(posedge clk) begin\n                if (i_ce) begin\n                    case (vc_state[entry])\n                        VC_IDLE: begin\n                            if (in_valid[entry]) begin\n                                route_header[entry] <= in_route[entry*16 +: 16];\n                                payload[entry] <= in_data[entry*DATA_WIDTH +: DATA_WIDTH];\n                                deadline[entry] <= 16'd2;\n                                vc_state[entry] <= VC_ROUTING;\n                            end\n                        end\n\n                        VC_ROUTING: begin\n                            computed_port[entry] <= route_header[entry]\n                                                  % PORT_MODULUS;\n                            deadline[entry] <= deadline[entry] - 16'd1;\n                            vc_state[entry] <= VC_WAITING;\n                        end\n\n                        VC_WAITING: begin\n                            assigned_vc[entry] <= DEDICATED_VC;\n                            deadline[entry] <= deadline[entry] - 16'd1;\n                            vc_state[entry] <= VC_ACTIVE;\n                        end\n\n                        VC_ACTIVE: begin\n                            // Retain the word until the output handshake.\n                            if (out_ready[entry])\n                                vc_state[entry] <= VC_IDLE;\n                        end\n                    endcase\n                end\n            end\n        end\n    endgenerate\n\n    // One property: neither monitored routing operation may have\n    // an expired deadline while the diagnostic window is open.\n    always @(posedge clk) begin\n        if (window) begin\n            assert (\n                ((vc_state[0] == VC_IDLE)\n                 || (vc_state[0] == VC_ACTIVE)\n                 || (deadline[0] != 16'd0))\n                &&\n                ((vc_state[1] == VC_IDLE)\n                 || (vc_state[1] == VC_ACTIVE)\n                 || (deadline[1] != 16'd0))\n            );\n        end\n    end\nendmodule\n"
+ },
+ "closest_logic": [
+  {
+   "id": "2026-12-31_run3_d1_003",
+   "verilog": "module memory_float_multiplier #(\n    parameter integer WORD_W = 64,\n    parameter integer DEPTH = 16\n) (\n    input  wire                  clk,\n    input  wire                  i_ce,\n    input  wire                  i_valid,\n    input  wire                  i_sign_a,\n    input  wire                  i_sign_b,\n    input  wire [WORD_W-1:0]     i_mant_a,\n    input  wire [WORD_W-1:0]     i_mant_b,\n    input  wire [WORD_W-1:0]     i_exp_a,\n    input  wire [WORD_W-1:0]     i_exp_b,\n    input  wire                  i_window_begin,\n    input  wire                  i_window_end,\n    output wire                  o_valid,\n    output wire                  o_sign,\n    output wire [WORD_W-1:0]     o_mant,\n    output wire [WORD_W-1:0]     o_exp,\n    output wire [WORD_W-1:0]     o_discarded,\n    output wire                  o_ready,\n    output wire                  o_trace_valid,\n    output wire                  o_trace_sign,\n    output wire                  o_trace_first,\n    output wire                  o_trace_last,\n    output wire [WORD_W-1:0]     o_trace_data,\n    output wire [WORD_W-1:0]     o_trace_records\n);\n    // WORD_W >= 2, DEPTH >= 3.\n    // Requests transfer on i_ce && i_valid && o_ready; results transfer\n    // on i_ce && o_valid. Retirement records also leave on the trace.\n    // Each record has four beats: sequence, mantissa, exponent, fraction.\n    // The sign accompanies every beat. Trace beats are consumed on\n    // enabled edges with o_trace_valid high, without receiver stalls.\n    // Trace congestion pauses only the arithmetic stream.\n    //\n    // Custom floating-point representation:\n    // value = (-1)^sign * mantissa * 2^(exponent-(WORD_W-1)).\n    // Exponent arithmetic is modular. Zero mantissas are supported;\n    // IEEE special encodings are not used. Rounding is nearest-even.\n\n    localparam [WORD_W-1:0] ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] ONE = {{(WORD_W-1){1'b0}}, 1'b1};\n    localparam [WORD_W-1:0] CAPACITY = WORD_W'(DEPTH);\n    localparam [WORD_W-1:0] PRODUCT_BIAS = WORD_W'(2*WORD_W-2);\n    localparam [WORD_W-1:0] NORMAL_ONE = {1'b1, {(WORD_W-1){1'b0}}};\n\n    localparam integer TRACE_DEPTH = 8;\n    localparam integer TRACE_AW = $clog2(TRACE_DEPTH);\n    localparam integer TRACE_BEATS = 4;\n    localparam integer TRACE_BW = $clog2(TRACE_BEATS);\n\n    // Stage 0: full product and exponent sum.\n    // Stage 1: normalized significand and discarded fraction.\n    // Stage 2: rounded result. Remaining stages provide fixed latency.\n    reg [WORD_W-1:0] hi_pipe [0:DEPTH-1];\n    reg [WORD_W-1:0] lo_pipe [0:DEPTH-1];\n    reg [WORD_W-1:0] exp_pipe [0:DEPTH-1];\n    reg [DEPTH-1:0] sign_pipe;\n    reg [DEPTH-1:0] valid_pipe;\n\n    reg [WORD_W-1:0] issued_count;\n    reg [WORD_W-1:0] multiplied_count;\n    reg [WORD_W-1:0] normalized_count;\n    reg [WORD_W-1:0] retired_count;\n    reg [WORD_W-1:0] inflight;\n    reg window;\n\n    reg [WORD_W-1:0] trace_mant [0:TRACE_DEPTH-1];\n    reg [WORD_W-1:0] trace_exp [0:TRACE_DEPTH-1];\n    reg [WORD_W-1:0] trace_fraction [0:TRACE_DEPTH-1];\n    reg [WORD_W-1:0] trace_sequence [0:TRACE_DEPTH-1];\n    reg trace_sign [0:TRACE_DEPTH-1];\n    reg [TRACE_AW:0] trace_read_ptr;\n    reg [TRACE_AW:0] trace_write_ptr;\n\n    reg [WORD_W-1:0] trace_out_mant;\n    reg [WORD_W-1:0] trace_out_exp;\n    reg [WORD_W-1:0] trace_out_fraction;\n    reg [WORD_W-1:0] trace_out_sequence;\n    reg trace_out_sign;\n    reg trace_out_valid;\n    reg [TRACE_BW-1:0] trace_beat;\n    reg [WORD_W-1:0] trace_records;\n\n    wire [TRACE_AW-1:0] trace_raddr;\n    wire [TRACE_AW-1:0] trace_waddr;\n    wire [TRACE_AW:0] trace_used;\n    wire [TRACE_AW:0] trace_pending;\n    wire trace_empty;\n    wire trace_full;\n    wire trace_load;\n    wire trace_push;\n    wire trace_finish;\n    wire trace_space;\n    wire pipe_advance;\n    reg [WORD_W-1:0] trace_data;\n\n    wire [2*WORD_W-1:0] input_product;\n    wire [2*WORD_W-1:0] registered_product;\n    assign input_product = i_mant_a * i_mant_b;\n    assign registered_product = {hi_pipe[0], lo_pipe[0]};\n\n    reg [2*WORD_W-1:0] normalized_product;\n    reg [WORD_W-1:0] normalized_exp;\n    reg leading_found;\n    integer bit_index;\n\n    // Normalize even noncanonical input mantissas, without assumptions.\n    always @(*) begin\n        normalized_product = {(2*WORD_W){1'b0}};\n        normalized_exp = ZERO;\n        leading_found = 1'b0;\n        for (bit_index = 2*WORD_W-1; bit_index >= 0;\n             bit_index = bit_index-1) begin\n            if (!leading_found && registered_product[bit_index]) begin\n                leading_found = 1'b1;\n                normalized_product = registered_product\n                                     << (2*WORD_W-1-bit_index);\n                normalized_exp = exp_pipe[0]\n                                 + WORD_W'(bit_index) - PRODUCT_BIAS;\n            end\n        end\n    end\n\n    wire round_up;\n    wire round_overflow;\n    wire [WORD_W-1:0] rounded_mant;\n    wire [WORD_W-1:0] rounded_exp;\n\n    assign round_up = lo_pipe[1][WORD_W-1]\n                      && ((|lo_pipe[1][WORD_W-2:0]) || hi_pipe[1][0]);\n    assign round_overflow = round_up && (&hi_pipe[1]);\n    assign rounded_mant = round_overflow\n                          ? NORMAL_ONE\n                          : hi_pipe[1] + (round_up ? ONE : ZERO);\n    assign rounded_exp = (hi_pipe[1] == ZERO)\n                         ? ZERO\n                         : exp_pipe[1] + (round_overflow ? ONE : ZERO);\n\n    // Combinational population of the rounded/output portion.\n    reg [WORD_W-1:0] tail_population;\n    integer population_index;\n    always @(*) begin\n        tail_population = ZERO;\n        for (population_index = 2; population_index < DEPTH;\n             population_index = population_index+1)\n            tail_population = tail_population\n                              + (valid_pipe[population_index] ? ONE : ZERO);\n    end\n\n    integer init_index;\n    assign trace_raddr = trace_read_ptr[TRACE_AW-1:0];\n    assign trace_waddr = trace_write_ptr[TRACE_AW-1:0];\n    assign trace_used = trace_write_ptr - trace_read_ptr;\n    assign trace_pending = trace_used\n                           + {{TRACE_AW{1'b0}}, trace_out_valid};\n    assign trace_empty = (trace_read_ptr == trace_write_ptr);\n    assign trace_full = (trace_read_ptr[TRACE_AW]\n                         != trace_write_ptr[TRACE_AW])\n                        && (trace_raddr == trace_waddr);\n    assign trace_finish = i_ce && trace_out_valid\n                          && (trace_beat == TRACE_BW'(TRACE_BEATS-1));\n    assign trace_load = i_ce && !trace_empty\n                        && (!trace_out_valid || trace_finish);\n    assign trace_space = !trace_full || trace_load;\n    assign pipe_advance = i_ce && trace_space;\n    assign trace_push = pipe_advance && valid_pipe[DEPTH-1];\n\n    always @(*) begin\n        trace_data = ZERO;\n        case (trace_beat)\n            2'd0: trace_data = trace_out_sequence;\n            2'd1: trace_data = trace_out_mant;\n            2'd2: trace_data = trace_out_exp;\n            2'd3: trace_data = trace_out_fraction;\n            default: trace_data = ZERO;\n        endcase\n    end\n\n    initial begin\n        trace_read_ptr = {(TRACE_AW+1){1'b0}};\n        trace_write_ptr = {(TRACE_AW+1){1'b0}};\n        trace_out_mant = ZERO;\n        trace_out_exp = ZERO;\n        trace_out_fraction = ZERO;\n        trace_out_sequence = ZERO;\n        trace_out_sign = 1'b0;\n        trace_out_valid = 1'b0;\n        trace_beat = {TRACE_BW{1'b0}};\n        trace_records = ZERO;\n        sign_pipe = {DEPTH{1'b0}};\n        valid_pipe = {DEPTH{1'b0}};\n        issued_count = ZERO;\n        multiplied_count = ZERO;\n        normalized_count = ZERO;\n        retired_count = ZERO;\n        inflight = ZERO;\n        window = 1'b0;\n        for (init_index = 0; init_index < DEPTH; init_index = init_index+1) begin\n            hi_pipe[init_index] = ZERO;\n            lo_pipe[init_index] = ZERO;\n            exp_pipe[init_index] = ZERO;\n        end\n        for (init_index = 0; init_index < TRACE_DEPTH;\n             init_index = init_index+1) begin\n            trace_mant[init_index] = ZERO;\n            trace_exp[init_index] = ZERO;\n            trace_fraction[init_index] = ZERO;\n            trace_sequence[init_index] = ZERO;\n            trace_sign[init_index] = 1'b0;\n        end\n    end\n\n    integer stage_index;\n    // Registered, read-before-write access permits full-queue replacement.\n    always @(posedge clk) begin\n        if (i_ce) begin\n            if (trace_push) begin\n                trace_mant[trace_waddr] <= hi_pipe[DEPTH-1];\n                trace_exp[trace_waddr] <= exp_pipe[DEPTH-1];\n                trace_fraction[trace_waddr] <= lo_pipe[DEPTH-1];\n                trace_sequence[trace_waddr] <= retired_count;\n                trace_sign[trace_waddr] <= sign_pipe[DEPTH-1];\n                trace_write_ptr <= trace_write_ptr + 1'b1;\n            end\n            if (trace_load) begin\n                trace_out_mant <= trace_mant[trace_raddr];\n                trace_out_exp <= trace_exp[trace_raddr];\n                trace_out_fraction <= trace_fraction[trace_raddr];\n                trace_out_sequence <= trace_sequence[trace_raddr];\n                trace_out_sign <= trace_sign[trace_raddr];\n                trace_out_valid <= 1'b1;\n                trace_beat <= {TRACE_BW{1'b0}};\n                trace_read_ptr <= trace_read_ptr + 1'b1;\n            end else if (trace_out_valid) begin\n                if (trace_finish) begin\n                    trace_out_valid <= 1'b0;\n                    trace_beat <= {TRACE_BW{1'b0}};\n                end else\n                    trace_beat <= trace_beat + 1'b1;\n            end\n            if (trace_finish)\n                trace_records <= trace_records + ONE;\n        end\n    end\n\n    always @(posedge clk) begin\n        if (pipe_advance) begin\n            valid_pipe <= {valid_pipe[DEPTH-2:0], i_valid};\n            sign_pipe <= {sign_pipe[DEPTH-2:0], i_sign_a ^ i_sign_b};\n\n            hi_pipe[0] <= input_product[2*WORD_W-1:WORD_W];\n            lo_pipe[0] <= input_product[WORD_W-1:0];\n            exp_pipe[0] <= i_exp_a + i_exp_b;\n\n            hi_pipe[1] <= normalized_product[2*WORD_W-1:WORD_W];\n            lo_pipe[1] <= normalized_product[WORD_W-1:0];\n            exp_pipe[1] <= normalized_exp;\n\n            hi_pipe[2] <= rounded_mant;\n            lo_pipe[2] <= lo_pipe[1];\n            exp_pipe[2] <= rounded_exp;\n\n            for (stage_index = 3; stage_index < DEPTH;\n                 stage_index = stage_index+1) begin\n                hi_pipe[stage_index] <= hi_pipe[stage_index-1];\n                lo_pipe[stage_index] <= lo_pipe[stage_index-1];\n                exp_pipe[stage_index] <= exp_pipe[stage_index-1];\n            end\n\n            // Independent cumulative counts at pipeline boundaries.\n            issued_count <= issued_count + (i_valid ? ONE : ZERO);\n            multiplied_count <= multiplied_count\n                                + (valid_pipe[0] ? ONE : ZERO);\n            normalized_count <= normalized_count\n                                + (valid_pipe[1] ? ONE : ZERO);\n            retired_count <= retired_count\n                             + (valid_pipe[DEPTH-1] ? ONE : ZERO);\n\n            case ({i_valid, valid_pipe[DEPTH-1]})\n                2'b10: inflight <= inflight + ONE;\n                2'b01: inflight <= inflight - ONE;\n                default: inflight <= inflight;\n            endcase\n        end\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n\n            // Latched, repeatable monitoring scope; end has priority.\n            if (i_window_end)\n                window <= 1'b0;\n            else if (i_window_begin)\n                window <= 1'b1;\n        end\n    end\n\n    assign o_valid = valid_pipe[DEPTH-1] && trace_space;\n    assign o_sign = sign_pipe[DEPTH-1];\n    assign o_mant = hi_pipe[DEPTH-1];\n    assign o_exp = exp_pipe[DEPTH-1];\n    // Exact normalized fraction discarded before rounding.\n    assign o_discarded = lo_pipe[DEPTH-1];\n\n    assign o_ready = pipe_advance;\n    assign o_trace_valid = trace_out_valid;\n    assign o_trace_sign = trace_out_sign;\n    assign o_trace_first = trace_out_valid && (trace_beat == 2'd0);\n    assign o_trace_last = trace_out_valid\n                          && (trace_beat == TRACE_BW'(TRACE_BEATS-1));\n    assign o_trace_data = trace_out_valid ? trace_data : ZERO;\n    assign o_trace_records = trace_records;\n\n    always @(*) begin\n        if (trace_out_valid)\n            assert (trace_out_sequence == trace_records);\n    end\n\n    always @(*) begin\n        if (window)\n            assert (inflight <= CAPACITY);\n    end\nendmodule",
+   "top_module": "memory_float_multiplier"
+  }
+ ]
+}

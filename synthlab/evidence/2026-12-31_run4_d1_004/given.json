@@ -1,0 +1,477 @@
+{
+ "row": {
+  "id": "2026-12-31_run4_d1_004",
+  "generation": 1,
+  "parent": "2026-12-31_run4_d0_010",
+  "parent2": null,
+  "source_extension_id": "2026-12-31_08h01m03s_t010",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "added": "Add a six-entry command batch dispatcher containing 32-bit words, a three-bit count, and a releasing flag. It collects a full batch, or a short final batch, before replaying commands.",
+  "content_hash": "774293dfaf33ffa8b158a47fc0a9be245f5d5ccb5370b032bf9fbbb53aa5842b",
+  "top_module": "packet_command_lifo",
+  "clock": "clk",
+  "antecedents": [
+   "scope_armed",
+   "past_valid"
+  ],
+  "sanity_covers": [
+   "scope_armed && draining && sp == CAPACITY",
+   "scope_armed && start_event && protocol_state == ST_STARTED",
+   "scope_armed && finish_event && protocol_state == ST_COMPLETE && sp == 32'd0"
+  ],
+  "verilog": "module packet_command_batch #(\n    parameter integer ENTRIES = 6,\n    parameter integer COUNT_BITS = $clog2(ENTRIES+1)\n) (\n    input wire clk, i_ce,\n    input wire in_valid, in_last,\n    output wire in_ready,\n    input wire [31:0] in_command,\n    output wire out_valid,\n    input wire out_ready,\n    output wire [31:0] out_command,\n    output wire [ENTRIES*32-1:0] words_image,\n    output reg [COUNT_BITS-1:0] count,\n    output reg releasing\n);\n    reg [31:0] words [0:ENTRIES-1];\n    wire take_in = in_valid && in_ready;\n    wire take_out = i_ce && out_valid && out_ready;\n    assign in_ready = i_ce && !releasing && (count < ENTRIES);\n    assign out_valid = releasing && (count != 0);\n    assign out_command = words[0];\n    genvar entry;\n    generate\n        for (entry = 0; entry < ENTRIES; entry = entry + 1) begin : image\n            assign words_image[entry*32 +: 32] = words[entry];\n        end\n    endgenerate\n    integer n;\n    initial begin\n        count = {COUNT_BITS{1'b0}};\n        releasing = 1'b0;\n        for (n = 0; n < ENTRIES; n = n + 1)\n            words[n] = 32'd0;\n    end\n    // A short final batch is released without waiting for more commands.\n    always @(posedge clk) begin\n        if (i_ce) begin\n            if (take_in) begin\n                words[count] <= in_command;\n                count <= count + 1'b1;\n                if (in_last || count == ENTRIES-1)\n                    releasing <= 1'b1;\n            end\n            if (take_out) begin\n                for (n = 0; n < ENTRIES-1; n = n + 1)\n                    words[n] <= words[n+1];\n                words[ENTRIES-1] <= 32'd0;\n                count <= count - 1'b1;\n                if (count == 1)\n                    releasing <= 1'b0;\n            end\n        end\n    end\nendmodule\n\nmodule packet_command_lifo #(\n    parameter integer DEPTH = 12,\n    parameter integer DISPATCH_ENTRIES = 6\n) (\n    input  wire        clk,\n    input  wire        i_ce,\n    input  wire        scope_q,\n    output reg         scope_armed,\n    output reg         arm_event,\n    output reg         start_event,\n    output reg         finish_event,\n    output wire [31:0] stack_depth,\n    output wire dispatch_ready,\n    output wire dispatch_releasing,\n    output wire [$clog2(DISPATCH_ENTRIES+1)-1:0] dispatch_count,\n    output wire [DISPATCH_ENTRIES*32-1:0] dispatch_words\n);\n    // DEPTH is positive. Commands are generated internally, so there is\n    // no request interface or receiver handshake. i_ce freezes everything.\n    localparam [31:0] CAPACITY = DEPTH;\n    localparam [31:0] OP_ARM    = 32'd1;\n    localparam [31:0] OP_START  = 32'd2;\n    localparam [31:0] OP_FINISH = 32'd3;\n\n    localparam [31:0] ST_IDLE     = 32'd0;\n    localparam [31:0] ST_ARMED    = 32'd1;\n    localparam [31:0] ST_STARTED  = 32'd2;\n    localparam [31:0] ST_COMPLETE = 32'd3;\n    localparam [31:0] ST_ERROR    = 32'd4;\n\n    reg [31:0] stack [0:DEPTH-1];\n    // sp addresses the next free word; a pop reads stack[sp-1].\n    reg [31:0] sp;\n    reg draining;\n    reg [31:0] protocol_state;\n    reg past_valid;\n\n    assign stack_depth = sp;\n\n    wire dispatch_offer = draining && (sp != 32'd0);\n    wire dispatch_valid;\n    wire [31:0] dispatch_command;\n    wire dispatch_push = dispatch_offer && dispatch_ready;\n    wire dispatch_pop = i_ce && draining && dispatch_valid;\n    wire [31:0] dispatch_input = dispatch_offer\n        ? stack[sp - 32'd1] : 32'd0;\n    packet_command_batch #(\n        .ENTRIES(DISPATCH_ENTRIES)\n    ) command_dispatch (\n        .clk(clk), .i_ce(i_ce),\n        .in_valid(dispatch_offer), .in_last(sp == 32'd1),\n        .in_ready(dispatch_ready), .in_command(dispatch_input),\n        .out_valid(dispatch_valid), .out_ready(draining),\n        .out_command(dispatch_command), .words_image(dispatch_words),\n        .count(dispatch_count), .releasing(dispatch_releasing)\n    );\n\n    // Build a reversed command script. Popping it produces repeating\n    // ARM, START, FINISH groups, with a possible partial final group.\n    wire [31:0] push_position;\n    wire [31:0] push_command;\n    assign push_position = (CAPACITY - 32'd1 - sp) % 32'd3;\n    assign push_command = (push_position == 32'd0) ? OP_ARM :\n                          (push_position == 32'd1) ? OP_START : OP_FINISH;\n\n    // Structural description of the occupied stack prefix.\n    wire [DEPTH-1:0] stack_slot_ok;\n    genvar slot;\n    generate\n        for (slot = 0; slot < DEPTH; slot = slot + 1) begin : stack_layout\n            localparam [31:0] SLOT_INDEX = slot;\n            localparam [31:0] POSITION =\n                (CAPACITY - 32'd1 - SLOT_INDEX) % 32'd3;\n            localparam [31:0] COMMAND =\n                (POSITION == 32'd0) ? OP_ARM :\n                (POSITION == 32'd1) ? OP_START : OP_FINISH;\n            assign stack_slot_ok[slot] =\n                (sp <= SLOT_INDEX) || (stack[slot] == COMMAND);\n        end\n    endgenerate\n\n    integer init_index;\n    initial begin\n        sp = 32'd0;\n        draining = 1'b0;\n        protocol_state = ST_IDLE;\n        past_valid = 1'b0;\n        scope_armed = 1'b0;\n        arm_event = 1'b0;\n        start_event = 1'b0;\n        finish_event = 1'b0;\n        for (init_index = 0; init_index < DEPTH; init_index = init_index + 1)\n            stack[init_index] = 32'd0;\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            past_valid <= 1'b1;\n            // Q is an enabled observation of scope_q; this latch never clears.\n            if (scope_q)\n                scope_armed <= 1'b1;\n\n            arm_event <= 1'b0;\n            start_event <= 1'b0;\n            finish_event <= 1'b0;\n\n            if (!draining) begin\n                stack[sp] <= push_command;\n                sp <= sp + 32'd1;\n                protocol_state <= ST_IDLE;\n                if (sp == CAPACITY - 32'd1)\n                    draining <= 1'b1;\n            end else begin\n                if (dispatch_push)\n                    sp <= sp - 32'd1;\n                if (dispatch_pop && sp == 32'd0 && dispatch_count == 1)\n                    draining <= 1'b0;\n\n                // The monitor records ordered milestones, rather than\n                // declaring every FINISH command to be successful.\n                if (dispatch_pop) begin\n                case (dispatch_command)\n                    OP_ARM: begin\n                        arm_event <= 1'b1;\n                        protocol_state <= ST_ARMED;\n                    end\n                    OP_START: begin\n                        start_event <= 1'b1;\n                        protocol_state <= (protocol_state == ST_ARMED)\n                            ? ST_STARTED : ST_ERROR;\n                    end\n                    OP_FINISH: begin\n                        finish_event <= 1'b1;\n                        protocol_state <= (protocol_state == ST_STARTED)\n                            ? ST_COMPLETE : ST_ERROR;\n                    end\n                    default: begin\n                        protocol_state <= ST_ERROR;\n                    end\n                endcase\n                end\n            end\n        end\n    end\n\n    // One chain-precedence property, scoped after the first Q:\n    // START requires ARM, and FINISH requires the ordered ARM/START history.\n    always @(posedge clk) begin\n        if (scope_armed && past_valid)\n            assert ((!$rose(start_event) || protocol_state == ST_STARTED) &&\n                    (!$rose(finish_event) || protocol_state == ST_COMPLETE));\n    end\nendmodule\n",
+  "property": [
+   "(!$rose(start_event) || protocol_state == ST_STARTED) &&\n                    (!$rose(finish_event) || protocol_state == ST_COMPLETE)"
+  ],
+  "invariants": [
+   "sp <= CAPACITY",
+   "!draining || (sp != 32'd0) || (dispatch_count != 3'd0)",
+   "draining || sp < CAPACITY",
+   "&stack_slot_ok",
+   "protocol_state <= ST_COMPLETE",
+   "!draining || (((((CAPACITY - sp - dispatch_count) % 32'd3) == 32'd0) && ((protocol_state == ST_IDLE) || (protocol_state == ST_COMPLETE))) || (((CAPACITY - sp - dispatch_count) % 32'd3 == 32'd1) && (protocol_state == ST_ARMED)) || (((CAPACITY - sp - dispatch_count) % 32'd3 == 32'd2) && (protocol_state == ST_STARTED)))",
+   "draining || sp == 32'd0 || protocol_state == ST_IDLE",
+   "dispatch_count <= DISPATCH_ENTRIES",
+   "dispatch_count <= (CAPACITY - sp)",
+   "draining || (dispatch_count == 3'd0)",
+   "(dispatch_count <= 0) || (dispatch_words[0*32 +: 32] == (((CAPACITY - sp - dispatch_count + 0) % 32'd3 == 32'd0) ? OP_ARM : (((CAPACITY - sp - dispatch_count + 0) % 32'd3 == 32'd1) ? OP_START : OP_FINISH)))",
+   "(dispatch_count <= 1) || (dispatch_words[1*32 +: 32] == (((CAPACITY - sp - dispatch_count + 1) % 32'd3 == 32'd0) ? OP_ARM : (((CAPACITY - sp - dispatch_count + 1) % 32'd3 == 32'd1) ? OP_START : OP_FINISH)))",
+   "(dispatch_count <= 2) || (dispatch_words[2*32 +: 32] == (((CAPACITY - sp - dispatch_count + 2) % 32'd3 == 32'd0) ? OP_ARM : (((CAPACITY - sp - dispatch_count + 2) % 32'd3 == 32'd1) ? OP_START : OP_FINISH)))",
+   "(dispatch_count <= 3) || (dispatch_words[3*32 +: 32] == (((CAPACITY - sp - dispatch_count + 3) % 32'd3 == 32'd0) ? OP_ARM : (((CAPACITY - sp - dispatch_count + 3) % 32'd3 == 32'd1) ? OP_START : OP_FINISH)))",
+   "(dispatch_count <= 4) || (dispatch_words[4*32 +: 32] == (((CAPACITY - sp - dispatch_count + 4) % 32'd3 == 32'd0) ? OP_ARM : (((CAPACITY - sp - dispatch_count + 4) % 32'd3 == 32'd1) ? OP_START : OP_FINISH)))",
+   "(dispatch_count <= 5) || (dispatch_words[5*32 +: 32] == (((CAPACITY - sp - dispatch_count + 5) % 32'd3 == 32'd0) ? OP_ARM : (((CAPACITY - sp - dispatch_count + 5) % 32'd3 == 32'd1) ? OP_START : OP_FINISH)))"
+  ],
+  "metrics": {
+   "state_bits": 275,
+   "coi_ratio": 0.173,
+   "pdr_wall_s": 72.9672883839994,
+   "engine_alone": "proved",
+   "without_main_s": 3.881575015000635,
+   "clause_count": 16,
+   "invariant_templates": [
+    "id <= id",
+    "! id || ( id != N ) || ( id != N )",
+    "id || id < id",
+    "& id",
+    "id <= id",
+    "! id || ( ( ( ( ( id - id - id ) % N ) == N ) && ( ( id == id ) || ( id == id ) ) ) || ( ( ( id - id - id ) % N == N ) && ( id == id ) ) || ( ( ( id - id - id ) % N == N ) && ( id == id ) ) )",
+    "id || id == N || id == id",
+    "id <= id",
+    "id <= ( id - id )",
+    "id || ( id == N )",
+    "( id <= N ) || ( id [ N * N + : N ] == ( ( ( id - id - id + N ) % N == N ) ? id : ( ( ( id - id - id + N ) % N == N ) ? id : id ) ) )",
+    "( id <= N ) || ( id [ N * N + : N ] == ( ( ( id - id - id + N ) % N == N ) ? id : ( ( ( id - id - id + N ) % N == N ) ? id : id ) ) )",
+    "( id <= N ) || ( id [ N * N + : N ] == ( ( ( id - id - id + N ) % N == N ) ? id : ( ( ( id - id - id + N ) % N == N ) ? id : id ) ) )",
+    "( id <= N ) || ( id [ N * N + : N ] == ( ( ( id - id - id + N ) % N == N ) ? id : ( ( ( id - id - id + N ) % N == N ) ? id : id ) ) )",
+    "( id <= N ) || ( id [ N * N + : N ] == ( ( ( id - id - id + N ) % N == N ) ? id : ( ( ( id - id - id + N ) % N == N ) ? id : id ) ) )",
+    "( id <= N ) || ( id [ N * N + : N ] == ( ( ( id - id - id + N ) % N == N ) ? id : ( ( ( id - id - id + N ) % N == N ) ? id : id ) ) )"
+   ]
+  },
+  "invariants_compact": [
+   "sp <= CAPACITY",
+   "!draining || (sp != 32'd0) || (dispatch_count != 3'd0)",
+   "draining || sp < CAPACITY",
+   "&stack_slot_ok",
+   "protocol_state <= ST_COMPLETE",
+   "!draining || (((((CAPACITY - sp - dispatch_count) % 32'd3) == 32'd0) && ((protocol_state == ST_IDLE) || (protocol_state == ST_COMPLETE))) || (((CAPACITY - sp - dispatch_count) % 32'd3 == 32'd1) && (protocol_state == ST_ARMED)) || (((CAPACITY - sp - dispatch_count) % 32'd3 == 32'd2) && (protocol_state == ST_STARTED)))",
+   "draining || sp == 32'd0 || protocol_state == ST_IDLE",
+   "dispatch_count <= DISPATCH_ENTRIES",
+   "dispatch_count <= (CAPACITY - sp)",
+   "draining || (dispatch_count == 3'd0)",
+   "forall k in 0..5: (dispatch_count <= k) || (dispatch_words[k*32 +: 32] == (((CAPACITY - sp - dispatch_count + k) % 32'd3 == 32'd0) ? OP_ARM : (((CAPACITY - sp - dispatch_count + k) % 32'd3 == 32'd1) ? OP_START : OP_FINISH)))"
+  ]
+ },
+ "record": {
+  "extension_id": "2026-12-31_08h01m03s_t010",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "k": 1,
+  "parent_id": "2026-12-31_run4_d0_010",
+  "parent2_id": null,
+  "batch_task": 10,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "9933e38de688",
+  "usage": {
+   "input": 11457,
+   "output": 7490
+  },
+  "new_state": "Add a six-entry command batch dispatcher containing 32-bit words, a three-bit count, and a releasing flag. It collects a full batch, or a short final batch, before replaying commands. Its ready output gates stack removal and sp updates; its queued head and valid output drive protocol_state and the three event registers. Draining ends only after both the stack and dispatcher empty. The queue image, count, releasing flag, and ready signal are exposed through top-level outputs.",
+  "coupling": "During draining, CAPACITY - sp - dispatch_count is the number of commands already executed, and the queued words must continue the ARM/START/FINISH sequence from that position.",
+  "induction_gap": "For DEPTH=12, take draining=1, sp=11, protocol_state=ST_ARMED, dispatch_count=1, dispatch_releasing=1, and dispatcher word zero equal to OP_FINISH. Set scope_armed=past_valid=1 and all event registers to zero; populate the occupied stack prefix correctly. All parent invariants and the existing assertion hold. Holding i_ce=0 preserves this unreachable state indefinitely, including throughout a twenty-step induction window. On one enabled edge the dispatcher delivers FINISH while the monitor is only ARMED, producing ST_ERROR and a rising finish_event; the assertion then fails.",
+  "why_parent_insufficient": "At the witness state, all seven parent clauses hold: sp is bounded and nonzero, the occupied stack prefix is correct, and CAPACITY - sp equals one, matching ST_ARMED. None constrains dispatcher contents or distinguishes queued commands from executed commands. The old phase relation must also change because removing a command from the stack no longer executes it immediately.",
+  "patch": "+ module packet_command_batch #(\n+     parameter integer ENTRIES = 6,\n+     parameter integer COUNT_BITS = $clog2(ENTRIES+1)\n+ ) (\n+     input wire clk, i_ce,\n+     input wire in_valid, in_last,\n+     output wire in_ready,\n+     input wire [31:0] in_command,\n+     output wire out_valid,\n+     input wire out_ready,\n+     output wire [31:0] out_command,\n+     output wire [ENTRIES*32-1:0] words_image,\n+     output reg [COUNT_BITS-1:0] count,\n+     output reg releasing\n+ );\n+     reg [31:0] words [0:ENTRIES-1];\n+     wire take_in = in_valid && in_ready;\n+     wire take_out = i_ce && out_valid && out_ready;\n+     assign in_ready = i_ce && !releasing && (count < ENTRIES);\n+     assign out_valid = releasing && (count != 0);\n+     assign out_command = words[0];\n+     genvar entry;\n+     generate\n+         for (entry = 0; entry < ENTRIES; entry = entry + 1) begin : image\n+             assign words_image[entry*32 +: 32] = words[entry];\n+         end\n+     endgenerate\n+     integer n;\n+     initial begin\n+         count = {COUNT_BITS{1'b0}};\n+         releasing = 1'b0;\n+         for (n = 0; n < ENTRIES; n = n + 1)\n+             words[n] = 32'd0;\n+     end\n+     // A short final batch is released without waiting for more commands.\n+     always @(posedge clk) begin\n+         if (i_ce) begin\n+             if (take_in) begin\n+                 words[count] <= in_command;\n+                 count <= count + 1'b1;\n+                 if (in_last || count == ENTRIES-1)\n+                     releasing <= 1'b1;\n+             end\n+             if (take_out) begin\n+                 for (n = 0; n < ENTRIES-1; n = n + 1)\n+                     words[n] <= words[n+1];\n+                 words[ENTRIES-1] <= 32'd0;\n+                 count <= count - 1'b1;\n+                 if (count == 1)\n+                     releasing <= 1'b0;\n+             end\n+         end\n+     end\n+ endmodule\n+\n@@ module packet_command_lifo #( @@\n-     parameter integer DEPTH = 12\n+     parameter integer DEPTH = 12,\n+     parameter integer DISPATCH_ENTRIES = 6\n@@     output reg         finish_event, @@\n-     output wire [31:0] stack_depth\n+     output wire [31:0] stack_depth,\n+     output wire dispatch_ready,\n+     output wire dispatch_releasing,\n+     output wire [$clog2(DISPATCH_ENTRIES+1)-1:0] dispatch_count,\n+     output wire [DISPATCH_ENTRIES*32-1:0] dispatch_words\n@@     assign stack_depth = sp; @@\n+\n+     wire dispatch_offer = draining && (sp != 32'd0);\n+     wire dispatch_valid;\n+     wire [31:0] dispatch_command;\n+     wire dispatch_push = dispatch_offer && dispatch_ready;\n+     wire dispatch_pop = i_ce && draining && dispatch_valid;\n+     wire [31:0] dispatch_input = dispatch_offer\n+         ? stack[sp - 32'd1] : 32'd0;\n+     packet_command_batch #(\n+         .ENTRIES(DISPATCH_ENTRIES)\n+     ) command_dispatch (\n+         .clk(clk), .i_ce(i_ce),\n+         .in_valid(dispatch_offer), .in_last(sp == 32'd1),\n+         .in_ready(dispatch_ready), .in_command(dispatch_input),\n+         .out_valid(dispatch_valid), .out_ready(draining),\n+         .out_command(dispatch_command), .words_image(dispatch_words),\n+         .count(dispatch_count), .releasing(dispatch_releasing)\n+     );\n@@             end else begin @@\n-                 sp <= sp - 32'd1;\n-                 if (sp == 32'd1)\n+                 if (dispatch_push)\n+                     sp <= sp - 32'd1;\n+                 if (dispatch_pop && sp == 32'd0 && dispatch_count == 1)\n=                     draining <= 1'b0;\n@@                 // declaring every FINISH command to be successful. @@\n-                 case (stack[sp - 32'd1])\n+                 if (dispatch_pop) begin\n+                 case (dispatch_command)\n@@                 endcase @@\n+                 end",
+  "dispositions": [
+   {
+    "reason": "The original stack capacity bound remains valid.",
+    "status": "kept",
+    "clause": "sp <= CAPACITY",
+    "replaced_by": []
+   },
+   {
+    "reason": "Draining now includes commands already removed from the stack but still held by the dispatcher.",
+    "status": "superseded",
+    "clause": "!draining || sp != 32'd0",
+    "replaced_by": [
+     "!draining || (sp != 32'd0) || (dispatch_count != 3'd0)"
+    ]
+   },
+   {
+    "reason": "Filling still switches to draining when the stack reaches capacity.",
+    "status": "kept",
+    "clause": "draining || sp < CAPACITY",
+    "replaced_by": []
+   },
+   {
+    "reason": "The dispatcher does not change the layout of occupied stack entries.",
+    "status": "kept",
+    "clause": "&stack_slot_ok",
+    "replaced_by": []
+   },
+   {
+    "reason": "Correct queued commands preserve the original protocol-state bound.",
+    "status": "kept",
+    "clause": "protocol_state <= ST_COMPLETE",
+    "replaced_by": []
+   },
+   {
+    "reason": "Commands held by the dispatcher have left the stack but have not advanced the protocol monitor.",
+    "status": "superseded",
+    "clause": "!draining || (((((CAPACITY - sp) % 32'd3) == 32'd0) && ((protocol_state == ST_IDLE) || (protocol_state == ST_COMPLETE))) || (((CAPACITY - sp) % 32'd3 == 32'd1) && (protocol_state == ST_ARMED)) || (((CAPACITY - sp) % 32'd3 == 32'd2) && (protocol_state == ST_STARTED)))",
+    "replaced_by": [
+     "!draining || (((((CAPACITY - sp - dispatch_count) % 32'd3) == 32'd0) && ((protocol_state == ST_IDLE) || (protocol_state == ST_COMPLETE))) || (((CAPACITY - sp - dispatch_count) % 32'd3 == 32'd1) && (protocol_state == ST_ARMED)) || (((CAPACITY - sp - dispatch_count) % 32'd3 == 32'd2) && (protocol_state == ST_STARTED)))"
+    ]
+   },
+   {
+    "reason": "Refilling still resets the monitor to IDLE, and begins only after the dispatcher empties.",
+    "status": "kept",
+    "clause": "draining || sp == 32'd0 || protocol_state == ST_IDLE",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "dispatch_pop",
+    "held": "dispatch_count",
+    "inputs": [
+     {
+      "offer": "dispatch_offer",
+      "ready": "dispatch_ready"
+     }
+    ],
+    "flush": "",
+    "name": "stack commands through batch dispatcher"
+   }
+  ],
+  "invariants": [
+   "sp <= CAPACITY",
+   "!draining || (sp != 32'd0) || (dispatch_count != 3'd0)",
+   "draining || sp < CAPACITY",
+   "&stack_slot_ok",
+   "protocol_state <= ST_COMPLETE",
+   "!draining || (((((CAPACITY - sp - dispatch_count) % 32'd3) == 32'd0) && ((protocol_state == ST_IDLE) || (protocol_state == ST_COMPLETE))) || (((CAPACITY - sp - dispatch_count) % 32'd3 == 32'd1) && (protocol_state == ST_ARMED)) || (((CAPACITY - sp - dispatch_count) % 32'd3 == 32'd2) && (protocol_state == ST_STARTED)))",
+   "draining || sp == 32'd0 || protocol_state == ST_IDLE",
+   "dispatch_count <= DISPATCH_ENTRIES",
+   "dispatch_count <= (CAPACITY - sp)",
+   "draining || (dispatch_count == 3'd0)",
+   "(dispatch_count <= 0) || (dispatch_words[0*32 +: 32] == (((CAPACITY - sp - dispatch_count + 0) % 32'd3 == 32'd0) ? OP_ARM : (((CAPACITY - sp - dispatch_count + 0) % 32'd3 == 32'd1) ? OP_START : OP_FINISH)))",
+   "(dispatch_count <= 1) || (dispatch_words[1*32 +: 32] == (((CAPACITY - sp - dispatch_count + 1) % 32'd3 == 32'd0) ? OP_ARM : (((CAPACITY - sp - dispatch_count + 1) % 32'd3 == 32'd1) ? OP_START : OP_FINISH)))",
+   "(dispatch_count <= 2) || (dispatch_words[2*32 +: 32] == (((CAPACITY - sp - dispatch_count + 2) % 32'd3 == 32'd0) ? OP_ARM : (((CAPACITY - sp - dispatch_count + 2) % 32'd3 == 32'd1) ? OP_START : OP_FINISH)))",
+   "(dispatch_count <= 3) || (dispatch_words[3*32 +: 32] == (((CAPACITY - sp - dispatch_count + 3) % 32'd3 == 32'd0) ? OP_ARM : (((CAPACITY - sp - dispatch_count + 3) % 32'd3 == 32'd1) ? OP_START : OP_FINISH)))",
+   "(dispatch_count <= 4) || (dispatch_words[4*32 +: 32] == (((CAPACITY - sp - dispatch_count + 4) % 32'd3 == 32'd0) ? OP_ARM : (((CAPACITY - sp - dispatch_count + 4) % 32'd3 == 32'd1) ? OP_START : OP_FINISH)))",
+   "(dispatch_count <= 5) || (dispatch_words[5*32 +: 32] == (((CAPACITY - sp - dispatch_count + 5) % 32'd3 == 32'd0) ? OP_ARM : (((CAPACITY - sp - dispatch_count + 5) % 32'd3 == 32'd1) ? OP_START : OP_FINISH)))"
+  ],
+  "invariants_compact": [
+   "sp <= CAPACITY",
+   "!draining || (sp != 32'd0) || (dispatch_count != 3'd0)",
+   "draining || sp < CAPACITY",
+   "&stack_slot_ok",
+   "protocol_state <= ST_COMPLETE",
+   "!draining || (((((CAPACITY - sp - dispatch_count) % 32'd3) == 32'd0) && ((protocol_state == ST_IDLE) || (protocol_state == ST_COMPLETE))) || (((CAPACITY - sp - dispatch_count) % 32'd3 == 32'd1) && (protocol_state == ST_ARMED)) || (((CAPACITY - sp - dispatch_count) % 32'd3 == 32'd2) && (protocol_state == ST_STARTED)))",
+   "draining || sp == 32'd0 || protocol_state == ST_IDLE",
+   "dispatch_count <= DISPATCH_ENTRIES",
+   "dispatch_count <= (CAPACITY - sp)",
+   "draining || (dispatch_count == 3'd0)",
+   "forall k in 0..5: (dispatch_count <= k) || (dispatch_words[k*32 +: 32] == (((CAPACITY - sp - dispatch_count + k) % 32'd3 == 32'd0) ? OP_ARM : (((CAPACITY - sp - dispatch_count + k) % 32'd3 == 32'd1) ? OP_START : OP_FINISH)))"
+  ],
+  "child_verilog": "module packet_command_batch #(\n    parameter integer ENTRIES = 6,\n    parameter integer COUNT_BITS = $clog2(ENTRIES+1)\n) (\n    input wire clk, i_ce,\n    input wire in_valid, in_last,\n    output wire in_ready,\n    input wire [31:0] in_command,\n    output wire out_valid,\n    input wire out_ready,\n    output wire [31:0] out_command,\n    output wire [ENTRIES*32-1:0] words_image,\n    output reg [COUNT_BITS-1:0] count,\n    output reg releasing\n);\n    reg [31:0] words [0:ENTRIES-1];\n    wire take_in = in_valid && in_ready;\n    wire take_out = i_ce && out_valid && out_ready;\n    assign in_ready = i_ce && !releasing && (count < ENTRIES);\n    assign out_valid = releasing && (count != 0);\n    assign out_command = words[0];\n    genvar entry;\n    generate\n        for (entry = 0; entry < ENTRIES; entry = entry + 1) begin : image\n            assign words_image[entry*32 +: 32] = words[entry];\n        end\n    endgenerate\n    integer n;\n    initial begin\n        count = {COUNT_BITS{1'b0}};\n        releasing = 1'b0;\n        for (n = 0; n < ENTRIES; n = n + 1)\n            words[n] = 32'd0;\n    end\n    // A short final batch is released without waiting for more commands.\n    always @(posedge clk) begin\n        if (i_ce) begin\n            if (take_in) begin\n                words[count] <= in_command;\n                count <= count + 1'b1;\n                if (in_last || count == ENTRIES-1)\n                    releasing <= 1'b1;\n            end\n            if (take_out) begin\n                for (n = 0; n < ENTRIES-1; n = n + 1)\n                    words[n] <= words[n+1];\n                words[ENTRIES-1] <= 32'd0;\n                count <= count - 1'b1;\n                if (count == 1)\n                    releasing <= 1'b0;\n            end\n        end\n    end\nendmodule\n\nmodule packet_command_lifo #(\n    parameter integer DEPTH = 12,\n    parameter integer DISPATCH_ENTRIES = 6\n) (\n    input  wire        clk,\n    input  wire        i_ce,\n    input  wire        scope_q,\n    output reg         scope_armed,\n    output reg         arm_event,\n    output reg         start_event,\n    output reg         finish_event,\n    output wire [31:0] stack_depth,\n    output wire dispatch_ready,\n    output wire dispatch_releasing,\n    output wire [$clog2(DISPATCH_ENTRIES+1)-1:0] dispatch_count,\n    output wire [DISPATCH_ENTRIES*32-1:0] dispatch_words\n);\n    // DEPTH is positive. Commands are generated internally, so there is\n    // no request interface or receiver handshake. i_ce freezes everything.\n    localparam [31:0] CAPACITY = DEPTH;\n    localparam [31:0] OP_ARM    = 32'd1;\n    localparam [31:0] OP_START  = 32'd2;\n    localparam [31:0] OP_FINISH = 32'd3;\n\n    localparam [31:0] ST_IDLE     = 32'd0;\n    localparam [31:0] ST_ARMED    = 32'd1;\n    localparam [31:0] ST_STARTED  = 32'd2;\n    localparam [31:0] ST_COMPLETE = 32'd3;\n    localparam [31:0] ST_ERROR    = 32'd4;\n\n    reg [31:0] stack [0:DEPTH-1];\n    // sp addresses the next free word; a pop reads stack[sp-1].\n    reg [31:0] sp;\n    reg draining;\n    reg [31:0] protocol_state;\n    reg past_valid;\n\n    assign stack_depth = sp;\n\n    wire dispatch_offer = draining && (sp != 32'd0);\n    wire dispatch_valid;\n    wire [31:0] dispatch_command;\n    wire dispatch_push = dispatch_offer && dispatch_ready;\n    wire dispatch_pop = i_ce && draining && dispatch_valid;\n    wire [31:0] dispatch_input = dispatch_offer\n        ? stack[sp - 32'd1] : 32'd0;\n    packet_command_batch #(\n        .ENTRIES(DISPATCH_ENTRIES)\n    ) command_dispatch (\n        .clk(clk), .i_ce(i_ce),\n        .in_valid(dispatch_offer), .in_last(sp == 32'd1),\n        .in_ready(dispatch_ready), .in_command(dispatch_input),\n        .out_valid(dispatch_valid), .out_ready(draining),\n        .out_command(dispatch_command), .words_image(dispatch_words),\n        .count(dispatch_count), .releasing(dispatch_releasing)\n    );\n\n    // Build a reversed command script. Popping it produces repeating\n    // ARM, START, FINISH groups, with a possible partial final group.\n    wire [31:0] push_position;\n    wire [31:0] push_command;\n    assign push_position = (CAPACITY - 32'd1 - sp) % 32'd3;\n    assign push_command = (push_position == 32'd0) ? OP_ARM :\n                          (push_position == 32'd1) ? OP_START : OP_FINISH;\n\n    // Structural description of the occupied stack prefix.\n    wire [DEPTH-1:0] stack_slot_ok;\n    genvar slot;\n    generate\n        for (slot = 0; slot < DEPTH; slot = slot + 1) begin : stack_layout\n            localparam [31:0] SLOT_INDEX = slot;\n            localparam [31:0] POSITION =\n                (CAPACITY - 32'd1 - SLOT_INDEX) % 32'd3;\n            localparam [31:0] COMMAND =\n                (POSITION == 32'd0) ? OP_ARM :\n                (POSITION == 32'd1) ? OP_START : OP_FINISH;\n            assign stack_slot_ok[slot] =\n                (sp <= SLOT_INDEX) || (stack[slot] == COMMAND);\n        end\n    endgenerate\n\n    integer init_index;\n    initial begin\n        sp = 32'd0;\n        draining = 1'b0;\n        protocol_state = ST_IDLE;\n        past_valid = 1'b0;\n        scope_armed = 1'b0;\n        arm_event = 1'b0;\n        start_event = 1'b0;\n        finish_event = 1'b0;\n        for (init_index = 0; init_index < DEPTH; init_index = init_index + 1)\n            stack[init_index] = 32'd0;\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            past_valid <= 1'b1;\n            // Q is an enabled observation of scope_q; this latch never clears.\n            if (scope_q)\n                scope_armed <= 1'b1;\n\n            arm_event <= 1'b0;\n            start_event <= 1'b0;\n            finish_event <= 1'b0;\n\n            if (!draining) begin\n                stack[sp] <= push_command;\n                sp <= sp + 32'd1;\n                protocol_state <= ST_IDLE;\n                if (sp == CAPACITY - 32'd1)\n                    draining <= 1'b1;\n            end else begin\n                if (dispatch_push)\n                    sp <= sp - 32'd1;\n                if (dispatch_pop && sp == 32'd0 && dispatch_count == 1)\n                    draining <= 1'b0;\n\n                // The monitor records ordered milestones, rather than\n                // declaring every FINISH command to be successful.\n                if (dispatch_pop) begin\n                case (dispatch_command)\n                    OP_ARM: begin\n                        arm_event <= 1'b1;\n                        protocol_state <= ST_ARMED;\n                    end\n                    OP_START: begin\n                        start_event <= 1'b1;\n                        protocol_state <= (protocol_state == ST_ARMED)\n                            ? ST_STARTED : ST_ERROR;\n                    end\n                    OP_FINISH: begin\n                        finish_event <= 1'b1;\n                        protocol_state <= (protocol_state == ST_STARTED)\n                            ? ST_COMPLETE : ST_ERROR;\n                    end\n                    default: begin\n                        protocol_state <= ST_ERROR;\n                    end\n                endcase\n                end\n            end\n        end\n    end\n\n    // One chain-precedence property, scoped after the first Q:\n    // START requires ARM, and FINISH requires the ordered ARM/START history.\n    always @(posedge clk) begin\n        if (scope_armed && past_valid)\n            assert ((!$rose(start_event) || protocol_state == ST_STARTED) &&\n                    (!$rose(finish_event) || protocol_state == ST_COMPLETE));\n    end\nendmodule\n",
+  "new_inputs": [],
+  "parent_state_bits": 79,
+  "child_state_bits": 275,
+  "state_grew": true,
+  "new_identifiers": [
+   "COUNT_BITS",
+   "DISPATCH_ENTRIES",
+   "ENTRIES",
+   "clog2",
+   "command_dispatch",
+   "count",
+   "dispatch_command",
+   "dispatch_count",
+   "dispatch_input",
+   "dispatch_offer",
+   "dispatch_pop",
+   "dispatch_push",
+   "dispatch_ready",
+   "dispatch_releasing",
+   "dispatch_valid",
+   "dispatch_words",
+   "entry",
+   "image",
+   "in_command",
+   "in_last",
+   "in_ready",
+   "in_valid",
+   "n",
+   "out_command",
+   "out_ready",
+   "out_valid",
+   "packet_command_batch",
+   "releasing",
+   "take_in",
+   "take_out",
+   "words",
+   "words_image"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2026-12-31_08h01m03s_t010_d0_010_803a6e",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 1.1,
+   "reset": null,
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run4/grow/proofs/2026-12-31_08h01m03s_t010_d0_010_803a6e/nothing_lost/nothing_lost_bmc_5b72b5b3/job"
+  },
+  "freeze_check": {
+   "result": "not_checked",
+   "why": "no valid/ready pair"
+  },
+  "grade_wall_s": 151.42,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 52.36157096700026,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run4/grow/proofs/2026-12-31_08h01m03s_t010_d0_010_803a6e/with/packet_command_lifo_prove_20c794b7/job",
+      "log_excerpt": "SBY  8:05:16 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY  8:05:16 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY  8:05:17 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY  8:05:17 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY  8:05:17 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 9..\nSBY  8:05:17 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 9..\nSBY  8:05:18 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 10..\nSBY  8:05:18 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 10..\nSBY  8:05:18 [job] engine_0.induction: ##   0:00:01  Temporal induction successful.\nSBY  8:05:18 [job] engine_0.induction: ##   0:00:02  Status: passed\nSBY  8:05:18 [job] engine_0.induction: finished (returncode=0)\nSBY  8:05:18 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY  8:05:19 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 11..\nSBY  8:05:20 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 11..\nSBY  8:05:21 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 12..\nSBY  8:05:21 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 12..\nSBY  8:05:22 [job] engine_0.basecase: ##   0:00:06  Checking assumptions in step 13..\nSBY  8:05:23 [job] engine_0.basecase: ##   0:00:06  Checking assertions in step 13..\nSBY  8:05:24 [job] engine_0.basecase: ##   0:00:08  Checking assumptions in step 14..\nSBY  8:05:24 [job] engine_0.basecase: ##   0:00:08  Checking assertions in step 14..\nSBY  8:05:26 [job] engine_0.basecase: ##   0:00:10  Checking assumptions in step 15..\nSBY  8:05:27 [job] engine_0.basecase: ##   0:00:11  Checking assertions in step 15..\nSBY  8:05:30 [job] engine_0.basecase: ##   0:00:13  Checking assumptions in step 16..\nSBY  8:05:33 [job] engine_0.basecase: ##   0:00:17  Checking assertions in step 16..\nSBY  8:05:37 [job] engine_0.basecase: ##   0:00:21  Checking assumptions in step 17..\nSBY  8:05:39 [job] engine_0.basecase: ##   0:00:23  Checking assertions in step 17..\nSBY  8:05:44 [job] engine_0.basecase: ##   0:00:27  Checking assumptions in step 18..\nSBY  8:05:46 [job] engine_0.basecase: ##   0:00:29  Checking assertions in step 18..\nSBY  8:05:53 [job] engine_0.basecase: ##   0:00:36  Checking assumptions in step 19..\nSBY  8:05:56 [job] engine_0.basecase: ##   0:00:40  Checking assertions in step 19..\nSBY  8:06:08 [job] engine_0.basecase: ##   0:00:51  Status: passed\nSBY  8:06:08 [job] engine_0.basecase: finished (returncode=0)\nSBY  8:06:08 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  8:06:08 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:52 (52)\nSBY  8:06:08 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:53 (53)\nSBY  8:06:08 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  8:06:08 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY  8:06:08 [job] summary: engine_0 did not produce any traces\nSBY  8:06:08 [job] summary: successful proof by k-induction.\nSBY  8:06:08 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run4/grow/proofs/2026-12-31_08h01m03s_t010_d0_010_803a6e/with/packet_command_lifo_prove_20c794b7/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 2,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 2.079708431000654,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run4/grow/proofs/2026-12-31_08h01m03s_t010_d0_010_803a6e/with/packet_command_lifo_cover_80740287/job",
+      "log_excerpt": "SBY  8:06:09 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY  8:06:09 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY  8:06:09 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY  8:06:09 [job] engine_0: ##   0:00:00  Checking cover reachability in step 7..\nSBY  8:06:09 [job] engine_0: ##   0:00:00  Checking cover reachability in step 8..\nSBY  8:06:09 [job] engine_0: ##   0:00:00  Checking cover reachability in step 9..\nSBY  8:06:09 [job] engine_0: ##   0:00:00  Checking cover reachability in step 10..\nSBY  8:06:09 [job] engine_0: ##   0:00:00  Checking cover reachability in step 11..\nSBY  8:06:09 [job] engine_0: ##   0:00:00  Checking cover reachability in step 12..\nSBY  8:06:09 [job] engine_0: ##   0:00:00  Checking cover reachability in step 13..\nSBY  8:06:09 [job] engine_0: ##   0:00:01  Reached cover statement in step 13 at packet_command_lifo: packet_command_lifo.sv:231.5-231.54 (_witness_.check_cover_packet_command_lifo_sv_231_229)\nSBY  8:06:09 [job] engine_0: ##   0:00:01  Writing trace to VCD file: engine_0/trace2.vcd\nSBY  8:06:10 [job] engine_0: ##   0:00:01  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY  8:06:10 [job] engine_0: ##   0:00:01  Writing trace to constraints file: engine_0/trace2.smtc\nSBY  8:06:10 [job] engine_0: ##   0:00:01  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY  8:06:10 [job] engine_0: ##   0:00:01  Checking cover reachability in step 13..\nSBY  8:06:10 [job] engine_0: ##   0:00:01  Checking cover reachability in step 14..\nSBY  8:06:10 [job] engine_0: ##   0:00:01  Checking cover reachability in step 15..\nSBY  8:06:10 [job] engine_0: ##   0:00:01  Checking cover reachability in step 16..\nSBY  8:06:10 [job] engine_0: ##   0:00:01  Checking cover reachability in step 17..\nSBY  8:06:10 [job] engine_0: ##   0:00:01  Checking cover reachability in step 18..\nSBY  8:06:10 [job] engine_0: ##   0:00:01  Checking cover reachability in step 19..\nSBY  8:06:10 [job] engine_0: ##   0:00:01  Unreached cover statement at packet_command_lifo: packet_command_lifo.sv:232.5-232.71 (_witness_.check_cover_packet_command_lifo_sv_232_233)\nSBY  8:06:10 [job] engine_0: ##   0:00:01  Unreached cover statement at packet_command_lifo: packet_command_lifo.sv:233.5-233.88 (_witness_.check_cover_packet_command_lifo_sv_233_237)\nSBY  8:06:10 [job] engine_0: ##   0:00:01  Status: failed\nSBY  8:06:10 [job] engine_0: finished (returncode=1)\nSBY  8:06:10 [job] engine_0: Status returned by engine: FAIL\nSBY  8:06:10 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY  8:06:10 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY  8:06:10 [job] summary: engine_0 (smtbmc yices) returned FAIL\nSBY  8:06:10 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY  8:06:10 [job] summary:   reached cover statement packet_command_lifo._witness_.check_cover_packet_command_lifo_sv_230_228 at packet_command_lifo.sv:230.5-230.23 step 2\nSBY  8:06:10 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY  8:06:10 [job] summary:   reached cover statement packet_command_lifo._witness_.check_cover_packet_command_lifo_sv_229_227 at packet_command_lifo.sv:229.5-229.24 step 2\nSBY  8:06:10 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY  8:06:10 [job] summary:   reached cover statement packet_command_lifo._witness_.check_cover_packet_command_lifo_sv_231_229 at packet_command_lifo.sv:231.5-231.54 step 13\nSBY  8:06:10 [job] summary: unreached cover statements:\nSBY  8:06:10 [job] summary:   packet_command_lifo._witness_.check_cover_packet_command_lifo_sv_232_233 at packet_command_lifo.sv:232.5-232.71\nSBY  8:06:10 [job] summary:   packet_command_lifo._witness_.check_cover_packet_command_lifo_sv_233_237 at packet_command_lifo.sv:233.5-233.88\nSBY  8:06:10 [job] DONE (FAIL, rc=2)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run4/grow/proofs/2026-12-31_08h01m03s_t010_d0_010_803a6e/with/packet_command_lifo_cover_80740287/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run4/grow/proofs/2026-12-31_08h01m03s_t010_d0_010_803a6e/with/packet_command_lifo_cover_80740287/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run4/grow/proofs/2026-12-31_08h01m03s_t010_d0_010_803a6e/with/packet_command_lifo_cover_80740287/job/engine_0/trace2.vcd"
+      ],
+      "reached_covers": [
+       "scope_armed",
+       "past_valid",
+       "scope_armed && draining && sp == CAPACITY"
+      ],
+      "unreached_covers": [
+       "scope_armed && start_event && protocol_state == ST_STARTED",
+       "scope_armed && finish_event && protocol_state == ST_COMPLETE && sp == 32'd0"
+      ],
+      "timeout_source": null,
+      "notes": [
+       "sanity_cover_unreached: instrument suspect \u2014 distrust the vacuity verdict for this design"
+      ],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    arm_event = 0\n    clk = 1\n    clk = 1\n    count = 3'h0\n    i_ce = 1\n    in_command = 32'h00000000\n    in_last = 0\n    in_ready = 1\n    in_valid = 0\n    out_command = 32'h00000000\n    out_ready = 0\n    out_valid = 0\n    releasing = 0\n    take_in = 0\n    take_out = 0\n    words<0> = 32'h00000000\n    words<1> = 32'h00000000\n    words<2> = 32'h00000000\n    words<3> = 32'h00000000\n    words<4> = 32'h00000000\n    words<5> = 32'h00000000\n    words_image = 192'h000000000000000000000000000000000000000000000000\n    dispatch_command = 32'h00000000\n    dispatch_count = 3'h0\n    dispatch_input = 32'h00000000\n    dispatch_offer = 0\n    dispatch_pop = 0\n    dispatch_push = 0\n    dispatch_ready = 1\n    dispatch_releasing = 0\n    dispatch_valid = 0\n    dispatch_words = 192'h000000000000000000000000000000000000000000000000\n    draining = 0\n    finish_event = 0\n    i_ce = 1\n    init_index = 32'h0000000c\n    past_valid = 0\n    protocol_state = 32'h00000000\n    push_command = 2'h3\n    push_position = 32'h00000002\n    scope_armed = 0\n    scope_q = 0\n    sp = 32'h00000000\n    stack<0> = 32'h00000000\n    stack<1> = 32'h00000000\n    stack<2> = 32'h00000000\n    stack<3> = 32'h00000000\n    stack<4> = 32'h00000000\n    stack<5> = 32'h00000000\n    stack<6> = 32'h00000000\n    stack<7> = 32'h00000000\n    stack<8> = 32'h00000000\n    stack<9> = 32'h00000000\n    stack<a> = 32'h00000000\n    stack<b> = 32'h00000000\n    stack<f> = 32'h00000000\n    stack_depth = 32'h00000000\n    start_event = 0\n  At cover reached (step 3):\n    arm_event = 0\n    clk = 1\n    clk = 1\n    count = 3'h0\n    i_ce = 0\n    in_command = 32'h00000000\n    in_last = 1\n    in_ready = 0\n    in_valid = 0\n    out_command = 32'h00000000\n    out_ready = 0\n    out_valid = 0\n    releasing = 0\n    take_in = 0\n    take_out = 0\n    words<0> = 32'h00000000\n    words<1> = 32'h00000000\n    words<2> = 32'h00000000\n    words<3> = 32'h00000000\n    words<4> = 32'h00000000\n    words<5> = 32'h00000000\n    words_image = 192'h000000000000000000000000000000000000000000000000\n    dispatch_command = 32'h00000000\n    dispatch_count = 3'h0\n    dispatch_input = 32'h00000000\n    dispatch_offer = 0\n    dispatch_pop = 0\n    dispatch_push = 0\n    dispatch_ready = 0\n    dispatch_releasing = 0\n    dispatch_valid = 0\n    dispatch_words = 192'h000000000000000000000000000000000000000000000000\n    draining = 0\n    finish_event = 0\n    i_ce = 0\n    init_index = 32'h0000000c\n    past_valid = 1\n    protocol_state = 32'h00000000\n    push_command = 2'h2\n    push_position = 32'h00000001\n    scope_armed = 0\n    scope_q = 0\n    sp = 32'h00000001\n    stack<0> = 32'h00000003\n    stack<1> = 32'h00000000\n    stack<2> = 32'h00000000\n    stack<3> = 32'h00000000\n    stack<4> = 32'h00000000\n    stack<5> = 32'h00000000\n    stack<6> = 32'h00000000\n    stack<7> = 32'h00000000\n    stack<8> = 32'h00000000\n    stack<9> = 32'h00000000\n    stack<a> = 32'h00000000\n    stack<b> = 32'h00000000\n    stack<f> = 32'h00000000\n    stack_depth = 32'h00000001\n    start_event = 0",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run4/grow/proofs/2026-12-31_08h01m03s_t010_d0_010_803a6e/with/packet_command_lifo_cover_80740287/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 2,
+      "depth": 32,
+      "engine": "smtbmc yices",
+      "duration_s": 8.671868782999809,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run4/grow/proofs/2026-12-31_08h01m03s_t010_d0_010_803a6e/with/packet_command_lifo_deep_cover_7b81c990/job",
+      "log_excerpt": "SBY  8:06:12 [job] engine_0: ##   0:00:01  Checking cover reachability in step 16..\nSBY  8:06:12 [job] engine_0: ##   0:00:01  Checking cover reachability in step 17..\nSBY  8:06:12 [job] engine_0: ##   0:00:01  Checking cover reachability in step 18..\nSBY  8:06:12 [job] engine_0: ##   0:00:01  Checking cover reachability in step 19..\nSBY  8:06:12 [job] engine_0: ##   0:00:01  Checking cover reachability in step 20..\nSBY  8:06:12 [job] engine_0: ##   0:00:01  Checking cover reachability in step 21..\nSBY  8:06:15 [job] engine_0: ##   0:00:04  Reached cover statement in step 21 at packet_command_lifo: packet_command_lifo.sv:232.5-232.71 (_witness_.check_cover_packet_command_lifo_sv_232_233)\nSBY  8:06:15 [job] engine_0: ##   0:00:04  Writing trace to VCD file: engine_0/trace3.vcd\nSBY  8:06:15 [job] engine_0: ##   0:00:04  Writing trace to Verilog testbench: engine_0/trace3_tb.v\nSBY  8:06:15 [job] engine_0: ##   0:00:04  Writing trace to constraints file: engine_0/trace3.smtc\nSBY  8:06:15 [job] engine_0: ##   0:00:04  Writing trace to Yosys witness file: engine_0/trace3.yw\nSBY  8:06:15 [job] engine_0: ##   0:00:04  Checking cover reachability in step 21..\nSBY  8:06:15 [job] engine_0: ##   0:00:04  Checking cover reachability in step 22..\nSBY  8:06:15 [job] engine_0: ##   0:00:04  Checking cover reachability in step 23..\nSBY  8:06:15 [job] engine_0: ##   0:00:04  Checking cover reachability in step 24..\nSBY  8:06:16 [job] engine_0: ##   0:00:05  Checking cover reachability in step 25..\nSBY  8:06:16 [job] engine_0: ##   0:00:05  Checking cover reachability in step 26..\nSBY  8:06:16 [job] engine_0: ##   0:00:05  Checking cover reachability in step 27..\nSBY  8:06:17 [job] engine_0: ##   0:00:06  Checking cover reachability in step 28..\nSBY  8:06:17 [job] engine_0: ##   0:00:06  Checking cover reachability in step 29..\nSBY  8:06:18 [job] engine_0: ##   0:00:07  Checking cover reachability in step 30..\nSBY  8:06:18 [job] engine_0: ##   0:00:07  Checking cover reachability in step 31..\nSBY  8:06:19 [job] engine_0: ##   0:00:08  Unreached cover statement at packet_command_lifo: packet_command_lifo.sv:233.5-233.88 (_witness_.check_cover_packet_command_lifo_sv_233_237)\nSBY  8:06:19 [job] engine_0: ##   0:00:08  Status: failed\nSBY  8:06:19 [job] engine_0: finished (returncode=1)\nSBY  8:06:19 [job] engine_0: Status returned by engine: FAIL\nSBY  8:06:19 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:08 (8)\nSBY  8:06:19 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:08 (8)\nSBY  8:06:19 [job] summary: engine_0 (smtbmc yices) returned FAIL\nSBY  8:06:19 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY  8:06:19 [job] summary:   reached cover statement packet_command_lifo._witness_.check_cover_packet_command_lifo_sv_230_228 at packet_command_lifo.sv:230.5-230.23 step 2\nSBY  8:06:19 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY  8:06:19 [job] summary:   reached cover statement packet_command_lifo._witness_.check_cover_packet_command_lifo_sv_229_227 at packet_command_lifo.sv:229.5-229.24 step 2\nSBY  8:06:19 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY  8:06:19 [job] summary:   reached cover statement packet_command_lifo._witness_.check_cover_packet_command_lifo_sv_231_229 at packet_command_lifo.sv:231.5-231.54 step 13\nSBY  8:06:19 [job] summary: cover trace: job/engine_0/trace3.vcd\nSBY  8:06:19 [job] summary:   reached cover statement packet_command_lifo._witness_.check_cover_packet_command_lifo_sv_232_233 at packet_command_lifo.sv:232.5-232.71 step 21\nSBY  8:06:19 [job] summary: unreached cover statements:\nSBY  8:06:19 [job] summary:   packet_command_lifo._witness_.check_cover_packet_command_lifo_sv_233_237 at packet_command_lifo.sv:233.5-233.88\nSBY  8:06:19 [job] DONE (FAIL, rc=2)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run4/grow/proofs/2026-12-31_08h01m03s_t010_d0_010_803a6e/with/packet_command_lifo_deep_cover_7b81c990/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run4/grow/proofs/2026-12-31_08h01m03s_t010_d0_010_803a6e/with/packet_command_lifo_deep_cover_7b81c990/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run4/grow/proofs/2026-12-31_08h01m03s_t010_d0_010_803a6e/with/packet_command_lifo_deep_cover_7b81c990/job/engine_0/trace2.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run4/grow/proofs/2026-12-31_08h01m03s_t010_d0_010_803a6e/with/packet_command_lifo_deep_cover_7b81c990/job/engine_0/trace3.vcd"
+      ],
+      "reached_covers": [
+       "scope_armed",
+       "past_valid",
+       "scope_armed && draining && sp == CAPACITY",
+       "scope_armed && start_event && protocol_state == ST_STARTED"
+      ],
+      "unreached_covers": [
+       "scope_armed && finish_event && protocol_state == ST_COMPLETE && sp == 32'd0"
+      ],
+      "timeout_source": null,
+      "notes": [
+       "deep_cover: looked to depth 32; reached 1 condition(s) unreached at depth 20"
+      ],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    arm_event = 0\n    clk = 1\n    clk = 1\n    count = 3'h0\n    i_ce = 1\n    in_command = 32'h00000000\n    in_last = 0\n    in_ready = 1\n    in_valid = 0\n    out_command = 32'h00000000\n    out_ready = 0\n    out_valid = 0\n    releasing = 0\n    take_in = 0\n    take_out = 0\n    words<0> = 32'h00000000\n    words<1> = 32'h00000000\n    words<2> = 32'h00000000\n    words<3> = 32'h00000000\n    words<4> = 32'h00000000\n    words<5> = 32'h00000000\n    words_image = 192'h000000000000000000000000000000000000000000000000\n    dispatch_command = 32'h00000000\n    dispatch_count = 3'h0\n    dispatch_input = 32'h00000000\n    dispatch_offer = 0\n    dispatch_pop = 0\n    dispatch_push = 0\n    dispatch_ready = 1\n    dispatch_releasing = 0\n    dispatch_valid = 0\n    dispatch_words = 192'h000000000000000000000000000000000000000000000000\n    draining = 0\n    finish_event = 0\n    i_ce = 1\n    init_index = 32'h0000000c\n    past_valid = 0\n    protocol_state = 32'h00000000\n    push_command = 2'h3\n    push_position = 32'h00000002\n    scope_armed = 0\n    scope_q = 0\n    sp = 32'h00000000\n    stack<0> = 32'h00000000\n    stack<1> = 32'h00000000\n    stack<2> = 32'h00000000\n    stack<3> = 32'h00000000\n    stack<4> = 32'h00000000\n    stack<5> = 32'h00000000\n    stack<6> = 32'h00000000\n    stack<7> = 32'h00000000\n    stack<8> = 32'h00000000\n    stack<9> = 32'h00000000\n    stack<a> = 32'h00000000\n    stack<b> = 32'h00000000\n    stack<f> = 32'h00000000\n    stack_depth = 32'h00000000\n    start_event = 0\n  At cover reached (step 3):\n    arm_event = 0\n    clk = 1\n    clk = 1\n    count = 3'h0\n    i_ce = 0\n    in_command = 32'h00000000\n    in_last = 1\n    in_ready = 0\n    in_valid = 0\n    out_command = 32'h00000000\n    out_ready = 0\n    out_valid = 0\n    releasing = 0\n    take_in = 0\n    take_out = 0\n    words<0> = 32'h00000000\n    words<1> = 32'h00000000\n    words<2> = 32'h00000000\n    words<3> = 32'h00000000\n    words<4> = 32'h00000000\n    words<5> = 32'h00000000\n    words_image = 192'h000000000000000000000000000000000000000000000000\n    dispatch_command = 32'h00000000\n    dispatch_count = 3'h0\n    dispatch_input = 32'h00000000\n    dispatch_offer = 0\n    dispatch_pop = 0\n    dispatch_push = 0\n    dispatch_ready = 0\n    dispatch_releasing = 0\n    dispatch_valid = 0\n    dispatch_words = 192'h000000000000000000000000000000000000000000000000\n    draining = 0\n    finish_event = 0\n    i_ce = 0\n    init_index = 32'h0000000c\n    past_valid = 1\n    protocol_state = 32'h00000000\n    push_command = 2'h2\n    push_position = 32'h00000001\n    scope_armed = 0\n    scope_q = 0\n    sp = 32'h00000001\n    stack<0> = 32'h00000003\n    stack<1> = 32'h00000000\n    stack<2> = 32'h00000000\n    stack<3> = 32'h00000000\n    stack<4> = 32'h00000000\n    stack<5> = 32'h00000000\n    stack<6> = 32'h00000000\n    stack<7> = 32'h00000000\n    stack<8> = 32'h00000000\n    stack<9> = 32'h00000000\n    stack<a> = 32'h00000000\n    stack<b> = 32'h00000000\n    stack<f> = 32'h00000000\n    stack_depth = 32'h00000001\n    start_event = 0",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run4/grow/proofs/2026-12-31_08h01m03s_t010_d0_010_803a6e/with/packet_command_lifo_deep_cover_7b81c990/job/logfile.txt"
+     },
+     {
+      "mode": "prove",
+      "rc": 16,
+      "depth": 20,
+      "engine": "abc pdr",
+      "duration_s": 11.244279137000376,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run4/grow/proofs/2026-12-31_08h01m03s_t010_d0_010_803a6e/with/packet_command_lifo_sanity_prove_2dd12994/job",
+      "log_excerpt": "SBY  8:06:30 [job] engine_0: TOTAL       =     7.01 sec (100.00 %)\nSBY  8:06:30 [job] engine_0: Output 0 of miter \"model/design_aiger\" was asserted in frame 33.  Time =     7.05 sec\nSBY  8:06:30 [job] engine_0: finished (returncode=0)\nSBY  8:06:30 [job] engine_0: Status returned by engine: FAIL\nSBY  8:06:30 [job] smt2: starting process \"cd job/model; yosys -ql design_smt2.log design_smt2.ys\"\nSBY  8:06:30 [job] engine_0: starting process \"cd job; yosys-witness aiw2yw engine_0/trace.aiw model/design_aiger.ywa engine_0/trace_aiw.yw\"\nSBY  8:06:30 [job] smt2: finished (returncode=0)\nSBY  8:06:30 [job] engine_0: Converting AIGER witness trace 'engine_0/trace.aiw' to Yosys witness trace 'engine_0/trace_aiw.yw'...\nSBY  8:06:30 [job] engine_0: Using Yosys witness AIGER map file 'model/design_aiger.ywa'\nSBY  8:06:30 [job] engine_0: Traceback (most recent call last):\nSBY  8:06:30 [job] engine_0: File \"/opt/oss-cad-suite/libexec/yosys-witness\", line 489, in <module>\nSBY  8:06:30 [job] engine_0: cli()\nSBY  8:06:30 [job] engine_0: File \"/opt/oss-cad-suite/lib/python3.11/site-packages/click/core.py\", line 1569, in __call__\nSBY  8:06:30 [job] engine_0: return self.main(*args, **kwargs)\nSBY  8:06:30 [job] engine_0: ^^^^^^^^^^^^^^^^^^^^^^^^^^\nSBY  8:06:30 [job] engine_0: File \"/opt/oss-cad-suite/lib/python3.11/site-packages/click/core.py\", line 1490, in main\nSBY  8:06:30 [job] engine_0: rv = self.invoke(ctx)\nSBY  8:06:30 [job] engine_0: ^^^^^^^^^^^^^^^^\nSBY  8:06:30 [job] engine_0: File \"/opt/oss-cad-suite/lib/python3.11/site-packages/click/core.py\", line 1970, in invoke\nSBY  8:06:30 [job] engine_0: return _process_result(sub_ctx.command.invoke(sub_ctx))\nSBY  8:06:30 [job] engine_0: ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nSBY  8:06:30 [job] engine_0: File \"/opt/oss-cad-suite/lib/python3.11/site-packages/click/core.py\", line 1353, in invoke\nSBY  8:06:30 [job] engine_0: return ctx.invoke(self.callback, **ctx.params)\nSBY  8:06:30 [job] engine_0: ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nSBY  8:06:30 [job] engine_0: File \"/opt/oss-cad-suite/lib/python3.11/site-packages/click/core.py\", line 907, in invoke\nSBY  8:06:30 [job] engine_0: return callback(*args, **kwargs)\nSBY  8:06:30 [job] engine_0: ^^^^^^^^^^^^^^^^^^^^^^^^^\nSBY  8:06:30 [job] engine_0: File \"/opt/oss-cad-suite/libexec/yosys-witness\", line 270, in aiw2yw\nSBY  8:06:30 [job] engine_0: values[bit] = v\nSBY  8:06:30 [job] engine_0: ~~~~~~^^^^^\nSBY  8:06:30 [job] engine_0: File \"/opt/oss-cad-suite/libexec/../share/yosys/python3/ywio.py\", line 248, in __setitem__\nSBY  8:06:30 [job] engine_0: assert isinstance(key, WitnessSig)\nSBY  8:06:30 [job] engine_0: AssertionError\nSBY  8:06:30 [job] engine_0: finished (returncode=1)\nSBY  8:06:30 [job] engine_0: task failed. ERROR.\nSBY  8:06:30 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:11 (11)\nSBY  8:06:30 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:11 (11)\nSBY  8:06:30 [job] summary: engine_0 (abc pdr) returned FAIL\nSBY  8:06:30 [job] summary: engine_0 did not produce any traces\nSBY  8:06:30 [job] DONE (ERROR, rc=16)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "sanity_reachability: undecided (rc=16) for cover 'scope_armed && finish_event && protocol_state == ST_COMPLETE && sp == 32'd0' - warning retained"
+      ],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run4/grow/proofs/2026-12-31_08h01m03s_t010_d0_010_803a6e/with/packet_command_lifo_sanity_prove_2dd12994/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 4,
+    "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 4,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 3.881575015000635,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run4/grow/proofs/2026-12-31_08h01m03s_t010_d0_010_803a6e/without/packet_command_lifo_prove_faced87e/job",
+      "log_excerpt": "SBY  8:06:31 [job] engine_0.induction: ##   0:00:00  Trying induction in step 9..\nSBY  8:06:31 [job] engine_0.induction: ##   0:00:00  Trying induction in step 8..\nSBY  8:06:31 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 14..\nSBY  8:06:31 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 15..\nSBY  8:06:31 [job] engine_0.induction: ##   0:00:00  Trying induction in step 7..\nSBY  8:06:31 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 15..\nSBY  8:06:31 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 16..\nSBY  8:06:31 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY  8:06:32 [job] engine_0.induction: ##   0:00:01  Trying induction in step 5..\nSBY  8:06:32 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 16..\nSBY  8:06:32 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 17..\nSBY  8:06:32 [job] engine_0.induction: ##   0:00:01  Trying induction in step 4..\nSBY  8:06:32 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 17..\nSBY  8:06:32 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 18..\nSBY  8:06:32 [job] engine_0.induction: ##   0:00:01  Trying induction in step 3..\nSBY  8:06:32 [job] engine_0.induction: ##   0:00:01  Trying induction in step 2..\nSBY  8:06:32 [job] engine_0.induction: ##   0:00:01  Trying induction in step 1..\nSBY  8:06:32 [job] engine_0.induction: ##   0:00:01  Trying induction in step 0..\nSBY  8:06:32 [job] engine_0.induction: ##   0:00:02  Temporal induction failed!\nSBY  8:06:32 [job] engine_0.induction: ##   0:00:02  Assert failed in packet_command_lifo: packet_command_lifo.sv:205.13-206.77 (_witness_.check_assert_packet_command_lifo_sv_205_60)\nSBY  8:06:32 [job] engine_0.induction: ##   0:00:02  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  8:06:33 [job] engine_0.induction: ##   0:00:02  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  8:06:33 [job] engine_0.induction: ##   0:00:02  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  8:06:33 [job] engine_0.induction: ##   0:00:02  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  8:06:33 [job] engine_0.induction: ##   0:00:02  Status: failed\nSBY  8:06:33 [job] engine_0.induction: finished (returncode=1)\nSBY  8:06:33 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  8:06:33 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 18..\nSBY  8:06:33 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 19..\nSBY  8:06:34 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 19..\nSBY  8:06:34 [job] engine_0.basecase: ##   0:00:03  Status: passed\nSBY  8:06:34 [job] engine_0.basecase: finished (returncode=0)\nSBY  8:06:34 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  8:06:34 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:03 (3)\nSBY  8:06:34 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:05 (5)\nSBY  8:06:34 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  8:06:34 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  8:06:34 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  8:06:34 [job] summary:   failed assertion packet_command_lifo._witness_.check_assert_packet_command_lifo_sv_205_60 at packet_command_lifo.sv:205.13-206.77\nSBY  8:06:34 [job] DONE (UNKNOWN, rc=4)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run4/grow/proofs/2026-12-31_08h01m03s_t010_d0_010_803a6e/without/packet_command_lifo_prove_faced87e/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "vacuity_check: not_applicable (no antecedent)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       205
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    anyinit_procdff_522 = 0\n    anyinit_procdff_523 = 0\n    arm_event = 0\n    clk = 1\n    clk = 1\n    count = 3'h1\n    i_ce = 0\n    in_command = 32'h00000000\n    in_last = 0\n    in_ready = 0\n    in_valid = 0\n    out_command = 32'h00000002\n    out_ready = 1\n    out_valid = 1\n    releasing = 1\n    take_in = 0\n    take_out = 0\n    words<0> = 32'h00000002\n    words<1> = 32'h00000000\n    words<2> = 32'h00000000\n    words<3> = 32'h00000000\n    words<4> = 32'h00000000\n    words<5> = 32'h00000000\n    words_image = 192'h000000000000000000000000000000000000000000000002\n    dispatch_command = 32'h00000002\n    dispatch_count = 3'h1\n    dispatch_input = 32'h00000000\n    dispatch_offer = 0\n    dispatch_pop = 0\n    dispatch_push = 0\n    dispatch_ready = 0\n    dispatch_releasing = 1\n    dispatch_valid = 1\n    dispatch_words = 192'h000000000000000000000000000000000000000000000002\n    draining = 1\n    finish_event = 0\n    i_ce = 0\n    init_index = 32'h0000000c\n    past_valid = 0\n    protocol_state = 32'h00000000\n    push_command = 2'h3\n    push_position = 32'h00000002\n    scope_armed = 1\n    scope_q = 0\n    sp = 32'h00000000\n    stack<0> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    stack<f> = 32'h00000000\n    stack_depth = 32'h00000000\n    start_event = 0\n  At failure (step 21):\n    anyinit_procdff_522 = 1\n    anyinit_procdff_523 = 0\n    arm_event = 0\n    clk = 1\n    clk = 1\n    count = 3'h0\n    i_ce = 0\n    in_command = 32'h00000000\n    in_last = 0\n    in_ready = 0\n    in_valid = 0\n    out_command = 32'h00000000\n    out_ready = 0\n    out_valid = 0\n    releasing = 0\n    take_in = 0\n    take_out = 0\n    words<0> = 32'h00000000\n    words<1> = 32'h00000000\n    words<2> = 32'h00000000\n    words<3> = 32'h00000000\n    words<4> = 32'h00000000\n    words<5> = 32'h00000000\n    words_image = 192'h000000000000000000000000000000000000000000000000\n    dispatch_command = 32'h00000000\n    dispatch_count = 3'h0\n    dispatch_input = 32'h00000000\n    dispatch_offer = 0\n    dispatch_pop = 0\n    dispatch_push = 0\n    dispatch_ready = 0\n    dispatch_releasing = 0\n    dispatch_valid = 0\n    dispatch_words = 192'h000000000000000000000000000000000000000000000000\n    draining = 0\n    finish_event = 0\n    i_ce = 0\n    init_index = 32'h0000000c\n    past_valid = 1\n    protocol_state = 32'h00000004\n    push_command = 2'h3\n    push_position = 32'h00000002\n    scope_armed = 1\n    scope_q = 0\n    sp = 32'h00000000\n    stack<0> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    stack<f> = 32'h00000000\n    stack_depth = 32'h00000000\n    start_event = 1",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run4/grow/proofs/2026-12-31_08h01m03s_t010_d0_010_803a6e/without/packet_command_lifo_prove_faced87e/job/logfile.txt"
+     },
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "abc pdr",
+      "duration_s": 72.9672883839994,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run4/grow/proofs/2026-12-31_08h01m03s_t010_d0_010_803a6e/without/packet_command_lifo_pdr2nd_prove_87becd86/job",
+      "log_excerpt": "SBY  8:07:44 [job] engine_0: 40 : ... 4 1 20 5 2 33 34 54 54 80 136 121 141 130 102 111 576 ~660      59   130      4.31 sec  T/O =  0  PRV =  0\nSBY  8:07:44 [job] engine_0: 40 : ... 4 1 20 5 2 33 34 54 54 80 136 122 143 135 106 115 605 ~660      52   130      4.42 sec  T/O =  0  PRV =  0\nSBY  8:07:44 [job] engine_0: 40 : ... 4 1 20 5 2 33 34 54 54 80 136 124 146 140 117 132 625 ~660      47   130      4.60 sec  T/O =  0  PRV =  0\nSBY  8:07:44 [job] engine_0: 40 : ... 4 1 20 5 2 33 34 54 54 80 136 125 148 143 124 142 658 ~660      47   130      4.75 sec  T/O =  0  PRV =  0\nSBY  8:07:44 [job] engine_0: 40 : ... 4 1 20 5 2 33 34 54 54 80 136 125 148 143 124 151 700 ~660      22   130      4.85 sec  T/O =  0  PRV =  0\nSBY  8:07:44 [job] engine_0: 41 : ... 4 1 20 5 2 33 34 54 54 79 110 61 40 38 34 111 176 545 ~660       0   130      5.25 sec  T/O =  0  PRV =  0\nSBY  8:07:45 [job] engine_0: 42 : ... 1 20 5 2 33 34 54 54 79 110 60 35 23 31 98 150 163 382 ~660      0   130      5.40 sec  T/O =  0  PRV =  0\nSBY  8:07:45 [job] engine_0: 43 : ... 5 2 33 34 54 54 79 110 60 35 23 33 99 148 183 199 214 ~660      26   130      5.70 sec  T/O =  0  PRV =  0\nSBY  8:07:45 [job] engine_0: 43 : ... 5 2 33 34 54 54 79 110 61 38 24 35 107 155 197 213 221 ~660     50   131      5.85 sec  T/O =  0  PRV =  0\nSBY  8:07:45 [job] engine_0: 43 : ... 5 2 33 34 54 54 79 110 61 38 24 35 111 159 207 243 237 ~660     61   131      6.02 sec  T/O =  0  PRV =  0\nSBY  8:07:45 [job] engine_0: 43 : ... 5 2 33 34 54 54 79 110 61 38 24 35 111 159 211 257 290 ~660     60   131      6.19 sec  T/O =  0  PRV =  0\nSBY  8:07:46 [job] engine_0: 43 : ... 5 2 33 34 54 54 79 110 61 38 24 35 111 159 213 268 343 ~660     29   132      6.34 sec  T/O =  0  PRV =  0\nSBY  8:07:46 [job] engine_0: 43 : ... 5 2 33 34 54 54 79 110 61 38 24 35 111 159 213 268 354 ~660      4   132      6.36 sec  T/O =  0  PRV =  0\nSBY  8:07:46 [job] engine_0: 44 : ... 5 2 33 34 54 54 79 110 58 33 21 22 11 7 10 18 21 734 ~663        0   132      6.65 sec  T/O =  0  PRV =  0\nSBY  8:07:46 [job] engine_0: 45 : ... 2 33 34 54 54 79 110 58 33 21 22 11 7 10 18 21 33 696 ~663       0   132      6.79 sec  T/O =  0  PRV =  0\nSBY  8:07:46 [job] engine_0: 46 : ... 33 34 54 54 79 110 58 33 21 22 11 7 10 18 21 33 56 640 ~663      0   132      6.93 sec  T/O =  0  PRV =  0\nSBY  8:07:46 [job] engine_0: 47 : ... 34 54 54 79 110 58 33 21 24 12 7 10 18 24 36 66 68 614 ~663     15   132      7.24 sec  T/O =  0  PRV =  0\nSBY  8:07:46 [job] engine_0: 47 : ... 34 54 54 79 110 58 33 21 24 12 7 10 18 25 37 67 69 629 ~663      9   132      7.28 sec  T/O =  0  PRV =  0\nSBY  8:07:47 [job] engine_0: 48 : ... 2 33 34 54 54 79 110 58 32 19 18 3 1 1 0 0 0 0 0 0 806 ~663      0   132      7.62 sec  T/O =  0  PRV =  0\nSBY  8:07:47 [job] engine_0: Proved output 0 in frame 1 (converged).\nSBY  8:07:47 [job] engine_0: Block =   27  Oblig = 28772  Clause = 12623  Call =206451 (sat=51.6%)  Cex =   0  Start = 600\nSBY  8:07:47 [job] engine_0: SAT solving =    44.44 sec ( 64.58 %)\nSBY  8:07:47 [job] engine_0: unsat     =     4.63 sec (  6.73 %)\nSBY  8:07:47 [job] engine_0: sat       =    39.81 sec ( 57.85 %)\nSBY  8:07:47 [job] engine_0: Generalize  =    38.04 sec ( 55.28 %)\nSBY  8:07:47 [job] engine_0: Push clause =     8.74 sec ( 12.69 %)\nSBY  8:07:47 [job] engine_0: Ternary sim =     5.66 sec (  8.23 %)\nSBY  8:07:47 [job] engine_0: Containment =     1.38 sec (  2.01 %)\nSBY  8:07:47 [job] engine_0: CNF compute =     2.58 sec (  3.76 %)\nSBY  8:07:47 [job] engine_0: Refinement  =     0.00 sec (  0.00 %)\nSBY  8:07:47 [job] engine_0: TOTAL       =    68.81 sec (100.00 %)\nSBY  8:07:47 [job] engine_0: Property proved.  Time =    68.85 sec\nSBY  8:07:47 [job] engine_0: Counter-example is not available.\nSBY  8:07:47 [job] engine_0: finished (returncode=0)\nSBY  8:07:47 [job] engine_0: Status returned by engine: PASS\nSBY  8:07:47 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:01:12 (72)\nSBY  8:07:47 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:01:12 (72)\nSBY  8:07:47 [job] summary: engine_0 (abc pdr) returned PASS\nSBY  8:07:47 [job] summary: engine_0 did not produce any traces\nSBY  8:07:47 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "pdr_second_opinion: property proven true (unbounded) by abc pdr \u2014 induction failure is a strengthening gap, not falsity"
+      ],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run4/grow/proofs/2026-12-31_08h01m03s_t010_d0_010_803a6e/without/packet_command_lifo_pdr2nd_prove_87becd86/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "new_shapes": [
+   "! id || ( ( ( ( ( id - id - id ) % N ) == N ) && ( ( id == id ) || ( id == id ) ) ) || ( ( ( id - id - id ) % N == N ) && ( id == id ) ) || ( ( ( id - id - id ) % N == N ) && ( id == id ) ) )",
+   "! id || ( id != N ) || ( id != N )",
+   "( id <= N ) || ( id [ N * N + : N ] == ( ( ( id - id - id + N ) % N == N ) ? id : ( ( ( id - id - id + N ) % N == N ) ? id : id ) ) )",
+   "id <= ( id - id )",
+   "id || ( id == N )"
+  ],
+  "grew_by": 2.481,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2026-12-31_run4_d1_004",
+  "label": "weak",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 6135,
+   "output": 139
+  },
+  "stop": "ok",
+  "parent_key": "2026-12-31_run4_d0_010",
+  "parent_label": "weak",
+  "reason": "The step adds another buffer on the same fixed, internally generated command path, with little useful function beyond delaying replay.",
+  "concern": "Full batches and short final batches release correctly, and input backpressure prevents overwrites while replaying.",
+  "stored_data_facts": true,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "LIFO stack: Stores pushed words in a memory array addressed by a top-of-stack pointer register."
+ ],
+ "parents": [
+  {
+   "id": "2026-12-31_run4_d0_010",
+   "invariants": [
+    "sp <= CAPACITY",
+    "!draining || sp != 32'd0",
+    "draining || sp < CAPACITY",
+    "&stack_slot_ok",
+    "protocol_state <= ST_COMPLETE",
+    "!draining || (((((CAPACITY - sp) % 32'd3) == 32'd0) && ((protocol_state == ST_IDLE) || (protocol_state == ST_COMPLETE))) || (((CAPACITY - sp) % 32'd3 == 32'd1) && (protocol_state == ST_ARMED)) || (((CAPACITY - sp) % 32'd3 == 32'd2) && (protocol_state == ST_STARTED)))",
+    "draining || sp == 32'd0 || protocol_state == ST_IDLE"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2026-12-31_run4_d0_010",
+  "verilog": "module packet_command_lifo #(\n    parameter integer DEPTH = 12\n) (\n    input  wire        clk,\n    input  wire        i_ce,\n    input  wire        scope_q,\n    output reg         scope_armed,\n    output reg         arm_event,\n    output reg         start_event,\n    output reg         finish_event,\n    output wire [31:0] stack_depth\n);\n    // DEPTH is positive. Commands are generated internally, so there is\n    // no request interface or receiver handshake. i_ce freezes everything.\n    localparam [31:0] CAPACITY = DEPTH;\n    localparam [31:0] OP_ARM    = 32'd1;\n    localparam [31:0] OP_START  = 32'd2;\n    localparam [31:0] OP_FINISH = 32'd3;\n\n    localparam [31:0] ST_IDLE     = 32'd0;\n    localparam [31:0] ST_ARMED    = 32'd1;\n    localparam [31:0] ST_STARTED  = 32'd2;\n    localparam [31:0] ST_COMPLETE = 32'd3;\n    localparam [31:0] ST_ERROR    = 32'd4;\n\n    reg [31:0] stack [0:DEPTH-1];\n    // sp addresses the next free word; a pop reads stack[sp-1].\n    reg [31:0] sp;\n    reg draining;\n    reg [31:0] protocol_state;\n    reg past_valid;\n\n    assign stack_depth = sp;\n\n    // Build a reversed command script. Popping it produces repeating\n    // ARM, START, FINISH groups, with a possible partial final group.\n    wire [31:0] push_position;\n    wire [31:0] push_command;\n    assign push_position = (CAPACITY - 32'd1 - sp) % 32'd3;\n    assign push_command = (push_position == 32'd0) ? OP_ARM :\n                          (push_position == 32'd1) ? OP_START : OP_FINISH;\n\n    // Structural description of the occupied stack prefix.\n    wire [DEPTH-1:0] stack_slot_ok;\n    genvar slot;\n    generate\n        for (slot = 0; slot < DEPTH; slot = slot + 1) begin : stack_layout\n            localparam [31:0] SLOT_INDEX = slot;\n            localparam [31:0] POSITION =\n                (CAPACITY - 32'd1 - SLOT_INDEX) % 32'd3;\n            localparam [31:0] COMMAND =\n                (POSITION == 32'd0) ? OP_ARM :\n                (POSITION == 32'd1) ? OP_START : OP_FINISH;\n            assign stack_slot_ok[slot] =\n                (sp <= SLOT_INDEX) || (stack[slot] == COMMAND);\n        end\n    endgenerate\n\n    integer init_index;\n    initial begin\n        sp = 32'd0;\n        draining = 1'b0;\n        protocol_state = ST_IDLE;\n        past_valid = 1'b0;\n        scope_armed = 1'b0;\n        arm_event = 1'b0;\n        start_event = 1'b0;\n        finish_event = 1'b0;\n        for (init_index = 0; init_index < DEPTH; init_index = init_index + 1)\n            stack[init_index] = 32'd0;\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            past_valid <= 1'b1;\n            // Q is an enabled observation of scope_q; this latch never clears.\n            if (scope_q)\n                scope_armed <= 1'b1;\n\n            arm_event <= 1'b0;\n            start_event <= 1'b0;\n            finish_event <= 1'b0;\n\n            if (!draining) begin\n                stack[sp] <= push_command;\n                sp <= sp + 32'd1;\n                protocol_state <= ST_IDLE;\n                if (sp == CAPACITY - 32'd1)\n                    draining <= 1'b1;\n            end else begin\n                sp <= sp - 32'd1;\n                if (sp == 32'd1)\n                    draining <= 1'b0;\n\n                // The monitor records ordered milestones, rather than\n                // declaring every FINISH command to be successful.\n                case (stack[sp - 32'd1])\n                    OP_ARM: begin\n                        arm_event <= 1'b1;\n                        protocol_state <= ST_ARMED;\n                    end\n                    OP_START: begin\n                        start_event <= 1'b1;\n                        protocol_state <= (protocol_state == ST_ARMED)\n                            ? ST_STARTED : ST_ERROR;\n                    end\n                    OP_FINISH: begin\n                        finish_event <= 1'b1;\n                        protocol_state <= (protocol_state == ST_STARTED)\n                            ? ST_COMPLETE : ST_ERROR;\n                    end\n                    default: begin\n                        protocol_state <= ST_ERROR;\n                    end\n                endcase\n            end\n        end\n    end\n\n    // One chain-precedence property, scoped after the first Q:\n    // START requires ARM, and FINISH requires the ordered ARM/START history.\n    always @(posedge clk) begin\n        if (scope_armed && past_valid)\n            assert ((!$rose(start_event) || protocol_state == ST_STARTED) &&\n                    (!$rose(finish_event) || protocol_state == ST_COMPLETE));\n    end\nendmodule\n"
+ },
+ "closest_logic": [
+  {
+   "id": "2026-12-31_run4_d0_010",
+   "verilog": "module packet_command_lifo #(\n    parameter integer DEPTH = 12\n) (\n    input  wire        clk,\n    input  wire        i_ce,\n    input  wire        scope_q,\n    output reg         scope_armed,\n    output reg         arm_event,\n    output reg         start_event,\n    output reg         finish_event,\n    output wire [31:0] stack_depth\n);\n    // DEPTH is positive. Commands are generated internally, so there is\n    // no request interface or receiver handshake. i_ce freezes everything.\n    localparam [31:0] CAPACITY = DEPTH;\n    localparam [31:0] OP_ARM    = 32'd1;\n    localparam [31:0] OP_START  = 32'd2;\n    localparam [31:0] OP_FINISH = 32'd3;\n\n    localparam [31:0] ST_IDLE     = 32'd0;\n    localparam [31:0] ST_ARMED    = 32'd1;\n    localparam [31:0] ST_STARTED  = 32'd2;\n    localparam [31:0] ST_COMPLETE = 32'd3;\n    localparam [31:0] ST_ERROR    = 32'd4;\n\n    reg [31:0] stack [0:DEPTH-1];\n    // sp addresses the next free word; a pop reads stack[sp-1].\n    reg [31:0] sp;\n    reg draining;\n    reg [31:0] protocol_state;\n    reg past_valid;\n\n    assign stack_depth = sp;\n\n    // Build a reversed command script. Popping it produces repeating\n    // ARM, START, FINISH groups, with a possible partial final group.\n    wire [31:0] push_position;\n    wire [31:0] push_command;\n    assign push_position = (CAPACITY - 32'd1 - sp) % 32'd3;\n    assign push_command = (push_position == 32'd0) ? OP_ARM :\n                          (push_position == 32'd1) ? OP_START : OP_FINISH;\n\n    // Structural description of the occupied stack prefix.\n    wire [DEPTH-1:0] stack_slot_ok;\n    genvar slot;\n    generate\n        for (slot = 0; slot < DEPTH; slot = slot + 1) begin : stack_layout\n            localparam [31:0] SLOT_INDEX = slot;\n            localparam [31:0] POSITION =\n                (CAPACITY - 32'd1 - SLOT_INDEX) % 32'd3;\n            localparam [31:0] COMMAND =\n                (POSITION == 32'd0) ? OP_ARM :\n                (POSITION == 32'd1) ? OP_START : OP_FINISH;\n            assign stack_slot_ok[slot] =\n                (sp <= SLOT_INDEX) || (stack[slot] == COMMAND);\n        end\n    endgenerate\n\n    integer init_index;\n    initial begin\n        sp = 32'd0;\n        draining = 1'b0;\n        protocol_state = ST_IDLE;\n        past_valid = 1'b0;\n        scope_armed = 1'b0;\n        arm_event = 1'b0;\n        start_event = 1'b0;\n        finish_event = 1'b0;\n        for (init_index = 0; init_index < DEPTH; init_index = init_index + 1)\n            stack[init_index] = 32'd0;\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            past_valid <= 1'b1;\n            // Q is an enabled observation of scope_q; this latch never clears.\n            if (scope_q)\n                scope_armed <= 1'b1;\n\n            arm_event <= 1'b0;\n            start_event <= 1'b0;\n            finish_event <= 1'b0;\n\n            if (!draining) begin\n                stack[sp] <= push_command;\n                sp <= sp + 32'd1;\n                protocol_state <= ST_IDLE;\n                if (sp == CAPACITY - 32'd1)\n                    draining <= 1'b1;\n            end else begin\n                sp <= sp - 32'd1;\n                if (sp == 32'd1)\n                    draining <= 1'b0;\n\n                // The monitor records ordered milestones, rather than\n                // declaring every FINISH command to be successful.\n                case (stack[sp - 32'd1])\n                    OP_ARM: begin\n                        arm_event <= 1'b1;\n                        protocol_state <= ST_ARMED;\n                    end\n                    OP_START: begin\n                        start_event <= 1'b1;\n                        protocol_state <= (protocol_state == ST_ARMED)\n                            ? ST_STARTED : ST_ERROR;\n                    end\n                    OP_FINISH: begin\n                        finish_event <= 1'b1;\n                        protocol_state <= (protocol_state == ST_STARTED)\n                            ? ST_COMPLETE : ST_ERROR;\n                    end\n                    default: begin\n                        protocol_state <= ST_ERROR;\n                    end\n                endcase\n            end\n        end\n    end\n\n    // One chain-precedence property, scoped after the first Q:\n    // START requires ARM, and FINISH requires the ordered ARM/START history.\n    always @(posedge clk) begin\n        if (scope_armed && past_valid)\n            assert ((!$rose(start_event) || protocol_state == ST_STARTED) &&\n                    (!$rose(finish_event) || protocol_state == ST_COMPLETE));\n    end\nendmodule\n",
+   "top_module": "packet_command_lifo"
+  }
+ ]
+}
