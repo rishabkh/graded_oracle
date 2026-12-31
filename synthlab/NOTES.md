@@ -270,3 +270,54 @@ entries are in the branch `synthlab-first-three-runs`.
   - d2_000 was grown from d1_000, which was labeled "wrong". The labels come after the
     steps, so a step taken in the same batch can still start from a wrong design.
   - d0_004 was labeled "wrong" because it stops after 2^58 batches, which no real use reaches.
+
+## 2026-12-31_run4
+- Changed: first try of `show-hard-designs`: 3 HARD starts take the place of the
+  initiator's worked examples, and the extender sees 2 HARD grown designs.
+- Before: the starting setup, both batches together (116 tries): 17.2% hard, 70.7% kept,
+  variety 100%.
+- After: 42 tries (21 starts, 21 steps): 14.3% hard (6), 78.6% kept (33), variety 100%.
+  Of the starts 2 of 21 came out HARD (before: 5 of 58), of the extender's steps 4 of 21
+  (before: 15 of 58).
+- Kept: not judged. The batch has 42 tries, under the 60 that are needed to judge a change.
+  The clock did that, not the change, so it needs another first try.
+- Memory designs: 22 tried, 17 kept, 4 hard. By what the design really holds: with an array
+  6 hard of 27 kept, without one 0 of 6.
+- Why designs failed: of the 27 kept designs that are not HARD,
+  - 12 needed fewer than 3 of their facts: 11 of the 17 kept starts and 1 step. In the
+    starting setup it was 30 of 49 kept starts, so the examples did not help with what the
+    change is aimed at. The run opened three. In d0_001 one count goes up while the other
+    goes down, and "one is the limit minus the other" is nearly all there is to know. In
+    d0_012 a threshold is stored twice, once inverted, and that one fact is enough. In
+    d0_015 the 32 stored words matter, but one fact says the same of all of them at once.
+    d0_001 came with 5 facts and d0_015 with 3, and each needs 1. The three examples have 6
+    or 7 facts each, so GPT may copy how many facts there are and not that each is needed.
+  - 9 were solved by pdr: 2 starts and 7 steps. The run opened three. d0_005 has 65-bit
+    pointers, but its queue has 2 places, so there is little for them to do. d1_001 adds a
+    queue of 128-bit words, but its property is still only the parent's bound on a small
+    counter, and no fact is about the words. d1_006 has 33 facts, but those about its
+    queue say the same thing of each place alone. None of the 7 steps grew from a HARD
+    design: 3 grew from one that pdr had solved, 4 from one that needed too few facts.
+  - 3 labeled "wrong": d0_011, a start, drops a result while it is paused. In d1_002 and
+    d1_003 the added queue changes what the parent did (a pulse is lost, a write overtakes
+    a search). run3 saw the same fault.
+  - 1 stands still (d0_003, which takes 64 samples to fill a block), and 2 got no answer:
+    d1_008 when one fact is left out, d2_001 in the search for a run that changes an output.
+  - The 9 tries that were not kept: 6 ran out of time in their own proof (4 starts, 2
+    steps), 14% of the tries, about as before the changes. The other 3 are steps: two that
+    get stuck, both a second lane on d0_006, and one with an invalid input rule.
+  - By kind of step: a sub-unit 3 hard of 8 tried, a memory 1 of 7, a second lane 0 of 6.
+    Three of the 4 HARD steps grew from starts that needed fewer than 3 facts (d0_002,
+    d0_009, d0_014), so such a start can still be worth a step.
+- Spent: $5.60, $0.13 per try, of the $17.93 it could spend. No call to GPT failed.
+- Next: `show-hard-designs` again, on a batch big enough to judge. What it is aimed at did
+  not get better here, so it does not look strong, but 42 tries can't show that. No new
+  change was written, since five are waiting. Two ideas for when there is room. First, fewer
+  second lanes: over the five batches of the sprint they gave 3 HARD of 25 tried, against
+  14 of 44 for a sub-unit and 10 of 46 for a memory. (Combining two designs gave 0 of 6.) Second,
+  tell the extender that the new property must be about what is stored in the part it adds,
+  so that the proof can't go on resting on the parent's small counter.
+- For the time: the starts took 67 minutes and the steps 60, so a second part did not fit
+  the old limit of 4 hours. The scripts that fit a batch to the run's time reached the
+  branch at 07:27 UTC, 46 minutes after this run had planned its batch, so they were too
+  late for it. Scoring took 24 minutes.
