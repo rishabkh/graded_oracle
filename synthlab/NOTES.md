@@ -206,3 +206,67 @@ entries are in the branch `synthlab-first-three-runs`.
   nothing to judge it by, and this was one of them for `tell-common-reasons`. If the next try
   is cut in half too, the most promising change so far is dropped without being judged. The
   scripts are closed to the runs, so nothing was changed.
+
+## 2026-12-31_run3
+- Changed: `tell-common-reasons` again (its second batch): GPT is told the three most
+  common reasons why earlier designs did not count, starting with needing fewer than 3
+  facts.
+- Before: the starting setup, both batches together (116 tries): 17.2% hard, 70.7% kept,
+  variety 100%.
+- After: 42 tries (21 starts, 21 steps): 16.7% hard (7), 50.0% kept (21), variety 100%.
+  Of the starts 4 of 21 came out HARD, of the extender's steps 3 of 21. Both batches of
+  the change together: 84 tries, 22.6% hard (19), 52.4% kept (44). That is the run's own
+  sum, not a verdict of the script.
+- Kept: no. The script set the change aside without judging it, because this is the second
+  batch in a row with 42 tries, under the 60 that are needed. So it is not shown to be bad
+  or good.
+- Memory designs: 19 tried, 9 kept, 2 hard. By what the design really holds: with an array
+  6 hard of 15 kept, without one 1 of 6.
+- Why designs failed: of the 14 kept designs that are not HARD,
+  - 8 were labeled "wrong" (before: 9 of 82 kept): 2 starts and 6 steps. The run read the
+    label's reason for all 8 and the text of three (d1_003, d1_005, d1_006). In the 6 steps, the
+    added queue changes what the parent did. d1_003 and d1_007 put a queue on a multiplier that
+    always accepted, so it now refuses inputs. In d1_005 a full trace queue makes the reset
+    generator skip a sample in which the clock is unstable. d1_006 changes what the output
+    `outstanding` counts. d1_000 changes the recorded times, and d2_000 was grown from it
+    and has the same fault. The parents of the first three have no way to say "wait".
+  - 3 were solved by pdr, all starts, all opened. d0_008 has 41 bits of state and d0_009
+    82, and in both the facts say that registers are copies or sums of others in the same
+    cycle. d0_007 has 2457 bits and two arrays, but its property only compares two records
+    of one command, one step apart.
+  - 3 got no answer in their own proof when scored (d0_006, d0_010, d1_008). That proof
+    took 355, 205 and 729 seconds when they were made, where the limit is 900. The scoring
+    stops it at 120. So they were kept and paid for, but could hardly count.
+  - None needed fewer than 3 of its facts, of the 10 that got as far as that check. In the
+    first batch of the change it was none too, against 30 of 82 kept before.
+  - The bigger loss is again among the 21 tries that were not kept: 17 of them (10 starts,
+    7 steps) ran out of time in their own proof, 40% of the tries. In the first batch of
+    the change it was 15 of 42, before it 17 of 116 by the same count. Two batches in a
+    row make it likely that the change causes it, but nothing was tested to show that. Many of
+    them say one fact of each of 16 or more places (a MISR bank, a thermometer decoder, a
+    register file of 24, a QoS regulator with 58 facts), or a sum over every place of a
+    queue. The others are mostly wide arithmetic (parity, distances, 128-bit metrics).
+  - The last 4, all steps: two with an invalid input rule, one that gets stuck, one false
+    fact.
+  - By kind of step: a sub-unit 2 hard of 5 tried, a second lane 1 of 7, a memory 0 of 9
+    (5 kept, 4 of them labeled "wrong", 1 out of time).
+- Spent: $6.59, $0.16 per try, of the $14.15 it could spend. No call to GPT failed.
+- Next: the next change in line. No new change was written, since four are waiting. Two
+  ideas for when there is room. First, tell the extender that an added queue or memory must
+  leave the parent's behaviour as it was: on a parent that can't say "wait", it may only
+  watch and never hold anything up (aimed at the 6 of 10 kept steps labeled "wrong").
+  Second, tell GPT that the proof must finish within 2 minutes: at most 4 places, a power
+  of two, and no sum over all places (aimed at the 40% out of time and the 3 of 21 kept
+  that ran out in scoring). The second could go together with `tell-common-reasons` if
+  Rishab puts that back.
+- For Rishab, please look:
+  - This is the third batch in a row that stopped at half its size because of time and not
+    money. The starts took 82 minutes and the steps 109, against 75 planned for both. 17
+    proofs ran the full 15 minutes. `tell-common-reasons` was dropped for this reason
+    alone, and any other change whose designs are slow to prove will be too. Either half
+    batches should be judged together, or proofs should be stopped sooner.
+  - A proof may take 900 seconds when a design is made but 120 when it is scored. One limit
+    for both would save the time and money of designs that can't count.
+  - d2_000 was grown from d1_000, which was labeled "wrong". The labels come after the
+    steps, so a step taken in the same batch can still start from a wrong design.
+  - d0_004 was labeled "wrong" because it stops after 2^58 batches, which no real use reaches.
