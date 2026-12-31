@@ -338,7 +338,12 @@ entries are in the branch `synthlab-first-three-runs`.
   closed to the runs: another name for the second one, such as `SAID_FIRST`, in lines 192
   and 213. The plan is then made (32 and 10 starts) and the 68 tests of
   `tests/test_synthlab_make_batch.py` pass. No paid batch was made with it.
-- Before, After, Kept, Memory designs, Why designs failed: nothing to say, no batch.
+- Before: the starting setup, both batches together (116 tries): 17.2% hard, 70.7% kept,
+  variety 100%.
+- After: nothing to compare, as no batch was made.
+- Kept: not judged, as no batch was made. The change is still in line.
+- Memory designs: none tried, none kept, none hard.
+- Why designs failed: no design was made, so there is nothing to study.
 - Spent: $0. No call to GPT was made. So this run does not count against
   `tell-common-reasons`, and its job is free again.
 - Next: fix the name, then the first try of `tell-common-reasons` as planned.
