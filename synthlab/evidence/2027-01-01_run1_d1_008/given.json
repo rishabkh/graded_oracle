@@ -1,0 +1,524 @@
+{
+ "row": {
+  "id": "2027-01-01_run1_d1_008",
+  "generation": 1,
+  "parent": "2027-01-01_run1_d0_013",
+  "parent2": null,
+  "source_extension_id": "2026-12-31_19h50m42s_t010",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "added": "A separate eight-entry command issue queue adds command and post-command-count arrays, head and tail pointers, an occupancy counter, and a projected batch count.",
+  "content_hash": "f33e8e35b57bc1bcac38710bb0a255a845feb34fbbd3ce1bcbf1a7088879771d",
+  "top_module": "completion_therm_encoder",
+  "clock": "clk",
+  "antecedents": [
+   "past_valid",
+   "scope_window"
+  ],
+  "sanity_covers": [
+   "scope_window && past_valid && out_valid && count == 32'd1 && arm_seen && !start_seen",
+   "scope_window && past_valid && out_valid && count == 32'd2 && arm_seen && start_seen",
+   "scope_window && past_valid && finish && arm_seen && start_seen"
+  ],
+  "verilog": "module completion_command_queue #(\n    parameter integer DEPTH = 8, WORD_W = 32, LIMIT = 32\n) (\n    input wire clk, rst_n,\n    input wire offer,\n    output wire ready,\n    input wire [WORD_W-1:0] word,\n    output wire valid,\n    input wire accept,\n    output wire [WORD_W-1:0] cmd, projected,\n    output reg [$clog2(DEPTH):0] used,\n    output reg [$clog2(DEPTH)-1:0] head, tail,\n    output reg [WORD_W-1:0] forecast,\n    output wire [DEPTH*WORD_W-1:0] command_state, result_state\n);\n    localparam [WORD_W-1:0] ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] ONE = {{(WORD_W-1){1'b0}}, 1'b1};\n    reg [WORD_W-1:0] commands [0:DEPTH-1];\n    reg [WORD_W-1:0] results [0:DEPTH-1];\n    integer slot;\n    wire pop = valid && accept;\n    wire push = offer && ready;\n    wire [WORD_W-1:0] next_forecast = (word == ZERO) ? ZERO :\n        ((word == ONE) ? forecast + ONE : forecast);\n    assign valid = (used != 0);\n    assign ready = ((used < DEPTH) || pop) &&\n                   ((word != ONE) || (forecast < LIMIT));\n    assign cmd = commands[head];\n    assign projected = results[head];\n    genvar g;\n    generate for (g = 0; g < DEPTH; g = g + 1) begin : export_slots\n        assign command_state[g*WORD_W +: WORD_W] = commands[g];\n        assign result_state[g*WORD_W +: WORD_W] = results[g];\n    end endgenerate\n    initial begin\n        head = 0; tail = 0; used = 0; forecast = ZERO;\n        for (slot = 0; slot < DEPTH; slot = slot + 1) begin\n            commands[slot] = ZERO; results[slot] = ZERO;\n        end\n    end\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            head <= 0; tail <= 0; used <= 0; forecast <= ZERO;\n            for (slot = 0; slot < DEPTH; slot = slot + 1) begin\n                commands[slot] <= ZERO; results[slot] <= ZERO;\n            end\n        end else begin\n            if (push) begin\n                commands[tail] <= word;\n                results[tail] <= next_forecast;\n                forecast <= next_forecast;\n                tail <= (tail == DEPTH-1) ? 0 : tail + 1'b1;\n            end\n            if (pop)\n                head <= (head == DEPTH-1) ? 0 : head + 1'b1;\n            case ({push, pop})\n                2'b10: used <= used + 1'b1;\n                2'b01: used <= used - 1'b1;\n                default: used <= used;\n            endcase\n        end\n    end\nendmodule\n\nmodule completion_therm_encoder #(\n    parameter integer LANES = 32,\n    parameter integer WORD_W = 32,\n    parameter integer COMMAND_DEPTH = 8\n) (\n    input  wire                  clk,\n    input  wire                  rst_n,\n    input  wire                  in_valid,\n    output wire                  in_ready,\n    input  wire [WORD_W-1:0]     in_cmd,\n    output reg                   out_valid,\n    input  wire                  out_ready,\n    output reg  [WORD_W-1:0]     count,\n    output wire                  finish,\n    output wire [$clog2(COMMAND_DEPTH):0] queued,\n    output wire [WORD_W-1:0]      planned_count\n);\n    // Supported parameters: LANES >= 3, with WORD_W large enough for LANES.\n    localparam [WORD_W-1:0] WORD_ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] WORD_ONE  = {{(WORD_W-1){1'b0}}, 1'b1};\n    localparam [WORD_W-1:0] WORD_TWO  = {{(WORD_W-2){1'b0}}, 2'b10};\n    localparam [WORD_W-1:0] COUNT_LIMIT = LANES;\n    localparam [WORD_W-1:0] CMD_OPEN    = WORD_ZERO;\n    localparam [WORD_W-1:0] CMD_ADVANCE = WORD_ONE;\n    localparam [WORD_W-1:0] CMD_CLOSE   = WORD_TWO;\n    localparam [LANES-1:0] THERM_ZERO = {LANES{1'b0}};\n    localparam [LANES-1:0] THERM_ONE  = {{(LANES-1){1'b0}}, 1'b1};\n\n    reg [LANES-1:0] thermometer;\n    reg arm_seen;\n    reg start_seen;\n    reg scope_window;\n    reg past_valid;\n\n    // A thermometer-to-binary population encoder. Its result is registered\n    // whenever an ADVANCE command appends another unary completion.\n    function automatic [WORD_W-1:0] encode_therm;\n        input [LANES-1:0] value;\n        integer bit_index;\n        reg [WORD_W-1:0] total;\n        begin\n            total = WORD_ZERO;\n            for (bit_index = 32'd0; bit_index < LANES;\n                 bit_index = bit_index + 32'd1)\n                total = total + {{(WORD_W-1){1'b0}}, value[bit_index]};\n            encode_therm = total;\n        end\n    endfunction\n\n    wire [LANES-1:0] thermometer_next =\n        (thermometer << 32'd1) | THERM_ONE;\n    wire [WORD_W-1:0] encoded_current = encode_therm(thermometer);\n    wire [WORD_W-1:0] encoded_next = encode_therm(thermometer_next);\n\n    // Commands issue in order into the original single response slot.\n    // Admission reserves batch capacity and caches the post-command count.\n    wire queued_valid;\n    wire execute_ready = !out_valid || out_ready;\n    wire [WORD_W-1:0] queued_cmd, queued_count;\n    wire [$clog2(COMMAND_DEPTH)-1:0] queue_head, queue_tail;\n    wire [COMMAND_DEPTH*WORD_W-1:0] queue_commands, queue_results;\n    completion_command_queue #(.DEPTH(COMMAND_DEPTH), .WORD_W(WORD_W),\n                               .LIMIT(LANES)) command_queue (\n        .clk(clk), .rst_n(rst_n), .offer(in_valid), .ready(in_ready),\n        .word(in_cmd), .valid(queued_valid), .accept(execute_ready),\n        .cmd(queued_cmd), .projected(queued_count), .used(queued),\n        .head(queue_head), .tail(queue_tail), .forecast(planned_count),\n        .command_state(queue_commands), .result_state(queue_results)\n    );\n    wire take = queued_valid && execute_ready;\n    assign finish = out_valid && (count == COUNT_LIMIT);\n\n    initial begin\n        thermometer = THERM_ZERO;\n        count = WORD_ZERO;\n        out_valid = 1'b0;\n        arm_seen = 1'b0;\n        start_seen = 1'b0;\n        scope_window = 1'b0;\n        past_valid = 1'b0;\n    end\n\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            thermometer <= THERM_ZERO;\n            count <= WORD_ZERO;\n            out_valid <= 1'b0;\n            arm_seen <= 1'b0;\n            start_seen <= 1'b0;\n            scope_window <= 1'b0;\n            past_valid <= 1'b0;\n        end else begin\n            if (out_valid && out_ready)\n                out_valid <= 1'b0;\n\n            if (take) begin\n                out_valid <= 1'b1;\n                past_valid <= 1'b1;\n                case (queued_cmd)\n                    CMD_OPEN: begin\n                        // Q opens the persistent scope and resets its history.\n                        scope_window <= 1'b1;\n                        thermometer <= THERM_ZERO;\n                        count <= WORD_ZERO;\n                        arm_seen <= 1'b0;\n                        start_seen <= 1'b0;\n                    end\n                    CMD_ADVANCE: begin\n                        thermometer <= thermometer_next;\n                        count <= queued_count;\n\n                        // Ordering FSM: empty -> armed -> started.\n                        // The first completion arms; the second starts.\n                        if (count == WORD_ZERO)\n                            arm_seen <= 1'b1;\n                        if ((count == WORD_ONE) && arm_seen)\n                            start_seen <= 1'b1;\n                    end\n                    CMD_CLOSE: begin\n                        // R closes the scope; its arrival is not required.\n                        scope_window <= 1'b0;\n                    end\n                    default: begin\n                        // Other command words request a count snapshot.\n                    end\n                endcase\n            end\n        end\n    end\n\n    // One chain-precedence property: start follows arm, and a finish edge\n    // follows an already-recorded start. OPEN resets both history flags.\n    always @(posedge clk) begin\n        if (past_valid && scope_window)\n            assert ((!$rose(start_seen) || $past(arm_seen)) &&\n                    (!$rose(finish) ||\n                     (arm_seen && start_seen && $past(start_seen))));\n    end\nendmodule",
+  "property": [
+   "(!$rose(start_seen) || $past(arm_seen)) &&\n                    (!$rose(finish) ||\n                     (arm_seen && start_seen && $past(start_seen)))"
+  ],
+  "invariants": [
+   "(thermometer & (thermometer + THERM_ONE)) == THERM_ZERO",
+   "count == encoded_current",
+   "count <= COUNT_LIMIT",
+   "arm_seen == (count != WORD_ZERO)",
+   "start_seen == (count >= WORD_TWO)",
+   "queued <= 4'd8",
+   "queue_tail == ((queue_head + queued) & 4'd7)",
+   "planned_count <= COUNT_LIMIT",
+   "planned_count == ((queued == 4'd0) ? count : queue_results[(((queue_tail + 3'd7) & 3'd7) * WORD_W) +: WORD_W])",
+   "queue_results[0*WORD_W +: WORD_W] <= COUNT_LIMIT",
+   "queue_results[1*WORD_W +: WORD_W] <= COUNT_LIMIT",
+   "queue_results[2*WORD_W +: WORD_W] <= COUNT_LIMIT",
+   "queue_results[3*WORD_W +: WORD_W] <= COUNT_LIMIT",
+   "queue_results[4*WORD_W +: WORD_W] <= COUNT_LIMIT",
+   "queue_results[5*WORD_W +: WORD_W] <= COUNT_LIMIT",
+   "queue_results[6*WORD_W +: WORD_W] <= COUNT_LIMIT",
+   "queue_results[7*WORD_W +: WORD_W] <= COUNT_LIMIT",
+   "(((0 + 8 - queue_head) % 8) >= queued) || (queue_results[0*WORD_W +: WORD_W] == ((queue_commands[0*WORD_W +: WORD_W] == CMD_OPEN) ? WORD_ZERO : (((queue_head == 0) ? count : queue_results[((0 + 7) % 8)*WORD_W +: WORD_W]) + ((queue_commands[0*WORD_W +: WORD_W] == CMD_ADVANCE) ? WORD_ONE : WORD_ZERO))))",
+   "(((1 + 8 - queue_head) % 8) >= queued) || (queue_results[1*WORD_W +: WORD_W] == ((queue_commands[1*WORD_W +: WORD_W] == CMD_OPEN) ? WORD_ZERO : (((queue_head == 1) ? count : queue_results[((1 + 7) % 8)*WORD_W +: WORD_W]) + ((queue_commands[1*WORD_W +: WORD_W] == CMD_ADVANCE) ? WORD_ONE : WORD_ZERO))))",
+   "(((2 + 8 - queue_head) % 8) >= queued) || (queue_results[2*WORD_W +: WORD_W] == ((queue_commands[2*WORD_W +: WORD_W] == CMD_OPEN) ? WORD_ZERO : (((queue_head == 2) ? count : queue_results[((2 + 7) % 8)*WORD_W +: WORD_W]) + ((queue_commands[2*WORD_W +: WORD_W] == CMD_ADVANCE) ? WORD_ONE : WORD_ZERO))))",
+   "(((3 + 8 - queue_head) % 8) >= queued) || (queue_results[3*WORD_W +: WORD_W] == ((queue_commands[3*WORD_W +: WORD_W] == CMD_OPEN) ? WORD_ZERO : (((queue_head == 3) ? count : queue_results[((3 + 7) % 8)*WORD_W +: WORD_W]) + ((queue_commands[3*WORD_W +: WORD_W] == CMD_ADVANCE) ? WORD_ONE : WORD_ZERO))))",
+   "(((4 + 8 - queue_head) % 8) >= queued) || (queue_results[4*WORD_W +: WORD_W] == ((queue_commands[4*WORD_W +: WORD_W] == CMD_OPEN) ? WORD_ZERO : (((queue_head == 4) ? count : queue_results[((4 + 7) % 8)*WORD_W +: WORD_W]) + ((queue_commands[4*WORD_W +: WORD_W] == CMD_ADVANCE) ? WORD_ONE : WORD_ZERO))))",
+   "(((5 + 8 - queue_head) % 8) >= queued) || (queue_results[5*WORD_W +: WORD_W] == ((queue_commands[5*WORD_W +: WORD_W] == CMD_OPEN) ? WORD_ZERO : (((queue_head == 5) ? count : queue_results[((5 + 7) % 8)*WORD_W +: WORD_W]) + ((queue_commands[5*WORD_W +: WORD_W] == CMD_ADVANCE) ? WORD_ONE : WORD_ZERO))))",
+   "(((6 + 8 - queue_head) % 8) >= queued) || (queue_results[6*WORD_W +: WORD_W] == ((queue_commands[6*WORD_W +: WORD_W] == CMD_OPEN) ? WORD_ZERO : (((queue_head == 6) ? count : queue_results[((6 + 7) % 8)*WORD_W +: WORD_W]) + ((queue_commands[6*WORD_W +: WORD_W] == CMD_ADVANCE) ? WORD_ONE : WORD_ZERO))))",
+   "(((7 + 8 - queue_head) % 8) >= queued) || (queue_results[7*WORD_W +: WORD_W] == ((queue_commands[7*WORD_W +: WORD_W] == CMD_OPEN) ? WORD_ZERO : (((queue_head == 7) ? count : queue_results[((7 + 7) % 8)*WORD_W +: WORD_W]) + ((queue_commands[7*WORD_W +: WORD_W] == CMD_ADVANCE) ? WORD_ONE : WORD_ZERO))))",
+   "(((0 + 8 - queue_head) % 8) >= queued) || (queue_commands[0*WORD_W +: WORD_W] != CMD_ADVANCE) || (((queue_head == 0) ? count : queue_results[((0 + 7) % 8)*WORD_W +: WORD_W]) < COUNT_LIMIT)",
+   "(((1 + 8 - queue_head) % 8) >= queued) || (queue_commands[1*WORD_W +: WORD_W] != CMD_ADVANCE) || (((queue_head == 1) ? count : queue_results[((1 + 7) % 8)*WORD_W +: WORD_W]) < COUNT_LIMIT)",
+   "(((2 + 8 - queue_head) % 8) >= queued) || (queue_commands[2*WORD_W +: WORD_W] != CMD_ADVANCE) || (((queue_head == 2) ? count : queue_results[((2 + 7) % 8)*WORD_W +: WORD_W]) < COUNT_LIMIT)",
+   "(((3 + 8 - queue_head) % 8) >= queued) || (queue_commands[3*WORD_W +: WORD_W] != CMD_ADVANCE) || (((queue_head == 3) ? count : queue_results[((3 + 7) % 8)*WORD_W +: WORD_W]) < COUNT_LIMIT)",
+   "(((4 + 8 - queue_head) % 8) >= queued) || (queue_commands[4*WORD_W +: WORD_W] != CMD_ADVANCE) || (((queue_head == 4) ? count : queue_results[((4 + 7) % 8)*WORD_W +: WORD_W]) < COUNT_LIMIT)",
+   "(((5 + 8 - queue_head) % 8) >= queued) || (queue_commands[5*WORD_W +: WORD_W] != CMD_ADVANCE) || (((queue_head == 5) ? count : queue_results[((5 + 7) % 8)*WORD_W +: WORD_W]) < COUNT_LIMIT)",
+   "(((6 + 8 - queue_head) % 8) >= queued) || (queue_commands[6*WORD_W +: WORD_W] != CMD_ADVANCE) || (((queue_head == 6) ? count : queue_results[((6 + 7) % 8)*WORD_W +: WORD_W]) < COUNT_LIMIT)",
+   "(((7 + 8 - queue_head) % 8) >= queued) || (queue_commands[7*WORD_W +: WORD_W] != CMD_ADVANCE) || (((queue_head == 7) ? count : queue_results[((7 + 7) % 8)*WORD_W +: WORD_W]) < COUNT_LIMIT)"
+  ],
+  "metrics": {
+   "state_bits": 594,
+   "coi_ratio": 0.172,
+   "pdr_wall_s": 121.71745260899934,
+   "engine_alone": "timed_out",
+   "without_main_s": 1.370775560999391,
+   "clause_count": 33,
+   "invariant_templates": [
+    "( id & ( id + id ) ) == id",
+    "id == id",
+    "id <= id",
+    "id == ( id != id )",
+    "id == ( id >= id )",
+    "id <= N",
+    "id == ( ( id + id ) & N )",
+    "id <= id",
+    "id == ( ( id == N ) ? id : id [ ( ( ( id + N ) & N ) * id ) + : id ] )",
+    "id [ N * id + : id ] <= id",
+    "id [ N * id + : id ] <= id",
+    "id [ N * id + : id ] <= id",
+    "id [ N * id + : id ] <= id",
+    "id [ N * id + : id ] <= id",
+    "id [ N * id + : id ] <= id",
+    "id [ N * id + : id ] <= id",
+    "id [ N * id + : id ] <= id",
+    "( ( ( N + N - id ) % N ) >= id ) || ( id [ N * id + : id ] == ( ( id [ N * id + : id ] == id ) ? id : ( ( ( id == N ) ? id : id [ ( ( N + N ) % N ) * id + : id ] ) + ( ( id [ N * id + : id ] == id ) ? id : id ) ) ) )",
+    "( ( ( N + N - id ) % N ) >= id ) || ( id [ N * id + : id ] == ( ( id [ N * id + : id ] == id ) ? id : ( ( ( id == N ) ? id : id [ ( ( N + N ) % N ) * id + : id ] ) + ( ( id [ N * id + : id ] == id ) ? id : id ) ) ) )",
+    "( ( ( N + N - id ) % N ) >= id ) || ( id [ N * id + : id ] == ( ( id [ N * id + : id ] == id ) ? id : ( ( ( id == N ) ? id : id [ ( ( N + N ) % N ) * id + : id ] ) + ( ( id [ N * id + : id ] == id ) ? id : id ) ) ) )",
+    "( ( ( N + N - id ) % N ) >= id ) || ( id [ N * id + : id ] == ( ( id [ N * id + : id ] == id ) ? id : ( ( ( id == N ) ? id : id [ ( ( N + N ) % N ) * id + : id ] ) + ( ( id [ N * id + : id ] == id ) ? id : id ) ) ) )",
+    "( ( ( N + N - id ) % N ) >= id ) || ( id [ N * id + : id ] == ( ( id [ N * id + : id ] == id ) ? id : ( ( ( id == N ) ? id : id [ ( ( N + N ) % N ) * id + : id ] ) + ( ( id [ N * id + : id ] == id ) ? id : id ) ) ) )",
+    "( ( ( N + N - id ) % N ) >= id ) || ( id [ N * id + : id ] == ( ( id [ N * id + : id ] == id ) ? id : ( ( ( id == N ) ? id : id [ ( ( N + N ) % N ) * id + : id ] ) + ( ( id [ N * id + : id ] == id ) ? id : id ) ) ) )",
+    "( ( ( N + N - id ) % N ) >= id ) || ( id [ N * id + : id ] == ( ( id [ N * id + : id ] == id ) ? id : ( ( ( id == N ) ? id : id [ ( ( N + N ) % N ) * id + : id ] ) + ( ( id [ N * id + : id ] == id ) ? id : id ) ) ) )",
+    "( ( ( N + N - id ) % N ) >= id ) || ( id [ N * id + : id ] == ( ( id [ N * id + : id ] == id ) ? id : ( ( ( id == N ) ? id : id [ ( ( N + N ) % N ) * id + : id ] ) + ( ( id [ N * id + : id ] == id ) ? id : id ) ) ) )",
+    "( ( ( N + N - id ) % N ) >= id ) || ( id [ N * id + : id ] != id ) || ( ( ( id == N ) ? id : id [ ( ( N + N ) % N ) * id + : id ] ) < id )",
+    "( ( ( N + N - id ) % N ) >= id ) || ( id [ N * id + : id ] != id ) || ( ( ( id == N ) ? id : id [ ( ( N + N ) % N ) * id + : id ] ) < id )",
+    "( ( ( N + N - id ) % N ) >= id ) || ( id [ N * id + : id ] != id ) || ( ( ( id == N ) ? id : id [ ( ( N + N ) % N ) * id + : id ] ) < id )",
+    "( ( ( N + N - id ) % N ) >= id ) || ( id [ N * id + : id ] != id ) || ( ( ( id == N ) ? id : id [ ( ( N + N ) % N ) * id + : id ] ) < id )",
+    "( ( ( N + N - id ) % N ) >= id ) || ( id [ N * id + : id ] != id ) || ( ( ( id == N ) ? id : id [ ( ( N + N ) % N ) * id + : id ] ) < id )",
+    "( ( ( N + N - id ) % N ) >= id ) || ( id [ N * id + : id ] != id ) || ( ( ( id == N ) ? id : id [ ( ( N + N ) % N ) * id + : id ] ) < id )",
+    "( ( ( N + N - id ) % N ) >= id ) || ( id [ N * id + : id ] != id ) || ( ( ( id == N ) ? id : id [ ( ( N + N ) % N ) * id + : id ] ) < id )",
+    "( ( ( N + N - id ) % N ) >= id ) || ( id [ N * id + : id ] != id ) || ( ( ( id == N ) ? id : id [ ( ( N + N ) % N ) * id + : id ] ) < id )"
+   ]
+  },
+  "invariants_compact": [
+   "(thermometer & (thermometer + THERM_ONE)) == THERM_ZERO",
+   "count == encoded_current",
+   "count <= COUNT_LIMIT",
+   "arm_seen == (count != WORD_ZERO)",
+   "start_seen == (count >= WORD_TWO)",
+   "queued <= 4'd8",
+   "queue_tail == ((queue_head + queued) & 4'd7)",
+   "planned_count <= COUNT_LIMIT",
+   "planned_count == ((queued == 4'd0) ? count : queue_results[(((queue_tail + 3'd7) & 3'd7) * WORD_W) +: WORD_W])",
+   "forall k in 0..7: queue_results[k*WORD_W +: WORD_W] <= COUNT_LIMIT",
+   "forall k in 0..7: (((k + 8 - queue_head) % 8) >= queued) || (queue_results[k*WORD_W +: WORD_W] == ((queue_commands[k*WORD_W +: WORD_W] == CMD_OPEN) ? WORD_ZERO : (((queue_head == k) ? count : queue_results[((k + 7) % 8)*WORD_W +: WORD_W]) + ((queue_commands[k*WORD_W +: WORD_W] == CMD_ADVANCE) ? WORD_ONE : WORD_ZERO))))",
+   "forall k in 0..7: (((k + 8 - queue_head) % 8) >= queued) || (queue_commands[k*WORD_W +: WORD_W] != CMD_ADVANCE) || (((queue_head == k) ? count : queue_results[((k + 7) % 8)*WORD_W +: WORD_W]) < COUNT_LIMIT)"
+  ]
+ },
+ "record": {
+  "extension_id": "2026-12-31_19h50m42s_t010",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "k": 1,
+  "parent_id": "2027-01-01_run1_d0_013",
+  "parent2_id": null,
+  "batch_task": 10,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "42afabd74e0c",
+  "usage": {
+   "input": 6265,
+   "output": 11778
+  },
+  "new_state": "A separate eight-entry command issue queue adds command and post-command-count arrays, head and tail pointers, an occupancy counter, and a projected batch count. Its cached head result writes the existing count register on ADVANCE; its head command controls the existing command case, and its valid gates take. The projected count gates input admission so queued ADVANCE commands cannot overbook a batch. queued and planned_count are new status outputs; register images needed by the facts are exported to top-level wires.",
+  "coupling": "Each queued result must equal its command's effect on the preceding queued result, or on count at the queue head, and planned_count must equal the final result still in flight.",
+  "induction_gap": "Set thermometer=0, count=0, arm_seen=0, start_seen=0, scope_window=1, past_valid=1, and out_valid=1. Set queued=1, queue_head=0, queue_tail=1, planned_count=COUNT_LIMIT, queue_commands[0 +: WORD_W]=CMD_ADVANCE, and queue_results[0 +: WORD_W]=COUNT_LIMIT; initialize other slots to zero. This satisfies every parent clause but is unreachable because an ADVANCE following count zero must cache WORD_ONE. With in_valid=0 and out_ready=0 it remains unchanged indefinitely, including twenty induction steps. Raising out_ready executes that head: count becomes COUNT_LIMIT while start_seen remains zero, producing a finish rising edge that violates the unchanged assertion.",
+  "why_parent_insufficient": "All five parent clauses constrain only the executed thermometer, count, and history flags. They allow count and thermometer to be zero with both history flags clear, regardless of the queued command or its cached result. They therefore neither exclude the corrupt queue-head result nor establish that loading it preserves count == encoded_current and the history relationships.",
+  "patch": "+ module completion_command_queue #(\n+     parameter integer DEPTH = 8, WORD_W = 32, LIMIT = 32\n+ ) (\n+     input wire clk, rst_n,\n+     input wire offer,\n+     output wire ready,\n+     input wire [WORD_W-1:0] word,\n+     output wire valid,\n+     input wire accept,\n+     output wire [WORD_W-1:0] cmd, projected,\n+     output reg [$clog2(DEPTH):0] used,\n+     output reg [$clog2(DEPTH)-1:0] head, tail,\n+     output reg [WORD_W-1:0] forecast,\n+     output wire [DEPTH*WORD_W-1:0] command_state, result_state\n+ );\n+     localparam [WORD_W-1:0] ZERO = {WORD_W{1'b0}};\n+     localparam [WORD_W-1:0] ONE = {{(WORD_W-1){1'b0}}, 1'b1};\n+     reg [WORD_W-1:0] commands [0:DEPTH-1];\n+     reg [WORD_W-1:0] results [0:DEPTH-1];\n+     integer slot;\n+     wire pop = valid && accept;\n+     wire push = offer && ready;\n+     wire [WORD_W-1:0] next_forecast = (word == ZERO) ? ZERO :\n+         ((word == ONE) ? forecast + ONE : forecast);\n+     assign valid = (used != 0);\n+     assign ready = ((used < DEPTH) || pop) &&\n+                    ((word != ONE) || (forecast < LIMIT));\n+     assign cmd = commands[head];\n+     assign projected = results[head];\n+     genvar g;\n+     generate for (g = 0; g < DEPTH; g = g + 1) begin : export_slots\n+         assign command_state[g*WORD_W +: WORD_W] = commands[g];\n+         assign result_state[g*WORD_W +: WORD_W] = results[g];\n+     end endgenerate\n+     initial begin\n+         head = 0; tail = 0; used = 0; forecast = ZERO;\n+         for (slot = 0; slot < DEPTH; slot = slot + 1) begin\n+             commands[slot] = ZERO; results[slot] = ZERO;\n+         end\n+     end\n+     always @(posedge clk or negedge rst_n) begin\n+         if (!rst_n) begin\n+             head <= 0; tail <= 0; used <= 0; forecast <= ZERO;\n+             for (slot = 0; slot < DEPTH; slot = slot + 1) begin\n+                 commands[slot] <= ZERO; results[slot] <= ZERO;\n+             end\n+         end else begin\n+             if (push) begin\n+                 commands[tail] <= word;\n+                 results[tail] <= next_forecast;\n+                 forecast <= next_forecast;\n+                 tail <= (tail == DEPTH-1) ? 0 : tail + 1'b1;\n+             end\n+             if (pop)\n+                 head <= (head == DEPTH-1) ? 0 : head + 1'b1;\n+             case ({push, pop})\n+                 2'b10: used <= used + 1'b1;\n+                 2'b01: used <= used - 1'b1;\n+                 default: used <= used;\n+             endcase\n+         end\n+     end\n+ endmodule\n+\n@@     parameter integer LANES = 32, @@\n-     parameter integer WORD_W = 32\n+     parameter integer WORD_W = 32,\n+     parameter integer COMMAND_DEPTH = 8\n@@     output reg  [WORD_W-1:0]     count, @@\n-     output wire                  finish\n+     output wire                  finish,\n+     output wire [$clog2(COMMAND_DEPTH):0] queued,\n+     output wire [WORD_W-1:0]      planned_count\n@@     wire [WORD_W-1:0] encoded_next = encode_therm(thermometer_next); @@\n-     // Every accepted command generates one response immediately. ADVANCE\n-     // is refused once the batch is full; OPEN begins a fresh batch.\n-     assign in_ready = (!out_valid || out_ready) &&\n-                       ((in_cmd != CMD_ADVANCE) || (count < COUNT_LIMIT));\n-     wire take = in_valid && in_ready;\n+     // Commands issue in order into the original single response slot.\n+     // Admission reserves batch capacity and caches the post-command count.\n+     wire queued_valid;\n+     wire execute_ready = !out_valid || out_ready;\n+     wire [WORD_W-1:0] queued_cmd, queued_count;\n+     wire [$clog2(COMMAND_DEPTH)-1:0] queue_head, queue_tail;\n+     wire [COMMAND_DEPTH*WORD_W-1:0] queue_commands, queue_results;\n+     completion_command_queue #(.DEPTH(COMMAND_DEPTH), .WORD_W(WORD_W),\n+                                .LIMIT(LANES)) command_queue (\n+         .clk(clk), .rst_n(rst_n), .offer(in_valid), .ready(in_ready),\n+         .word(in_cmd), .valid(queued_valid), .accept(execute_ready),\n+         .cmd(queued_cmd), .projected(queued_count), .used(queued),\n+         .head(queue_head), .tail(queue_tail), .forecast(planned_count),\n+         .command_state(queue_commands), .result_state(queue_results)\n+     );\n+     wire take = queued_valid && execute_ready;\n@@                 past_valid <= 1'b1; @@\n-                 case (in_cmd)\n+                 case (queued_cmd)\n@@                         thermometer <= thermometer_next; @@\n-                         count <= encoded_next;\n+                         count <= queued_count;",
+  "dispositions": [
+   {
+    "reason": "The execution engine still appends one thermometer bit per ADVANCE.",
+    "status": "kept",
+    "clause": "(thermometer & (thermometer + THERM_ONE)) == THERM_ZERO",
+    "replaced_by": []
+   },
+   {
+    "reason": "The cached queued result must remain equal to the executed thermometer population.",
+    "status": "kept",
+    "clause": "count == encoded_current",
+    "replaced_by": []
+   },
+   {
+    "reason": "Queue admission reserves capacity against the projected batch count.",
+    "status": "kept",
+    "clause": "count <= COUNT_LIMIT",
+    "replaced_by": []
+   },
+   {
+    "reason": "Ordered execution preserves the existing arm history.",
+    "status": "kept",
+    "clause": "arm_seen == (count != WORD_ZERO)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Ordered execution preserves the existing start history.",
+    "status": "kept",
+    "clause": "start_seen == (count >= WORD_TWO)",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "out_valid && out_ready",
+    "held": "queued + out_valid",
+    "inputs": [
+     {
+      "offer": "in_valid",
+      "ready": "in_ready"
+     }
+    ],
+    "flush": "",
+    "name": "commands through issue queue and response slot"
+   }
+  ],
+  "invariants": [
+   "(thermometer & (thermometer + THERM_ONE)) == THERM_ZERO",
+   "count == encoded_current",
+   "count <= COUNT_LIMIT",
+   "arm_seen == (count != WORD_ZERO)",
+   "start_seen == (count >= WORD_TWO)",
+   "queued <= 4'd8",
+   "queue_tail == ((queue_head + queued) & 4'd7)",
+   "planned_count <= COUNT_LIMIT",
+   "planned_count == ((queued == 4'd0) ? count : queue_results[(((queue_tail + 3'd7) & 3'd7) * WORD_W) +: WORD_W])",
+   "queue_results[0*WORD_W +: WORD_W] <= COUNT_LIMIT",
+   "queue_results[1*WORD_W +: WORD_W] <= COUNT_LIMIT",
+   "queue_results[2*WORD_W +: WORD_W] <= COUNT_LIMIT",
+   "queue_results[3*WORD_W +: WORD_W] <= COUNT_LIMIT",
+   "queue_results[4*WORD_W +: WORD_W] <= COUNT_LIMIT",
+   "queue_results[5*WORD_W +: WORD_W] <= COUNT_LIMIT",
+   "queue_results[6*WORD_W +: WORD_W] <= COUNT_LIMIT",
+   "queue_results[7*WORD_W +: WORD_W] <= COUNT_LIMIT",
+   "(((0 + 8 - queue_head) % 8) >= queued) || (queue_results[0*WORD_W +: WORD_W] == ((queue_commands[0*WORD_W +: WORD_W] == CMD_OPEN) ? WORD_ZERO : (((queue_head == 0) ? count : queue_results[((0 + 7) % 8)*WORD_W +: WORD_W]) + ((queue_commands[0*WORD_W +: WORD_W] == CMD_ADVANCE) ? WORD_ONE : WORD_ZERO))))",
+   "(((1 + 8 - queue_head) % 8) >= queued) || (queue_results[1*WORD_W +: WORD_W] == ((queue_commands[1*WORD_W +: WORD_W] == CMD_OPEN) ? WORD_ZERO : (((queue_head == 1) ? count : queue_results[((1 + 7) % 8)*WORD_W +: WORD_W]) + ((queue_commands[1*WORD_W +: WORD_W] == CMD_ADVANCE) ? WORD_ONE : WORD_ZERO))))",
+   "(((2 + 8 - queue_head) % 8) >= queued) || (queue_results[2*WORD_W +: WORD_W] == ((queue_commands[2*WORD_W +: WORD_W] == CMD_OPEN) ? WORD_ZERO : (((queue_head == 2) ? count : queue_results[((2 + 7) % 8)*WORD_W +: WORD_W]) + ((queue_commands[2*WORD_W +: WORD_W] == CMD_ADVANCE) ? WORD_ONE : WORD_ZERO))))",
+   "(((3 + 8 - queue_head) % 8) >= queued) || (queue_results[3*WORD_W +: WORD_W] == ((queue_commands[3*WORD_W +: WORD_W] == CMD_OPEN) ? WORD_ZERO : (((queue_head == 3) ? count : queue_results[((3 + 7) % 8)*WORD_W +: WORD_W]) + ((queue_commands[3*WORD_W +: WORD_W] == CMD_ADVANCE) ? WORD_ONE : WORD_ZERO))))",
+   "(((4 + 8 - queue_head) % 8) >= queued) || (queue_results[4*WORD_W +: WORD_W] == ((queue_commands[4*WORD_W +: WORD_W] == CMD_OPEN) ? WORD_ZERO : (((queue_head == 4) ? count : queue_results[((4 + 7) % 8)*WORD_W +: WORD_W]) + ((queue_commands[4*WORD_W +: WORD_W] == CMD_ADVANCE) ? WORD_ONE : WORD_ZERO))))",
+   "(((5 + 8 - queue_head) % 8) >= queued) || (queue_results[5*WORD_W +: WORD_W] == ((queue_commands[5*WORD_W +: WORD_W] == CMD_OPEN) ? WORD_ZERO : (((queue_head == 5) ? count : queue_results[((5 + 7) % 8)*WORD_W +: WORD_W]) + ((queue_commands[5*WORD_W +: WORD_W] == CMD_ADVANCE) ? WORD_ONE : WORD_ZERO))))",
+   "(((6 + 8 - queue_head) % 8) >= queued) || (queue_results[6*WORD_W +: WORD_W] == ((queue_commands[6*WORD_W +: WORD_W] == CMD_OPEN) ? WORD_ZERO : (((queue_head == 6) ? count : queue_results[((6 + 7) % 8)*WORD_W +: WORD_W]) + ((queue_commands[6*WORD_W +: WORD_W] == CMD_ADVANCE) ? WORD_ONE : WORD_ZERO))))",
+   "(((7 + 8 - queue_head) % 8) >= queued) || (queue_results[7*WORD_W +: WORD_W] == ((queue_commands[7*WORD_W +: WORD_W] == CMD_OPEN) ? WORD_ZERO : (((queue_head == 7) ? count : queue_results[((7 + 7) % 8)*WORD_W +: WORD_W]) + ((queue_commands[7*WORD_W +: WORD_W] == CMD_ADVANCE) ? WORD_ONE : WORD_ZERO))))",
+   "(((0 + 8 - queue_head) % 8) >= queued) || (queue_commands[0*WORD_W +: WORD_W] != CMD_ADVANCE) || (((queue_head == 0) ? count : queue_results[((0 + 7) % 8)*WORD_W +: WORD_W]) < COUNT_LIMIT)",
+   "(((1 + 8 - queue_head) % 8) >= queued) || (queue_commands[1*WORD_W +: WORD_W] != CMD_ADVANCE) || (((queue_head == 1) ? count : queue_results[((1 + 7) % 8)*WORD_W +: WORD_W]) < COUNT_LIMIT)",
+   "(((2 + 8 - queue_head) % 8) >= queued) || (queue_commands[2*WORD_W +: WORD_W] != CMD_ADVANCE) || (((queue_head == 2) ? count : queue_results[((2 + 7) % 8)*WORD_W +: WORD_W]) < COUNT_LIMIT)",
+   "(((3 + 8 - queue_head) % 8) >= queued) || (queue_commands[3*WORD_W +: WORD_W] != CMD_ADVANCE) || (((queue_head == 3) ? count : queue_results[((3 + 7) % 8)*WORD_W +: WORD_W]) < COUNT_LIMIT)",
+   "(((4 + 8 - queue_head) % 8) >= queued) || (queue_commands[4*WORD_W +: WORD_W] != CMD_ADVANCE) || (((queue_head == 4) ? count : queue_results[((4 + 7) % 8)*WORD_W +: WORD_W]) < COUNT_LIMIT)",
+   "(((5 + 8 - queue_head) % 8) >= queued) || (queue_commands[5*WORD_W +: WORD_W] != CMD_ADVANCE) || (((queue_head == 5) ? count : queue_results[((5 + 7) % 8)*WORD_W +: WORD_W]) < COUNT_LIMIT)",
+   "(((6 + 8 - queue_head) % 8) >= queued) || (queue_commands[6*WORD_W +: WORD_W] != CMD_ADVANCE) || (((queue_head == 6) ? count : queue_results[((6 + 7) % 8)*WORD_W +: WORD_W]) < COUNT_LIMIT)",
+   "(((7 + 8 - queue_head) % 8) >= queued) || (queue_commands[7*WORD_W +: WORD_W] != CMD_ADVANCE) || (((queue_head == 7) ? count : queue_results[((7 + 7) % 8)*WORD_W +: WORD_W]) < COUNT_LIMIT)"
+  ],
+  "invariants_compact": [
+   "(thermometer & (thermometer + THERM_ONE)) == THERM_ZERO",
+   "count == encoded_current",
+   "count <= COUNT_LIMIT",
+   "arm_seen == (count != WORD_ZERO)",
+   "start_seen == (count >= WORD_TWO)",
+   "queued <= 4'd8",
+   "queue_tail == ((queue_head + queued) & 4'd7)",
+   "planned_count <= COUNT_LIMIT",
+   "planned_count == ((queued == 4'd0) ? count : queue_results[(((queue_tail + 3'd7) & 3'd7) * WORD_W) +: WORD_W])",
+   "forall k in 0..7: queue_results[k*WORD_W +: WORD_W] <= COUNT_LIMIT",
+   "forall k in 0..7: (((k + 8 - queue_head) % 8) >= queued) || (queue_results[k*WORD_W +: WORD_W] == ((queue_commands[k*WORD_W +: WORD_W] == CMD_OPEN) ? WORD_ZERO : (((queue_head == k) ? count : queue_results[((k + 7) % 8)*WORD_W +: WORD_W]) + ((queue_commands[k*WORD_W +: WORD_W] == CMD_ADVANCE) ? WORD_ONE : WORD_ZERO))))",
+   "forall k in 0..7: (((k + 8 - queue_head) % 8) >= queued) || (queue_commands[k*WORD_W +: WORD_W] != CMD_ADVANCE) || (((queue_head == k) ? count : queue_results[((k + 7) % 8)*WORD_W +: WORD_W]) < COUNT_LIMIT)"
+  ],
+  "child_verilog": "module completion_command_queue #(\n    parameter integer DEPTH = 8, WORD_W = 32, LIMIT = 32\n) (\n    input wire clk, rst_n,\n    input wire offer,\n    output wire ready,\n    input wire [WORD_W-1:0] word,\n    output wire valid,\n    input wire accept,\n    output wire [WORD_W-1:0] cmd, projected,\n    output reg [$clog2(DEPTH):0] used,\n    output reg [$clog2(DEPTH)-1:0] head, tail,\n    output reg [WORD_W-1:0] forecast,\n    output wire [DEPTH*WORD_W-1:0] command_state, result_state\n);\n    localparam [WORD_W-1:0] ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] ONE = {{(WORD_W-1){1'b0}}, 1'b1};\n    reg [WORD_W-1:0] commands [0:DEPTH-1];\n    reg [WORD_W-1:0] results [0:DEPTH-1];\n    integer slot;\n    wire pop = valid && accept;\n    wire push = offer && ready;\n    wire [WORD_W-1:0] next_forecast = (word == ZERO) ? ZERO :\n        ((word == ONE) ? forecast + ONE : forecast);\n    assign valid = (used != 0);\n    assign ready = ((used < DEPTH) || pop) &&\n                   ((word != ONE) || (forecast < LIMIT));\n    assign cmd = commands[head];\n    assign projected = results[head];\n    genvar g;\n    generate for (g = 0; g < DEPTH; g = g + 1) begin : export_slots\n        assign command_state[g*WORD_W +: WORD_W] = commands[g];\n        assign result_state[g*WORD_W +: WORD_W] = results[g];\n    end endgenerate\n    initial begin\n        head = 0; tail = 0; used = 0; forecast = ZERO;\n        for (slot = 0; slot < DEPTH; slot = slot + 1) begin\n            commands[slot] = ZERO; results[slot] = ZERO;\n        end\n    end\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            head <= 0; tail <= 0; used <= 0; forecast <= ZERO;\n            for (slot = 0; slot < DEPTH; slot = slot + 1) begin\n                commands[slot] <= ZERO; results[slot] <= ZERO;\n            end\n        end else begin\n            if (push) begin\n                commands[tail] <= word;\n                results[tail] <= next_forecast;\n                forecast <= next_forecast;\n                tail <= (tail == DEPTH-1) ? 0 : tail + 1'b1;\n            end\n            if (pop)\n                head <= (head == DEPTH-1) ? 0 : head + 1'b1;\n            case ({push, pop})\n                2'b10: used <= used + 1'b1;\n                2'b01: used <= used - 1'b1;\n                default: used <= used;\n            endcase\n        end\n    end\nendmodule\n\nmodule completion_therm_encoder #(\n    parameter integer LANES = 32,\n    parameter integer WORD_W = 32,\n    parameter integer COMMAND_DEPTH = 8\n) (\n    input  wire                  clk,\n    input  wire                  rst_n,\n    input  wire                  in_valid,\n    output wire                  in_ready,\n    input  wire [WORD_W-1:0]     in_cmd,\n    output reg                   out_valid,\n    input  wire                  out_ready,\n    output reg  [WORD_W-1:0]     count,\n    output wire                  finish,\n    output wire [$clog2(COMMAND_DEPTH):0] queued,\n    output wire [WORD_W-1:0]      planned_count\n);\n    // Supported parameters: LANES >= 3, with WORD_W large enough for LANES.\n    localparam [WORD_W-1:0] WORD_ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] WORD_ONE  = {{(WORD_W-1){1'b0}}, 1'b1};\n    localparam [WORD_W-1:0] WORD_TWO  = {{(WORD_W-2){1'b0}}, 2'b10};\n    localparam [WORD_W-1:0] COUNT_LIMIT = LANES;\n    localparam [WORD_W-1:0] CMD_OPEN    = WORD_ZERO;\n    localparam [WORD_W-1:0] CMD_ADVANCE = WORD_ONE;\n    localparam [WORD_W-1:0] CMD_CLOSE   = WORD_TWO;\n    localparam [LANES-1:0] THERM_ZERO = {LANES{1'b0}};\n    localparam [LANES-1:0] THERM_ONE  = {{(LANES-1){1'b0}}, 1'b1};\n\n    reg [LANES-1:0] thermometer;\n    reg arm_seen;\n    reg start_seen;\n    reg scope_window;\n    reg past_valid;\n\n    // A thermometer-to-binary population encoder. Its result is registered\n    // whenever an ADVANCE command appends another unary completion.\n    function automatic [WORD_W-1:0] encode_therm;\n        input [LANES-1:0] value;\n        integer bit_index;\n        reg [WORD_W-1:0] total;\n        begin\n            total = WORD_ZERO;\n            for (bit_index = 32'd0; bit_index < LANES;\n                 bit_index = bit_index + 32'd1)\n                total = total + {{(WORD_W-1){1'b0}}, value[bit_index]};\n            encode_therm = total;\n        end\n    endfunction\n\n    wire [LANES-1:0] thermometer_next =\n        (thermometer << 32'd1) | THERM_ONE;\n    wire [WORD_W-1:0] encoded_current = encode_therm(thermometer);\n    wire [WORD_W-1:0] encoded_next = encode_therm(thermometer_next);\n\n    // Commands issue in order into the original single response slot.\n    // Admission reserves batch capacity and caches the post-command count.\n    wire queued_valid;\n    wire execute_ready = !out_valid || out_ready;\n    wire [WORD_W-1:0] queued_cmd, queued_count;\n    wire [$clog2(COMMAND_DEPTH)-1:0] queue_head, queue_tail;\n    wire [COMMAND_DEPTH*WORD_W-1:0] queue_commands, queue_results;\n    completion_command_queue #(.DEPTH(COMMAND_DEPTH), .WORD_W(WORD_W),\n                               .LIMIT(LANES)) command_queue (\n        .clk(clk), .rst_n(rst_n), .offer(in_valid), .ready(in_ready),\n        .word(in_cmd), .valid(queued_valid), .accept(execute_ready),\n        .cmd(queued_cmd), .projected(queued_count), .used(queued),\n        .head(queue_head), .tail(queue_tail), .forecast(planned_count),\n        .command_state(queue_commands), .result_state(queue_results)\n    );\n    wire take = queued_valid && execute_ready;\n    assign finish = out_valid && (count == COUNT_LIMIT);\n\n    initial begin\n        thermometer = THERM_ZERO;\n        count = WORD_ZERO;\n        out_valid = 1'b0;\n        arm_seen = 1'b0;\n        start_seen = 1'b0;\n        scope_window = 1'b0;\n        past_valid = 1'b0;\n    end\n\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            thermometer <= THERM_ZERO;\n            count <= WORD_ZERO;\n            out_valid <= 1'b0;\n            arm_seen <= 1'b0;\n            start_seen <= 1'b0;\n            scope_window <= 1'b0;\n            past_valid <= 1'b0;\n        end else begin\n            if (out_valid && out_ready)\n                out_valid <= 1'b0;\n\n            if (take) begin\n                out_valid <= 1'b1;\n                past_valid <= 1'b1;\n                case (queued_cmd)\n                    CMD_OPEN: begin\n                        // Q opens the persistent scope and resets its history.\n                        scope_window <= 1'b1;\n                        thermometer <= THERM_ZERO;\n                        count <= WORD_ZERO;\n                        arm_seen <= 1'b0;\n                        start_seen <= 1'b0;\n                    end\n                    CMD_ADVANCE: begin\n                        thermometer <= thermometer_next;\n                        count <= queued_count;\n\n                        // Ordering FSM: empty -> armed -> started.\n                        // The first completion arms; the second starts.\n                        if (count == WORD_ZERO)\n                            arm_seen <= 1'b1;\n                        if ((count == WORD_ONE) && arm_seen)\n                            start_seen <= 1'b1;\n                    end\n                    CMD_CLOSE: begin\n                        // R closes the scope; its arrival is not required.\n                        scope_window <= 1'b0;\n                    end\n                    default: begin\n                        // Other command words request a count snapshot.\n                    end\n                endcase\n            end\n        end\n    end\n\n    // One chain-precedence property: start follows arm, and a finish edge\n    // follows an already-recorded start. OPEN resets both history flags.\n    always @(posedge clk) begin\n        if (past_valid && scope_window)\n            assert ((!$rose(start_seen) || $past(arm_seen)) &&\n                    (!$rose(finish) ||\n                     (arm_seen && start_seen && $past(start_seen))));\n    end\nendmodule",
+  "new_inputs": [],
+  "parent_state_bits": 71,
+  "child_state_bits": 594,
+  "state_grew": true,
+  "new_identifiers": [
+   "COMMAND_DEPTH",
+   "DEPTH",
+   "LIMIT",
+   "ONE",
+   "ZERO",
+   "accept",
+   "clog2",
+   "cmd",
+   "command_queue",
+   "command_state",
+   "commands",
+   "completion_command_queue",
+   "execute_ready",
+   "export_slots",
+   "forecast",
+   "g",
+   "head",
+   "next_forecast",
+   "offer",
+   "planned_count",
+   "pop",
+   "projected",
+   "push",
+   "queue_commands",
+   "queue_head",
+   "queue_results",
+   "queue_tail",
+   "queued",
+   "queued_cmd",
+   "queued_count",
+   "queued_valid",
+   "ready",
+   "result_state",
+   "results",
+   "slot",
+   "tail",
+   "used",
+   "valid",
+   "word"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2026-12-31_19h50m42s_t010_d0_013_05277c",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 1.6,
+   "reset": "(!rst_n)",
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h50m42s_t010_d0_013_05277c/nothing_lost/nothing_lost_bmc_a77feef9/job"
+  },
+  "freeze_check": {
+   "result": "moves",
+   "moved": 1485,
+   "still": 0,
+   "last_move": 1999,
+   "quiet": {
+    "bursts": [
+     1,
+     2,
+     4
+    ],
+    "stuck": false
+   },
+   "channels": [
+    {
+     "name": "in",
+     "valid": "in_valid",
+     "ready": "in_ready",
+     "side": "in"
+    },
+    {
+     "name": "out",
+     "valid": "out_valid",
+     "ready": "out_ready",
+     "side": "out"
+    }
+   ]
+  },
+  "grade_wall_s": 323.76,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 174.39631146899956,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h50m42s_t010_d0_013_05277c/with/completion_therm_encoder_prove_a0d7a3e4/job",
+      "log_excerpt": "SBY 19:57:36 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY 19:57:36 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY 19:57:40 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 8..\nSBY 19:57:40 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 8..\nSBY 19:57:52 [job] engine_0.basecase: ##   0:00:16  Checking assumptions in step 9..\nSBY 19:57:52 [job] engine_0.basecase: ##   0:00:16  Checking assertions in step 9..\nSBY 19:57:59 [job] engine_0.induction: ##   0:00:23  Temporal induction successful.\nSBY 19:57:59 [job] engine_0.induction: ##   0:00:23  Status: passed\nSBY 19:57:59 [job] engine_0.induction: finished (returncode=0)\nSBY 19:57:59 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY 19:58:01 [job] engine_0.basecase: ##   0:00:24  Checking assumptions in step 10..\nSBY 19:58:01 [job] engine_0.basecase: ##   0:00:24  Checking assertions in step 10..\nSBY 19:58:11 [job] engine_0.basecase: ##   0:00:35  Checking assumptions in step 11..\nSBY 19:58:11 [job] engine_0.basecase: ##   0:00:35  Checking assertions in step 11..\nSBY 19:58:18 [job] engine_0.basecase: ##   0:00:42  Checking assumptions in step 12..\nSBY 19:58:18 [job] engine_0.basecase: ##   0:00:42  Checking assertions in step 12..\nSBY 19:58:39 [job] engine_0.basecase: ##   0:01:03  Checking assumptions in step 13..\nSBY 19:58:39 [job] engine_0.basecase: ##   0:01:03  Checking assertions in step 13..\nSBY 19:58:57 [job] engine_0.basecase: ##   0:01:21  Checking assumptions in step 14..\nSBY 19:58:57 [job] engine_0.basecase: ##   0:01:21  Checking assertions in step 14..\nSBY 19:59:05 [job] engine_0.basecase: ##   0:01:28  Checking assumptions in step 15..\nSBY 19:59:05 [job] engine_0.basecase: ##   0:01:28  Checking assertions in step 15..\nSBY 19:59:14 [job] engine_0.basecase: ##   0:01:38  Checking assumptions in step 16..\nSBY 19:59:14 [job] engine_0.basecase: ##   0:01:38  Checking assertions in step 16..\nSBY 19:59:26 [job] engine_0.basecase: ##   0:01:50  Checking assumptions in step 17..\nSBY 19:59:26 [job] engine_0.basecase: ##   0:01:50  Checking assertions in step 17..\nSBY 19:59:43 [job] engine_0.basecase: ##   0:02:07  Checking assumptions in step 18..\nSBY 19:59:43 [job] engine_0.basecase: ##   0:02:07  Checking assertions in step 18..\nSBY 19:59:58 [job] engine_0.basecase: ##   0:02:22  Checking assumptions in step 19..\nSBY 19:59:58 [job] engine_0.basecase: ##   0:02:22  Checking assertions in step 19..\nSBY 20:00:29 [job] engine_0.basecase: ##   0:02:53  Status: passed\nSBY 20:00:29 [job] engine_0.basecase: finished (returncode=0)\nSBY 20:00:29 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 20:00:29 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:02:54 (174)\nSBY 20:00:29 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:03:04 (184)\nSBY 20:00:29 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 20:00:29 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 20:00:29 [job] summary: engine_0 did not produce any traces\nSBY 20:00:29 [job] summary: successful proof by k-induction.\nSBY 20:00:29 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h50m42s_t010_d0_013_05277c/with/completion_therm_encoder_prove_a0d7a3e4/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 2,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 1.5535008950000702,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h50m42s_t010_d0_013_05277c/with/completion_therm_encoder_cover_12ab49fe/job",
+      "log_excerpt": "SBY 20:00:31 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY 20:00:31 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY 20:00:31 [job] engine_0: ##   0:00:00  Reached cover statement in step 5 at completion_therm_encoder: completion_therm_encoder.sv:244.5-244.96 (_witness_.check_cover_completion_therm_encoder_sv_244_290)\nSBY 20:00:31 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace3.vcd\nSBY 20:00:31 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace3_tb.v\nSBY 20:00:31 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace3.smtc\nSBY 20:00:31 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace3.yw\nSBY 20:00:31 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY 20:00:31 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY 20:00:31 [job] engine_0: ##   0:00:00  Checking cover reachability in step 7..\nSBY 20:00:31 [job] engine_0: ##   0:00:00  Checking cover reachability in step 8..\nSBY 20:00:31 [job] engine_0: ##   0:00:00  Checking cover reachability in step 9..\nSBY 20:00:31 [job] engine_0: ##   0:00:00  Checking cover reachability in step 10..\nSBY 20:00:31 [job] engine_0: ##   0:00:00  Checking cover reachability in step 11..\nSBY 20:00:31 [job] engine_0: ##   0:00:00  Checking cover reachability in step 12..\nSBY 20:00:31 [job] engine_0: ##   0:00:00  Checking cover reachability in step 13..\nSBY 20:00:31 [job] engine_0: ##   0:00:00  Checking cover reachability in step 14..\nSBY 20:00:31 [job] engine_0: ##   0:00:00  Checking cover reachability in step 15..\nSBY 20:00:31 [job] engine_0: ##   0:00:00  Checking cover reachability in step 16..\nSBY 20:00:31 [job] engine_0: ##   0:00:00  Checking cover reachability in step 17..\nSBY 20:00:31 [job] engine_0: ##   0:00:00  Checking cover reachability in step 18..\nSBY 20:00:31 [job] engine_0: ##   0:00:00  Checking cover reachability in step 19..\nSBY 20:00:31 [job] engine_0: ##   0:00:01  Unreached cover statement at completion_therm_encoder: completion_therm_encoder.sv:245.5-245.75 (_witness_.check_cover_completion_therm_encoder_sv_245_297)\nSBY 20:00:31 [job] engine_0: ##   0:00:01  Status: failed\nSBY 20:00:31 [job] engine_0: finished (returncode=1)\nSBY 20:00:31 [job] engine_0: Status returned by engine: FAIL\nSBY 20:00:31 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 20:00:31 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 20:00:31 [job] summary: engine_0 (smtbmc yices) returned FAIL\nSBY 20:00:31 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 20:00:31 [job] summary:   reached cover statement completion_therm_encoder._witness_.check_cover_completion_therm_encoder_sv_241_280 at completion_therm_encoder.sv:241.5-241.23 step 3\nSBY 20:00:31 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 20:00:31 [job] summary:   reached cover statement completion_therm_encoder._witness_.check_cover_completion_therm_encoder_sv_242_281 at completion_therm_encoder.sv:242.5-242.25 step 3\nSBY 20:00:31 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY 20:00:31 [job] summary:   reached cover statement completion_therm_encoder._witness_.check_cover_completion_therm_encoder_sv_243_282 at completion_therm_encoder.sv:243.5-243.97 step 4\nSBY 20:00:31 [job] summary: cover trace: job/engine_0/trace3.vcd\nSBY 20:00:31 [job] summary:   reached cover statement completion_therm_encoder._witness_.check_cover_completion_therm_encoder_sv_244_290 at completion_therm_encoder.sv:244.5-244.96 step 5\nSBY 20:00:31 [job] summary: unreached cover statements:\nSBY 20:00:31 [job] summary:   completion_therm_encoder._witness_.check_cover_completion_therm_encoder_sv_245_297 at completion_therm_encoder.sv:245.5-245.75\nSBY 20:00:31 [job] DONE (FAIL, rc=2)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h50m42s_t010_d0_013_05277c/with/completion_therm_encoder_cover_12ab49fe/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h50m42s_t010_d0_013_05277c/with/completion_therm_encoder_cover_12ab49fe/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h50m42s_t010_d0_013_05277c/with/completion_therm_encoder_cover_12ab49fe/job/engine_0/trace2.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h50m42s_t010_d0_013_05277c/with/completion_therm_encoder_cover_12ab49fe/job/engine_0/trace3.vcd"
+      ],
+      "reached_covers": [
+       "past_valid",
+       "scope_window",
+       "scope_window && past_valid && out_valid && count == 32'd1 && arm_seen && !start_seen",
+       "scope_window && past_valid && out_valid && count == 32'd2 && arm_seen && start_seen"
+      ],
+      "unreached_covers": [
+       "scope_window && past_valid && finish && arm_seen && start_seen"
+      ],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    arm_seen = 0\n    clk = 1\n    accept = 1\n    clk = 1\n    cmd = 32'h00000000\n    command_state = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    commands<0> = 32'h00000000\n    commands<1> = 32'h00000000\n    commands<2> = 32'h00000000\n    commands<3> = 32'h00000000\n    commands<4> = 32'h00000000\n    commands<5> = 32'h00000000\n    commands<6> = 32'h00000000\n    commands<7> = 32'h00000000\n    forecast = 32'h00000000\n    head = 3'h0\n    next_forecast = 32'h00000000\n    offer = 1\n    pop = 0\n    projected = 32'h00000000\n    push = 1\n    ready = 1\n    result_state = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    results<0> = 32'h00000000\n    results<1> = 32'h00000000\n    results<2> = 32'h00000000\n    results<3> = 32'h00000000\n    results<4> = 32'h00000000\n    results<5> = 32'h00000000\n    results<6> = 32'h00000000\n    results<7> = 32'h00000000\n    rst_n = 1\n    tail = 3'h0\n    used = 4'h0\n    valid = 0\n    word = 32'h80000000\n    count = 32'h00000000\n    execute_ready = 1\n    finish = 0\n    in_cmd = 32'h80000000\n    in_ready = 1\n    in_valid = 1\n    out_ready = 0\n    out_valid = 0\n    past_valid = 0\n    planned_count = 32'h00000000\n    queue_commands = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    queue_head = 3'h0\n    queue_results = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    queue_tail = 3'h0\n    queued = 4'h0\n    queued_cmd = 32'h00000000\n    queued_count = 32'h00000000\n    queued_valid = 0\n    rst_n = 1\n    scope_window = 0\n    start_seen = 0\n    take = 0\n    thermometer_next = 32'h00000001\n  At cover reached (step 4):\n    arm_seen = 0\n    clk = 1\n    accept = 1\n    clk = 1\n    cmd = 32'h00000000\n    command_state = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    commands<0> = 32'h00000000\n    commands<1> = 32'h00000000\n    commands<2> = 32'h00000000\n    commands<3> = 32'h00000000\n    commands<4> = 32'h00000000\n    commands<5> = 32'h00000000\n    commands<6> = 32'h00000000\n    commands<7> = 32'h00000000\n    forecast = 32'h00000000\n    head = 3'h0\n    next_forecast = 32'h00000000\n    offer = 0\n    pop = 0\n    projected = 32'h00000000\n    push = 0\n    ready = 1\n    result_state = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    results<0> = 32'h00000000\n    results<1> = 32'h00000000\n    results<2> = 32'h00000000\n    results<3> = 32'h00000000\n    results<4> = 32'h00000000\n    results<5> = 32'h00000000\n    results<6> = 32'h00000000\n    results<7> = 32'h00000000\n    rst_n = 0\n    tail = 3'h0\n    used = 4'h0\n    valid = 0\n    word = 32'h00000000\n    count = 32'h00000000\n    execute_ready = 1\n    finish = 0\n    in_cmd = 32'h00000000\n    in_ready = 1\n    in_valid = 0\n    out_ready = 0\n    out_valid = 0\n    past_valid = 0\n    planned_count = 32'h00000000\n    queue_commands = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    queue_head = 3'h0\n    queue_results = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    queue_tail = 3'h0\n    queued = 4'h0\n    queued_cmd = 32'h00000000\n    queued_count = 32'h00000000\n    queued_valid = 0\n    rst_n = 0\n    scope_window = 0\n    start_seen = 0\n    take = 0\n    thermometer_next = 32'h00000001",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h50m42s_t010_d0_013_05277c/with/completion_therm_encoder_cover_12ab49fe/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 52,
+      "engine": "smtbmc yices",
+      "duration_s": 24.260039653000604,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h50m42s_t010_d0_013_05277c/with/completion_therm_encoder_deep_cover_ec61a9b4/job",
+      "log_excerpt": "SBY 20:00:33 [job] engine_0: ##   0:00:00  Checking cover reachability in step 18..\nSBY 20:00:33 [job] engine_0: ##   0:00:00  Checking cover reachability in step 19..\nSBY 20:00:33 [job] engine_0: ##   0:00:00  Checking cover reachability in step 20..\nSBY 20:00:33 [job] engine_0: ##   0:00:01  Checking cover reachability in step 21..\nSBY 20:00:33 [job] engine_0: ##   0:00:01  Checking cover reachability in step 22..\nSBY 20:00:34 [job] engine_0: ##   0:00:01  Checking cover reachability in step 23..\nSBY 20:00:34 [job] engine_0: ##   0:00:02  Checking cover reachability in step 24..\nSBY 20:00:34 [job] engine_0: ##   0:00:02  Checking cover reachability in step 25..\nSBY 20:00:35 [job] engine_0: ##   0:00:02  Checking cover reachability in step 26..\nSBY 20:00:35 [job] engine_0: ##   0:00:03  Checking cover reachability in step 27..\nSBY 20:00:36 [job] engine_0: ##   0:00:03  Checking cover reachability in step 28..\nSBY 20:00:37 [job] engine_0: ##   0:00:04  Checking cover reachability in step 29..\nSBY 20:00:37 [job] engine_0: ##   0:00:05  Checking cover reachability in step 30..\nSBY 20:00:38 [job] engine_0: ##   0:00:06  Checking cover reachability in step 31..\nSBY 20:00:39 [job] engine_0: ##   0:00:07  Checking cover reachability in step 32..\nSBY 20:00:41 [job] engine_0: ##   0:00:08  Checking cover reachability in step 33..\nSBY 20:00:42 [job] engine_0: ##   0:00:10  Checking cover reachability in step 34..\nSBY 20:00:45 [job] engine_0: ##   0:00:13  Checking cover reachability in step 35..\nSBY 20:00:56 [job] engine_0: ##   0:00:23  Reached cover statement in step 35 at completion_therm_encoder: completion_therm_encoder.sv:245.5-245.75 (_witness_.check_cover_completion_therm_encoder_sv_245_297)\nSBY 20:00:56 [job] engine_0: ##   0:00:23  Writing trace to VCD file: engine_0/trace4.vcd\nSBY 20:00:56 [job] engine_0: ##   0:00:23  Writing trace to Verilog testbench: engine_0/trace4_tb.v\nSBY 20:00:56 [job] engine_0: ##   0:00:23  Writing trace to constraints file: engine_0/trace4.smtc\nSBY 20:00:56 [job] engine_0: ##   0:00:23  Writing trace to Yosys witness file: engine_0/trace4.yw\nSBY 20:00:56 [job] engine_0: ##   0:00:23  Status: passed\nSBY 20:00:56 [job] engine_0: finished (returncode=0)\nSBY 20:00:56 [job] engine_0: Status returned by engine: pass\nSBY 20:00:56 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:24 (24)\nSBY 20:00:56 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:24 (24)\nSBY 20:00:56 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY 20:00:56 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 20:00:56 [job] summary:   reached cover statement completion_therm_encoder._witness_.check_cover_completion_therm_encoder_sv_241_280 at completion_therm_encoder.sv:241.5-241.23 step 3\nSBY 20:00:56 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 20:00:56 [job] summary:   reached cover statement completion_therm_encoder._witness_.check_cover_completion_therm_encoder_sv_242_281 at completion_therm_encoder.sv:242.5-242.25 step 3\nSBY 20:00:56 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY 20:00:56 [job] summary:   reached cover statement completion_therm_encoder._witness_.check_cover_completion_therm_encoder_sv_243_282 at completion_therm_encoder.sv:243.5-243.97 step 4\nSBY 20:00:56 [job] summary: cover trace: job/engine_0/trace3.vcd\nSBY 20:00:56 [job] summary:   reached cover statement completion_therm_encoder._witness_.check_cover_completion_therm_encoder_sv_244_290 at completion_therm_encoder.sv:244.5-244.96 step 5\nSBY 20:00:56 [job] summary: cover trace: job/engine_0/trace4.vcd\nSBY 20:00:56 [job] summary:   reached cover statement completion_therm_encoder._witness_.check_cover_completion_therm_encoder_sv_245_297 at completion_therm_encoder.sv:245.5-245.75 step 35\nSBY 20:00:56 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h50m42s_t010_d0_013_05277c/with/completion_therm_encoder_deep_cover_ec61a9b4/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h50m42s_t010_d0_013_05277c/with/completion_therm_encoder_deep_cover_ec61a9b4/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h50m42s_t010_d0_013_05277c/with/completion_therm_encoder_deep_cover_ec61a9b4/job/engine_0/trace2.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h50m42s_t010_d0_013_05277c/with/completion_therm_encoder_deep_cover_ec61a9b4/job/engine_0/trace3.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h50m42s_t010_d0_013_05277c/with/completion_therm_encoder_deep_cover_ec61a9b4/job/engine_0/trace4.vcd"
+      ],
+      "reached_covers": [
+       "past_valid",
+       "scope_window",
+       "scope_window && past_valid && out_valid && count == 32'd1 && arm_seen && !start_seen",
+       "scope_window && past_valid && out_valid && count == 32'd2 && arm_seen && start_seen",
+       "scope_window && past_valid && finish && arm_seen && start_seen"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "deep_cover: looked to depth 52; reached 1 condition(s) unreached at depth 20"
+      ],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    arm_seen = 0\n    clk = 1\n    accept = 1\n    clk = 1\n    cmd = 32'h00000000\n    command_state = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    commands<0> = 32'h00000000\n    commands<1> = 32'h00000000\n    commands<2> = 32'h00000000\n    commands<3> = 32'h00000000\n    commands<4> = 32'h00000000\n    commands<5> = 32'h00000000\n    commands<6> = 32'h00000000\n    commands<7> = 32'h00000000\n    forecast = 32'h00000000\n    head = 3'h0\n    next_forecast = 32'h00000000\n    offer = 1\n    pop = 0\n    projected = 32'h00000000\n    push = 1\n    ready = 1\n    result_state = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    results<0> = 32'h00000000\n    results<1> = 32'h00000000\n    results<2> = 32'h00000000\n    results<3> = 32'h00000000\n    results<4> = 32'h00000000\n    results<5> = 32'h00000000\n    results<6> = 32'h00000000\n    results<7> = 32'h00000000\n    rst_n = 1\n    tail = 3'h0\n    used = 4'h0\n    valid = 0\n    word = 32'h80000000\n    count = 32'h00000000\n    execute_ready = 1\n    finish = 0\n    in_cmd = 32'h80000000\n    in_ready = 1\n    in_valid = 1\n    out_ready = 0\n    out_valid = 0\n    past_valid = 0\n    planned_count = 32'h00000000\n    queue_commands = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    queue_head = 3'h0\n    queue_results = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    queue_tail = 3'h0\n    queued = 4'h0\n    queued_cmd = 32'h00000000\n    queued_count = 32'h00000000\n    queued_valid = 0\n    rst_n = 1\n    scope_window = 0\n    start_seen = 0\n    take = 0\n    thermometer_next = 32'h00000001\n  At cover reached (step 4):\n    arm_seen = 0\n    clk = 1\n    accept = 1\n    clk = 1\n    cmd = 32'h00000000\n    command_state = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    commands<0> = 32'h00000000\n    commands<1> = 32'h00000000\n    commands<2> = 32'h00000000\n    commands<3> = 32'h00000000\n    commands<4> = 32'h00000000\n    commands<5> = 32'h00000000\n    commands<6> = 32'h00000000\n    commands<7> = 32'h00000000\n    forecast = 32'h00000000\n    head = 3'h0\n    next_forecast = 32'h00000000\n    offer = 0\n    pop = 0\n    projected = 32'h00000000\n    push = 0\n    ready = 1\n    result_state = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    results<0> = 32'h00000000\n    results<1> = 32'h00000000\n    results<2> = 32'h00000000\n    results<3> = 32'h00000000\n    results<4> = 32'h00000000\n    results<5> = 32'h00000000\n    results<6> = 32'h00000000\n    results<7> = 32'h00000000\n    rst_n = 0\n    tail = 3'h0\n    used = 4'h0\n    valid = 0\n    word = 32'h00000000\n    count = 32'h00000000\n    execute_ready = 1\n    finish = 0\n    in_cmd = 32'h00000000\n    in_ready = 1\n    in_valid = 0\n    out_ready = 0\n    out_valid = 0\n    past_valid = 0\n    planned_count = 32'h00000000\n    queue_commands = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    queue_head = 3'h0\n    queue_results = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    queue_tail = 3'h0\n    queued = 4'h0\n    queued_cmd = 32'h00000000\n    queued_count = 32'h00000000\n    queued_valid = 0\n    rst_n = 0\n    scope_window = 0\n    start_seen = 0\n    take = 0\n    thermometer_next = 32'h00000001",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h50m42s_t010_d0_013_05277c/with/completion_therm_encoder_deep_cover_ec61a9b4/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 4,
+    "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 4,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 1.370775560999391,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h50m42s_t010_d0_013_05277c/without/completion_therm_encoder_prove_c378395b/job",
+      "log_excerpt": "SBY 20:00:56 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 14..\nSBY 20:00:56 [job] engine_0.induction: ##   0:00:00  Trying induction in step 9..\nSBY 20:00:56 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 15..\nSBY 20:00:56 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 15..\nSBY 20:00:56 [job] engine_0.induction: ##   0:00:00  Trying induction in step 8..\nSBY 20:00:56 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 16..\nSBY 20:00:56 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 16..\nSBY 20:00:56 [job] engine_0.induction: ##   0:00:00  Trying induction in step 7..\nSBY 20:00:56 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 17..\nSBY 20:00:56 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 17..\nSBY 20:00:57 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY 20:00:57 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 18..\nSBY 20:00:57 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY 20:00:57 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 18..\nSBY 20:00:57 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY 20:00:57 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY 20:00:57 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 19..\nSBY 20:00:57 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 19..\nSBY 20:00:57 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY 20:00:57 [job] engine_0.basecase: ##   0:00:00  Status: passed\nSBY 20:00:57 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 20:00:57 [job] engine_0.basecase: finished (returncode=0)\nSBY 20:00:57 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 20:00:57 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 20:00:57 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 20:00:57 [job] engine_0.induction: ##   0:00:00  Assert failed in completion_therm_encoder: completion_therm_encoder.sv:199.13-201.69 (_witness_.check_assert_completion_therm_encoder_sv_199_31)\nSBY 20:00:57 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 20:00:57 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 20:00:57 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 20:00:57 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 20:00:57 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY 20:00:57 [job] engine_0.induction: finished (returncode=1)\nSBY 20:00:57 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 20:00:57 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 20:00:57 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 20:00:57 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 20:00:57 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 20:00:57 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 20:00:57 [job] summary:   failed assertion completion_therm_encoder._witness_.check_assert_completion_therm_encoder_sv_199_31 at completion_therm_encoder.sv:199.13-201.69\nSBY 20:00:57 [job] DONE (UNKNOWN, rc=4)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h50m42s_t010_d0_013_05277c/without/completion_therm_encoder_prove_c378395b/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "vacuity_check: not_applicable (no antecedent)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       199
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    anyinit_procdff_515 = 0\n    anyinit_procdff_516 = 0\n    anyinit_procdff_517 = 0\n    anyinit_procdff_518 = 0\n    arm_seen = 0\n    clk = 1\n    accept = 0\n    clk = 1\n    cmd = 32'h00000000\n    command_state = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    commands<0> = 32'h00000000\n    commands<1> = 32'h00000000\n    commands<2> = 32'h00000000\n    commands<3> = 32'h00000000\n    commands<4> = 32'h00000000\n    commands<5> = 32'h00000000\n    commands<6> = 32'h00000000\n    commands<7> = 32'h00000000\n    forecast = 32'h0000001f\n    head = 3'h0\n    next_forecast = 32'h00000000\n    offer = 0\n    pop = 0\n    projected = 32'h00000000\n    push = 0\n    ready = 1\n    result_state = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    results<0> = 32'h00000000\n    results<1> = 32'h00000000\n    results<2> = 32'h00000000\n    results<3> = 32'h00000000\n    results<4> = 32'h00000000\n    results<5> = 32'h00000000\n    results<6> = 32'h00000000\n    results<7> = 32'h00000000\n    rst_n = 1\n    tail = 3'h0\n    used = 4'h0\n    valid = 0\n    word = 32'h00000000\n    count = 32'h80000020\n    execute_ready = 0\n    finish = 0\n    in_cmd = 32'h00000000\n    in_ready = 1\n    in_valid = 0\n    out_ready = 0\n    out_valid = 1\n    past_valid = 0\n    planned_count = 32'h0000001f\n    queue_commands = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    queue_head = 3'h0\n    queue_results = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    queue_tail = 3'h0\n    queued = 4'h0\n    queued_cmd = 32'h00000000\n    queued_count = 32'h00000000\n    queued_valid = 0\n    rst_n = 1\n    scope_window = 1\n    start_seen = 0\n    take = 0\n    thermometer_next = 32'h00000001\n  At failure (step 21):\n    anyinit_procdff_515 = 0\n    anyinit_procdff_516 = 0\n    anyinit_procdff_517 = 1\n    anyinit_procdff_518 = 0\n    arm_seen = 0\n    clk = 1\n    accept = 1\n    clk = 1\n    cmd = 32'h00000000\n    command_state = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    commands<0> = 32'h00000000\n    commands<1> = 32'h00000000\n    commands<2> = 32'h00000000\n    commands<3> = 32'h00000000\n    commands<4> = 32'h00000000\n    commands<5> = 32'h00000000\n    commands<6> = 32'h00000000\n    commands<7> = 32'h00000000\n    forecast = 32'h00000000\n    head = 3'h0\n    next_forecast = 32'h00000000\n    offer = 0\n    pop = 0\n    projected = 32'h00000000\n    push = 0\n    ready = 1\n    result_state = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    results<0> = 32'h00000000\n    results<1> = 32'h00000000\n    results<2> = 32'h00000000\n    results<3> = 32'h00000000\n    results<4> = 32'h00000000\n    results<5> = 32'h00000000\n    results<6> = 32'h00000000\n    results<7> = 32'h00000000\n    rst_n = 0\n    tail = 3'h0\n    used = 4'h0\n    valid = 0\n    word = 32'h00000000\n    count = 32'h00000000\n    execute_ready = 1\n    finish = 0\n    in_cmd = 32'h00000000\n    in_ready = 1\n    in_valid = 0\n    out_ready = 0\n    out_valid = 0\n    past_valid = 0\n    planned_count = 32'h00000000\n    queue_commands = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    queue_head = 3'h0\n    queue_results = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    queue_tail = 3'h0\n    queued = 4'h0\n    queued_cmd = 32'h00000000\n    queued_count = 32'h00000000\n    queued_valid = 0\n    rst_n = 0\n    scope_window = 0\n    start_seen = 0\n    take = 0\n    thermometer_next = 32'h00000001",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h50m42s_t010_d0_013_05277c/without/completion_therm_encoder_prove_c378395b/job/logfile.txt"
+     },
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "abc pdr",
+      "duration_s": 121.71745260899934,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h50m42s_t010_d0_013_05277c/without/completion_therm_encoder_pdr2nd_prove_13e746ed/job",
+      "log_excerpt": "SBY 20:02:17 [job] engine_0: 17 : ... 1601 2582 10066 4524 1067 34 2 231 13 14 6 -30 ~598    7169   273     39.97 sec  T/O =  0  PRV =  0\nSBY 20:02:18 [job] engine_0: 17 : ... 1601 2582 10066 4624 1067 34 2 231 13 14 6 -30 ~598    7169   273     40.32 sec  T/O =  0  PRV =  0\nSBY 20:02:18 [job] engine_0: 17 : ... 1601 2582 10066 4724 1067 34 2 231 13 14 6 -30 ~598    7169   273     40.67 sec  T/O =  0  PRV =  0\nSBY 20:02:18 [job] engine_0: 17 : ... 1601 2582 10066 4824 1067 34 2 231 13 14 6 -30 ~598    7169   273     41.03 sec  T/O =  0  PRV =  0\nSBY 20:02:19 [job] engine_0: 17 : ... 1601 2582 10066 4924 1067 34 2 231 13 14 6 -30 ~598    7169   273     41.37 sec  T/O =  0  PRV =  0\nSBY 20:02:19 [job] engine_0: 17 : ... 1601 2582 10067 5022 1067 34 2 231 13 14 6 -30 ~598    7170   273     41.75 sec  T/O =  0  PRV =  0\nSBY 20:02:19 [job] engine_0: 17 : ... 1601 2582 10075 5106 1067 34 2 231 13 14 6 -30 ~598    7178   273     42.08 sec  T/O =  0  PRV =  0\nSBY 20:02:20 [job] engine_0: 17 : ... 1601 2582 10075 5206 1067 34 2 231 13 14 6 -30 ~598    7178   273     42.42 sec  T/O =  0  PRV =  0\nSBY 20:02:20 [job] engine_0: 17 : ... 1601 2582 10075 5306 1067 34 2 231 13 14 6 -30 ~598    7178   273     42.76 sec  T/O =  0  PRV =  0\nSBY 20:02:20 [job] engine_0: 17 : ... 1601 2582 10076 5404 1067 34 2 231 13 14 6 -30 ~598    7179   273     43.10 sec  T/O =  0  PRV =  0\nSBY 20:02:21 [job] engine_0: 17 : ... 1601 2582 10076 5504 1067 34 2 231 13 14 6 -30 ~598    7179   273     43.45 sec  T/O =  0  PRV =  0\nSBY 20:02:21 [job] engine_0: 17 : ... 1601 2582 10076 5604 1067 34 2 231 13 14 6 -30 ~598    7179   273     43.78 sec  T/O =  0  PRV =  0\nSBY 20:02:22 [job] engine_0: 17 : ... 1601 2582 10076 5704 1067 34 2 231 13 14 6 -30 ~598    7179   273     44.17 sec  T/O =  0  PRV =  0\nSBY 20:02:22 [job] engine_0: 17 : ... 1601 2582 10076 5768 1067 34 2 231 13 14 6 -30 ~598    7179   273     44.44 sec  T/O =  0  PRV =  0\nSBY 20:02:22 [job] engine_0: Timing out on output 0 in frame 17 (retrying in next anytime pass).\nSBY 20:02:22 [job] engine_0: 17 : ... 1601 2582 10076 5768 1067 34 2 231 13 14 6 -30 ~598       0   273     44.45 sec  T/O =  1  PRV =  0\nSBY 20:02:25 [job] engine_0: 18 : ... 1601 2582 9890 5946 1069 34 2 230 5 21 6 1 -34 ~602       0   273     47.74 sec  T/O =  1  PRV =  0\nSBY 20:02:31 [job] engine_0: All outputs solved or timed out in frame 18.\nSBY 20:02:31 [job] engine_0: Starting new anytime pass, reusing clauses.\nSBY 20:02:31 [job] engine_0: Frame Clauses                                                     Max Queue Flops Time\nSBY 20:02:31 [job] engine_0: 1 : 0 21710 ~602                                                         0     0      6.11 sec  T/O =  0  PRV =  0\nSBY 20:02:33 [job] engine_0: 2 : 0 26 21684 ~602                                                      0     0      7.74 sec  T/O =  0  PRV =  0\nSBY 20:02:34 [job] engine_0: 3 : 0 26 42 21642 ~602                                                   0     0      9.37 sec  T/O =  0  PRV =  0\nSBY 20:02:36 [job] engine_0: 4 : 0 26 42 18 21624 ~602                                                0     0     11.02 sec  T/O =  0  PRV =  0\nSBY 20:02:38 [job] engine_0: 5 : 0 26 42 18 4 21620 ~602                                              0     0     12.64 sec  T/O =  0  PRV =  0\nSBY 20:02:39 [job] engine_0: 6 : 0 26 42 18 4 267 21353 ~602                                          0     0     14.24 sec  T/O =  0  PRV =  0\nSBY 20:02:41 [job] engine_0: 7 : 0 26 42 18 4 267 1601 19752 ~602                                     0     0     15.82 sec  T/O =  0  PRV =  0\nSBY 20:02:43 [job] engine_0: 8 : 0 26 42 18 4 267 1601 2582 17170 ~602                                0     0     17.46 sec  T/O =  0  PRV =  0\nSBY 20:02:45 [job] engine_0: 9 : 0 26 42 18 4 267 1601 2582 9890 7280 ~602                            0     0     19.97 sec  T/O =  0  PRV =  0\nSBY 20:02:48 [job] engine_0: 10 : 0 26 42 18 4 267 1601 2582 9890 5946 1334 ~602                       0     0     23.02 sec  T/O =  0  PRV =  0\nSBY 20:02:51 [job] engine_0: 11 : 0 26 42 18 4 267 1601 2582 9890 5946 1069 265 ~602                   0     0     26.21 sec  T/O =  0  PRV =  0\nSBY 20:02:55 [job] engine_0: 12 : 0 26 42 18 4 267 1601 2582 9890 5946 1069 34 231 ~602                0     0     29.46 sec  T/O =  0  PRV =  0\nSBY 20:02:58 [job] engine_0: 13 : 0 26 42 18 4 267 1601 2582 9890 5946 1069 34 2 229 ~602              0     0     32.66 sec  T/O =  0  PRV =  0\nSBY 20:02:59 [job] Reached TIMEOUT (120 seconds). Terminating all subprocesses.\nSBY 20:02:59 [job] engine_0: terminating process\nSBY 20:02:59 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:02:01 (121)\nSBY 20:02:59 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 20:02:59 [job] summary: engine_0 (abc pdr) did not return a status\nSBY 20:02:59 [job] summary: engine_0 did not produce any traces\nSBY 20:02:59 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "pdr_second_opinion: inconclusive (rc=8) - NOT_INDUCTIVE retained; safe error direction is yield, not contamination"
+      ],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h50m42s_t010_d0_013_05277c/without/completion_therm_encoder_pdr2nd_prove_13e746ed/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "new_shapes": [
+   "( ( ( N + N - id ) % N ) >= id ) || ( id [ N * id + : id ] != id ) || ( ( ( id == N ) ? id : id [ ( ( N + N ) % N ) * id + : id ] ) < id )",
+   "( ( ( N + N - id ) % N ) >= id ) || ( id [ N * id + : id ] == ( ( id [ N * id + : id ] == id ) ? id : ( ( ( id == N ) ? id : id [ ( ( N + N ) % N ) * id + : id ] ) + ( ( id [ N * id + : id ] == id ) ? id : id ) ) ) )",
+   "id <= N",
+   "id == ( ( id + id ) & N )",
+   "id == ( ( id == N ) ? id : id [ ( ( ( id + N ) & N ) * id ) + : id ] )",
+   "id [ N * id + : id ] <= id"
+  ],
+  "grew_by": 7.366,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2027-01-01_run1_d1_008",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 7296,
+   "output": 285
+  },
+  "stop": "ok",
+  "parent_key": "2027-01-01_run1_d0_013",
+  "parent_label": "weak",
+  "reason": "The command queue lets requests wait safely while responses are blocked and reserves batch capacity using the pending commands\u2019 predicted results.",
+  "concern": "Checked full-queue simultaneous enqueue/dequeue and queued OPEN commands: command order, occupancy, and predicted counts remain consistent without overwriting pending work.",
+  "stored_data_facts": true,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "Thermometer-to-binary encoder: Converts a thermometer-coded input vector into the binary count of its asserted lines, optionally latching the result in an output register."
+ ],
+ "parents": [
+  {
+   "id": "2027-01-01_run1_d0_013",
+   "invariants": [
+    "(thermometer & (thermometer + THERM_ONE)) == THERM_ZERO",
+    "count == encoded_current",
+    "count <= COUNT_LIMIT",
+    "arm_seen == (count != WORD_ZERO)",
+    "start_seen == (count >= WORD_TWO)"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2027-01-01_run1_d0_013",
+  "verilog": "module completion_therm_encoder #(\n    parameter integer LANES = 32,\n    parameter integer WORD_W = 32\n) (\n    input  wire                  clk,\n    input  wire                  rst_n,\n    input  wire                  in_valid,\n    output wire                  in_ready,\n    input  wire [WORD_W-1:0]     in_cmd,\n    output reg                   out_valid,\n    input  wire                  out_ready,\n    output reg  [WORD_W-1:0]     count,\n    output wire                  finish\n);\n    // Supported parameters: LANES >= 3, with WORD_W large enough for LANES.\n    localparam [WORD_W-1:0] WORD_ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] WORD_ONE  = {{(WORD_W-1){1'b0}}, 1'b1};\n    localparam [WORD_W-1:0] WORD_TWO  = {{(WORD_W-2){1'b0}}, 2'b10};\n    localparam [WORD_W-1:0] COUNT_LIMIT = LANES;\n    localparam [WORD_W-1:0] CMD_OPEN    = WORD_ZERO;\n    localparam [WORD_W-1:0] CMD_ADVANCE = WORD_ONE;\n    localparam [WORD_W-1:0] CMD_CLOSE   = WORD_TWO;\n    localparam [LANES-1:0] THERM_ZERO = {LANES{1'b0}};\n    localparam [LANES-1:0] THERM_ONE  = {{(LANES-1){1'b0}}, 1'b1};\n\n    reg [LANES-1:0] thermometer;\n    reg arm_seen;\n    reg start_seen;\n    reg scope_window;\n    reg past_valid;\n\n    // A thermometer-to-binary population encoder. Its result is registered\n    // whenever an ADVANCE command appends another unary completion.\n    function automatic [WORD_W-1:0] encode_therm;\n        input [LANES-1:0] value;\n        integer bit_index;\n        reg [WORD_W-1:0] total;\n        begin\n            total = WORD_ZERO;\n            for (bit_index = 32'd0; bit_index < LANES;\n                 bit_index = bit_index + 32'd1)\n                total = total + {{(WORD_W-1){1'b0}}, value[bit_index]};\n            encode_therm = total;\n        end\n    endfunction\n\n    wire [LANES-1:0] thermometer_next =\n        (thermometer << 32'd1) | THERM_ONE;\n    wire [WORD_W-1:0] encoded_current = encode_therm(thermometer);\n    wire [WORD_W-1:0] encoded_next = encode_therm(thermometer_next);\n\n    // Every accepted command generates one response immediately. ADVANCE\n    // is refused once the batch is full; OPEN begins a fresh batch.\n    assign in_ready = (!out_valid || out_ready) &&\n                      ((in_cmd != CMD_ADVANCE) || (count < COUNT_LIMIT));\n    wire take = in_valid && in_ready;\n    assign finish = out_valid && (count == COUNT_LIMIT);\n\n    initial begin\n        thermometer = THERM_ZERO;\n        count = WORD_ZERO;\n        out_valid = 1'b0;\n        arm_seen = 1'b0;\n        start_seen = 1'b0;\n        scope_window = 1'b0;\n        past_valid = 1'b0;\n    end\n\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            thermometer <= THERM_ZERO;\n            count <= WORD_ZERO;\n            out_valid <= 1'b0;\n            arm_seen <= 1'b0;\n            start_seen <= 1'b0;\n            scope_window <= 1'b0;\n            past_valid <= 1'b0;\n        end else begin\n            if (out_valid && out_ready)\n                out_valid <= 1'b0;\n\n            if (take) begin\n                out_valid <= 1'b1;\n                past_valid <= 1'b1;\n                case (in_cmd)\n                    CMD_OPEN: begin\n                        // Q opens the persistent scope and resets its history.\n                        scope_window <= 1'b1;\n                        thermometer <= THERM_ZERO;\n                        count <= WORD_ZERO;\n                        arm_seen <= 1'b0;\n                        start_seen <= 1'b0;\n                    end\n                    CMD_ADVANCE: begin\n                        thermometer <= thermometer_next;\n                        count <= encoded_next;\n\n                        // Ordering FSM: empty -> armed -> started.\n                        // The first completion arms; the second starts.\n                        if (count == WORD_ZERO)\n                            arm_seen <= 1'b1;\n                        if ((count == WORD_ONE) && arm_seen)\n                            start_seen <= 1'b1;\n                    end\n                    CMD_CLOSE: begin\n                        // R closes the scope; its arrival is not required.\n                        scope_window <= 1'b0;\n                    end\n                    default: begin\n                        // Other command words request a count snapshot.\n                    end\n                endcase\n            end\n        end\n    end\n\n    // One chain-precedence property: start follows arm, and a finish edge\n    // follows an already-recorded start. OPEN resets both history flags.\n    always @(posedge clk) begin\n        if (past_valid && scope_window)\n            assert ((!$rose(start_seen) || $past(arm_seen)) &&\n                    (!$rose(finish) ||\n                     (arm_seen && start_seen && $past(start_seen))));\n    end\nendmodule"
+ },
+ "closest_logic": [
+  {
+   "id": "2027-01-01_run1_d0_013",
+   "verilog": "module completion_therm_encoder #(\n    parameter integer LANES = 32,\n    parameter integer WORD_W = 32\n) (\n    input  wire                  clk,\n    input  wire                  rst_n,\n    input  wire                  in_valid,\n    output wire                  in_ready,\n    input  wire [WORD_W-1:0]     in_cmd,\n    output reg                   out_valid,\n    input  wire                  out_ready,\n    output reg  [WORD_W-1:0]     count,\n    output wire                  finish\n);\n    // Supported parameters: LANES >= 3, with WORD_W large enough for LANES.\n    localparam [WORD_W-1:0] WORD_ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] WORD_ONE  = {{(WORD_W-1){1'b0}}, 1'b1};\n    localparam [WORD_W-1:0] WORD_TWO  = {{(WORD_W-2){1'b0}}, 2'b10};\n    localparam [WORD_W-1:0] COUNT_LIMIT = LANES;\n    localparam [WORD_W-1:0] CMD_OPEN    = WORD_ZERO;\n    localparam [WORD_W-1:0] CMD_ADVANCE = WORD_ONE;\n    localparam [WORD_W-1:0] CMD_CLOSE   = WORD_TWO;\n    localparam [LANES-1:0] THERM_ZERO = {LANES{1'b0}};\n    localparam [LANES-1:0] THERM_ONE  = {{(LANES-1){1'b0}}, 1'b1};\n\n    reg [LANES-1:0] thermometer;\n    reg arm_seen;\n    reg start_seen;\n    reg scope_window;\n    reg past_valid;\n\n    // A thermometer-to-binary population encoder. Its result is registered\n    // whenever an ADVANCE command appends another unary completion.\n    function automatic [WORD_W-1:0] encode_therm;\n        input [LANES-1:0] value;\n        integer bit_index;\n        reg [WORD_W-1:0] total;\n        begin\n            total = WORD_ZERO;\n            for (bit_index = 32'd0; bit_index < LANES;\n                 bit_index = bit_index + 32'd1)\n                total = total + {{(WORD_W-1){1'b0}}, value[bit_index]};\n            encode_therm = total;\n        end\n    endfunction\n\n    wire [LANES-1:0] thermometer_next =\n        (thermometer << 32'd1) | THERM_ONE;\n    wire [WORD_W-1:0] encoded_current = encode_therm(thermometer);\n    wire [WORD_W-1:0] encoded_next = encode_therm(thermometer_next);\n\n    // Every accepted command generates one response immediately. ADVANCE\n    // is refused once the batch is full; OPEN begins a fresh batch.\n    assign in_ready = (!out_valid || out_ready) &&\n                      ((in_cmd != CMD_ADVANCE) || (count < COUNT_LIMIT));\n    wire take = in_valid && in_ready;\n    assign finish = out_valid && (count == COUNT_LIMIT);\n\n    initial begin\n        thermometer = THERM_ZERO;\n        count = WORD_ZERO;\n        out_valid = 1'b0;\n        arm_seen = 1'b0;\n        start_seen = 1'b0;\n        scope_window = 1'b0;\n        past_valid = 1'b0;\n    end\n\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            thermometer <= THERM_ZERO;\n            count <= WORD_ZERO;\n            out_valid <= 1'b0;\n            arm_seen <= 1'b0;\n            start_seen <= 1'b0;\n            scope_window <= 1'b0;\n            past_valid <= 1'b0;\n        end else begin\n            if (out_valid && out_ready)\n                out_valid <= 1'b0;\n\n            if (take) begin\n                out_valid <= 1'b1;\n                past_valid <= 1'b1;\n                case (in_cmd)\n                    CMD_OPEN: begin\n                        // Q opens the persistent scope and resets its history.\n                        scope_window <= 1'b1;\n                        thermometer <= THERM_ZERO;\n                        count <= WORD_ZERO;\n                        arm_seen <= 1'b0;\n                        start_seen <= 1'b0;\n                    end\n                    CMD_ADVANCE: begin\n                        thermometer <= thermometer_next;\n                        count <= encoded_next;\n\n                        // Ordering FSM: empty -> armed -> started.\n                        // The first completion arms; the second starts.\n                        if (count == WORD_ZERO)\n                            arm_seen <= 1'b1;\n                        if ((count == WORD_ONE) && arm_seen)\n                            start_seen <= 1'b1;\n                    end\n                    CMD_CLOSE: begin\n                        // R closes the scope; its arrival is not required.\n                        scope_window <= 1'b0;\n                    end\n                    default: begin\n                        // Other command words request a count snapshot.\n                    end\n                endcase\n            end\n        end\n    end\n\n    // One chain-precedence property: start follows arm, and a finish edge\n    // follows an already-recorded start. OPEN resets both history flags.\n    always @(posedge clk) begin\n        if (past_valid && scope_window)\n            assert ((!$rose(start_seen) || $past(arm_seen)) &&\n                    (!$rose(finish) ||\n                     (arm_seen && start_seen && $past(start_seen))));\n    end\nendmodule",
+   "top_module": "completion_therm_encoder"
+  }
+ ]
+}

@@ -1,0 +1,632 @@
+{
+ "row": {
+  "id": "2027-01-01_run1_d1_006",
+  "generation": 1,
+  "parent": "2027-01-01_run1_d0_015",
+  "parent2": null,
+  "source_extension_id": "2026-12-31_19h53m50s_t011",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "added": "Add a four-entry reservation queue in its own module. Each entry holds WORD_W-bit operands and a division bit; request_count counts all accepted requests, including the executing head, and request_active records ownership of that head by the execution pipeline.",
+  "content_hash": "233852be555ac05abe3fc52f6d3e29ea3f1cf580a538d6c556d7314ca552c0f7",
+  "top_module": "field_rom_chain",
+  "clock": "clk",
+  "antecedents": [
+   "past_valid == ONE",
+   "window == ONE"
+  ],
+  "sanity_covers": [
+   "window == ONE && phase == PH_ARMED",
+   "window == ONE && phase == PH_STARTED",
+   "window == ONE && phase == PH_FINISHED && out_valid"
+  ],
+  "verilog": "module field_request_queue #(\n    parameter integer WORD_W = 64,\n    parameter integer DEPTH = 4\n) (\n    input  wire clk,\n    input  wire rst_n,\n    input  wire ce,\n    input  wire in_valid,\n    output wire in_ready,\n    input  wire [WORD_W-1:0] in_a,\n    input  wire [WORD_W-1:0] in_b,\n    input  wire in_div,\n    input  wire issue,\n    input  wire retire,\n    output wire [WORD_W-1:0] head_a,\n    output wire [WORD_W-1:0] head_b,\n    output wire head_div,\n    output reg [$clog2(DEPTH+1)-1:0] count,\n    output reg issued,\n    output reg [DEPTH-1:0] entries_div,\n    output wire [DEPTH*WORD_W-1:0] entries_a,\n    output wire [DEPTH*WORD_W-1:0] entries_b\n);\n    localparam integer COUNT_W = $clog2(DEPTH+1);\n    reg [WORD_W-1:0] operands_a [0:DEPTH-1];\n    reg [WORD_W-1:0] operands_b [0:DEPTH-1];\n    wire push = in_valid && in_ready;\n    wire [COUNT_W-1:0] append_at =\n        count - (retire ? COUNT_W'(1) : COUNT_W'(0));\n    integer slot;\n    assign in_ready = ce && ((count < COUNT_W'(DEPTH)) || retire);\n    assign head_a = operands_a[0];\n    assign head_b = operands_b[0];\n    assign head_div = entries_div[0];\n    genvar entry;\n    generate\n        for (entry = 0; entry < DEPTH; entry = entry + 1) begin : g_entries\n            assign entries_a[entry*WORD_W +: WORD_W] = operands_a[entry];\n            assign entries_b[entry*WORD_W +: WORD_W] = operands_b[entry];\n        end\n    endgenerate\n    initial begin\n        count = COUNT_W'(0);\n        issued = 1'b0;\n        entries_div = {DEPTH{1'b0}};\n        for (slot = 0; slot < DEPTH; slot = slot + 1) begin\n            operands_a[slot] = WORD_W'(0);\n            operands_b[slot] = WORD_W'(0);\n        end\n    end\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            count <= COUNT_W'(0);\n            issued <= 1'b0;\n            entries_div <= {DEPTH{1'b0}};\n            for (slot = 0; slot < DEPTH; slot = slot + 1) begin\n                operands_a[slot] <= WORD_W'(0);\n                operands_b[slot] <= WORD_W'(0);\n            end\n        end else if (ce) begin\n            case ({push, retire})\n                2'b10: count <= count + COUNT_W'(1);\n                2'b01: count <= count - COUNT_W'(1);\n                default: count <= count;\n            endcase\n            if (issue) issued <= 1'b1;\n            if (retire) begin\n                issued <= 1'b0;\n                for (slot = 0; slot < DEPTH-1; slot = slot + 1) begin\n                    operands_a[slot] <= operands_a[slot+1];\n                    operands_b[slot] <= operands_b[slot+1];\n                    entries_div[slot] <= entries_div[slot+1];\n                end\n                operands_a[DEPTH-1] <= WORD_W'(0);\n                operands_b[DEPTH-1] <= WORD_W'(0);\n                entries_div[DEPTH-1] <= 1'b0;\n            end\n            if (push) begin\n                operands_a[append_at] <= in_a;\n                operands_b[append_at] <= in_b;\n                entries_div[append_at] <= in_div;\n            end\n        end\n    end\nendmodule\n\nmodule field_rom_chain #(\n    parameter integer WORD_W = 64,\n    parameter integer ENTRIES = 8,\n    parameter integer REQUEST_DEPTH = 4,\n    parameter [WORD_W-1:0] PRIMITIVE_POLY = WORD_W'(11)\n) (\n    input  wire                  clk,\n    input  wire                  rst_n,\n    input  wire                  i_ce,\n    input  wire                  scope_open,\n    input  wire                  scope_close,\n    input  wire                  in_valid,\n    output wire                  in_ready,\n    input  wire [WORD_W-1:0]     in_a,\n    input  wire [WORD_W-1:0]     in_b,\n    input  wire                  in_div,\n    output wire                  out_valid,\n    input  wire                  out_ready,\n    output wire [$clog2(REQUEST_DEPTH+1)-1:0] request_count,\n    output wire                  request_active,\n    output reg  [WORD_W-1:0]     result_data\n);\n    // Default: GF(8), represented in zero-extended 64-bit words.\n    // Other field sizes require a matching primitive polynomial.\n    // i_ce qualifies both interfaces; no transfer occurs while disabled.\n    localparam [WORD_W-1:0] ZERO = WORD_W'(0);\n    localparam [WORD_W-1:0] ONE = WORD_W'(1);\n    localparam [WORD_W-1:0] FIELD_ORDER = WORD_W'(ENTRIES - 1);\n    localparam [WORD_W-1:0] PH_IDLE = WORD_W'(0);\n    localparam [WORD_W-1:0] PH_ARMED = WORD_W'(1);\n    localparam [WORD_W-1:0] PH_STARTED = WORD_W'(2);\n    localparam [WORD_W-1:0] PH_FINISHED = WORD_W'(3);\n    localparam integer REQUEST_COUNT_W = $clog2(REQUEST_DEPTH+1);\n\n    // Constant functions elaborate the two ROMs, not run-time arithmetic.\n    function automatic [WORD_W-1:0] rom_antilog(input integer exponent);\n        reg [WORD_W-1:0] x;\n        integer k;\n        begin\n            x = ONE;\n            for (k = 0; k < exponent; k = k + 1) begin\n                if ((x & WORD_W'(ENTRIES / 2)) != ZERO)\n                    x = (x << ONE) ^ PRIMITIVE_POLY;\n                else\n                    x = x << ONE;\n            end\n            rom_antilog = x;\n        end\n    endfunction\n\n    function automatic [WORD_W-1:0] rom_log(input integer symbol);\n        integer k;\n        begin\n            // The zero entry is a placeholder; zero results bypass antilog.\n            rom_log = ZERO;\n            for (k = 0; k < ENTRIES - 1; k = k + 1)\n                if (rom_antilog(k) == WORD_W'(symbol))\n                    rom_log = WORD_W'(k);\n        end\n    endfunction\n\n    wire [WORD_W-1:0] log_rom [0:ENTRIES-1];\n    wire [WORD_W-1:0] antilog_rom [0:ENTRIES-1];\n    genvar entry;\n    generate\n        for (entry = 0; entry < ENTRIES; entry = entry + 1) begin : g_rom\n            assign log_rom[entry] = rom_log(entry);\n            assign antilog_rom[entry] = rom_antilog(entry);\n        end\n    endgenerate\n\n    reg [WORD_W-1:0] phase;\n    reg [WORD_W-1:0] log_a, log_b;\n    reg [WORD_W-1:0] exponent_sum;\n    reg [WORD_W-1:0] divide_mode, zero_result;\n    reg [WORD_W-1:0] arm_seen, start_seen;\n    reg [WORD_W-1:0] window, past_valid;\n\n    wire [WORD_W-1:0] log_sum = log_a + log_b;\n    wire [WORD_W-1:0] combined_exponent =\n        (divide_mode == ONE)\n        ? ((log_a >= log_b)\n            ? (log_a - log_b)\n            : (log_a + FIELD_ORDER - log_b))\n        : ((log_sum >= FIELD_ORDER)\n            ? (log_sum - FIELD_ORDER)\n            : log_sum);\n\n    wire request_ready;\n    wire [WORD_W-1:0] request_head_a, request_head_b;\n    wire request_head_div;\n    wire [REQUEST_DEPTH-1:0] request_div;\n    wire [REQUEST_DEPTH*WORD_W-1:0] request_words_a, request_words_b;\n    wire [WORD_W-1:0] request_a [0:REQUEST_DEPTH-1];\n    wire [WORD_W-1:0] request_b [0:REQUEST_DEPTH-1];\n    wire legal_request = (in_a < WORD_W'(ENTRIES))\n                      && (in_b < WORD_W'(ENTRIES))\n                      && (!in_div || (in_b != ZERO));\n    wire request_issue = i_ce && (phase == PH_IDLE)\n                       && !request_active && (request_count != REQUEST_COUNT_W'(0));\n    wire request_retire = out_valid && out_ready;\n    assign in_ready = request_ready && legal_request;\n\n    field_request_queue #(.WORD_W(WORD_W), .DEPTH(REQUEST_DEPTH)) requests (\n        .clk(clk), .rst_n(rst_n), .ce(i_ce),\n        .in_valid(in_valid && legal_request), .in_ready(request_ready),\n        .in_a(in_a), .in_b(in_b), .in_div(in_div),\n        .issue(request_issue), .retire(request_retire),\n        .head_a(request_head_a), .head_b(request_head_b),\n        .head_div(request_head_div), .entries_div(request_div),\n        .count(request_count), .issued(request_active),\n        .entries_a(request_words_a), .entries_b(request_words_b)\n    );\n    genvar request_entry;\n    generate\n        for (request_entry = 0; request_entry < REQUEST_DEPTH; request_entry = request_entry + 1) begin : g_requests\n            assign request_a[request_entry] =\n                request_words_a[request_entry*WORD_W +: WORD_W];\n            assign request_b[request_entry] =\n                request_words_b[request_entry*WORD_W +: WORD_W];\n        end\n    endgenerate\n\n    assign out_valid = i_ce && (phase == PH_FINISHED);\n    wire start_event = (phase == PH_STARTED);\n\n    initial begin\n        phase = PH_IDLE;\n        log_a = ZERO;\n        log_b = ZERO;\n        exponent_sum = ZERO;\n        divide_mode = ZERO;\n        zero_result = ZERO;\n        arm_seen = ZERO;\n        start_seen = ZERO;\n        window = ZERO;\n        past_valid = ZERO;\n        result_data = ZERO;\n    end\n\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            phase <= PH_IDLE;\n            log_a <= ZERO;\n            log_b <= ZERO;\n            exponent_sum <= ZERO;\n            divide_mode <= ZERO;\n            zero_result <= ZERO;\n            arm_seen <= ZERO;\n            start_seen <= ZERO;\n            window <= ZERO;\n            past_valid <= ZERO;\n            result_data <= ZERO;\n        end else if (i_ce) begin\n            past_valid <= ONE;\n            if (scope_close)\n                window <= ZERO;\n            else if (scope_open)\n                window <= ONE;\n\n            case (phase)\n                PH_IDLE: begin\n                    if (request_issue) begin\n                        // ARM: capture the operand logarithms.\n                        log_a <= log_rom[request_head_a];\n                        log_b <= log_rom[request_head_b];\n                        divide_mode <= request_head_div ? ONE : ZERO;\n                        zero_result <= ((request_head_a == ZERO)\n                                     || (!request_head_div && (request_head_b == ZERO)))\n                                     ? ONE : ZERO;\n                        arm_seen <= ONE;\n                        start_seen <= ZERO;\n                        phase <= PH_ARMED;\n                    end\n                end\n                PH_ARMED: begin\n                    // START: combine logarithms modulo the field order.\n                    exponent_sum <= combined_exponent;\n                    start_seen <= ONE;\n                    phase <= PH_STARTED;\n                end\n                PH_STARTED: begin\n                    // FINISH: produce the antilog without waiting for ready.\n                    result_data <= (zero_result == ONE)\n                                 ? ZERO : antilog_rom[exponent_sum];\n                    phase <= PH_FINISHED;\n                end\n                PH_FINISHED: begin\n                    if (out_ready) begin\n                        phase <= PH_IDLE;\n                        arm_seen <= ZERO;\n                        start_seen <= ZERO;\n                    end\n                end\n                default: begin\n                    phase <= PH_IDLE;\n                    arm_seen <= ZERO;\n                    start_seen <= ZERO;\n                end\n            endcase\n        end\n    end\n\n    // Inside the latched scope: START requires ARM, and FINISH requires both.\n    always @(posedge clk)\n        if ((past_valid == ONE) && (window == ONE))\n            assert ((!$rose(start_event) || (arm_seen == ONE))\n                 && (!$rose(out_valid)\n                     || ((arm_seen == ONE) && (start_seen == ONE))));\n\n    // The reserved head remains associated with its result until retirement.\n    always @(posedge clk)\n        if ((past_valid == ONE) && out_valid)\n            assert ((request_count != REQUEST_COUNT_W'(0))\n                 && request_active\n                 && ((result_data == ZERO)\n                     == ((request_head_a == ZERO)\n                         || (!request_head_div && (request_head_b == ZERO)))));\nendmodule",
+  "property": [
+   "(!$rose(start_event) || (arm_seen == ONE))\n                 && (!$rose(out_valid)\n                     || ((arm_seen == ONE) && (start_seen == ONE)))",
+   "(request_count != REQUEST_COUNT_W'(0))\n                 && request_active\n                 && ((result_data == ZERO)\n                     == ((request_head_a == ZERO)\n                         || (!request_head_div && (request_head_b == ZERO))))"
+  ],
+  "invariants": [
+   "phase <= PH_FINISHED",
+   "window <= ONE",
+   "past_valid <= ONE",
+   "arm_seen <= ONE",
+   "start_seen <= ONE",
+   "divide_mode <= ONE",
+   "zero_result <= ONE",
+   "log_a < FIELD_ORDER",
+   "log_b < FIELD_ORDER",
+   "exponent_sum < FIELD_ORDER",
+   "result_data < WORD_W'(ENTRIES)",
+   "phase != PH_IDLE || (arm_seen == ZERO && start_seen == ZERO)",
+   "phase != PH_ARMED || (arm_seen == ONE && start_seen == ZERO)",
+   "phase < PH_STARTED || (arm_seen == ONE && start_seen == ONE)",
+   "phase < PH_STARTED || exponent_sum == combined_exponent",
+   "phase != PH_FINISHED || result_data == (zero_result == ONE ? ZERO : antilog_rom[exponent_sum])",
+   "request_count <= REQUEST_COUNT_W'(REQUEST_DEPTH)",
+   "request_active == (phase != PH_IDLE)",
+   "!request_active || request_count != REQUEST_COUNT_W'(0)",
+   "request_a[0] < WORD_W'(ENTRIES)",
+   "request_a[1] < WORD_W'(ENTRIES)",
+   "request_a[2] < WORD_W'(ENTRIES)",
+   "request_a[3] < WORD_W'(ENTRIES)",
+   "request_b[0] < WORD_W'(ENTRIES)",
+   "request_b[1] < WORD_W'(ENTRIES)",
+   "request_b[2] < WORD_W'(ENTRIES)",
+   "request_b[3] < WORD_W'(ENTRIES)",
+   "!request_active || zero_result == (((request_a[0] == ZERO) || (!request_div[0] && (request_b[0] == ZERO))) ? ONE : ZERO)"
+  ],
+  "metrics": {
+   "state_bits": 549,
+   "coi_ratio": 0.187,
+   "pdr_wall_s": 81.8932939640008,
+   "engine_alone": "proved",
+   "without_main_s": 15.51668493300076,
+   "clause_count": 28,
+   "invariant_templates": [
+    "id <= id",
+    "id <= id",
+    "id <= id",
+    "id <= id",
+    "id <= id",
+    "id <= id",
+    "id <= id",
+    "id < id",
+    "id < id",
+    "id < id",
+    "id < id ' ( id )",
+    "id != id || ( id == id && id == id )",
+    "id != id || ( id == id && id == id )",
+    "id < id || ( id == id && id == id )",
+    "id < id || id == id",
+    "id != id || id == ( id == id ? id : id [ id ] )",
+    "id <= id ' ( id )",
+    "id == ( id != id )",
+    "! id || id != id ' ( N )",
+    "id [ N ] < id ' ( id )",
+    "id [ N ] < id ' ( id )",
+    "id [ N ] < id ' ( id )",
+    "id [ N ] < id ' ( id )",
+    "id [ N ] < id ' ( id )",
+    "id [ N ] < id ' ( id )",
+    "id [ N ] < id ' ( id )",
+    "id [ N ] < id ' ( id )",
+    "! id || id == ( ( ( id [ N ] == id ) || ( ! id [ N ] && ( id [ N ] == id ) ) ) ? id : id )"
+   ]
+  },
+  "invariants_compact": [
+   "phase <= PH_FINISHED",
+   "window <= ONE",
+   "past_valid <= ONE",
+   "arm_seen <= ONE",
+   "start_seen <= ONE",
+   "divide_mode <= ONE",
+   "zero_result <= ONE",
+   "log_a < FIELD_ORDER",
+   "log_b < FIELD_ORDER",
+   "exponent_sum < FIELD_ORDER",
+   "result_data < WORD_W'(ENTRIES)",
+   "phase != PH_IDLE || (arm_seen == ZERO && start_seen == ZERO)",
+   "phase != PH_ARMED || (arm_seen == ONE && start_seen == ZERO)",
+   "phase < PH_STARTED || (arm_seen == ONE && start_seen == ONE)",
+   "phase < PH_STARTED || exponent_sum == combined_exponent",
+   "phase != PH_FINISHED || result_data == (zero_result == ONE ? ZERO : antilog_rom[exponent_sum])",
+   "request_count <= REQUEST_COUNT_W'(REQUEST_DEPTH)",
+   "request_active == (phase != PH_IDLE)",
+   "!request_active || request_count != REQUEST_COUNT_W'(0)",
+   "forall k in 0..3: request_a[k] < WORD_W'(ENTRIES)",
+   "forall k in 0..3: request_b[k] < WORD_W'(ENTRIES)",
+   "!request_active || zero_result == (((request_a[0] == ZERO) || (!request_div[0] && (request_b[0] == ZERO))) ? ONE : ZERO)"
+  ]
+ },
+ "record": {
+  "extension_id": "2026-12-31_19h53m50s_t011",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "k": 1,
+  "parent_id": "2027-01-01_run1_d0_015",
+  "parent2_id": null,
+  "batch_task": 11,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "42afabd74e0c",
+  "usage": {
+   "input": 6719,
+   "output": 14029
+  },
+  "new_state": "Add a four-entry reservation queue in its own module. Each entry holds WORD_W-bit operands and a division bit; request_count counts all accepted requests, including the executing head, and request_active records ownership of that head by the execution pipeline. The queue head supplies writes to log_a, log_b, divide_mode, and zero_result. Its count and ownership gate PH_IDLE dispatch, and available capacity gates in_ready. Existing phase and output-handshake signals issue and retire the head. New status outputs expose occupancy and ownership. The new top-level assertion checks that every presented result still has an allocated, active request and that its zero/nonzero classification matches the oldest outstanding operands.",
+  "coupling": "While the execution pipeline owns the queue head, the head must remain allocated and its operands' zero classification must equal the pipeline's zero_result.",
+  "induction_gap": "For the default parameters, take phase=PH_FINISHED, arm_seen=start_seen=ONE, log_a=log_b=exponent_sum=ZERO, divide_mode=zero_result=ZERO, result_data=ONE, and window=past_valid=ONE. Set request_count=1, request_active=1, request_a[0]=ZERO, request_b[0]=ONE, and request_div[0]=0; initialize the remaining queue entries to zero. All parent invariants hold, including the finished-result relation because antilog_rom[0]=ONE. This state is unreachable because the active zero operand would have set zero_result=ONE. With i_ce=0, it persists indefinitely and both output-guarded checks remain inactive, including throughout twenty induction steps. Set i_ce=1 with out_ready=0: out_valid becomes true and the new assertion fails at the next sampling edge because the nonzero result belongs to a queued request classified as zero.",
+  "why_parent_insufficient": "Every parent clause can hold in the proposed state: the pipeline contains internally consistent nonzero-result state, with valid phase, markers, logarithms, exponent, and result. None mentions queue occupancy, queue ownership, or the queued operands. Consequently, they neither exclude the mismatched head nor establish the new assertion. Queued operand bounds are also needed to preserve the parent's logarithm bounds when dispatch reads storage rather than the externally checked inputs.",
+  "patch": "+ module field_request_queue #(\n+     parameter integer WORD_W = 64,\n+     parameter integer DEPTH = 4\n+ ) (\n+     input  wire clk,\n+     input  wire rst_n,\n+     input  wire ce,\n+     input  wire in_valid,\n+     output wire in_ready,\n+     input  wire [WORD_W-1:0] in_a,\n+     input  wire [WORD_W-1:0] in_b,\n+     input  wire in_div,\n+     input  wire issue,\n+     input  wire retire,\n+     output wire [WORD_W-1:0] head_a,\n+     output wire [WORD_W-1:0] head_b,\n+     output wire head_div,\n+     output reg [$clog2(DEPTH+1)-1:0] count,\n+     output reg issued,\n+     output reg [DEPTH-1:0] entries_div,\n+     output wire [DEPTH*WORD_W-1:0] entries_a,\n+     output wire [DEPTH*WORD_W-1:0] entries_b\n+ );\n+     localparam integer COUNT_W = $clog2(DEPTH+1);\n+     reg [WORD_W-1:0] operands_a [0:DEPTH-1];\n+     reg [WORD_W-1:0] operands_b [0:DEPTH-1];\n+     wire push = in_valid && in_ready;\n+     wire [COUNT_W-1:0] append_at =\n+         count - (retire ? COUNT_W'(1) : COUNT_W'(0));\n+     integer slot;\n+     assign in_ready = ce && ((count < COUNT_W'(DEPTH)) || retire);\n+     assign head_a = operands_a[0];\n+     assign head_b = operands_b[0];\n+     assign head_div = entries_div[0];\n+     genvar entry;\n+     generate\n+         for (entry = 0; entry < DEPTH; entry = entry + 1) begin : g_entries\n+             assign entries_a[entry*WORD_W +: WORD_W] = operands_a[entry];\n+             assign entries_b[entry*WORD_W +: WORD_W] = operands_b[entry];\n+         end\n+     endgenerate\n+     initial begin\n+         count = COUNT_W'(0);\n+         issued = 1'b0;\n+         entries_div = {DEPTH{1'b0}};\n+         for (slot = 0; slot < DEPTH; slot = slot + 1) begin\n+             operands_a[slot] = WORD_W'(0);\n+             operands_b[slot] = WORD_W'(0);\n+         end\n+     end\n+     always @(posedge clk or negedge rst_n) begin\n+         if (!rst_n) begin\n+             count <= COUNT_W'(0);\n+             issued <= 1'b0;\n+             entries_div <= {DEPTH{1'b0}};\n+             for (slot = 0; slot < DEPTH; slot = slot + 1) begin\n+                 operands_a[slot] <= WORD_W'(0);\n+                 operands_b[slot] <= WORD_W'(0);\n+             end\n+         end else if (ce) begin\n+             case ({push, retire})\n+                 2'b10: count <= count + COUNT_W'(1);\n+                 2'b01: count <= count - COUNT_W'(1);\n+                 default: count <= count;\n+             endcase\n+             if (issue) issued <= 1'b1;\n+             if (retire) begin\n+                 issued <= 1'b0;\n+                 for (slot = 0; slot < DEPTH-1; slot = slot + 1) begin\n+                     operands_a[slot] <= operands_a[slot+1];\n+                     operands_b[slot] <= operands_b[slot+1];\n+                     entries_div[slot] <= entries_div[slot+1];\n+                 end\n+                 operands_a[DEPTH-1] <= WORD_W'(0);\n+                 operands_b[DEPTH-1] <= WORD_W'(0);\n+                 entries_div[DEPTH-1] <= 1'b0;\n+             end\n+             if (push) begin\n+                 operands_a[append_at] <= in_a;\n+                 operands_b[append_at] <= in_b;\n+                 entries_div[append_at] <= in_div;\n+             end\n+         end\n+     end\n+ endmodule\n+ \n@@     parameter integer ENTRIES = 8, @@\n+     parameter integer REQUEST_DEPTH = 4,\n@@     input  wire                  out_ready, @@\n+     output wire [$clog2(REQUEST_DEPTH+1)-1:0] request_count,\n+     output wire                  request_active,\n@@     localparam [WORD_W-1:0] PH_FINISHED = WORD_W'(3); @@\n+     localparam integer REQUEST_COUNT_W = $clog2(REQUEST_DEPTH+1);\n@@             : log_sum); @@\n-     assign in_ready = i_ce && (phase == PH_IDLE)\n-                     && (in_a < WORD_W'(ENTRIES))\n-                     && (in_b < WORD_W'(ENTRIES))\n-                     && (!in_div || (in_b != ZERO));\n+     wire request_ready;\n+     wire [WORD_W-1:0] request_head_a, request_head_b;\n+     wire request_head_div;\n+     wire [REQUEST_DEPTH-1:0] request_div;\n+     wire [REQUEST_DEPTH*WORD_W-1:0] request_words_a, request_words_b;\n+     wire [WORD_W-1:0] request_a [0:REQUEST_DEPTH-1];\n+     wire [WORD_W-1:0] request_b [0:REQUEST_DEPTH-1];\n+     wire legal_request = (in_a < WORD_W'(ENTRIES))\n+                       && (in_b < WORD_W'(ENTRIES))\n+                       && (!in_div || (in_b != ZERO));\n+     wire request_issue = i_ce && (phase == PH_IDLE)\n+                        && !request_active && (request_count != REQUEST_COUNT_W'(0));\n+     wire request_retire = out_valid && out_ready;\n+     assign in_ready = request_ready && legal_request;\n+ \n+     field_request_queue #(.WORD_W(WORD_W), .DEPTH(REQUEST_DEPTH)) requests (\n+         .clk(clk), .rst_n(rst_n), .ce(i_ce),\n+         .in_valid(in_valid && legal_request), .in_ready(request_ready),\n+         .in_a(in_a), .in_b(in_b), .in_div(in_div),\n+         .issue(request_issue), .retire(request_retire),\n+         .head_a(request_head_a), .head_b(request_head_b),\n+         .head_div(request_head_div), .entries_div(request_div),\n+         .count(request_count), .issued(request_active),\n+         .entries_a(request_words_a), .entries_b(request_words_b)\n+     );\n+     genvar request_entry;\n+     generate\n+         for (request_entry = 0; request_entry < REQUEST_DEPTH; request_entry = request_entry + 1) begin : g_requests\n+             assign request_a[request_entry] =\n+                 request_words_a[request_entry*WORD_W +: WORD_W];\n+             assign request_b[request_entry] =\n+                 request_words_b[request_entry*WORD_W +: WORD_W];\n+         end\n+     endgenerate\n+ \n@@                 PH_IDLE: begin @@\n-                     if (in_valid && in_ready) begin\n+                     if (request_issue) begin\n=                         // ARM: capture the operand logarithms.\n-                         log_a <= log_rom[in_a];\n-                         log_b <= log_rom[in_b];\n-                         divide_mode <= in_div ? ONE : ZERO;\n-                         zero_result <= ((in_a == ZERO)\n-                                      || (!in_div && (in_b == ZERO)))\n+                         log_a <= log_rom[request_head_a];\n+                         log_b <= log_rom[request_head_b];\n+                         divide_mode <= request_head_div ? ONE : ZERO;\n+                         zero_result <= ((request_head_a == ZERO)\n+                                      || (!request_head_div && (request_head_b == ZERO)))\n@@                      || ((arm_seen == ONE) && (start_seen == ONE)))); @@\n+ \n+     // The reserved head remains associated with its result until retirement.\n+     always @(posedge clk)\n+         if ((past_valid == ONE) && out_valid)\n+             assert ((request_count != REQUEST_COUNT_W'(0))\n+                  && request_active\n+                  && ((result_data == ZERO)\n+                      == ((request_head_a == ZERO)\n+                          || (!request_head_div && (request_head_b == ZERO)))));\n",
+  "dispositions": [
+   {
+    "reason": "Queued dispatch preserves the execution phase encoding.",
+    "status": "kept",
+    "clause": "phase <= PH_FINISHED",
+    "replaced_by": []
+   },
+   {
+    "reason": "Scope tracking is unchanged.",
+    "status": "kept",
+    "clause": "window <= ONE",
+    "replaced_by": []
+   },
+   {
+    "reason": "Initialization tracking is unchanged.",
+    "status": "kept",
+    "clause": "past_valid <= ONE",
+    "replaced_by": []
+   },
+   {
+    "reason": "ARM bookkeeping is unchanged.",
+    "status": "kept",
+    "clause": "arm_seen <= ONE",
+    "replaced_by": []
+   },
+   {
+    "reason": "START bookkeeping is unchanged.",
+    "status": "kept",
+    "clause": "start_seen <= ONE",
+    "replaced_by": []
+   },
+   {
+    "reason": "Dispatch still converts a single division bit to ZERO or ONE.",
+    "status": "kept",
+    "clause": "divide_mode <= ONE",
+    "replaced_by": []
+   },
+   {
+    "reason": "Dispatch still assigns only ZERO or ONE.",
+    "status": "kept",
+    "clause": "zero_result <= ONE",
+    "replaced_by": []
+   },
+   {
+    "reason": "Queued operand bounds preserve the logarithm range.",
+    "status": "kept",
+    "clause": "log_a < FIELD_ORDER",
+    "replaced_by": []
+   },
+   {
+    "reason": "Queued operand bounds preserve the logarithm range.",
+    "status": "kept",
+    "clause": "log_b < FIELD_ORDER",
+    "replaced_by": []
+   },
+   {
+    "reason": "Exponent calculation is unchanged.",
+    "status": "kept",
+    "clause": "exponent_sum < FIELD_ORDER",
+    "replaced_by": []
+   },
+   {
+    "reason": "Result generation is unchanged.",
+    "status": "kept",
+    "clause": "result_data < WORD_W'(ENTRIES)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Retirement still clears both execution markers.",
+    "status": "kept",
+    "clause": "phase != PH_IDLE || (arm_seen == ZERO && start_seen == ZERO)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Queue-head dispatch performs the original ARM transition.",
+    "status": "kept",
+    "clause": "phase != PH_ARMED || (arm_seen == ONE && start_seen == ZERO)",
+    "replaced_by": []
+   },
+   {
+    "reason": "START and FINISH transitions retain both execution markers.",
+    "status": "kept",
+    "clause": "phase < PH_STARTED || (arm_seen == ONE && start_seen == ONE)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Operand registers remain unchanged throughout execution.",
+    "status": "kept",
+    "clause": "phase < PH_STARTED || exponent_sum == combined_exponent",
+    "replaced_by": []
+   },
+   {
+    "reason": "The FINISH calculation and output hold behavior are unchanged.",
+    "status": "kept",
+    "clause": "phase != PH_FINISHED || result_data == (zero_result == ONE ? ZERO : antilog_rom[exponent_sum])",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "out_valid && out_ready",
+    "held": "request_count",
+    "inputs": [
+     {
+      "offer": "i_ce && in_valid",
+      "ready": "in_ready"
+     }
+    ],
+    "flush": "",
+    "name": "queued arithmetic requests"
+   }
+  ],
+  "invariants": [
+   "phase <= PH_FINISHED",
+   "window <= ONE",
+   "past_valid <= ONE",
+   "arm_seen <= ONE",
+   "start_seen <= ONE",
+   "divide_mode <= ONE",
+   "zero_result <= ONE",
+   "log_a < FIELD_ORDER",
+   "log_b < FIELD_ORDER",
+   "exponent_sum < FIELD_ORDER",
+   "result_data < WORD_W'(ENTRIES)",
+   "phase != PH_IDLE || (arm_seen == ZERO && start_seen == ZERO)",
+   "phase != PH_ARMED || (arm_seen == ONE && start_seen == ZERO)",
+   "phase < PH_STARTED || (arm_seen == ONE && start_seen == ONE)",
+   "phase < PH_STARTED || exponent_sum == combined_exponent",
+   "phase != PH_FINISHED || result_data == (zero_result == ONE ? ZERO : antilog_rom[exponent_sum])",
+   "request_count <= REQUEST_COUNT_W'(REQUEST_DEPTH)",
+   "request_active == (phase != PH_IDLE)",
+   "!request_active || request_count != REQUEST_COUNT_W'(0)",
+   "request_a[0] < WORD_W'(ENTRIES)",
+   "request_a[1] < WORD_W'(ENTRIES)",
+   "request_a[2] < WORD_W'(ENTRIES)",
+   "request_a[3] < WORD_W'(ENTRIES)",
+   "request_b[0] < WORD_W'(ENTRIES)",
+   "request_b[1] < WORD_W'(ENTRIES)",
+   "request_b[2] < WORD_W'(ENTRIES)",
+   "request_b[3] < WORD_W'(ENTRIES)",
+   "!request_active || zero_result == (((request_a[0] == ZERO) || (!request_div[0] && (request_b[0] == ZERO))) ? ONE : ZERO)"
+  ],
+  "invariants_compact": [
+   "phase <= PH_FINISHED",
+   "window <= ONE",
+   "past_valid <= ONE",
+   "arm_seen <= ONE",
+   "start_seen <= ONE",
+   "divide_mode <= ONE",
+   "zero_result <= ONE",
+   "log_a < FIELD_ORDER",
+   "log_b < FIELD_ORDER",
+   "exponent_sum < FIELD_ORDER",
+   "result_data < WORD_W'(ENTRIES)",
+   "phase != PH_IDLE || (arm_seen == ZERO && start_seen == ZERO)",
+   "phase != PH_ARMED || (arm_seen == ONE && start_seen == ZERO)",
+   "phase < PH_STARTED || (arm_seen == ONE && start_seen == ONE)",
+   "phase < PH_STARTED || exponent_sum == combined_exponent",
+   "phase != PH_FINISHED || result_data == (zero_result == ONE ? ZERO : antilog_rom[exponent_sum])",
+   "request_count <= REQUEST_COUNT_W'(REQUEST_DEPTH)",
+   "request_active == (phase != PH_IDLE)",
+   "!request_active || request_count != REQUEST_COUNT_W'(0)",
+   "forall k in 0..3: request_a[k] < WORD_W'(ENTRIES)",
+   "forall k in 0..3: request_b[k] < WORD_W'(ENTRIES)",
+   "!request_active || zero_result == (((request_a[0] == ZERO) || (!request_div[0] && (request_b[0] == ZERO))) ? ONE : ZERO)"
+  ],
+  "child_verilog": "module field_request_queue #(\n    parameter integer WORD_W = 64,\n    parameter integer DEPTH = 4\n) (\n    input  wire clk,\n    input  wire rst_n,\n    input  wire ce,\n    input  wire in_valid,\n    output wire in_ready,\n    input  wire [WORD_W-1:0] in_a,\n    input  wire [WORD_W-1:0] in_b,\n    input  wire in_div,\n    input  wire issue,\n    input  wire retire,\n    output wire [WORD_W-1:0] head_a,\n    output wire [WORD_W-1:0] head_b,\n    output wire head_div,\n    output reg [$clog2(DEPTH+1)-1:0] count,\n    output reg issued,\n    output reg [DEPTH-1:0] entries_div,\n    output wire [DEPTH*WORD_W-1:0] entries_a,\n    output wire [DEPTH*WORD_W-1:0] entries_b\n);\n    localparam integer COUNT_W = $clog2(DEPTH+1);\n    reg [WORD_W-1:0] operands_a [0:DEPTH-1];\n    reg [WORD_W-1:0] operands_b [0:DEPTH-1];\n    wire push = in_valid && in_ready;\n    wire [COUNT_W-1:0] append_at =\n        count - (retire ? COUNT_W'(1) : COUNT_W'(0));\n    integer slot;\n    assign in_ready = ce && ((count < COUNT_W'(DEPTH)) || retire);\n    assign head_a = operands_a[0];\n    assign head_b = operands_b[0];\n    assign head_div = entries_div[0];\n    genvar entry;\n    generate\n        for (entry = 0; entry < DEPTH; entry = entry + 1) begin : g_entries\n            assign entries_a[entry*WORD_W +: WORD_W] = operands_a[entry];\n            assign entries_b[entry*WORD_W +: WORD_W] = operands_b[entry];\n        end\n    endgenerate\n    initial begin\n        count = COUNT_W'(0);\n        issued = 1'b0;\n        entries_div = {DEPTH{1'b0}};\n        for (slot = 0; slot < DEPTH; slot = slot + 1) begin\n            operands_a[slot] = WORD_W'(0);\n            operands_b[slot] = WORD_W'(0);\n        end\n    end\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            count <= COUNT_W'(0);\n            issued <= 1'b0;\n            entries_div <= {DEPTH{1'b0}};\n            for (slot = 0; slot < DEPTH; slot = slot + 1) begin\n                operands_a[slot] <= WORD_W'(0);\n                operands_b[slot] <= WORD_W'(0);\n            end\n        end else if (ce) begin\n            case ({push, retire})\n                2'b10: count <= count + COUNT_W'(1);\n                2'b01: count <= count - COUNT_W'(1);\n                default: count <= count;\n            endcase\n            if (issue) issued <= 1'b1;\n            if (retire) begin\n                issued <= 1'b0;\n                for (slot = 0; slot < DEPTH-1; slot = slot + 1) begin\n                    operands_a[slot] <= operands_a[slot+1];\n                    operands_b[slot] <= operands_b[slot+1];\n                    entries_div[slot] <= entries_div[slot+1];\n                end\n                operands_a[DEPTH-1] <= WORD_W'(0);\n                operands_b[DEPTH-1] <= WORD_W'(0);\n                entries_div[DEPTH-1] <= 1'b0;\n            end\n            if (push) begin\n                operands_a[append_at] <= in_a;\n                operands_b[append_at] <= in_b;\n                entries_div[append_at] <= in_div;\n            end\n        end\n    end\nendmodule\n\nmodule field_rom_chain #(\n    parameter integer WORD_W = 64,\n    parameter integer ENTRIES = 8,\n    parameter integer REQUEST_DEPTH = 4,\n    parameter [WORD_W-1:0] PRIMITIVE_POLY = WORD_W'(11)\n) (\n    input  wire                  clk,\n    input  wire                  rst_n,\n    input  wire                  i_ce,\n    input  wire                  scope_open,\n    input  wire                  scope_close,\n    input  wire                  in_valid,\n    output wire                  in_ready,\n    input  wire [WORD_W-1:0]     in_a,\n    input  wire [WORD_W-1:0]     in_b,\n    input  wire                  in_div,\n    output wire                  out_valid,\n    input  wire                  out_ready,\n    output wire [$clog2(REQUEST_DEPTH+1)-1:0] request_count,\n    output wire                  request_active,\n    output reg  [WORD_W-1:0]     result_data\n);\n    // Default: GF(8), represented in zero-extended 64-bit words.\n    // Other field sizes require a matching primitive polynomial.\n    // i_ce qualifies both interfaces; no transfer occurs while disabled.\n    localparam [WORD_W-1:0] ZERO = WORD_W'(0);\n    localparam [WORD_W-1:0] ONE = WORD_W'(1);\n    localparam [WORD_W-1:0] FIELD_ORDER = WORD_W'(ENTRIES - 1);\n    localparam [WORD_W-1:0] PH_IDLE = WORD_W'(0);\n    localparam [WORD_W-1:0] PH_ARMED = WORD_W'(1);\n    localparam [WORD_W-1:0] PH_STARTED = WORD_W'(2);\n    localparam [WORD_W-1:0] PH_FINISHED = WORD_W'(3);\n    localparam integer REQUEST_COUNT_W = $clog2(REQUEST_DEPTH+1);\n\n    // Constant functions elaborate the two ROMs, not run-time arithmetic.\n    function automatic [WORD_W-1:0] rom_antilog(input integer exponent);\n        reg [WORD_W-1:0] x;\n        integer k;\n        begin\n            x = ONE;\n            for (k = 0; k < exponent; k = k + 1) begin\n                if ((x & WORD_W'(ENTRIES / 2)) != ZERO)\n                    x = (x << ONE) ^ PRIMITIVE_POLY;\n                else\n                    x = x << ONE;\n            end\n            rom_antilog = x;\n        end\n    endfunction\n\n    function automatic [WORD_W-1:0] rom_log(input integer symbol);\n        integer k;\n        begin\n            // The zero entry is a placeholder; zero results bypass antilog.\n            rom_log = ZERO;\n            for (k = 0; k < ENTRIES - 1; k = k + 1)\n                if (rom_antilog(k) == WORD_W'(symbol))\n                    rom_log = WORD_W'(k);\n        end\n    endfunction\n\n    wire [WORD_W-1:0] log_rom [0:ENTRIES-1];\n    wire [WORD_W-1:0] antilog_rom [0:ENTRIES-1];\n    genvar entry;\n    generate\n        for (entry = 0; entry < ENTRIES; entry = entry + 1) begin : g_rom\n            assign log_rom[entry] = rom_log(entry);\n            assign antilog_rom[entry] = rom_antilog(entry);\n        end\n    endgenerate\n\n    reg [WORD_W-1:0] phase;\n    reg [WORD_W-1:0] log_a, log_b;\n    reg [WORD_W-1:0] exponent_sum;\n    reg [WORD_W-1:0] divide_mode, zero_result;\n    reg [WORD_W-1:0] arm_seen, start_seen;\n    reg [WORD_W-1:0] window, past_valid;\n\n    wire [WORD_W-1:0] log_sum = log_a + log_b;\n    wire [WORD_W-1:0] combined_exponent =\n        (divide_mode == ONE)\n        ? ((log_a >= log_b)\n            ? (log_a - log_b)\n            : (log_a + FIELD_ORDER - log_b))\n        : ((log_sum >= FIELD_ORDER)\n            ? (log_sum - FIELD_ORDER)\n            : log_sum);\n\n    wire request_ready;\n    wire [WORD_W-1:0] request_head_a, request_head_b;\n    wire request_head_div;\n    wire [REQUEST_DEPTH-1:0] request_div;\n    wire [REQUEST_DEPTH*WORD_W-1:0] request_words_a, request_words_b;\n    wire [WORD_W-1:0] request_a [0:REQUEST_DEPTH-1];\n    wire [WORD_W-1:0] request_b [0:REQUEST_DEPTH-1];\n    wire legal_request = (in_a < WORD_W'(ENTRIES))\n                      && (in_b < WORD_W'(ENTRIES))\n                      && (!in_div || (in_b != ZERO));\n    wire request_issue = i_ce && (phase == PH_IDLE)\n                       && !request_active && (request_count != REQUEST_COUNT_W'(0));\n    wire request_retire = out_valid && out_ready;\n    assign in_ready = request_ready && legal_request;\n\n    field_request_queue #(.WORD_W(WORD_W), .DEPTH(REQUEST_DEPTH)) requests (\n        .clk(clk), .rst_n(rst_n), .ce(i_ce),\n        .in_valid(in_valid && legal_request), .in_ready(request_ready),\n        .in_a(in_a), .in_b(in_b), .in_div(in_div),\n        .issue(request_issue), .retire(request_retire),\n        .head_a(request_head_a), .head_b(request_head_b),\n        .head_div(request_head_div), .entries_div(request_div),\n        .count(request_count), .issued(request_active),\n        .entries_a(request_words_a), .entries_b(request_words_b)\n    );\n    genvar request_entry;\n    generate\n        for (request_entry = 0; request_entry < REQUEST_DEPTH; request_entry = request_entry + 1) begin : g_requests\n            assign request_a[request_entry] =\n                request_words_a[request_entry*WORD_W +: WORD_W];\n            assign request_b[request_entry] =\n                request_words_b[request_entry*WORD_W +: WORD_W];\n        end\n    endgenerate\n\n    assign out_valid = i_ce && (phase == PH_FINISHED);\n    wire start_event = (phase == PH_STARTED);\n\n    initial begin\n        phase = PH_IDLE;\n        log_a = ZERO;\n        log_b = ZERO;\n        exponent_sum = ZERO;\n        divide_mode = ZERO;\n        zero_result = ZERO;\n        arm_seen = ZERO;\n        start_seen = ZERO;\n        window = ZERO;\n        past_valid = ZERO;\n        result_data = ZERO;\n    end\n\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            phase <= PH_IDLE;\n            log_a <= ZERO;\n            log_b <= ZERO;\n            exponent_sum <= ZERO;\n            divide_mode <= ZERO;\n            zero_result <= ZERO;\n            arm_seen <= ZERO;\n            start_seen <= ZERO;\n            window <= ZERO;\n            past_valid <= ZERO;\n            result_data <= ZERO;\n        end else if (i_ce) begin\n            past_valid <= ONE;\n            if (scope_close)\n                window <= ZERO;\n            else if (scope_open)\n                window <= ONE;\n\n            case (phase)\n                PH_IDLE: begin\n                    if (request_issue) begin\n                        // ARM: capture the operand logarithms.\n                        log_a <= log_rom[request_head_a];\n                        log_b <= log_rom[request_head_b];\n                        divide_mode <= request_head_div ? ONE : ZERO;\n                        zero_result <= ((request_head_a == ZERO)\n                                     || (!request_head_div && (request_head_b == ZERO)))\n                                     ? ONE : ZERO;\n                        arm_seen <= ONE;\n                        start_seen <= ZERO;\n                        phase <= PH_ARMED;\n                    end\n                end\n                PH_ARMED: begin\n                    // START: combine logarithms modulo the field order.\n                    exponent_sum <= combined_exponent;\n                    start_seen <= ONE;\n                    phase <= PH_STARTED;\n                end\n                PH_STARTED: begin\n                    // FINISH: produce the antilog without waiting for ready.\n                    result_data <= (zero_result == ONE)\n                                 ? ZERO : antilog_rom[exponent_sum];\n                    phase <= PH_FINISHED;\n                end\n                PH_FINISHED: begin\n                    if (out_ready) begin\n                        phase <= PH_IDLE;\n                        arm_seen <= ZERO;\n                        start_seen <= ZERO;\n                    end\n                end\n                default: begin\n                    phase <= PH_IDLE;\n                    arm_seen <= ZERO;\n                    start_seen <= ZERO;\n                end\n            endcase\n        end\n    end\n\n    // Inside the latched scope: START requires ARM, and FINISH requires both.\n    always @(posedge clk)\n        if ((past_valid == ONE) && (window == ONE))\n            assert ((!$rose(start_event) || (arm_seen == ONE))\n                 && (!$rose(out_valid)\n                     || ((arm_seen == ONE) && (start_seen == ONE))));\n\n    // The reserved head remains associated with its result until retirement.\n    always @(posedge clk)\n        if ((past_valid == ONE) && out_valid)\n            assert ((request_count != REQUEST_COUNT_W'(0))\n                 && request_active\n                 && ((result_data == ZERO)\n                     == ((request_head_a == ZERO)\n                         || (!request_head_div && (request_head_b == ZERO)))));\nendmodule",
+  "new_inputs": [],
+  "own_property": "(request_count != REQUEST_COUNT_W'(0))\n                 && request_active\n                 && ((result_data == ZERO)\n                     == ((request_head_a == ZERO)\n                         || (!request_head_div && (request_head_b == ZERO))))",
+  "p2_new_ids": [
+   "request_active",
+   "request_count",
+   "request_head_a",
+   "request_head_b",
+   "request_head_div",
+   "result_data"
+  ],
+  "parent_state_bits": 29,
+  "child_state_bits": 549,
+  "state_grew": true,
+  "new_identifiers": [
+   "COUNT_W",
+   "DEPTH",
+   "REQUEST_COUNT_W",
+   "REQUEST_DEPTH",
+   "append_at",
+   "ce",
+   "clog2",
+   "count",
+   "entries_a",
+   "entries_b",
+   "entries_div",
+   "field_request_queue",
+   "g_entries",
+   "g_requests",
+   "head_a",
+   "head_b",
+   "head_div",
+   "issue",
+   "issued",
+   "legal_request",
+   "operands_a",
+   "operands_b",
+   "push",
+   "request_a",
+   "request_active",
+   "request_b",
+   "request_count",
+   "request_div",
+   "request_entry",
+   "request_head_a",
+   "request_head_b",
+   "request_head_div",
+   "request_issue",
+   "request_ready",
+   "request_retire",
+   "request_words_a",
+   "request_words_b",
+   "requests",
+   "retire",
+   "slot"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2026-12-31_19h53m50s_t011_d0_015_100dbc",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 1.2,
+   "reset": "(!rst_n)",
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h53m50s_t011_d0_015_100dbc/nothing_lost/nothing_lost_bmc_3a215ce0/job"
+  },
+  "freeze_check": {
+   "result": "never_moved",
+   "moved": 0,
+   "still": 0,
+   "last_move": -1,
+   "always_ready_moved": 0,
+   "channels": [
+    {
+     "name": "in",
+     "valid": "in_valid",
+     "ready": "in_ready",
+     "side": "in"
+    },
+    {
+     "name": "out",
+     "valid": "out_valid",
+     "ready": "out_ready",
+     "side": "out"
+    }
+   ]
+  },
+  "p2_unaided_tier": "NOT_INDUCTIVE",
+  "p2_unaided_result": {
+   "tier": 4,
+   "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+   "runs": [
+    {
+     "mode": "prove",
+     "rc": 4,
+     "depth": 20,
+     "engine": "smtbmc yices",
+     "duration_s": 19.318205135000426,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h53m50s_t011_d0_015_100dbc/p2_alone/field_rom_chain_prove_8d39a7cb/job",
+     "log_excerpt": "SBY 20:00:11 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 20:00:11 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 20:00:11 [job] engine_0.induction: ##   0:00:00  Assert failed in field_rom_chain: field_rom_chain.sv:298.13-302.79 (_witness_.check_assert_field_rom_chain_sv_298_160)\nSBY 20:00:11 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 20:00:11 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 20:00:11 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 20:00:11 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 20:00:11 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY 20:00:11 [job] engine_0.induction: finished (returncode=1)\nSBY 20:00:11 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 20:00:11 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 10..\nSBY 20:00:11 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 10..\nSBY 20:00:12 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 11..\nSBY 20:00:12 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 11..\nSBY 20:00:12 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 12..\nSBY 20:00:13 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 12..\nSBY 20:00:13 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 13..\nSBY 20:00:13 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 13..\nSBY 20:00:14 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 14..\nSBY 20:00:14 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 14..\nSBY 20:00:15 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 15..\nSBY 20:00:15 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 15..\nSBY 20:00:18 [job] engine_0.basecase: ##   0:00:07  Checking assumptions in step 16..\nSBY 20:00:18 [job] engine_0.basecase: ##   0:00:07  Checking assertions in step 16..\nSBY 20:00:20 [job] engine_0.basecase: ##   0:00:09  Checking assumptions in step 17..\nSBY 20:00:20 [job] engine_0.basecase: ##   0:00:09  Checking assertions in step 17..\nSBY 20:00:23 [job] engine_0.basecase: ##   0:00:12  Checking assumptions in step 18..\nSBY 20:00:23 [job] engine_0.basecase: ##   0:00:12  Checking assertions in step 18..\nSBY 20:00:25 [job] engine_0.basecase: ##   0:00:14  Checking assumptions in step 19..\nSBY 20:00:25 [job] engine_0.basecase: ##   0:00:14  Checking assertions in step 19..\nSBY 20:00:29 [job] engine_0.basecase: ##   0:00:18  Status: passed\nSBY 20:00:29 [job] engine_0.basecase: finished (returncode=0)\nSBY 20:00:29 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 20:00:29 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:19 (19)\nSBY 20:00:29 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:19 (19)\nSBY 20:00:29 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 20:00:29 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 20:00:29 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 20:00:29 [job] summary:   failed assertion field_rom_chain._witness_.check_assert_field_rom_chain_sv_298_160 at field_rom_chain.sv:298.13-302.79\nSBY 20:00:29 [job] DONE (UNKNOWN, rc=4)",
+     "trace_paths": [
+      "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h53m50s_t011_d0_015_100dbc/p2_alone/field_rom_chain_prove_8d39a7cb/job/engine_0/trace_induct.vcd"
+     ],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": null,
+     "notes": [
+      "vacuity_check: not_applicable (no antecedent)"
+     ],
+     "failed_assert_lines": [
+      298
+     ],
+     "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    antilog_rom<0> = 64'h0000000000000001\n    antilog_rom<1> = 64'h0000000000000002\n    antilog_rom<2> = 64'h0000000000000004\n    antilog_rom<3> = 64'h0000000000000003\n    antilog_rom<4> = 64'h0000000000000006\n    antilog_rom<5> = 64'h0000000000000007\n    antilog_rom<6> = 64'h0000000000000005\n    antilog_rom<7> = 64'h0000000000000001\n    clk = 1\n    combined_exponent = 64'h0000000000000004\n    divide_mode = 64'h0000000000000000\n    exponent_sum = 64'h0000000000000000\n    i_ce = 0\n    in_a = 64'h0000000000000000\n    in_b = 64'h0000000000000004\n    in_div = 0\n    in_ready = 0\n    in_valid = 0\n    legal_request = 1\n    log_a = 64'h0000000000000000\n    log_b = 64'h0000000000000004\n    log_rom<0> = 64'h0000000000000000\n    log_rom<1> = 64'h0000000000000000\n    log_rom<2> = 64'h0000000000000001\n    log_rom<3> = 64'h0000000000000003\n    log_rom<4> = 64'h0000000000000002\n    log_rom<5> = 64'h0000000000000006\n    log_rom<6> = 64'h0000000000000004\n    log_rom<7> = 64'h0000000000000005\n    log_sum = 64'h0000000000000004\n    out_ready = 0\n    out_valid = 0\n    past_valid = 64'h0000000000000001\n    phase = 64'h0000000000000003\n    request_a<0> = 64'h0000000000000000\n    request_a<1> = 64'h0000000000000000\n    request_a<2> = 64'h0000000000000000\n    request_a<3> = 64'h0000000000000000\n    request_active = 0\n    request_b<0> = 64'h0000000000000000\n    request_b<1> = 64'h0000000000000000\n    request_b<2> = 64'h0000000000000000\n    request_b<3> = 64'h0000000000000000\n    request_count = 3'h4\n    request_div = 4'h0\n    request_head_a = 64'h0000000000000000\n    request_head_b = 64'h0000000000000000\n    request_head_div = 0\n    request_issue = 0\n    request_ready = 0\n    request_retire = 0\n    request_words_a = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    request_words_b = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    append_at = 3'h4\n    ce = 0\n    clk = 1\n    count = 3'h4\n    entries_a = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    entries_b = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    entries_div = 4'h0\n    head_a = 64'h0000000000000000\n    head_b = 64'h0000000000000000\n    head_div = 0\n    in_a = 64'h0000000000000000\n    in_b = 64'h0000000000000004\n    in_div = 0\n    in_ready = 0\n    in_valid = 0\n    issue = 0\n    issued = 0\n    operands_a<0> = 64'h0000000000000000\n    operands_a<1> = 64'h0000000000000000\n    operands_a<2> = 64'h0000000000000000\n    operands_a<3> = 64'h0000000000000000\n    operands_b<0> = 64'h0000000000000000\n    operands_b<1> = 64'h0000000000000000\n    operands_b<2> = 64'h0000000000000000\n    operands_b<3> = 64'h0000000000000000\n    push = 0\n    retire = 0\n    rst_n = 1\n    result_data = 64'h0000000000000000\n    rst_n = 1\n    scope_close = 0\n    scope_open = 0\n    zero_result = 64'h0000000000000000\n  At failure (step 21):\n    antilog_rom<0> = 64'h0000000000000001\n    antilog_rom<1> = 64'h0000000000000002\n    antilog_rom<2> = 64'h0000000000000004\n    antilog_rom<3> = 64'h0000000000000003\n    antilog_rom<4> = 64'h0000000000000006\n    antilog_rom<5> = 64'h0000000000000007\n    antilog_rom<6> = 64'h0000000000000005\n    antilog_rom<7> = 64'h0000000000000001\n    clk = 1\n    combined_exponent = 64'h0000000000000000\n    divide_mode = 64'h0000000000000000\n    exponent_sum = 64'h0000000000000000\n    i_ce = 0\n    in_a = 64'h0000000000000000\n    in_b = 64'h0000000000000000\n    in_div = 0\n    in_ready = 0\n    in_valid = 0\n    legal_request = 1\n    log_a = 64'h0000000000000000\n    log_b = 64'h0000000000000000\n    log_rom<0> = 64'h0000000000000000\n    log_rom<1> = 64'h0000000000000000\n    log_rom<2> = 64'h0000000000000001\n    log_rom<3> = 64'h0000000000000003\n    log_rom<4> = 64'h0000000000000002\n    log_rom<5> = 64'h0000000000000006\n    log_rom<6> = 64'h0000000000000004\n    log_rom<7> = 64'h0000000000000005\n    log_sum = 64'h0000000000000000\n    out_ready = 0\n    out_valid = 0\n    past_valid = 64'h0000000000000000\n    phase = 64'h0000000000000000\n    request_a<0> = 64'h0000000000000000\n    request_a<1> = 64'h0000000000000000\n    request_a<2> = 64'h0000000000000000\n    request_a<3> = 64'h0000000000000000\n    request_active = 0\n    request_b<0> = 64'h0000000000000000\n    request_b<1> = 64'h0000000000000000\n    request_b<2> = 64'h0000000000000000\n    request_b<3> = 64'h0000000000000000\n    request_count = 3'h0\n    request_div = 4'h0\n    request_head_a = 64'h0000000000000000\n    request_head_b = 64'h0000000000000000\n    request_head_div = 0\n    request_issue = 0\n    request_ready = 0\n    request_retire = 0\n    request_words_a = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    request_words_b = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    append_at = 3'h0\n    ce = 0\n    clk = 1\n    count = 3'h0\n    entries_a = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    entries_b = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    entries_div = 4'h0\n    head_a = 64'h0000000000000000\n    head_b = 64'h0000000000000000\n    head_div = 0\n    in_a = 64'h0000000000000000\n    in_b = 64'h0000000000000000\n    in_div = 0\n    in_ready = 0\n    in_valid = 0\n    issue = 0\n    issued = 0\n    operands_a<0> = 64'h0000000000000000\n    operands_a<1> = 64'h0000000000000000\n    operands_a<2> = 64'h0000000000000000\n    operands_a<3> = 64'h0000000000000000\n    operands_b<0> = 64'h0000000000000000\n    operands_b<1> = 64'h0000000000000000\n    operands_b<2> = 64'h0000000000000000\n    operands_b<3> = 64'h0000000000000000\n    push = 0\n    retire = 0\n    rst_n = 0\n    result_data = 64'h0000000000000000\n    rst_n = 0\n    scope_close = 0\n    scope_open = 0\n    zero_result = 64'h0000000000000000",
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h53m50s_t011_d0_015_100dbc/p2_alone/field_rom_chain_prove_8d39a7cb/job/logfile.txt"
+    },
+    {
+     "mode": "prove",
+     "rc": 0,
+     "depth": 20,
+     "engine": "abc pdr",
+     "duration_s": 72.85301094099941,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h53m50s_t011_d0_015_100dbc/p2_alone/field_rom_chain_pdr2nd_prove_6f463404/job",
+     "log_excerpt": "SBY 20:01:39 [job] engine_0: 9 : 0 1 1 12 3829 15 15 127 113 -3146 ~13952                        4   132     32.20 sec  T/O =  0  PRV =  0\nSBY 20:01:40 [job] engine_0: 9 : 0 1 1 12 3829 15 15 140 126 -3108 ~13952                        4   132     32.29 sec  T/O =  0  PRV =  0\nSBY 20:01:40 [job] engine_0: 9 : 0 1 1 12 3829 15 15 152 138 -3071 ~13952                        4   132     32.37 sec  T/O =  0  PRV =  0\nSBY 20:01:40 [job] engine_0: 9 : 0 1 1 12 3829 15 15 164 150 -3033 ~13952                        4   134     32.46 sec  T/O =  0  PRV =  0\nSBY 20:01:40 [job] engine_0: 9 : 0 1 1 12 3829 15 15 176 162 -2994 ~13952                        4   134     32.55 sec  T/O =  0  PRV =  0\nSBY 20:01:40 [job] engine_0: 9 : 0 1 1 12 3829 15 15 189 175 -2958 ~13952                        4   134     32.64 sec  T/O =  0  PRV =  0\nSBY 20:01:40 [job] engine_0: 9 : 0 1 1 12 3829 15 15 201 187 -2919 ~13952                        4   134     32.73 sec  T/O =  0  PRV =  0\nSBY 20:01:40 [job] engine_0: 9 : 0 1 1 12 3829 15 15 214 200 -2883 ~13952                        4   134     32.82 sec  T/O =  0  PRV =  0\nSBY 20:01:40 [job] engine_0: 9 : 0 1 1 12 3829 15 15 226 212 -2844 ~13952                        4   134     32.91 sec  T/O =  0  PRV =  0\nSBY 20:01:40 [job] engine_0: 9 : 0 1 1 12 3829 15 15 239 225 -2808 ~13952                        4   134     33.01 sec  T/O =  0  PRV =  0\nSBY 20:01:40 [job] engine_0: 9 : 0 1 1 12 3829 15 15 251 237 -2769 ~13952                        4   134     33.10 sec  T/O =  0  PRV =  0\nSBY 20:01:40 [job] engine_0: 9 : 0 1 1 12 3829 15 15 264 250 -2733 ~13952                        4   134     33.19 sec  T/O =  0  PRV =  0\nSBY 20:01:40 [job] engine_0: 9 : 0 1 1 12 3829 15 15 276 262 -2694 ~13952                        4   134     33.28 sec  T/O =  0  PRV =  0\nSBY 20:01:41 [job] engine_0: 9 : 0 1 1 12 3829 15 15 289 275 -2658 ~13952                        4   134     33.36 sec  T/O =  0  PRV =  0\nSBY 20:01:41 [job] engine_0: 9 : 0 1 1 12 3829 15 15 301 287 -2619 ~13952                        4   134     33.45 sec  T/O =  0  PRV =  0\nSBY 20:01:41 [job] engine_0: 9 : 0 1 1 12 3829 15 15 314 300 -2583 ~13952                        4   134     33.53 sec  T/O =  0  PRV =  0\nSBY 20:01:41 [job] engine_0: 9 : 0 1 1 12 3829 15 15 326 312 -2544 ~13952                        4   134     33.62 sec  T/O =  0  PRV =  0\nSBY 20:01:41 [job] engine_0: 9 : 0 1 1 12 3829 15 15 330 316 -2531 ~13952                        4   134     33.66 sec  T/O =  0  PRV =  0\nSBY 20:01:42 [job] engine_0: Proved output 0 in frame 9.\nSBY 20:01:42 [job] engine_0: 10 : 0 1 1 12 3829 15 15 15 0 0 -3482 ~12807                         0   134     34.98 sec  T/O =  0  PRV =  1\nSBY 20:01:42 [job] engine_0: Block =   15  Oblig = 58137  Clause = 29221  Call =677395 (sat=38.4%)  Cex =   0  Start =2234\nSBY 20:01:42 [job] engine_0: SAT solving =    27.88 sec ( 39.19 %)\nSBY 20:01:42 [job] engine_0: unsat     =     6.62 sec (  9.31 %)\nSBY 20:01:42 [job] engine_0: sat       =    21.26 sec ( 29.88 %)\nSBY 20:01:42 [job] engine_0: Generalize  =    36.21 sec ( 50.90 %)\nSBY 20:01:42 [job] engine_0: Push clause =    12.78 sec ( 17.96 %)\nSBY 20:01:42 [job] engine_0: Ternary sim =     7.14 sec ( 10.03 %)\nSBY 20:01:42 [job] engine_0: Containment =     7.16 sec ( 10.06 %)\nSBY 20:01:42 [job] engine_0: CNF compute =     6.31 sec (  8.87 %)\nSBY 20:01:42 [job] engine_0: Refinement  =     0.00 sec (  0.00 %)\nSBY 20:01:42 [job] engine_0: TOTAL       =    71.14 sec (100.00 %)\nSBY 20:01:42 [job] engine_0: Property proved.  Time =    71.15 sec\nSBY 20:01:42 [job] engine_0: Counter-example is not available.\nSBY 20:01:42 [job] engine_0: finished (returncode=0)\nSBY 20:01:42 [job] engine_0: Status returned by engine: PASS\nSBY 20:01:42 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:01:12 (72)\nSBY 20:01:42 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:01:11 (71)\nSBY 20:01:42 [job] summary: engine_0 (abc pdr) returned PASS\nSBY 20:01:42 [job] summary: engine_0 did not produce any traces\nSBY 20:01:42 [job] DONE (PASS, rc=0)",
+     "trace_paths": [],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": null,
+     "notes": [
+      "pdr_second_opinion: property proven true (unbounded) by abc pdr \u2014 induction failure is a strengthening gap, not falsity"
+     ],
+     "failed_assert_lines": [],
+     "trace_text": null,
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h53m50s_t011_d0_015_100dbc/p2_alone/field_rom_chain_pdr2nd_prove_6f463404/job/logfile.txt"
+    }
+   ]
+  },
+  "grade_wall_s": 101.94,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 3.3717987150002955,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h53m50s_t011_d0_015_100dbc/with/field_rom_chain_prove_3f7f75ae/job",
+      "log_excerpt": "SBY 20:01:43 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 5..\nSBY 20:01:43 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 5..\nSBY 20:01:43 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 6..\nSBY 20:01:43 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 6..\nSBY 20:01:43 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY 20:01:43 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY 20:01:44 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY 20:01:44 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY 20:01:44 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY 20:01:44 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 9..\nSBY 20:01:44 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 10..\nSBY 20:01:44 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 10..\nSBY 20:01:44 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 11..\nSBY 20:01:44 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 11..\nSBY 20:01:44 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 12..\nSBY 20:01:44 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 12..\nSBY 20:01:44 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 13..\nSBY 20:01:44 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 13..\nSBY 20:01:44 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 14..\nSBY 20:01:44 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 14..\nSBY 20:01:45 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 15..\nSBY 20:01:45 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 15..\nSBY 20:01:45 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 16..\nSBY 20:01:45 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 16..\nSBY 20:01:45 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 17..\nSBY 20:01:45 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 17..\nSBY 20:01:45 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 18..\nSBY 20:01:45 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 18..\nSBY 20:01:45 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 19..\nSBY 20:01:45 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 19..\nSBY 20:01:46 [job] engine_0.basecase: ##   0:00:02  Status: passed\nSBY 20:01:46 [job] engine_0.basecase: finished (returncode=0)\nSBY 20:01:46 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 20:01:46 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:03 (3)\nSBY 20:01:46 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:03 (3)\nSBY 20:01:46 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 20:01:46 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 20:01:46 [job] summary: engine_0 did not produce any traces\nSBY 20:01:46 [job] summary: successful proof by k-induction.\nSBY 20:01:46 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h53m50s_t011_d0_015_100dbc/with/field_rom_chain_prove_3f7f75ae/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.8258293059998323,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h53m50s_t011_d0_015_100dbc/with/field_rom_chain_cover_a796916a/job",
+      "log_excerpt": "SBY 20:01:47 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY 20:01:47 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY 20:01:47 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 20:01:47 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY 20:01:47 [job] engine_0: ##   0:00:00  Reached cover statement in step 3 at field_rom_chain: field_rom_chain.sv:340.5-340.47 (_witness_.check_cover_field_rom_chain_sv_340_288)\nSBY 20:01:47 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY 20:01:47 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY 20:01:47 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY 20:01:47 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY 20:01:47 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY 20:01:47 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY 20:01:47 [job] engine_0: ##   0:00:00  Reached cover statement in step 4 at field_rom_chain: field_rom_chain.sv:341.5-341.49 (_witness_.check_cover_field_rom_chain_sv_341_292)\nSBY 20:01:47 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace3.vcd\nSBY 20:01:47 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace3_tb.v\nSBY 20:01:47 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace3.smtc\nSBY 20:01:47 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace3.yw\nSBY 20:01:47 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY 20:01:47 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY 20:01:47 [job] engine_0: ##   0:00:00  Reached cover statement in step 5 at field_rom_chain: field_rom_chain.sv:342.5-342.63 (_witness_.check_cover_field_rom_chain_sv_342_296)\nSBY 20:01:47 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace4.vcd\nSBY 20:01:47 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace4_tb.v\nSBY 20:01:47 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace4.smtc\nSBY 20:01:47 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace4.yw\nSBY 20:01:47 [job] engine_0: ##   0:00:00  Status: passed\nSBY 20:01:47 [job] engine_0: finished (returncode=0)\nSBY 20:01:47 [job] engine_0: Status returned by engine: pass\nSBY 20:01:47 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 20:01:47 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 20:01:47 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY 20:01:47 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 20:01:47 [job] summary:   reached cover statement field_rom_chain._witness_.check_cover_field_rom_chain_sv_338_284 at field_rom_chain.sv:338.5-338.30 step 2\nSBY 20:01:47 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 20:01:47 [job] summary:   reached cover statement field_rom_chain._witness_.check_cover_field_rom_chain_sv_339_286 at field_rom_chain.sv:339.5-339.26 step 2\nSBY 20:01:47 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY 20:01:47 [job] summary:   reached cover statement field_rom_chain._witness_.check_cover_field_rom_chain_sv_340_288 at field_rom_chain.sv:340.5-340.47 step 3\nSBY 20:01:47 [job] summary: cover trace: job/engine_0/trace3.vcd\nSBY 20:01:47 [job] summary:   reached cover statement field_rom_chain._witness_.check_cover_field_rom_chain_sv_341_292 at field_rom_chain.sv:341.5-341.49 step 4\nSBY 20:01:47 [job] summary: cover trace: job/engine_0/trace4.vcd\nSBY 20:01:47 [job] summary:   reached cover statement field_rom_chain._witness_.check_cover_field_rom_chain_sv_342_296 at field_rom_chain.sv:342.5-342.63 step 5\nSBY 20:01:47 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h53m50s_t011_d0_015_100dbc/with/field_rom_chain_cover_a796916a/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h53m50s_t011_d0_015_100dbc/with/field_rom_chain_cover_a796916a/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h53m50s_t011_d0_015_100dbc/with/field_rom_chain_cover_a796916a/job/engine_0/trace2.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h53m50s_t011_d0_015_100dbc/with/field_rom_chain_cover_a796916a/job/engine_0/trace3.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h53m50s_t011_d0_015_100dbc/with/field_rom_chain_cover_a796916a/job/engine_0/trace4.vcd"
+      ],
+      "reached_covers": [
+       "past_valid == ONE",
+       "window == ONE",
+       "window == ONE && phase == PH_ARMED",
+       "window == ONE && phase == PH_STARTED",
+       "window == ONE && phase == PH_FINISHED && out_valid"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    antilog_rom<0> = 64'h0000000000000001\n    antilog_rom<1> = 64'h0000000000000002\n    antilog_rom<2> = 64'h0000000000000004\n    antilog_rom<3> = 64'h0000000000000003\n    antilog_rom<4> = 64'h0000000000000006\n    antilog_rom<5> = 64'h0000000000000007\n    antilog_rom<6> = 64'h0000000000000005\n    antilog_rom<7> = 64'h0000000000000001\n    clk = 1\n    combined_exponent = 64'h0000000000000000\n    divide_mode = 64'h0000000000000000\n    exponent_sum = 64'h0000000000000000\n    i_ce = 1\n    in_a = 64'h0000000000000000\n    in_b = 64'h0000000000000004\n    in_div = 0\n    in_ready = 1\n    in_valid = 0\n    legal_request = 1\n    log_a = 64'h0000000000000000\n    log_b = 64'h0000000000000000\n    log_rom<0> = 64'h0000000000000000\n    log_rom<1> = 64'h0000000000000000\n    log_rom<2> = 64'h0000000000000001\n    log_rom<3> = 64'h0000000000000003\n    log_rom<4> = 64'h0000000000000002\n    log_rom<5> = 64'h0000000000000006\n    log_rom<6> = 64'h0000000000000004\n    log_rom<7> = 64'h0000000000000005\n    log_sum = 64'h0000000000000000\n    out_ready = 0\n    out_valid = 0\n    past_valid = 64'h0000000000000000\n    phase = 64'h0000000000000000\n    request_a<0> = 64'h0000000000000000\n    request_a<1> = 64'h0000000000000000\n    request_a<2> = 64'h0000000000000000\n    request_a<3> = 64'h0000000000000000\n    request_active = 0\n    request_b<0> = 64'h0000000000000000\n    request_b<1> = 64'h0000000000000000\n    request_b<2> = 64'h0000000000000000\n    request_b<3> = 64'h0000000000000000\n    request_count = 3'h0\n    request_div = 4'h0\n    request_head_a = 64'h0000000000000000\n    request_head_b = 64'h0000000000000000\n    request_head_div = 0\n    request_issue = 0\n    request_ready = 1\n    request_retire = 0\n    request_words_a = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    request_words_b = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    append_at = 3'h0\n    ce = 1\n    clk = 1\n    count = 3'h0\n    entries_a = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    entries_b = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    entries_div = 4'h0\n    head_a = 64'h0000000000000000\n    head_b = 64'h0000000000000000\n    head_div = 0\n    in_a = 64'h0000000000000000\n    in_b = 64'h0000000000000004\n    in_div = 0\n    in_ready = 1\n    in_valid = 0\n    issue = 0\n    issued = 0\n    operands_a<0> = 64'h0000000000000000\n    operands_a<1> = 64'h0000000000000000\n    operands_a<2> = 64'h0000000000000000\n    operands_a<3> = 64'h0000000000000000\n    operands_b<0> = 64'h0000000000000000\n    operands_b<1> = 64'h0000000000000000\n    operands_b<2> = 64'h0000000000000000\n    operands_b<3> = 64'h0000000000000000\n    push = 0\n    retire = 0\n    rst_n = 1\n    result_data = 64'h0000000000000000\n    rst_n = 1\n    scope_close = 0\n    scope_open = 0\n    start_event = 0\n    window = 64'h0000000000000000\n    zero_result = 64'h0000000000000000\n  At cover reached (step 3):\n    antilog_rom<0> = 64'h0000000000000001\n    antilog_rom<1> = 64'h0000000000000002\n    antilog_rom<2> = 64'h0000000000000004\n    antilog_rom<3> = 64'h0000000000000003\n    antilog_rom<4> = 64'h0000000000000006\n    antilog_rom<5> = 64'h0000000000000007\n    antilog_rom<6> = 64'h0000000000000005\n    antilog_rom<7> = 64'h0000000000000001\n    clk = 1\n    combined_exponent = 64'h0000000000000000\n    divide_mode = 64'h0000000000000000\n    exponent_sum = 64'h0000000000000000\n    i_ce = 0\n    in_a = 64'h0000000000000000\n    in_b = 64'h0000000000000000\n    in_div = 0\n    in_ready = 0\n    in_valid = 0\n    legal_request = 1\n    log_a = 64'h0000000000000000\n    log_b = 64'h0000000000000000\n    log_rom<0> = 64'h0000000000000000\n    log_rom<1> = 64'h0000000000000000\n    log_rom<2> = 64'h0000000000000001\n    log_rom<3> = 64'h0000000000000003\n    log_rom<4> = 64'h0000000000000002\n    log_rom<5> = 64'h0000000000000006\n    log_rom<6> = 64'h0000000000000004\n    log_rom<7> = 64'h0000000000000005\n    log_sum = 64'h0000000000000000\n    out_ready = 0\n    out_valid = 0\n    past_valid = 64'h0000000000000000\n    phase = 64'h0000000000000000\n    request_a<0> = 64'h0000000000000000\n    request_a<1> = 64'h0000000000000000\n    request_a<2> = 64'h0000000000000000\n    request_a<3> = 64'h0000000000000000\n    request_active = 0\n    request_b<0> = 64'h0000000000000000\n    request_b<1> = 64'h0000000000000000\n    request_b<2> = 64'h0000000000000000\n    request_b<3> = 64'h0000000000000000\n    request_count = 3'h0\n    request_div = 4'h0\n    request_head_a = 64'h0000000000000000\n    request_head_b = 64'h0000000000000000\n    request_head_div = 0\n    request_issue = 0\n    request_ready = 0\n    request_retire = 0\n    request_words_a = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    request_words_b = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    append_at = 3'h0\n    ce = 0\n    clk = 1\n    count = 3'h0\n    entries_a = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    entries_b = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    entries_div = 4'h0\n    head_a = 64'h0000000000000000\n    head_b = 64'h0000000000000000\n    head_div = 0\n    in_a = 64'h0000000000000000\n    in_b = 64'h0000000000000000\n    in_div = 0\n    in_ready = 0\n    in_valid = 0\n    issue = 0\n    issued = 0\n    operands_a<0> = 64'h0000000000000000\n    operands_a<1> = 64'h0000000000000000\n    operands_a<2> = 64'h0000000000000000\n    operands_a<3> = 64'h0000000000000000\n    operands_b<0> = 64'h0000000000000000\n    operands_b<1> = 64'h0000000000000000\n    operands_b<2> = 64'h0000000000000000\n    operands_b<3> = 64'h0000000000000000\n    push = 0\n    retire = 0\n    rst_n = 0\n    result_data = 64'h0000000000000000\n    rst_n = 0\n    scope_close = 0\n    scope_open = 0\n    start_event = 0\n    window = 64'h0000000000000000\n    zero_result = 64'h0000000000000000",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h53m50s_t011_d0_015_100dbc/with/field_rom_chain_cover_a796916a/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 4,
+    "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 4,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 15.51668493300076,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h53m50s_t011_d0_015_100dbc/without/field_rom_chain_prove_a6bcbc4d/job",
+      "log_excerpt": "SBY 20:01:48 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 10..\nSBY 20:01:48 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 20:01:48 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 20:01:48 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 20:01:48 [job] engine_0.induction: ##   0:00:00  Assert failed in field_rom_chain: field_rom_chain.sv:300.13-304.79 (_witness_.check_assert_field_rom_chain_sv_300_182)\nSBY 20:01:48 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 20:01:48 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 20:01:48 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 20:01:48 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 20:01:48 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY 20:01:48 [job] engine_0.induction: finished (returncode=1)\nSBY 20:01:48 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 20:01:48 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 11..\nSBY 20:01:48 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 11..\nSBY 20:01:49 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 12..\nSBY 20:01:49 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 12..\nSBY 20:01:50 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 13..\nSBY 20:01:50 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 13..\nSBY 20:01:51 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 14..\nSBY 20:01:51 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 14..\nSBY 20:01:52 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 15..\nSBY 20:01:52 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 15..\nSBY 20:01:54 [job] engine_0.basecase: ##   0:00:06  Checking assumptions in step 16..\nSBY 20:01:54 [job] engine_0.basecase: ##   0:00:06  Checking assertions in step 16..\nSBY 20:01:56 [job] engine_0.basecase: ##   0:00:08  Checking assumptions in step 17..\nSBY 20:01:56 [job] engine_0.basecase: ##   0:00:08  Checking assertions in step 17..\nSBY 20:01:57 [job] engine_0.basecase: ##   0:00:09  Checking assumptions in step 18..\nSBY 20:01:57 [job] engine_0.basecase: ##   0:00:10  Checking assertions in step 18..\nSBY 20:02:00 [job] engine_0.basecase: ##   0:00:12  Checking assumptions in step 19..\nSBY 20:02:00 [job] engine_0.basecase: ##   0:00:12  Checking assertions in step 19..\nSBY 20:02:02 [job] engine_0.basecase: ##   0:00:14  Status: passed\nSBY 20:02:02 [job] engine_0.basecase: finished (returncode=0)\nSBY 20:02:02 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 20:02:02 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:15 (15)\nSBY 20:02:02 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:16 (16)\nSBY 20:02:02 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 20:02:02 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 20:02:02 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 20:02:02 [job] summary:   failed assertion field_rom_chain._witness_.check_assert_field_rom_chain_sv_300_182 at field_rom_chain.sv:300.13-304.79\nSBY 20:02:02 [job] DONE (UNKNOWN, rc=4)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h53m50s_t011_d0_015_100dbc/without/field_rom_chain_prove_a6bcbc4d/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "vacuity_check: not_applicable (no antecedent)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       300
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    anyinit_procdff_851 = 0\n    anyinit_procdff_852 = 0\n    antilog_rom<0> = 64'h0000000000000001\n    antilog_rom<1> = 64'h0000000000000002\n    antilog_rom<2> = 64'h0000000000000004\n    antilog_rom<3> = 64'h0000000000000003\n    antilog_rom<4> = 64'h0000000000000006\n    antilog_rom<5> = 64'h0000000000000007\n    antilog_rom<6> = 64'h0000000000000005\n    antilog_rom<7> = 64'h0000000000000001\n    arm_seen = 64'h0000000000000000\n    clk = 1\n    combined_exponent = 64'h0000000000000004\n    divide_mode = 64'h0000000000000000\n    exponent_sum = 64'h0000000000000000\n    i_ce = 0\n    in_a = 64'h0000000000000000\n    in_b = 64'h0000000000000004\n    in_div = 0\n    in_ready = 0\n    in_valid = 0\n    legal_request = 1\n    log_a = 64'h0000000000000000\n    log_b = 64'h0000000000000004\n    log_rom<0> = 64'h0000000000000000\n    log_rom<1> = 64'h0000000000000000\n    log_rom<2> = 64'h0000000000000001\n    log_rom<3> = 64'h0000000000000003\n    log_rom<4> = 64'h0000000000000002\n    log_rom<5> = 64'h0000000000000006\n    log_rom<6> = 64'h0000000000000004\n    log_rom<7> = 64'h0000000000000005\n    log_sum = 64'h0000000000000004\n    out_ready = 0\n    out_valid = 0\n    past_valid = 64'h0000000000000001\n    phase = 64'h0000000000000003\n    request_a<0> = 64'h0000000000000000\n    request_a<1> = 64'h0000000000000000\n    request_a<2> = 64'h0000000000000000\n    request_a<3> = 64'h0000000000000000\n    request_active = 0\n    request_b<0> = 64'h0000000000000000\n    request_b<1> = 64'h0000000000000000\n    request_b<2> = 64'h0000000000000000\n    request_b<3> = 64'h0000000000000000\n    request_count = 3'h4\n    request_div = 4'h0\n    request_head_a = 64'h0000000000000000\n    request_head_b = 64'h0000000000000000\n    request_head_div = 0\n    request_issue = 0\n    request_ready = 0\n    request_retire = 0\n    request_words_a = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    request_words_b = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    append_at = 3'h4\n    ce = 0\n    clk = 1\n    count = 3'h4\n    entries_a = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    entries_b = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    entries_div = 4'h0\n    head_a = 64'h0000000000000000\n    head_b = 64'h0000000000000000\n    head_div = 0\n    in_a = 64'h0000000000000000\n    in_b = 64'h0000000000000004\n    in_div = 0\n    in_ready = 0\n    in_valid = 0\n    issue = 0\n    issued = 0\n    operands_a<0> = 64'h0000000000000000\n    operands_a<1> = 64'h0000000000000000\n    operands_a<2> = 64'h0000000000000000\n    operands_a<3> = 64'h0000000000000000\n    operands_b<0> = 64'h0000000000000000\n    operands_b<1> = 64'h0000000000000000\n    operands_b<2> = 64'h0000000000000000\n    operands_b<3> = 64'h0000000000000000\n    push = 0\n    retire = 0\n    rst_n = 1\n    result_data = 64'h0000000000000000\n    rst_n = 1\n    scope_close = 0\n    scope_open = 0\n    start_event = 0\n    start_seen = 64'h0000000000000000\n    window = 64'h0000000000000000\n    zero_result = 64'h0000000000000000\n  At failure (step 21):\n    anyinit_procdff_851 = 0\n    anyinit_procdff_852 = 1\n    antilog_rom<0> = 64'h0000000000000001\n    antilog_rom<1> = 64'h0000000000000002\n    antilog_rom<2> = 64'h0000000000000004\n    antilog_rom<3> = 64'h0000000000000003\n    antilog_rom<4> = 64'h0000000000000006\n    antilog_rom<5> = 64'h0000000000000007\n    antilog_rom<6> = 64'h0000000000000005\n    antilog_rom<7> = 64'h0000000000000001\n    arm_seen = 64'h0000000000000000\n    clk = 1\n    combined_exponent = 64'h0000000000000000\n    divide_mode = 64'h0000000000000000\n    exponent_sum = 64'h0000000000000000\n    i_ce = 0\n    in_a = 64'h0000000000000000\n    in_b = 64'h0000000000000000\n    in_div = 0\n    in_ready = 0\n    in_valid = 0\n    legal_request = 1\n    log_a = 64'h0000000000000000\n    log_b = 64'h0000000000000000\n    log_rom<0> = 64'h0000000000000000\n    log_rom<1> = 64'h0000000000000000\n    log_rom<2> = 64'h0000000000000001\n    log_rom<3> = 64'h0000000000000003\n    log_rom<4> = 64'h0000000000000002\n    log_rom<5> = 64'h0000000000000006\n    log_rom<6> = 64'h0000000000000004\n    log_rom<7> = 64'h0000000000000005\n    log_sum = 64'h0000000000000000\n    out_ready = 0\n    out_valid = 0\n    past_valid = 64'h0000000000000000\n    phase = 64'h0000000000000000\n    request_a<0> = 64'h0000000000000000\n    request_a<1> = 64'h0000000000000000\n    request_a<2> = 64'h0000000000000000\n    request_a<3> = 64'h0000000000000000\n    request_active = 0\n    request_b<0> = 64'h0000000000000000\n    request_b<1> = 64'h0000000000000000\n    request_b<2> = 64'h0000000000000000\n    request_b<3> = 64'h0000000000000000\n    request_count = 3'h0\n    request_div = 4'h0\n    request_head_a = 64'h0000000000000000\n    request_head_b = 64'h0000000000000000\n    request_head_div = 0\n    request_issue = 0\n    request_ready = 0\n    request_retire = 0\n    request_words_a = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    request_words_b = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    append_at = 3'h0\n    ce = 0\n    clk = 1\n    count = 3'h0\n    entries_a = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    entries_b = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    entries_div = 4'h0\n    head_a = 64'h0000000000000000\n    head_b = 64'h0000000000000000\n    head_div = 0\n    in_a = 64'h0000000000000000\n    in_b = 64'h0000000000000000\n    in_div = 0\n    in_ready = 0\n    in_valid = 0\n    issue = 0\n    issued = 0\n    operands_a<0> = 64'h0000000000000000\n    operands_a<1> = 64'h0000000000000000\n    operands_a<2> = 64'h0000000000000000\n    operands_a<3> = 64'h0000000000000000\n    operands_b<0> = 64'h0000000000000000\n    operands_b<1> = 64'h0000000000000000\n    operands_b<2> = 64'h0000000000000000\n    operands_b<3> = 64'h0000000000000000\n    push = 0\n    retire = 0\n    rst_n = 0\n    result_data = 64'h0000000000000000\n    rst_n = 0\n    scope_close = 0\n    scope_open = 0\n    start_event = 0\n    start_seen = 64'h0000000000000000\n    window = 64'h0000000000000000\n    zero_result = 64'h0000000000000000",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h53m50s_t011_d0_015_100dbc/without/field_rom_chain_prove_a6bcbc4d/job/logfile.txt"
+     },
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "abc pdr",
+      "duration_s": 81.8932939640008,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h53m50s_t011_d0_015_100dbc/without/field_rom_chain_pdr2nd_prove_f42e2e31/job",
+      "log_excerpt": "SBY 20:03:18 [job] engine_0: 3 : 0 2 1 279 ~12515                                                     0     0      2.22 sec  T/O =  0  PRV =  1\nSBY 20:03:19 [job] engine_0: 4 : 0 2 1 9 270 ~12515                                                   0     0      2.76 sec  T/O =  0  PRV =  1\nSBY 20:03:19 [job] engine_0: 5 : 0 2 1 9 3834 -3564 ~12515                                       0     0      3.36 sec  T/O =  0  PRV =  1\nSBY 20:03:20 [job] engine_0: 6 : 0 2 1 9 3834 15 -3579 ~12515                                    0     0      3.95 sec  T/O =  0  PRV =  1\nSBY 20:03:21 [job] engine_0: 7 : 0 2 1 9 3834 15 15 -3594 ~12515                                 0     0      4.55 sec  T/O =  0  PRV =  1\nSBY 20:03:21 [job] engine_0: 8 : 0 2 1 9 3834 15 15 15 -3609 ~12515                              0     0      5.14 sec  T/O =  0  PRV =  1\nSBY 20:03:22 [job] engine_0: 9 : 0 2 1 9 3834 15 15 27 13 -3574 ~12515                           4    19      5.85 sec  T/O =  0  PRV =  1\nSBY 20:03:22 [job] engine_0: 9 : 0 2 1 9 3834 15 15 40 26 -3536 ~12515                           4    23      5.95 sec  T/O =  0  PRV =  1\nSBY 20:03:22 [job] engine_0: 9 : 0 2 1 9 3834 15 15 52 38 -3499 ~12515                           4    33      6.05 sec  T/O =  0  PRV =  1\nSBY 20:03:22 [job] engine_0: 9 : 0 2 1 9 3834 15 15 65 51 -3461 ~12515                           4    39      6.15 sec  T/O =  0  PRV =  1\nSBY 20:03:22 [job] engine_0: 9 : 0 2 1 9 3834 15 15 77 63 -3424 ~12515                           4    40      6.25 sec  T/O =  0  PRV =  1\nSBY 20:03:22 [job] engine_0: 9 : 0 2 1 9 3834 15 15 90 76 -3386 ~12515                           4    40      6.35 sec  T/O =  0  PRV =  1\nSBY 20:03:22 [job] engine_0: 9 : 0 2 1 9 3834 15 15 102 88 -3349 ~12515                          4    44      6.45 sec  T/O =  0  PRV =  1\nSBY 20:03:23 [job] engine_0: 9 : 0 2 1 9 3834 15 15 115 101 -3311 ~12515                         4    53      6.56 sec  T/O =  0  PRV =  1\nSBY 20:03:23 [job] engine_0: 9 : 0 2 1 9 3834 15 15 127 113 -3274 ~12515                         4    63      6.67 sec  T/O =  0  PRV =  1\nSBY 20:03:23 [job] engine_0: 9 : 0 2 1 9 3834 15 15 140 126 -3237 ~12515                         4    76      6.77 sec  T/O =  0  PRV =  1\nSBY 20:03:23 [job] engine_0: 9 : 0 2 1 9 3834 15 15 152 138 -3198 ~12515                         4    81      6.86 sec  T/O =  0  PRV =  1\nSBY 20:03:23 [job] engine_0: 9 : 0 2 1 9 3834 15 15 156 142 -3185 ~12515                         4    84      6.90 sec  T/O =  0  PRV =  1\nSBY 20:03:24 [job] engine_0: Proved output 1 in frame 9.\nSBY 20:03:24 [job] engine_0: 10 : 0 2 1 9 3834 15 15 15 0 0 -3610 ~12940                          0    84      8.11 sec  T/O =  0  PRV =  2\nSBY 20:03:24 [job] engine_0: Block =   20  Oblig = 58082  Clause = 29109  Call =718248 (sat=39.3%)  Cex =   0  Start =2368\nSBY 20:03:24 [job] engine_0: SAT solving =    28.90 sec ( 36.14 %)\nSBY 20:03:24 [job] engine_0: unsat     =     7.19 sec (  8.99 %)\nSBY 20:03:24 [job] engine_0: sat       =    21.71 sec ( 27.15 %)\nSBY 20:03:24 [job] engine_0: Generalize  =    37.97 sec ( 47.48 %)\nSBY 20:03:24 [job] engine_0: Push clause =    18.03 sec ( 22.55 %)\nSBY 20:03:24 [job] engine_0: Ternary sim =     8.24 sec ( 10.30 %)\nSBY 20:03:24 [job] engine_0: Containment =     7.48 sec (  9.35 %)\nSBY 20:03:24 [job] engine_0: CNF compute =     6.72 sec (  8.41 %)\nSBY 20:03:24 [job] engine_0: Refinement  =     0.00 sec (  0.00 %)\nSBY 20:03:24 [job] engine_0: TOTAL       =    79.97 sec (100.00 %)\nSBY 20:03:24 [job] engine_0: Property proved.  Time =    79.98 sec\nSBY 20:03:24 [job] engine_0: Counter-example is not available.\nSBY 20:03:24 [job] engine_0: finished (returncode=0)\nSBY 20:03:24 [job] engine_0: Status returned by engine: PASS\nSBY 20:03:24 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:01:21 (81)\nSBY 20:03:24 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:01:20 (80)\nSBY 20:03:24 [job] summary: engine_0 (abc pdr) returned PASS\nSBY 20:03:24 [job] summary: engine_0 did not produce any traces\nSBY 20:03:24 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "pdr_second_opinion: property proven true (unbounded) by abc pdr \u2014 induction failure is a strengthening gap, not falsity"
+      ],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h53m50s_t011_d0_015_100dbc/without/field_rom_chain_pdr2nd_prove_f42e2e31/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "new_shapes": [
+   "! id || id != id ' ( N )",
+   "! id || id == ( ( ( id [ N ] == id ) || ( ! id [ N ] && ( id [ N ] == id ) ) ) ? id : id )",
+   "id <= id ' ( id )",
+   "id == ( id != id )",
+   "id [ N ] < id ' ( id )"
+  ],
+  "grew_by": 17.931,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2027-01-01_run1_d1_006",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 7669,
+   "output": 156
+  },
+  "stop": "ok",
+  "parent_key": "2027-01-01_run1_d0_015",
+  "parent_label": "good",
+  "reason": "The reservation queue usefully holds pending operations while preserving their order and keeping the executing request associated with its result.",
+  "concern": "Checked simultaneous retirement and arrival: lines 28\u201331 and 61\u201381 replace the retiring entry without losing a request, including when full; output valid does not depend on receiver readiness.",
+  "stored_data_facts": true,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "Galois-field log/antilog ROM: Performs GF(2^m) multiplication and division by looking up discrete logarithms, adding or subtracting them modulo 2^m-1, and looking up the antilog, keeping the log table, antilog table, and an exponent sum register."
+ ],
+ "parents": [
+  {
+   "id": "2027-01-01_run1_d0_015",
+   "invariants": [
+    "phase <= PH_FINISHED",
+    "window <= ONE",
+    "past_valid <= ONE",
+    "arm_seen <= ONE",
+    "start_seen <= ONE",
+    "divide_mode <= ONE",
+    "zero_result <= ONE",
+    "log_a < FIELD_ORDER",
+    "log_b < FIELD_ORDER",
+    "exponent_sum < FIELD_ORDER",
+    "result_data < WORD_W'(ENTRIES)",
+    "phase != PH_IDLE || (arm_seen == ZERO && start_seen == ZERO)",
+    "phase != PH_ARMED || (arm_seen == ONE && start_seen == ZERO)",
+    "phase < PH_STARTED || (arm_seen == ONE && start_seen == ONE)",
+    "phase < PH_STARTED || exponent_sum == combined_exponent",
+    "phase != PH_FINISHED || result_data == (zero_result == ONE ? ZERO : antilog_rom[exponent_sum])"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2027-01-01_run1_d0_015",
+  "verilog": "module field_rom_chain #(\n    parameter integer WORD_W = 64,\n    parameter integer ENTRIES = 8,\n    parameter [WORD_W-1:0] PRIMITIVE_POLY = WORD_W'(11)\n) (\n    input  wire                  clk,\n    input  wire                  rst_n,\n    input  wire                  i_ce,\n    input  wire                  scope_open,\n    input  wire                  scope_close,\n    input  wire                  in_valid,\n    output wire                  in_ready,\n    input  wire [WORD_W-1:0]     in_a,\n    input  wire [WORD_W-1:0]     in_b,\n    input  wire                  in_div,\n    output wire                  out_valid,\n    input  wire                  out_ready,\n    output reg  [WORD_W-1:0]     result_data\n);\n    // Default: GF(8), represented in zero-extended 64-bit words.\n    // Other field sizes require a matching primitive polynomial.\n    // i_ce qualifies both interfaces; no transfer occurs while disabled.\n    localparam [WORD_W-1:0] ZERO = WORD_W'(0);\n    localparam [WORD_W-1:0] ONE = WORD_W'(1);\n    localparam [WORD_W-1:0] FIELD_ORDER = WORD_W'(ENTRIES - 1);\n    localparam [WORD_W-1:0] PH_IDLE = WORD_W'(0);\n    localparam [WORD_W-1:0] PH_ARMED = WORD_W'(1);\n    localparam [WORD_W-1:0] PH_STARTED = WORD_W'(2);\n    localparam [WORD_W-1:0] PH_FINISHED = WORD_W'(3);\n\n    // Constant functions elaborate the two ROMs, not run-time arithmetic.\n    function automatic [WORD_W-1:0] rom_antilog(input integer exponent);\n        reg [WORD_W-1:0] x;\n        integer k;\n        begin\n            x = ONE;\n            for (k = 0; k < exponent; k = k + 1) begin\n                if ((x & WORD_W'(ENTRIES / 2)) != ZERO)\n                    x = (x << ONE) ^ PRIMITIVE_POLY;\n                else\n                    x = x << ONE;\n            end\n            rom_antilog = x;\n        end\n    endfunction\n\n    function automatic [WORD_W-1:0] rom_log(input integer symbol);\n        integer k;\n        begin\n            // The zero entry is a placeholder; zero results bypass antilog.\n            rom_log = ZERO;\n            for (k = 0; k < ENTRIES - 1; k = k + 1)\n                if (rom_antilog(k) == WORD_W'(symbol))\n                    rom_log = WORD_W'(k);\n        end\n    endfunction\n\n    wire [WORD_W-1:0] log_rom [0:ENTRIES-1];\n    wire [WORD_W-1:0] antilog_rom [0:ENTRIES-1];\n    genvar entry;\n    generate\n        for (entry = 0; entry < ENTRIES; entry = entry + 1) begin : g_rom\n            assign log_rom[entry] = rom_log(entry);\n            assign antilog_rom[entry] = rom_antilog(entry);\n        end\n    endgenerate\n\n    reg [WORD_W-1:0] phase;\n    reg [WORD_W-1:0] log_a, log_b;\n    reg [WORD_W-1:0] exponent_sum;\n    reg [WORD_W-1:0] divide_mode, zero_result;\n    reg [WORD_W-1:0] arm_seen, start_seen;\n    reg [WORD_W-1:0] window, past_valid;\n\n    wire [WORD_W-1:0] log_sum = log_a + log_b;\n    wire [WORD_W-1:0] combined_exponent =\n        (divide_mode == ONE)\n        ? ((log_a >= log_b)\n            ? (log_a - log_b)\n            : (log_a + FIELD_ORDER - log_b))\n        : ((log_sum >= FIELD_ORDER)\n            ? (log_sum - FIELD_ORDER)\n            : log_sum);\n\n    assign in_ready = i_ce && (phase == PH_IDLE)\n                    && (in_a < WORD_W'(ENTRIES))\n                    && (in_b < WORD_W'(ENTRIES))\n                    && (!in_div || (in_b != ZERO));\n    assign out_valid = i_ce && (phase == PH_FINISHED);\n    wire start_event = (phase == PH_STARTED);\n\n    initial begin\n        phase = PH_IDLE;\n        log_a = ZERO;\n        log_b = ZERO;\n        exponent_sum = ZERO;\n        divide_mode = ZERO;\n        zero_result = ZERO;\n        arm_seen = ZERO;\n        start_seen = ZERO;\n        window = ZERO;\n        past_valid = ZERO;\n        result_data = ZERO;\n    end\n\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            phase <= PH_IDLE;\n            log_a <= ZERO;\n            log_b <= ZERO;\n            exponent_sum <= ZERO;\n            divide_mode <= ZERO;\n            zero_result <= ZERO;\n            arm_seen <= ZERO;\n            start_seen <= ZERO;\n            window <= ZERO;\n            past_valid <= ZERO;\n            result_data <= ZERO;\n        end else if (i_ce) begin\n            past_valid <= ONE;\n            if (scope_close)\n                window <= ZERO;\n            else if (scope_open)\n                window <= ONE;\n\n            case (phase)\n                PH_IDLE: begin\n                    if (in_valid && in_ready) begin\n                        // ARM: capture the operand logarithms.\n                        log_a <= log_rom[in_a];\n                        log_b <= log_rom[in_b];\n                        divide_mode <= in_div ? ONE : ZERO;\n                        zero_result <= ((in_a == ZERO)\n                                     || (!in_div && (in_b == ZERO)))\n                                     ? ONE : ZERO;\n                        arm_seen <= ONE;\n                        start_seen <= ZERO;\n                        phase <= PH_ARMED;\n                    end\n                end\n                PH_ARMED: begin\n                    // START: combine logarithms modulo the field order.\n                    exponent_sum <= combined_exponent;\n                    start_seen <= ONE;\n                    phase <= PH_STARTED;\n                end\n                PH_STARTED: begin\n                    // FINISH: produce the antilog without waiting for ready.\n                    result_data <= (zero_result == ONE)\n                                 ? ZERO : antilog_rom[exponent_sum];\n                    phase <= PH_FINISHED;\n                end\n                PH_FINISHED: begin\n                    if (out_ready) begin\n                        phase <= PH_IDLE;\n                        arm_seen <= ZERO;\n                        start_seen <= ZERO;\n                    end\n                end\n                default: begin\n                    phase <= PH_IDLE;\n                    arm_seen <= ZERO;\n                    start_seen <= ZERO;\n                end\n            endcase\n        end\n    end\n\n    // Inside the latched scope: START requires ARM, and FINISH requires both.\n    always @(posedge clk)\n        if ((past_valid == ONE) && (window == ONE))\n            assert ((!$rose(start_event) || (arm_seen == ONE))\n                 && (!$rose(out_valid)\n                     || ((arm_seen == ONE) && (start_seen == ONE))));\nendmodule"
+ },
+ "closest_logic": [
+  {
+   "id": "2026-12-31_run3_d1_000",
+   "verilog": "module startup_sample_queue #(\n    parameter DEPTH = 5,\n    parameter COUNT_W = $clog2(DEPTH + 1)\n) (\n    input wire clk, rst_n,\n    input wire i_ce, in_stable,\n    output wire in_ready, take,\n    output wire out_stable,\n    output wire [63:0] out_cycle,\n    output reg [COUNT_W-1:0] count,\n    output reg [63:0] next_sequence,\n    output wire [DEPTH*64-1:0] words\n);\n    reg [63:0] stamp [0:DEPTH-1];\n    reg [DEPTH-1:0] good;\n    reg dispatch;\n    wire push = i_ce && in_ready;\n    integer j;\n    genvar g;\n    assign in_ready = (count < DEPTH) || take;\n    assign take = i_ce && dispatch && (count != 0);\n    assign out_cycle = stamp[0];\n    assign out_stable = good[0];\n    generate for (g = 0; g < DEPTH; g = g + 1) begin: expose\n        assign words[g*64 +: 64] = stamp[g];\n    end endgenerate\n    initial begin\n        count = 0;\n        next_sequence = 64'd0;\n        good = {DEPTH{1'b0}};\n        dispatch = 1'b0;\n        for (j = 0; j < DEPTH; j = j + 1) stamp[j] = 64'd0;\n    end\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            count <= 0;\n            next_sequence <= 64'd0;\n            good <= {DEPTH{1'b0}};\n            dispatch <= 1'b0;\n            for (j = 0; j < DEPTH; j = j + 1) stamp[j] <= 64'd0;\n        end else if (i_ce) begin\n            if (count != 0)\n                dispatch <= !dispatch;\n            else\n                dispatch <= 1'b0;\n            case ({push, take})\n                2'b10: count <= count + 1'b1;\n                2'b01: count <= count - 1'b1;\n                default: count <= count;\n            endcase\n            if (take) begin\n                for (j = 0; j < DEPTH-1; j = j + 1) begin\n                    stamp[j] <= stamp[j+1];\n                    good[j] <= good[j+1];\n                end\n            end\n            if (push) begin\n                stamp[count - (take ? 1'b1 : 1'b0)] <= next_sequence;\n                good[count - (take ? 1'b1 : 1'b0)] <= in_stable;\n                next_sequence <= next_sequence + 64'd1;\n            end\n        end\n    end\nendmodule\n\nmodule qualified_startup_por #(\nparameter [63:0] HOLD_CYCLES = 64'd6,\nparameter SAMPLE_DEPTH = 5\n) (\n    input  wire        clk,\n    input  wire        rst_n,\n    input  wire        i_ce,\n    input  wire        clock_stable,\n    output wire        reset_asserted,\n    output wire        arm_valid,\n    output wire        start_valid,\n    output reg  [63:0] arm_cycle,\n    output reg  [63:0] start_cycle,\n    output reg  [63:0] finish_cycle,\noutput reg  [63:0] stable_count,\noutput wire sample_ready,\noutput wire [$clog2(SAMPLE_DEPTH+1)-1:0] queued_count,\noutput wire [63:0] accepted_samples\n);\n    // Three ordered milestones require at least three stable cycles.\n    localparam [63:0] EFFECTIVE_HOLD =\n        (HOLD_CYCLES < 64'd3) ? 64'd3 : HOLD_CYCLES;\n\n    localparam [1:0] WAIT_STABLE = 2'd0;\n    localparam [1:0] ARMED       = 2'd1;\n    localparam [1:0] COUNTING    = 2'd2;\n    localparam [1:0] RELEASED    = 2'd3;\n\n    reg [1:0]  phase;\n    reg [63:0] ticks;\n    reg [63:0] remaining;\n    wire sample_stable, sample_take;\n    wire [63:0] sample_cycle;\n    wire [SAMPLE_DEPTH*64-1:0] sample_words;\n    startup_sample_queue #(.DEPTH(SAMPLE_DEPTH)) sample_queue (\n        .clk(clk), .rst_n(rst_n), .i_ce(i_ce),\n        .in_stable(clock_stable), .in_ready(sample_ready),\n        .take(sample_take), .out_stable(sample_stable),\n        .out_cycle(sample_cycle), .count(queued_count),\n        .next_sequence(accepted_samples), .words(sample_words)\n    );\n\n    assign reset_asserted = (phase != RELEASED);\n    assign arm_valid = (phase != WAIT_STABLE);\n    assign start_valid = (phase == COUNTING) || (phase == RELEASED);\n\n    initial begin\n        phase        = WAIT_STABLE;\n        ticks        = 64'd0;\n        remaining    = 64'd0;\n        stable_count = 64'd0;\n        arm_cycle    = 64'd0;\n        start_cycle  = 64'd0;\n        finish_cycle = 64'd0;\n    end\n\n    // Autonomous qualification: the first stable cycle arms, the second\n    // starts, and the programmed final stable cycle finishes. An unstable\n    // sample restarts qualification. Timestamps use modulo-64-bit arithmetic.\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            phase        <= WAIT_STABLE;\n            ticks        <= 64'd0;\n            remaining    <= 64'd0;\n            stable_count <= 64'd0;\n            arm_cycle    <= 64'd0;\n            start_cycle  <= 64'd0;\n            finish_cycle <= 64'd0;\nend else if (sample_take) begin\n            ticks <= sample_cycle + 64'd1;\n            if (!sample_stable) begin\n                phase        <= WAIT_STABLE;\n                remaining    <= 64'd0;\n                stable_count <= 64'd0;\n                arm_cycle    <= 64'd0;\n                start_cycle  <= 64'd0;\n                finish_cycle <= 64'd0;\n            end else begin\n                case (phase)\n                    WAIT_STABLE: begin\n                        phase        <= ARMED;\n                        arm_cycle    <= sample_cycle;\n                        stable_count <= 64'd1;\n                        remaining    <= EFFECTIVE_HOLD - 64'd1;\n                    end\n                    ARMED: begin\n                        phase        <= COUNTING;\n                        start_cycle  <= sample_cycle;\n                        stable_count <= stable_count + 64'd1;\n                        remaining    <= remaining - 64'd1;\n                    end\n                    COUNTING: begin\n                        stable_count <= stable_count + 64'd1;\n                        remaining    <= remaining - 64'd1;\n                        if (remaining == 64'd1) begin\n                            phase        <= RELEASED;\n                            finish_cycle <= sample_cycle;\n                        end\n                    end\n                    RELEASED: begin\n                        // Hold the completed diagnostic record until unstable.\n                    end\n                endcase\n            end\n        end\n    end\n\n    // Global chain precedence: start follows arm by one stable cycle;\n    // finish follows that start by the rest of the programmed interval.\n    always @(*) begin\n        if ((phase == COUNTING) || (phase == RELEASED))\n            assert (\n                ((start_cycle - arm_cycle) == 64'd1) &&\n                ((phase != RELEASED) ||\n                 ((finish_cycle - start_cycle) ==\n                  (EFFECTIVE_HOLD - 64'd2)))\n            );\n    end\nendmodule",
+   "top_module": "qualified_startup_por"
+  },
+  {
+   "id": "2027-01-01_run1_d0_015",
+   "verilog": "module field_rom_chain #(\n    parameter integer WORD_W = 64,\n    parameter integer ENTRIES = 8,\n    parameter [WORD_W-1:0] PRIMITIVE_POLY = WORD_W'(11)\n) (\n    input  wire                  clk,\n    input  wire                  rst_n,\n    input  wire                  i_ce,\n    input  wire                  scope_open,\n    input  wire                  scope_close,\n    input  wire                  in_valid,\n    output wire                  in_ready,\n    input  wire [WORD_W-1:0]     in_a,\n    input  wire [WORD_W-1:0]     in_b,\n    input  wire                  in_div,\n    output wire                  out_valid,\n    input  wire                  out_ready,\n    output reg  [WORD_W-1:0]     result_data\n);\n    // Default: GF(8), represented in zero-extended 64-bit words.\n    // Other field sizes require a matching primitive polynomial.\n    // i_ce qualifies both interfaces; no transfer occurs while disabled.\n    localparam [WORD_W-1:0] ZERO = WORD_W'(0);\n    localparam [WORD_W-1:0] ONE = WORD_W'(1);\n    localparam [WORD_W-1:0] FIELD_ORDER = WORD_W'(ENTRIES - 1);\n    localparam [WORD_W-1:0] PH_IDLE = WORD_W'(0);\n    localparam [WORD_W-1:0] PH_ARMED = WORD_W'(1);\n    localparam [WORD_W-1:0] PH_STARTED = WORD_W'(2);\n    localparam [WORD_W-1:0] PH_FINISHED = WORD_W'(3);\n\n    // Constant functions elaborate the two ROMs, not run-time arithmetic.\n    function automatic [WORD_W-1:0] rom_antilog(input integer exponent);\n        reg [WORD_W-1:0] x;\n        integer k;\n        begin\n            x = ONE;\n            for (k = 0; k < exponent; k = k + 1) begin\n                if ((x & WORD_W'(ENTRIES / 2)) != ZERO)\n                    x = (x << ONE) ^ PRIMITIVE_POLY;\n                else\n                    x = x << ONE;\n            end\n            rom_antilog = x;\n        end\n    endfunction\n\n    function automatic [WORD_W-1:0] rom_log(input integer symbol);\n        integer k;\n        begin\n            // The zero entry is a placeholder; zero results bypass antilog.\n            rom_log = ZERO;\n            for (k = 0; k < ENTRIES - 1; k = k + 1)\n                if (rom_antilog(k) == WORD_W'(symbol))\n                    rom_log = WORD_W'(k);\n        end\n    endfunction\n\n    wire [WORD_W-1:0] log_rom [0:ENTRIES-1];\n    wire [WORD_W-1:0] antilog_rom [0:ENTRIES-1];\n    genvar entry;\n    generate\n        for (entry = 0; entry < ENTRIES; entry = entry + 1) begin : g_rom\n            assign log_rom[entry] = rom_log(entry);\n            assign antilog_rom[entry] = rom_antilog(entry);\n        end\n    endgenerate\n\n    reg [WORD_W-1:0] phase;\n    reg [WORD_W-1:0] log_a, log_b;\n    reg [WORD_W-1:0] exponent_sum;\n    reg [WORD_W-1:0] divide_mode, zero_result;\n    reg [WORD_W-1:0] arm_seen, start_seen;\n    reg [WORD_W-1:0] window, past_valid;\n\n    wire [WORD_W-1:0] log_sum = log_a + log_b;\n    wire [WORD_W-1:0] combined_exponent =\n        (divide_mode == ONE)\n        ? ((log_a >= log_b)\n            ? (log_a - log_b)\n            : (log_a + FIELD_ORDER - log_b))\n        : ((log_sum >= FIELD_ORDER)\n            ? (log_sum - FIELD_ORDER)\n            : log_sum);\n\n    assign in_ready = i_ce && (phase == PH_IDLE)\n                    && (in_a < WORD_W'(ENTRIES))\n                    && (in_b < WORD_W'(ENTRIES))\n                    && (!in_div || (in_b != ZERO));\n    assign out_valid = i_ce && (phase == PH_FINISHED);\n    wire start_event = (phase == PH_STARTED);\n\n    initial begin\n        phase = PH_IDLE;\n        log_a = ZERO;\n        log_b = ZERO;\n        exponent_sum = ZERO;\n        divide_mode = ZERO;\n        zero_result = ZERO;\n        arm_seen = ZERO;\n        start_seen = ZERO;\n        window = ZERO;\n        past_valid = ZERO;\n        result_data = ZERO;\n    end\n\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            phase <= PH_IDLE;\n            log_a <= ZERO;\n            log_b <= ZERO;\n            exponent_sum <= ZERO;\n            divide_mode <= ZERO;\n            zero_result <= ZERO;\n            arm_seen <= ZERO;\n            start_seen <= ZERO;\n            window <= ZERO;\n            past_valid <= ZERO;\n            result_data <= ZERO;\n        end else if (i_ce) begin\n            past_valid <= ONE;\n            if (scope_close)\n                window <= ZERO;\n            else if (scope_open)\n                window <= ONE;\n\n            case (phase)\n                PH_IDLE: begin\n                    if (in_valid && in_ready) begin\n                        // ARM: capture the operand logarithms.\n                        log_a <= log_rom[in_a];\n                        log_b <= log_rom[in_b];\n                        divide_mode <= in_div ? ONE : ZERO;\n                        zero_result <= ((in_a == ZERO)\n                                     || (!in_div && (in_b == ZERO)))\n                                     ? ONE : ZERO;\n                        arm_seen <= ONE;\n                        start_seen <= ZERO;\n                        phase <= PH_ARMED;\n                    end\n                end\n                PH_ARMED: begin\n                    // START: combine logarithms modulo the field order.\n                    exponent_sum <= combined_exponent;\n                    start_seen <= ONE;\n                    phase <= PH_STARTED;\n                end\n                PH_STARTED: begin\n                    // FINISH: produce the antilog without waiting for ready.\n                    result_data <= (zero_result == ONE)\n                                 ? ZERO : antilog_rom[exponent_sum];\n                    phase <= PH_FINISHED;\n                end\n                PH_FINISHED: begin\n                    if (out_ready) begin\n                        phase <= PH_IDLE;\n                        arm_seen <= ZERO;\n                        start_seen <= ZERO;\n                    end\n                end\n                default: begin\n                    phase <= PH_IDLE;\n                    arm_seen <= ZERO;\n                    start_seen <= ZERO;\n                end\n            endcase\n        end\n    end\n\n    // Inside the latched scope: START requires ARM, and FINISH requires both.\n    always @(posedge clk)\n        if ((past_valid == ONE) && (window == ONE))\n            assert ((!$rose(start_event) || (arm_seen == ONE))\n                 && (!$rose(out_valid)\n                     || ((arm_seen == ONE) && (start_seen == ONE))));\nendmodule",
+   "top_module": "field_rom_chain"
+  }
+ ]
+}

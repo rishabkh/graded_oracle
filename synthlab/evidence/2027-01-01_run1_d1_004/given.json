@@ -1,0 +1,402 @@
+{
+ "row": {
+  "id": "2027-01-01_run1_d1_004",
+  "generation": 1,
+  "parent": "2027-01-01_run1_d0_007",
+  "parent2": null,
+  "source_extension_id": "2026-12-31_19h43m50s_t006",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "added": "Add a five-entry calendar ingress submodule. Its data, route and last arrays feed the existing vc_data, vc_last and vc_valid registers.",
+  "content_hash": "a79bea3f6f889cf5797725de6d1c468414c56faa70479521cc9aaef956a64244",
+  "top_module": "packet_vc_demux",
+  "clock": "clk",
+  "antecedents": [
+   "window_open"
+  ],
+  "sanity_covers": [
+   "window_open && occupancy == 32'd1",
+   "window_open && occupancy == VC_LIMIT",
+   "!window_open && occupancy == 32'd0"
+  ],
+  "verilog": "module vc_calendar_ingress #(\n    parameter DEPTH = 5, NUM_VC = 8,\n    parameter PW = $clog2(DEPTH), CW = $clog2(DEPTH+1),\n    parameter SW = (NUM_VC > 1) ? $clog2(NUM_VC) : 1\n) (\n    input wire clk, rst_n,\n    input wire s_valid, s_last,\n    input wire [31:0] s_data, s_route,\n    output wire s_ready,\n    input wire [NUM_VC-1:0] released,\n    output wire m_valid, m_last,\n    output wire [31:0] m_data, m_route,\n    output reg [PW-1:0] head, tail,\n    output reg [CW-1:0] count,\n    output reg [SW-1:0] slot,\n    output reg [NUM_VC-1:0] reserved,\n    output wire [DEPTH-1:0] active,\n    output wire [DEPTH*32-1:0] tags\n);\n    reg [31:0] data [0:DEPTH-1];\n    reg [31:0] route [0:DEPTH-1];\n    reg [DEPTH-1:0] last;\n    wire push;\n    integer i;\n    assign push = s_valid && s_ready;\n    assign s_ready = (count < DEPTH) && (s_route < NUM_VC)\n                   && (!reserved[s_route] || released[s_route]);\n    assign m_valid = (count != 0) && (route[head] == slot);\n    assign m_data = data[head];\n    assign m_route = route[head];\n    assign m_last = last[head];\n    genvar e;\n    generate for (e = 0; e < DEPTH; e = e + 1) begin : entries\n        assign active[e] = ((e >= head) ? (e-head) : (e+DEPTH-head)) < count;\n        assign tags[e*32 +: 32] = route[e];\n    end endgenerate\n    initial begin\n        head = {PW{1'b0}}; tail = {PW{1'b0}};\n        count = {CW{1'b0}}; slot = {SW{1'b0}};\n        reserved = {NUM_VC{1'b0}};\n        for (i = 0; i < DEPTH; i = i + 1) begin\n            data[i] = 32'd0; route[i] = 32'd0; last[i] = 1'b0;\n        end\n    end\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            head <= {PW{1'b0}}; tail <= {PW{1'b0}};\n            count <= {CW{1'b0}}; slot <= {SW{1'b0}};\n            reserved <= {NUM_VC{1'b0}};\n            for (i = 0; i < DEPTH; i = i + 1) begin\n                data[i] <= 32'd0; route[i] <= 32'd0; last[i] <= 1'b0;\n            end\n        end else begin\n            count <= count + push - m_valid;\n            if (count != 0)\n                slot <= (slot == NUM_VC-1) ? {SW{1'b0}} : slot + 1'b1;\n            for (i = 0; i < NUM_VC; i = i + 1) begin\n                if (released[i]) reserved[i] <= 1'b0;\n                if (push && s_route == i) reserved[i] <= 1'b1;\n            end\n            if (push) begin\n                data[tail] <= s_data; route[tail] <= s_route; last[tail] <= s_last;\n                tail <= (tail == DEPTH-1) ? {PW{1'b0}} : tail + 1'b1;\n            end\n            if (m_valid)\n                head <= (head == DEPTH-1) ? {PW{1'b0}} : head + 1'b1;\n        end\n    end\nendmodule\n\nmodule packet_vc_demux #(\n    parameter [31:0] NUM_VC = 32'd8\n) (\n    input  wire clk,\n    input  wire rst_n,\n    input  wire in_valid,\n    output wire in_ready,\n    input  wire [31:0] in_data,\n    input  wire [31:0] in_vc,\n    input  wire in_last,\n    output wire [NUM_VC-32'd1:0] out_valid,\n    input  wire [NUM_VC-32'd1:0] out_ready,\n    output wire [NUM_VC*32'd32-32'd1:0] out_data,\n    output wire [NUM_VC-32'd1:0] out_last,\n    output wire [31:0] out_occupancy\n);\n    localparam [31:0] VC_LIMIT = NUM_VC;\n    localparam INGRESS_DEPTH = 5;\n    localparam QPW = $clog2(INGRESS_DEPTH), QCW = $clog2(INGRESS_DEPTH+1);\n    localparam SLOT_W = (NUM_VC > 32'd1) ? $clog2(NUM_VC) : 1;\n\n    // One independently drained, one-flit buffer per virtual channel.\n    reg [NUM_VC-32'd1:0] vc_valid;\n    reg [NUM_VC-32'd1:0] vc_last;\n    reg [31:0] vc_data [0:NUM_VC-32'd1];\n    reg [31:0] occupancy;\n    reg [31:0] current_vc;\n\n    // Q: accept a non-final header. R: accept the packet's final flit.\n    // This register also preserves routing context between those events.\n    reg window_open;\n\n    wire [31:0] selected_vc;\n    wire route_ok;\n    wire take;\n    wire [NUM_VC-32'd1:0] pop;\n    wire [31:0] buffered_count;\n    wire [31:0] popped_count;\n    wire [31:0] valid_sum [0:NUM_VC];\n    wire [31:0] pop_sum [0:NUM_VC];\n    wire q_ready, q_dispatch, q_last;\n    wire [31:0] q_data, q_route;\n    wire [QPW-1:0] q_head, q_tail;\n    wire [QCW-1:0] q_count;\n    wire [SLOT_W-1:0] q_slot;\n    wire [NUM_VC-32'd1:0] q_reserved;\n    wire [INGRESS_DEPTH-1:0] q_active;\n    wire [INGRESS_DEPTH*32-1:0] q_tags;\n    vc_calendar_ingress #(.DEPTH(INGRESS_DEPTH), .NUM_VC(NUM_VC)) ingress (\n        .clk(clk), .rst_n(rst_n),\n        .s_valid(in_valid && route_ok), .s_last(in_last),\n        .s_data(in_data), .s_route(selected_vc), .s_ready(q_ready),\n        .released(pop), .m_valid(q_dispatch), .m_last(q_last),\n        .m_data(q_data), .m_route(q_route),\n        .head(q_head), .tail(q_tail), .count(q_count), .slot(q_slot),\n        .reserved(q_reserved), .active(q_active), .tags(q_tags)\n    );\n\n    assign selected_vc = window_open ? current_vc : in_vc;\n    assign route_ok = selected_vc < VC_LIMIT;\n    assign in_ready = route_ok && q_ready;\n    assign take = in_valid && in_ready;\n    assign out_valid = vc_valid;\n    assign out_last = vc_last;\n    assign pop = vc_valid & out_ready;\n    assign out_occupancy = occupancy;\n\n    assign valid_sum[0] = 32'd0;\n    assign pop_sum[0] = 32'd0;\n    assign buffered_count = valid_sum[NUM_VC];\n    assign popped_count = pop_sum[NUM_VC];\n\n    genvar g;\n    generate\n        for (g = 0; g < NUM_VC; g = g + 1) begin : channels\n            localparam [31:0] CHANNEL_ID = g;\n\n            assign valid_sum[g+1] = valid_sum[g]\n                                  + (vc_valid[g] ? 32'd1 : 32'd0);\n            assign pop_sum[g+1] = pop_sum[g]\n                                + (pop[g] ? 32'd1 : 32'd0);\n            assign out_data[g*32 +: 32] = vc_data[g];\n\n            initial begin\n                vc_valid[g] = 1'b0;\n                vc_last[g] = 1'b0;\n                vc_data[g] = 32'd0;\n            end\n\n            always @(posedge clk or negedge rst_n) begin\n                if (!rst_n) begin\n                    vc_valid[g] <= 1'b0;\n                    vc_last[g] <= 1'b0;\n                    vc_data[g] <= 32'd0;\n                end else begin\n                    if (pop[g])\n                        vc_valid[g] <= 1'b0;\n                    // Dispatch consumes an already reserved destination buffer.\n                    if (q_dispatch && q_route == CHANNEL_ID) begin\n                        vc_valid[g] <= 1'b1;\n                        vc_last[g] <= q_last;\n                        vc_data[g] <= q_data;\n                    end\n                end\n            end\n        end\n    endgenerate\n\n    initial begin\n        occupancy = 32'd0;\n        current_vc = 32'd0;\n        window_open = 1'b0;\n    end\n\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            occupancy <= 32'd0;\n            current_vc <= 32'd0;\n            window_open <= 1'b0;\n        end else begin\n            occupancy <= occupancy + (take ? 32'd1 : 32'd0)\n                                     - popped_count;\n            if (take) begin\n                if (!window_open)\n                    current_vc <= in_vc;\n                window_open <= !in_last;\n            end\n        end\n    end\n\n    always @(posedge clk)\n        if (window_open)\n            assert (occupancy <= VC_LIMIT);\nendmodule\n",
+  "property": [
+   "occupancy <= VC_LIMIT"
+  ],
+  "invariants": [
+   "occupancy == buffered_count + q_count",
+   "current_vc < VC_LIMIT",
+   "q_count <= 3'd5",
+   "q_head < 3'd5",
+   "q_tail < 3'd5",
+   "q_tail == ((({1'b0, q_head} + {1'b0, q_count}) >= 4'd5) ? ({1'b0, q_head} + {1'b0, q_count} - 4'd5) : ({1'b0, q_head} + {1'b0, q_count}))",
+   "!q_active[0] || (q_tags[0*32 +: 32] < VC_LIMIT)",
+   "!q_active[1] || (q_tags[1*32 +: 32] < VC_LIMIT)",
+   "!q_active[2] || (q_tags[2*32 +: 32] < VC_LIMIT)",
+   "!q_active[3] || (q_tags[3*32 +: 32] < VC_LIMIT)",
+   "!q_active[4] || (q_tags[4*32 +: 32] < VC_LIMIT)",
+   "((vc_valid[0] ? 32'd1 : 32'd0) + ((q_active[0] && q_tags[0*32 +: 32] == 0) ? 32'd1 : 32'd0) + ((q_active[1] && q_tags[1*32 +: 32] == 0) ? 32'd1 : 32'd0) + ((q_active[2] && q_tags[2*32 +: 32] == 0) ? 32'd1 : 32'd0) + ((q_active[3] && q_tags[3*32 +: 32] == 0) ? 32'd1 : 32'd0) + ((q_active[4] && q_tags[4*32 +: 32] == 0) ? 32'd1 : 32'd0)) == (q_reserved[0] ? 32'd1 : 32'd0)",
+   "((vc_valid[1] ? 32'd1 : 32'd0) + ((q_active[0] && q_tags[0*32 +: 32] == 1) ? 32'd1 : 32'd0) + ((q_active[1] && q_tags[1*32 +: 32] == 1) ? 32'd1 : 32'd0) + ((q_active[2] && q_tags[2*32 +: 32] == 1) ? 32'd1 : 32'd0) + ((q_active[3] && q_tags[3*32 +: 32] == 1) ? 32'd1 : 32'd0) + ((q_active[4] && q_tags[4*32 +: 32] == 1) ? 32'd1 : 32'd0)) == (q_reserved[1] ? 32'd1 : 32'd0)",
+   "((vc_valid[2] ? 32'd1 : 32'd0) + ((q_active[0] && q_tags[0*32 +: 32] == 2) ? 32'd1 : 32'd0) + ((q_active[1] && q_tags[1*32 +: 32] == 2) ? 32'd1 : 32'd0) + ((q_active[2] && q_tags[2*32 +: 32] == 2) ? 32'd1 : 32'd0) + ((q_active[3] && q_tags[3*32 +: 32] == 2) ? 32'd1 : 32'd0) + ((q_active[4] && q_tags[4*32 +: 32] == 2) ? 32'd1 : 32'd0)) == (q_reserved[2] ? 32'd1 : 32'd0)",
+   "((vc_valid[3] ? 32'd1 : 32'd0) + ((q_active[0] && q_tags[0*32 +: 32] == 3) ? 32'd1 : 32'd0) + ((q_active[1] && q_tags[1*32 +: 32] == 3) ? 32'd1 : 32'd0) + ((q_active[2] && q_tags[2*32 +: 32] == 3) ? 32'd1 : 32'd0) + ((q_active[3] && q_tags[3*32 +: 32] == 3) ? 32'd1 : 32'd0) + ((q_active[4] && q_tags[4*32 +: 32] == 3) ? 32'd1 : 32'd0)) == (q_reserved[3] ? 32'd1 : 32'd0)",
+   "((vc_valid[4] ? 32'd1 : 32'd0) + ((q_active[0] && q_tags[0*32 +: 32] == 4) ? 32'd1 : 32'd0) + ((q_active[1] && q_tags[1*32 +: 32] == 4) ? 32'd1 : 32'd0) + ((q_active[2] && q_tags[2*32 +: 32] == 4) ? 32'd1 : 32'd0) + ((q_active[3] && q_tags[3*32 +: 32] == 4) ? 32'd1 : 32'd0) + ((q_active[4] && q_tags[4*32 +: 32] == 4) ? 32'd1 : 32'd0)) == (q_reserved[4] ? 32'd1 : 32'd0)",
+   "((vc_valid[5] ? 32'd1 : 32'd0) + ((q_active[0] && q_tags[0*32 +: 32] == 5) ? 32'd1 : 32'd0) + ((q_active[1] && q_tags[1*32 +: 32] == 5) ? 32'd1 : 32'd0) + ((q_active[2] && q_tags[2*32 +: 32] == 5) ? 32'd1 : 32'd0) + ((q_active[3] && q_tags[3*32 +: 32] == 5) ? 32'd1 : 32'd0) + ((q_active[4] && q_tags[4*32 +: 32] == 5) ? 32'd1 : 32'd0)) == (q_reserved[5] ? 32'd1 : 32'd0)",
+   "((vc_valid[6] ? 32'd1 : 32'd0) + ((q_active[0] && q_tags[0*32 +: 32] == 6) ? 32'd1 : 32'd0) + ((q_active[1] && q_tags[1*32 +: 32] == 6) ? 32'd1 : 32'd0) + ((q_active[2] && q_tags[2*32 +: 32] == 6) ? 32'd1 : 32'd0) + ((q_active[3] && q_tags[3*32 +: 32] == 6) ? 32'd1 : 32'd0) + ((q_active[4] && q_tags[4*32 +: 32] == 6) ? 32'd1 : 32'd0)) == (q_reserved[6] ? 32'd1 : 32'd0)",
+   "((vc_valid[7] ? 32'd1 : 32'd0) + ((q_active[0] && q_tags[0*32 +: 32] == 7) ? 32'd1 : 32'd0) + ((q_active[1] && q_tags[1*32 +: 32] == 7) ? 32'd1 : 32'd0) + ((q_active[2] && q_tags[2*32 +: 32] == 7) ? 32'd1 : 32'd0) + ((q_active[3] && q_tags[3*32 +: 32] == 7) ? 32'd1 : 32'd0) + ((q_active[4] && q_tags[4*32 +: 32] == 7) ? 32'd1 : 32'd0)) == (q_reserved[7] ? 32'd1 : 32'd0)"
+  ],
+  "metrics": {
+   "state_bits": 682,
+   "coi_ratio": 0.167,
+   "pdr_wall_s": null,
+   "engine_alone": "not_tried",
+   "without_main_s": 301.8683700149995,
+   "clause_count": 19,
+   "invariant_templates": [
+    "id == id + id",
+    "id < id",
+    "id <= N",
+    "id < N",
+    "id < N",
+    "id == ( ( ( id + id ) >= N ) ? ( id + id - N ) : ( id + id ) )",
+    "! id [ N ] || ( id [ N * N + : N ] < id )",
+    "! id [ N ] || ( id [ N * N + : N ] < id )",
+    "! id [ N ] || ( id [ N * N + : N ] < id )",
+    "! id [ N ] || ( id [ N * N + : N ] < id )",
+    "! id [ N ] || ( id [ N * N + : N ] < id )",
+    "( ( id [ N ] ? N : N ) + ( ( id [ N ] && id [ N * N + : N ] == N ) ? N : N ) + ( ( id [ N ] && id [ N * N + : N ] == N ) ? N : N ) + ( ( id [ N ] && id [ N * N + : N ] == N ) ? N : N ) + ( ( id [ N ] && id [ N * N + : N ] == N ) ? N : N ) + ( ( id [ N ] && id [ N * N + : N ] == N ) ? N : N ) ) == ( id [ N ] ? N : N )",
+    "( ( id [ N ] ? N : N ) + ( ( id [ N ] && id [ N * N + : N ] == N ) ? N : N ) + ( ( id [ N ] && id [ N * N + : N ] == N ) ? N : N ) + ( ( id [ N ] && id [ N * N + : N ] == N ) ? N : N ) + ( ( id [ N ] && id [ N * N + : N ] == N ) ? N : N ) + ( ( id [ N ] && id [ N * N + : N ] == N ) ? N : N ) ) == ( id [ N ] ? N : N )",
+    "( ( id [ N ] ? N : N ) + ( ( id [ N ] && id [ N * N + : N ] == N ) ? N : N ) + ( ( id [ N ] && id [ N * N + : N ] == N ) ? N : N ) + ( ( id [ N ] && id [ N * N + : N ] == N ) ? N : N ) + ( ( id [ N ] && id [ N * N + : N ] == N ) ? N : N ) + ( ( id [ N ] && id [ N * N + : N ] == N ) ? N : N ) ) == ( id [ N ] ? N : N )",
+    "( ( id [ N ] ? N : N ) + ( ( id [ N ] && id [ N * N + : N ] == N ) ? N : N ) + ( ( id [ N ] && id [ N * N + : N ] == N ) ? N : N ) + ( ( id [ N ] && id [ N * N + : N ] == N ) ? N : N ) + ( ( id [ N ] && id [ N * N + : N ] == N ) ? N : N ) + ( ( id [ N ] && id [ N * N + : N ] == N ) ? N : N ) ) == ( id [ N ] ? N : N )",
+    "( ( id [ N ] ? N : N ) + ( ( id [ N ] && id [ N * N + : N ] == N ) ? N : N ) + ( ( id [ N ] && id [ N * N + : N ] == N ) ? N : N ) + ( ( id [ N ] && id [ N * N + : N ] == N ) ? N : N ) + ( ( id [ N ] && id [ N * N + : N ] == N ) ? N : N ) + ( ( id [ N ] && id [ N * N + : N ] == N ) ? N : N ) ) == ( id [ N ] ? N : N )",
+    "( ( id [ N ] ? N : N ) + ( ( id [ N ] && id [ N * N + : N ] == N ) ? N : N ) + ( ( id [ N ] && id [ N * N + : N ] == N ) ? N : N ) + ( ( id [ N ] && id [ N * N + : N ] == N ) ? N : N ) + ( ( id [ N ] && id [ N * N + : N ] == N ) ? N : N ) + ( ( id [ N ] && id [ N * N + : N ] == N ) ? N : N ) ) == ( id [ N ] ? N : N )",
+    "( ( id [ N ] ? N : N ) + ( ( id [ N ] && id [ N * N + : N ] == N ) ? N : N ) + ( ( id [ N ] && id [ N * N + : N ] == N ) ? N : N ) + ( ( id [ N ] && id [ N * N + : N ] == N ) ? N : N ) + ( ( id [ N ] && id [ N * N + : N ] == N ) ? N : N ) + ( ( id [ N ] && id [ N * N + : N ] == N ) ? N : N ) ) == ( id [ N ] ? N : N )",
+    "( ( id [ N ] ? N : N ) + ( ( id [ N ] && id [ N * N + : N ] == N ) ? N : N ) + ( ( id [ N ] && id [ N * N + : N ] == N ) ? N : N ) + ( ( id [ N ] && id [ N * N + : N ] == N ) ? N : N ) + ( ( id [ N ] && id [ N * N + : N ] == N ) ? N : N ) + ( ( id [ N ] && id [ N * N + : N ] == N ) ? N : N ) ) == ( id [ N ] ? N : N )"
+   ]
+  },
+  "invariants_compact": [
+   "occupancy == buffered_count + q_count",
+   "current_vc < VC_LIMIT",
+   "q_count <= 3'd5",
+   "q_head < 3'd5",
+   "q_tail < 3'd5",
+   "q_tail == ((({1'b0, q_head} + {1'b0, q_count}) >= 4'd5) ? ({1'b0, q_head} + {1'b0, q_count} - 4'd5) : ({1'b0, q_head} + {1'b0, q_count}))",
+   "forall k in 0..4: !q_active[k] || (q_tags[k*32 +: 32] < VC_LIMIT)",
+   "forall k in 0..7: ((vc_valid[k] ? 32'd1 : 32'd0) + ((q_active[0] && q_tags[0*32 +: 32] == k) ? 32'd1 : 32'd0) + ((q_active[1] && q_tags[1*32 +: 32] == k) ? 32'd1 : 32'd0) + ((q_active[2] && q_tags[2*32 +: 32] == k) ? 32'd1 : 32'd0) + ((q_active[3] && q_tags[3*32 +: 32] == k) ? 32'd1 : 32'd0) + ((q_active[4] && q_tags[4*32 +: 32] == k) ? 32'd1 : 32'd0)) == (q_reserved[k] ? 32'd1 : 32'd0)"
+  ]
+ },
+ "record": {
+  "extension_id": "2026-12-31_19h43m50s_t006",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "k": 1,
+  "parent_id": "2027-01-01_run1_d0_007",
+  "parent2_id": null,
+  "batch_task": 6,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "42afabd74e0c",
+  "usage": {
+   "input": 6071,
+   "output": 13280
+  },
+  "new_state": "Add a five-entry calendar ingress submodule. Its data, route and last arrays feed the existing vc_data, vc_last and vc_valid registers. Head, tail and count maintain the FIFO and gate admission; a rotating service slot gates dispatch to the VC buffers. A per-VC reservation bitmap prevents admission until the destination buffer's previous flit transfers. Its ready output gates the existing take signal, thereby gating occupancy, current_vc and window_open updates. Reservations cover both queued flits and flits already in VC buffers. All accepted flits eventually dispatch on their channel's calendar slot, independently of new arrivals.",
+  "coupling": "Occupancy must equal queued plus VC-buffered flits, and each reservation bit must equal the number of flits for that channel across the queue and its existing VC buffer.",
+  "induction_gap": "At NUM_VC=8, choose vc_valid=8'hff, occupancy=32'd8, current_vc=32'd0, window_open=1, q_count=0, q_head=q_tail=0, q_slot=0 and q_reserved=8'h00. Initialize the queue arrays to zero. Both parent clauses and the existing assertion hold. With in_valid=0 and out_ready=0, every register remains unchanged indefinitely, including the service slot because the queue is empty. Then set in_valid=1, in_last=0 and out_ready=0. Channel zero appears unreserved, so in_ready=1 and the queue accepts a flit. No dispatch or output transfer occurs on that edge; occupancy becomes 9 while window_open remains set, violating the existing assertion in the successor state. The reservation-conservation facts exclude this unreachable starting state.",
+  "why_parent_insufficient": "The old occupancy equality describes only VC-buffered flits and is no longer inductive while the ingress queue holds work. Even when both old clauses happen to hold, neither relates reservations to the actual VC buffers. Consequently, they permit a free reservation bit for an occupied channel and cannot prevent an extra admission beyond the occupancy limit.",
+  "patch": "+ module vc_calendar_ingress #(\n+     parameter DEPTH = 5, NUM_VC = 8,\n+     parameter PW = $clog2(DEPTH), CW = $clog2(DEPTH+1),\n+     parameter SW = (NUM_VC > 1) ? $clog2(NUM_VC) : 1\n+ ) (\n+     input wire clk, rst_n,\n+     input wire s_valid, s_last,\n+     input wire [31:0] s_data, s_route,\n+     output wire s_ready,\n+     input wire [NUM_VC-1:0] released,\n+     output wire m_valid, m_last,\n+     output wire [31:0] m_data, m_route,\n+     output reg [PW-1:0] head, tail,\n+     output reg [CW-1:0] count,\n+     output reg [SW-1:0] slot,\n+     output reg [NUM_VC-1:0] reserved,\n+     output wire [DEPTH-1:0] active,\n+     output wire [DEPTH*32-1:0] tags\n+ );\n+     reg [31:0] data [0:DEPTH-1];\n+     reg [31:0] route [0:DEPTH-1];\n+     reg [DEPTH-1:0] last;\n+     wire push;\n+     integer i;\n+     assign push = s_valid && s_ready;\n+     assign s_ready = (count < DEPTH) && (s_route < NUM_VC)\n+                    && (!reserved[s_route] || released[s_route]);\n+     assign m_valid = (count != 0) && (route[head] == slot);\n+     assign m_data = data[head];\n+     assign m_route = route[head];\n+     assign m_last = last[head];\n+     genvar e;\n+     generate for (e = 0; e < DEPTH; e = e + 1) begin : entries\n+         assign active[e] = ((e >= head) ? (e-head) : (e+DEPTH-head)) < count;\n+         assign tags[e*32 +: 32] = route[e];\n+     end endgenerate\n+     initial begin\n+         head = {PW{1'b0}}; tail = {PW{1'b0}};\n+         count = {CW{1'b0}}; slot = {SW{1'b0}};\n+         reserved = {NUM_VC{1'b0}};\n+         for (i = 0; i < DEPTH; i = i + 1) begin\n+             data[i] = 32'd0; route[i] = 32'd0; last[i] = 1'b0;\n+         end\n+     end\n+     always @(posedge clk or negedge rst_n) begin\n+         if (!rst_n) begin\n+             head <= {PW{1'b0}}; tail <= {PW{1'b0}};\n+             count <= {CW{1'b0}}; slot <= {SW{1'b0}};\n+             reserved <= {NUM_VC{1'b0}};\n+             for (i = 0; i < DEPTH; i = i + 1) begin\n+                 data[i] <= 32'd0; route[i] <= 32'd0; last[i] <= 1'b0;\n+             end\n+         end else begin\n+             count <= count + push - m_valid;\n+             if (count != 0)\n+                 slot <= (slot == NUM_VC-1) ? {SW{1'b0}} : slot + 1'b1;\n+             for (i = 0; i < NUM_VC; i = i + 1) begin\n+                 if (released[i]) reserved[i] <= 1'b0;\n+                 if (push && s_route == i) reserved[i] <= 1'b1;\n+             end\n+             if (push) begin\n+                 data[tail] <= s_data; route[tail] <= s_route; last[tail] <= s_last;\n+                 tail <= (tail == DEPTH-1) ? {PW{1'b0}} : tail + 1'b1;\n+             end\n+             if (m_valid)\n+                 head <= (head == DEPTH-1) ? {PW{1'b0}} : head + 1'b1;\n+         end\n+     end\n+ endmodule\n+\n@@ localparam [31:0] VC_LIMIT = NUM_VC; @@\n+     localparam INGRESS_DEPTH = 5;\n+     localparam QPW = $clog2(INGRESS_DEPTH), QCW = $clog2(INGRESS_DEPTH+1);\n+     localparam SLOT_W = (NUM_VC > 32'd1) ? $clog2(NUM_VC) : 1;\n@@ wire [31:0] pop_sum [0:NUM_VC]; @@\n+     wire q_ready, q_dispatch, q_last;\n+     wire [31:0] q_data, q_route;\n+     wire [QPW-1:0] q_head, q_tail;\n+     wire [QCW-1:0] q_count;\n+     wire [SLOT_W-1:0] q_slot;\n+     wire [NUM_VC-32'd1:0] q_reserved;\n+     wire [INGRESS_DEPTH-1:0] q_active;\n+     wire [INGRESS_DEPTH*32-1:0] q_tags;\n+     vc_calendar_ingress #(.DEPTH(INGRESS_DEPTH), .NUM_VC(NUM_VC)) ingress (\n+         .clk(clk), .rst_n(rst_n),\n+         .s_valid(in_valid && route_ok), .s_last(in_last),\n+         .s_data(in_data), .s_route(selected_vc), .s_ready(q_ready),\n+         .released(pop), .m_valid(q_dispatch), .m_last(q_last),\n+         .m_data(q_data), .m_route(q_route),\n+         .head(q_head), .tail(q_tail), .count(q_count), .slot(q_slot),\n+         .reserved(q_reserved), .active(q_active), .tags(q_tags)\n+     );\n@@ assign route_ok = selected_vc < VC_LIMIT; @@\n-     assign in_ready = route_ok\n-                     ? (!vc_valid[selected_vc] || out_ready[selected_vc])\n-                     : 1'b0;\n+     assign in_ready = route_ok && q_ready;\n@@ if (pop[g]) @@\n@@ vc_valid[g] <= 1'b0; @@\n-                     // Replacement is permitted only when the old flit transfers.\n-                     if (take && selected_vc == CHANNEL_ID) begin\n+                     // Dispatch consumes an already reserved destination buffer.\n+                     if (q_dispatch && q_route == CHANNEL_ID) begin\n=                         vc_valid[g] <= 1'b1;\n-                         vc_last[g] <= in_last;\n+                         vc_last[g] <= q_last;\n-                         vc_data[g] <= in_data;\n+                         vc_data[g] <= q_data;",
+  "dispositions": [
+   {
+    "reason": "Occupancy now includes accepted flits awaiting calendar dispatch.",
+    "status": "superseded",
+    "clause": "occupancy == buffered_count",
+    "replaced_by": [
+     "occupancy == buffered_count + q_count"
+    ]
+   },
+   {
+    "reason": "Routing context is still captured only from an accepted, valid header.",
+    "status": "kept",
+    "clause": "current_vc < VC_LIMIT",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "popped_count",
+    "held": "buffered_count + q_count",
+    "inputs": [
+     {
+      "offer": "in_valid",
+      "ready": "in_ready"
+     }
+    ],
+    "flush": "",
+    "name": "packet flits through calendar ingress and VC buffers"
+   }
+  ],
+  "invariants": [
+   "occupancy == buffered_count + q_count",
+   "current_vc < VC_LIMIT",
+   "q_count <= 3'd5",
+   "q_head < 3'd5",
+   "q_tail < 3'd5",
+   "q_tail == ((({1'b0, q_head} + {1'b0, q_count}) >= 4'd5) ? ({1'b0, q_head} + {1'b0, q_count} - 4'd5) : ({1'b0, q_head} + {1'b0, q_count}))",
+   "!q_active[0] || (q_tags[0*32 +: 32] < VC_LIMIT)",
+   "!q_active[1] || (q_tags[1*32 +: 32] < VC_LIMIT)",
+   "!q_active[2] || (q_tags[2*32 +: 32] < VC_LIMIT)",
+   "!q_active[3] || (q_tags[3*32 +: 32] < VC_LIMIT)",
+   "!q_active[4] || (q_tags[4*32 +: 32] < VC_LIMIT)",
+   "((vc_valid[0] ? 32'd1 : 32'd0) + ((q_active[0] && q_tags[0*32 +: 32] == 0) ? 32'd1 : 32'd0) + ((q_active[1] && q_tags[1*32 +: 32] == 0) ? 32'd1 : 32'd0) + ((q_active[2] && q_tags[2*32 +: 32] == 0) ? 32'd1 : 32'd0) + ((q_active[3] && q_tags[3*32 +: 32] == 0) ? 32'd1 : 32'd0) + ((q_active[4] && q_tags[4*32 +: 32] == 0) ? 32'd1 : 32'd0)) == (q_reserved[0] ? 32'd1 : 32'd0)",
+   "((vc_valid[1] ? 32'd1 : 32'd0) + ((q_active[0] && q_tags[0*32 +: 32] == 1) ? 32'd1 : 32'd0) + ((q_active[1] && q_tags[1*32 +: 32] == 1) ? 32'd1 : 32'd0) + ((q_active[2] && q_tags[2*32 +: 32] == 1) ? 32'd1 : 32'd0) + ((q_active[3] && q_tags[3*32 +: 32] == 1) ? 32'd1 : 32'd0) + ((q_active[4] && q_tags[4*32 +: 32] == 1) ? 32'd1 : 32'd0)) == (q_reserved[1] ? 32'd1 : 32'd0)",
+   "((vc_valid[2] ? 32'd1 : 32'd0) + ((q_active[0] && q_tags[0*32 +: 32] == 2) ? 32'd1 : 32'd0) + ((q_active[1] && q_tags[1*32 +: 32] == 2) ? 32'd1 : 32'd0) + ((q_active[2] && q_tags[2*32 +: 32] == 2) ? 32'd1 : 32'd0) + ((q_active[3] && q_tags[3*32 +: 32] == 2) ? 32'd1 : 32'd0) + ((q_active[4] && q_tags[4*32 +: 32] == 2) ? 32'd1 : 32'd0)) == (q_reserved[2] ? 32'd1 : 32'd0)",
+   "((vc_valid[3] ? 32'd1 : 32'd0) + ((q_active[0] && q_tags[0*32 +: 32] == 3) ? 32'd1 : 32'd0) + ((q_active[1] && q_tags[1*32 +: 32] == 3) ? 32'd1 : 32'd0) + ((q_active[2] && q_tags[2*32 +: 32] == 3) ? 32'd1 : 32'd0) + ((q_active[3] && q_tags[3*32 +: 32] == 3) ? 32'd1 : 32'd0) + ((q_active[4] && q_tags[4*32 +: 32] == 3) ? 32'd1 : 32'd0)) == (q_reserved[3] ? 32'd1 : 32'd0)",
+   "((vc_valid[4] ? 32'd1 : 32'd0) + ((q_active[0] && q_tags[0*32 +: 32] == 4) ? 32'd1 : 32'd0) + ((q_active[1] && q_tags[1*32 +: 32] == 4) ? 32'd1 : 32'd0) + ((q_active[2] && q_tags[2*32 +: 32] == 4) ? 32'd1 : 32'd0) + ((q_active[3] && q_tags[3*32 +: 32] == 4) ? 32'd1 : 32'd0) + ((q_active[4] && q_tags[4*32 +: 32] == 4) ? 32'd1 : 32'd0)) == (q_reserved[4] ? 32'd1 : 32'd0)",
+   "((vc_valid[5] ? 32'd1 : 32'd0) + ((q_active[0] && q_tags[0*32 +: 32] == 5) ? 32'd1 : 32'd0) + ((q_active[1] && q_tags[1*32 +: 32] == 5) ? 32'd1 : 32'd0) + ((q_active[2] && q_tags[2*32 +: 32] == 5) ? 32'd1 : 32'd0) + ((q_active[3] && q_tags[3*32 +: 32] == 5) ? 32'd1 : 32'd0) + ((q_active[4] && q_tags[4*32 +: 32] == 5) ? 32'd1 : 32'd0)) == (q_reserved[5] ? 32'd1 : 32'd0)",
+   "((vc_valid[6] ? 32'd1 : 32'd0) + ((q_active[0] && q_tags[0*32 +: 32] == 6) ? 32'd1 : 32'd0) + ((q_active[1] && q_tags[1*32 +: 32] == 6) ? 32'd1 : 32'd0) + ((q_active[2] && q_tags[2*32 +: 32] == 6) ? 32'd1 : 32'd0) + ((q_active[3] && q_tags[3*32 +: 32] == 6) ? 32'd1 : 32'd0) + ((q_active[4] && q_tags[4*32 +: 32] == 6) ? 32'd1 : 32'd0)) == (q_reserved[6] ? 32'd1 : 32'd0)",
+   "((vc_valid[7] ? 32'd1 : 32'd0) + ((q_active[0] && q_tags[0*32 +: 32] == 7) ? 32'd1 : 32'd0) + ((q_active[1] && q_tags[1*32 +: 32] == 7) ? 32'd1 : 32'd0) + ((q_active[2] && q_tags[2*32 +: 32] == 7) ? 32'd1 : 32'd0) + ((q_active[3] && q_tags[3*32 +: 32] == 7) ? 32'd1 : 32'd0) + ((q_active[4] && q_tags[4*32 +: 32] == 7) ? 32'd1 : 32'd0)) == (q_reserved[7] ? 32'd1 : 32'd0)"
+  ],
+  "invariants_compact": [
+   "occupancy == buffered_count + q_count",
+   "current_vc < VC_LIMIT",
+   "q_count <= 3'd5",
+   "q_head < 3'd5",
+   "q_tail < 3'd5",
+   "q_tail == ((({1'b0, q_head} + {1'b0, q_count}) >= 4'd5) ? ({1'b0, q_head} + {1'b0, q_count} - 4'd5) : ({1'b0, q_head} + {1'b0, q_count}))",
+   "forall k in 0..4: !q_active[k] || (q_tags[k*32 +: 32] < VC_LIMIT)",
+   "forall k in 0..7: ((vc_valid[k] ? 32'd1 : 32'd0) + ((q_active[0] && q_tags[0*32 +: 32] == k) ? 32'd1 : 32'd0) + ((q_active[1] && q_tags[1*32 +: 32] == k) ? 32'd1 : 32'd0) + ((q_active[2] && q_tags[2*32 +: 32] == k) ? 32'd1 : 32'd0) + ((q_active[3] && q_tags[3*32 +: 32] == k) ? 32'd1 : 32'd0) + ((q_active[4] && q_tags[4*32 +: 32] == k) ? 32'd1 : 32'd0)) == (q_reserved[k] ? 32'd1 : 32'd0)"
+  ],
+  "child_verilog": "module vc_calendar_ingress #(\n    parameter DEPTH = 5, NUM_VC = 8,\n    parameter PW = $clog2(DEPTH), CW = $clog2(DEPTH+1),\n    parameter SW = (NUM_VC > 1) ? $clog2(NUM_VC) : 1\n) (\n    input wire clk, rst_n,\n    input wire s_valid, s_last,\n    input wire [31:0] s_data, s_route,\n    output wire s_ready,\n    input wire [NUM_VC-1:0] released,\n    output wire m_valid, m_last,\n    output wire [31:0] m_data, m_route,\n    output reg [PW-1:0] head, tail,\n    output reg [CW-1:0] count,\n    output reg [SW-1:0] slot,\n    output reg [NUM_VC-1:0] reserved,\n    output wire [DEPTH-1:0] active,\n    output wire [DEPTH*32-1:0] tags\n);\n    reg [31:0] data [0:DEPTH-1];\n    reg [31:0] route [0:DEPTH-1];\n    reg [DEPTH-1:0] last;\n    wire push;\n    integer i;\n    assign push = s_valid && s_ready;\n    assign s_ready = (count < DEPTH) && (s_route < NUM_VC)\n                   && (!reserved[s_route] || released[s_route]);\n    assign m_valid = (count != 0) && (route[head] == slot);\n    assign m_data = data[head];\n    assign m_route = route[head];\n    assign m_last = last[head];\n    genvar e;\n    generate for (e = 0; e < DEPTH; e = e + 1) begin : entries\n        assign active[e] = ((e >= head) ? (e-head) : (e+DEPTH-head)) < count;\n        assign tags[e*32 +: 32] = route[e];\n    end endgenerate\n    initial begin\n        head = {PW{1'b0}}; tail = {PW{1'b0}};\n        count = {CW{1'b0}}; slot = {SW{1'b0}};\n        reserved = {NUM_VC{1'b0}};\n        for (i = 0; i < DEPTH; i = i + 1) begin\n            data[i] = 32'd0; route[i] = 32'd0; last[i] = 1'b0;\n        end\n    end\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            head <= {PW{1'b0}}; tail <= {PW{1'b0}};\n            count <= {CW{1'b0}}; slot <= {SW{1'b0}};\n            reserved <= {NUM_VC{1'b0}};\n            for (i = 0; i < DEPTH; i = i + 1) begin\n                data[i] <= 32'd0; route[i] <= 32'd0; last[i] <= 1'b0;\n            end\n        end else begin\n            count <= count + push - m_valid;\n            if (count != 0)\n                slot <= (slot == NUM_VC-1) ? {SW{1'b0}} : slot + 1'b1;\n            for (i = 0; i < NUM_VC; i = i + 1) begin\n                if (released[i]) reserved[i] <= 1'b0;\n                if (push && s_route == i) reserved[i] <= 1'b1;\n            end\n            if (push) begin\n                data[tail] <= s_data; route[tail] <= s_route; last[tail] <= s_last;\n                tail <= (tail == DEPTH-1) ? {PW{1'b0}} : tail + 1'b1;\n            end\n            if (m_valid)\n                head <= (head == DEPTH-1) ? {PW{1'b0}} : head + 1'b1;\n        end\n    end\nendmodule\n\nmodule packet_vc_demux #(\n    parameter [31:0] NUM_VC = 32'd8\n) (\n    input  wire clk,\n    input  wire rst_n,\n    input  wire in_valid,\n    output wire in_ready,\n    input  wire [31:0] in_data,\n    input  wire [31:0] in_vc,\n    input  wire in_last,\n    output wire [NUM_VC-32'd1:0] out_valid,\n    input  wire [NUM_VC-32'd1:0] out_ready,\n    output wire [NUM_VC*32'd32-32'd1:0] out_data,\n    output wire [NUM_VC-32'd1:0] out_last,\n    output wire [31:0] out_occupancy\n);\n    localparam [31:0] VC_LIMIT = NUM_VC;\n    localparam INGRESS_DEPTH = 5;\n    localparam QPW = $clog2(INGRESS_DEPTH), QCW = $clog2(INGRESS_DEPTH+1);\n    localparam SLOT_W = (NUM_VC > 32'd1) ? $clog2(NUM_VC) : 1;\n\n    // One independently drained, one-flit buffer per virtual channel.\n    reg [NUM_VC-32'd1:0] vc_valid;\n    reg [NUM_VC-32'd1:0] vc_last;\n    reg [31:0] vc_data [0:NUM_VC-32'd1];\n    reg [31:0] occupancy;\n    reg [31:0] current_vc;\n\n    // Q: accept a non-final header. R: accept the packet's final flit.\n    // This register also preserves routing context between those events.\n    reg window_open;\n\n    wire [31:0] selected_vc;\n    wire route_ok;\n    wire take;\n    wire [NUM_VC-32'd1:0] pop;\n    wire [31:0] buffered_count;\n    wire [31:0] popped_count;\n    wire [31:0] valid_sum [0:NUM_VC];\n    wire [31:0] pop_sum [0:NUM_VC];\n    wire q_ready, q_dispatch, q_last;\n    wire [31:0] q_data, q_route;\n    wire [QPW-1:0] q_head, q_tail;\n    wire [QCW-1:0] q_count;\n    wire [SLOT_W-1:0] q_slot;\n    wire [NUM_VC-32'd1:0] q_reserved;\n    wire [INGRESS_DEPTH-1:0] q_active;\n    wire [INGRESS_DEPTH*32-1:0] q_tags;\n    vc_calendar_ingress #(.DEPTH(INGRESS_DEPTH), .NUM_VC(NUM_VC)) ingress (\n        .clk(clk), .rst_n(rst_n),\n        .s_valid(in_valid && route_ok), .s_last(in_last),\n        .s_data(in_data), .s_route(selected_vc), .s_ready(q_ready),\n        .released(pop), .m_valid(q_dispatch), .m_last(q_last),\n        .m_data(q_data), .m_route(q_route),\n        .head(q_head), .tail(q_tail), .count(q_count), .slot(q_slot),\n        .reserved(q_reserved), .active(q_active), .tags(q_tags)\n    );\n\n    assign selected_vc = window_open ? current_vc : in_vc;\n    assign route_ok = selected_vc < VC_LIMIT;\n    assign in_ready = route_ok && q_ready;\n    assign take = in_valid && in_ready;\n    assign out_valid = vc_valid;\n    assign out_last = vc_last;\n    assign pop = vc_valid & out_ready;\n    assign out_occupancy = occupancy;\n\n    assign valid_sum[0] = 32'd0;\n    assign pop_sum[0] = 32'd0;\n    assign buffered_count = valid_sum[NUM_VC];\n    assign popped_count = pop_sum[NUM_VC];\n\n    genvar g;\n    generate\n        for (g = 0; g < NUM_VC; g = g + 1) begin : channels\n            localparam [31:0] CHANNEL_ID = g;\n\n            assign valid_sum[g+1] = valid_sum[g]\n                                  + (vc_valid[g] ? 32'd1 : 32'd0);\n            assign pop_sum[g+1] = pop_sum[g]\n                                + (pop[g] ? 32'd1 : 32'd0);\n            assign out_data[g*32 +: 32] = vc_data[g];\n\n            initial begin\n                vc_valid[g] = 1'b0;\n                vc_last[g] = 1'b0;\n                vc_data[g] = 32'd0;\n            end\n\n            always @(posedge clk or negedge rst_n) begin\n                if (!rst_n) begin\n                    vc_valid[g] <= 1'b0;\n                    vc_last[g] <= 1'b0;\n                    vc_data[g] <= 32'd0;\n                end else begin\n                    if (pop[g])\n                        vc_valid[g] <= 1'b0;\n                    // Dispatch consumes an already reserved destination buffer.\n                    if (q_dispatch && q_route == CHANNEL_ID) begin\n                        vc_valid[g] <= 1'b1;\n                        vc_last[g] <= q_last;\n                        vc_data[g] <= q_data;\n                    end\n                end\n            end\n        end\n    endgenerate\n\n    initial begin\n        occupancy = 32'd0;\n        current_vc = 32'd0;\n        window_open = 1'b0;\n    end\n\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            occupancy <= 32'd0;\n            current_vc <= 32'd0;\n            window_open <= 1'b0;\n        end else begin\n            occupancy <= occupancy + (take ? 32'd1 : 32'd0)\n                                     - popped_count;\n            if (take) begin\n                if (!window_open)\n                    current_vc <= in_vc;\n                window_open <= !in_last;\n            end\n        end\n    end\n\n    always @(posedge clk)\n        if (window_open)\n            assert (occupancy <= VC_LIMIT);\nendmodule\n",
+  "new_inputs": [],
+  "parent_state_bits": 337,
+  "child_state_bits": 682,
+  "state_grew": true,
+  "new_identifiers": [
+   "CW",
+   "DEPTH",
+   "INGRESS_DEPTH",
+   "PW",
+   "QCW",
+   "QPW",
+   "SLOT_W",
+   "SW",
+   "active",
+   "clog2",
+   "count",
+   "data",
+   "e",
+   "entries",
+   "head",
+   "i",
+   "ingress",
+   "last",
+   "m_data",
+   "m_last",
+   "m_route",
+   "m_valid",
+   "push",
+   "q_active",
+   "q_count",
+   "q_data",
+   "q_dispatch",
+   "q_head",
+   "q_last",
+   "q_ready",
+   "q_reserved",
+   "q_route",
+   "q_slot",
+   "q_tags",
+   "q_tail",
+   "released",
+   "reserved",
+   "route",
+   "s_data",
+   "s_last",
+   "s_ready",
+   "s_route",
+   "s_valid",
+   "slot",
+   "tags",
+   "tail",
+   "vc_calendar_ingress"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2026-12-31_19h43m50s_t006_d0_007_604bd2",
+  "nothing_lost": {
+   "result": "error",
+   "depth": 48,
+   "seconds": 1.0,
+   "reset": "(!rst_n)",
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": "SBY 19:48:58 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 19:48:58 [job] summary: engine_0 (smtbmc yices) did not return a status\nSBY 19:48:58 [job] summary: engine_0 did not produce any traces\nSBY 19:48:58 [job] summary: engine_1 (abc bmc3) did not return a status\nSBY 19:48:58 [job] summary: engine_1 did not produce any traces\nSBY 19:48:58 [job] DONE (ERROR, rc=16)",
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h43m50s_t006_d0_007_604bd2/nothing_lost/nothing_lost_bmc_11657eaa/job"
+  },
+  "freeze_check": {
+   "result": "never_moved",
+   "moved": 0,
+   "still": 0,
+   "last_move": -1,
+   "always_ready_moved": 0,
+   "channels": [
+    {
+     "name": "in",
+     "valid": "in_valid",
+     "ready": "in_ready",
+     "side": "in"
+    },
+    {
+     "name": "out",
+     "valid": "out_valid",
+     "ready": "out_ready",
+     "side": "out"
+    }
+   ]
+  },
+  "grade_wall_s": 353.23,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 50.20859925000059,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h43m50s_t006_d0_007_604bd2/with/packet_vc_demux_prove_d31a4dc0/job",
+      "log_excerpt": "SBY 19:49:03 [job] engine_0.induction: ##   0:00:04  Temporal induction successful.\nSBY 19:49:03 [job] engine_0.induction: ##   0:00:04  Status: passed\nSBY 19:49:03 [job] engine_0.induction: finished (returncode=0)\nSBY 19:49:03 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY 19:49:04 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 7..\nSBY 19:49:04 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 7..\nSBY 19:49:05 [job] engine_0.basecase: ##   0:00:06  Checking assumptions in step 8..\nSBY 19:49:05 [job] engine_0.basecase: ##   0:00:06  Checking assertions in step 8..\nSBY 19:49:09 [job] engine_0.basecase: ##   0:00:09  Checking assumptions in step 9..\nSBY 19:49:09 [job] engine_0.basecase: ##   0:00:09  Checking assertions in step 9..\nSBY 19:49:12 [job] engine_0.basecase: ##   0:00:13  Checking assumptions in step 10..\nSBY 19:49:12 [job] engine_0.basecase: ##   0:00:13  Checking assertions in step 10..\nSBY 19:49:15 [job] engine_0.basecase: ##   0:00:16  Checking assumptions in step 11..\nSBY 19:49:15 [job] engine_0.basecase: ##   0:00:16  Checking assertions in step 11..\nSBY 19:49:19 [job] engine_0.basecase: ##   0:00:20  Checking assumptions in step 12..\nSBY 19:49:19 [job] engine_0.basecase: ##   0:00:20  Checking assertions in step 12..\nSBY 19:49:22 [job] engine_0.basecase: ##   0:00:23  Checking assumptions in step 13..\nSBY 19:49:22 [job] engine_0.basecase: ##   0:00:23  Checking assertions in step 13..\nSBY 19:49:26 [job] engine_0.basecase: ##   0:00:27  Checking assumptions in step 14..\nSBY 19:49:27 [job] engine_0.basecase: ##   0:00:27  Checking assertions in step 14..\nSBY 19:49:29 [job] engine_0.basecase: ##   0:00:30  Checking assumptions in step 15..\nSBY 19:49:30 [job] engine_0.basecase: ##   0:00:30  Checking assertions in step 15..\nSBY 19:49:34 [job] engine_0.basecase: ##   0:00:35  Checking assumptions in step 16..\nSBY 19:49:34 [job] engine_0.basecase: ##   0:00:35  Checking assertions in step 16..\nSBY 19:49:38 [job] engine_0.basecase: ##   0:00:39  Checking assumptions in step 17..\nSBY 19:49:38 [job] engine_0.basecase: ##   0:00:39  Checking assertions in step 17..\nSBY 19:49:41 [job] engine_0.basecase: ##   0:00:42  Checking assumptions in step 18..\nSBY 19:49:41 [job] engine_0.basecase: ##   0:00:42  Checking assertions in step 18..\nSBY 19:49:45 [job] engine_0.basecase: ##   0:00:46  Checking assumptions in step 19..\nSBY 19:49:45 [job] engine_0.basecase: ##   0:00:46  Checking assertions in step 19..\nSBY 19:49:48 [job] engine_0.basecase: ##   0:00:49  Status: passed\nSBY 19:49:48 [job] engine_0.basecase: finished (returncode=0)\nSBY 19:49:48 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 19:49:48 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:50 (50)\nSBY 19:49:48 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:52 (52)\nSBY 19:49:48 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 19:49:48 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 19:49:48 [job] summary: engine_0 did not produce any traces\nSBY 19:49:48 [job] summary: successful proof by k-induction.\nSBY 19:49:48 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h43m50s_t006_d0_007_604bd2/with/packet_vc_demux_prove_d31a4dc0/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.831964109999717,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h43m50s_t006_d0_007_604bd2/with/packet_vc_demux_cover_89746cbe/job",
+      "log_excerpt": "SBY 19:49:49 [job] engine_0: ##   0:00:00  Reached cover statement in step 1 at packet_vc_demux: packet_vc_demux.sv:231.5-231.47 (_witness_.check_cover_packet_vc_demux_sv_231_260)\nSBY 19:49:49 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace0.vcd\nSBY 19:49:49 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace0_tb.v\nSBY 19:49:49 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace0.smtc\nSBY 19:49:49 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace0.yw\nSBY 19:49:49 [job] engine_0: ##   0:00:00  Checking cover reachability in step 1..\nSBY 19:49:49 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 19:49:49 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at packet_vc_demux: packet_vc_demux.sv:228.5-228.24 (_witness_.check_cover_packet_vc_demux_sv_228_253)\nSBY 19:49:49 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at packet_vc_demux: packet_vc_demux.sv:229.5-229.46 (_witness_.check_cover_packet_vc_demux_sv_229_254)\nSBY 19:49:49 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY 19:49:49 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY 19:49:49 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY 19:49:49 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY 19:49:49 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 19:49:49 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY 19:49:49 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY 19:49:49 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY 19:49:49 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY 19:49:49 [job] engine_0: ##   0:00:00  Checking cover reachability in step 7..\nSBY 19:49:49 [job] engine_0: ##   0:00:00  Checking cover reachability in step 8..\nSBY 19:49:49 [job] engine_0: ##   0:00:00  Checking cover reachability in step 9..\nSBY 19:49:49 [job] engine_0: ##   0:00:00  Reached cover statement in step 9 at packet_vc_demux: packet_vc_demux.sv:230.5-230.49 (_witness_.check_cover_packet_vc_demux_sv_230_257)\nSBY 19:49:49 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY 19:49:49 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY 19:49:49 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY 19:49:49 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY 19:49:49 [job] engine_0: ##   0:00:00  Status: passed\nSBY 19:49:49 [job] engine_0: finished (returncode=0)\nSBY 19:49:49 [job] engine_0: Status returned by engine: pass\nSBY 19:49:49 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 19:49:49 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 19:49:49 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY 19:49:49 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 19:49:49 [job] summary:   reached cover statement packet_vc_demux._witness_.check_cover_packet_vc_demux_sv_231_260 at packet_vc_demux.sv:231.5-231.47 step 1\nSBY 19:49:49 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 19:49:49 [job] summary:   reached cover statement packet_vc_demux._witness_.check_cover_packet_vc_demux_sv_228_253 at packet_vc_demux.sv:228.5-228.24 step 2\nSBY 19:49:49 [job] summary:   reached cover statement packet_vc_demux._witness_.check_cover_packet_vc_demux_sv_229_254 at packet_vc_demux.sv:229.5-229.46 step 2\nSBY 19:49:49 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY 19:49:49 [job] summary:   reached cover statement packet_vc_demux._witness_.check_cover_packet_vc_demux_sv_230_257 at packet_vc_demux.sv:230.5-230.49 step 9\nSBY 19:49:49 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h43m50s_t006_d0_007_604bd2/with/packet_vc_demux_cover_89746cbe/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h43m50s_t006_d0_007_604bd2/with/packet_vc_demux_cover_89746cbe/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h43m50s_t006_d0_007_604bd2/with/packet_vc_demux_cover_89746cbe/job/engine_0/trace2.vcd"
+      ],
+      "reached_covers": [
+       "window_open",
+       "window_open && occupancy == 32'd1",
+       "window_open && occupancy == VC_LIMIT",
+       "!window_open && occupancy == 32'd0"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    clk = 1\n    current_vc = 32'h00000000\n    in_data = 32'h00000000\n    in_last = 0\n    in_ready = 1\n    in_valid = 0\n    in_vc = 32'h00000000\n    active = 5'h00\n    clk = 1\n    count = 3'h0\n    data<0> = 32'h00000000\n    data<1> = 32'h00000000\n    data<2> = 32'h00000000\n    data<3> = 32'h00000000\n    data<4> = 32'h00000000\n    head = 3'h0\n    last = 5'h00\n    m_data = 32'h00000000\n    m_last = 0\n    m_route = 32'h00000000\n    m_valid = 0\n    push = 0\n    released = 8'h00\n    reserved = 8'h00\n    route<0> = 32'h00000000\n    route<1> = 32'h00000000\n    route<2> = 32'h00000000\n    route<3> = 32'h00000000\n    route<4> = 32'h00000000\n    rst_n = 0\n    s_data = 32'h00000000\n    s_last = 0\n    s_ready = 1\n    s_route = 32'h00000000\n    s_valid = 0\n    slot = 3'h0\n    tags = 160'h0000000000000000000000000000000000000000\n    tail = 3'h0\n    occupancy = 32'h00000000\n    out_data = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    out_last = 8'h00\n    out_occupancy = 32'h00000000\n    out_ready = 8'h00\n    out_valid = 8'h00\n    pop = 8'h00\n    pop_sum<0> = 32'h00000000\n    pop_sum<1> = 2'h0\n    pop_sum<2> = 3'h0\n    pop_sum<3> = 4'h0\n    pop_sum<4> = 5'h00\n    pop_sum<5> = 6'h00\n    pop_sum<6> = 7'h00\n    pop_sum<7> = 8'h00\n    pop_sum<8> = 9'h000\n    popped_count = 9'h000\n    q_active = 5'h00\n    q_count = 3'h0\n    q_data = 32'h00000000\n    q_dispatch = 0\n    q_head = 3'h0\n    q_last = 0\n    q_ready = 1\n    q_reserved = 8'h00\n    q_route = 32'h00000000\n    q_slot = 3'h0\n    q_tags = 160'h0000000000000000000000000000000000000000\n    q_tail = 3'h0\n    route_ok = 1\n    rst_n = 0\n    selected_vc = 32'h00000000\n    take = 0\n    valid_sum<0> = 32'h00000000\n    vc_data<0> = 32'h00000000\n    vc_data<1> = 32'h00000000\n    vc_data<2> = 32'h00000000\n    vc_data<3> = 32'h00000000\n    vc_data<4> = 32'h00000000\n    vc_data<5> = 32'h00000000\n    vc_data<6> = 32'h00000000\n    vc_data<7> = 32'h00000000\n    vc_last = 8'h00\n    vc_valid = 8'h00\n    window_open = 0\n  At cover reached (step 2):\n    clk = 1\n    current_vc = 32'h00000000\n    in_data = 32'h00000000\n    in_last = 0\n    in_ready = 1\n    in_valid = 0\n    in_vc = 32'h00000000\n    active = 5'h00\n    clk = 1\n    count = 3'h0\n    data<0> = 32'h00000000\n    data<1> = 32'h00000000\n    data<2> = 32'h00000000\n    data<3> = 32'h00000000\n    data<4> = 32'h00000000\n    head = 3'h0\n    last = 5'h00\n    m_data = 32'h00000000\n    m_last = 0\n    m_route = 32'h00000000\n    m_valid = 0\n    push = 0\n    released = 8'h00\n    reserved = 8'h00\n    route<0> = 32'h00000000\n    route<1> = 32'h00000000\n    route<2> = 32'h00000000\n    route<3> = 32'h00000000\n    route<4> = 32'h00000000\n    rst_n = 0\n    s_data = 32'h00000000\n    s_last = 0\n    s_ready = 1\n    s_route = 32'h00000000\n    s_valid = 0\n    slot = 3'h0\n    tags = 160'h0000000000000000000000000000000000000000\n    tail = 3'h0\n    occupancy = 32'h00000000\n    out_data = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    out_last = 8'h00\n    out_occupancy = 32'h00000000\n    out_ready = 8'h00\n    out_valid = 8'h00\n    pop = 8'h00\n    pop_sum<0> = 32'h00000000\n    pop_sum<1> = 2'h0\n    pop_sum<2> = 3'h0\n    pop_sum<3> = 4'h0\n    pop_sum<4> = 5'h00\n    pop_sum<5> = 6'h00\n    pop_sum<6> = 7'h00\n    pop_sum<7> = 8'h00\n    pop_sum<8> = 9'h000\n    popped_count = 9'h000\n    q_active = 5'h00\n    q_count = 3'h0\n    q_data = 32'h00000000\n    q_dispatch = 0\n    q_head = 3'h0\n    q_last = 0\n    q_ready = 1\n    q_reserved = 8'h00\n    q_route = 32'h00000000\n    q_slot = 3'h0\n    q_tags = 160'h0000000000000000000000000000000000000000\n    q_tail = 3'h0\n    route_ok = 1\n    rst_n = 0\n    selected_vc = 32'h00000000\n    take = 0\n    valid_sum<0> = 32'h00000000\n    vc_data<0> = 32'h00000000\n    vc_data<1> = 32'h00000000\n    vc_data<2> = 32'h00000000\n    vc_data<3> = 32'h00000000\n    vc_data<4> = 32'h00000000\n    vc_data<5> = 32'h00000000\n    vc_data<6> = 32'h00000000\n    vc_data<7> = 32'h00000000\n    vc_last = 8'h00\n    vc_valid = 8'h00\n    window_open = 0",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h43m50s_t006_d0_007_604bd2/with/packet_vc_demux_cover_89746cbe/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 1,
+    "reason": "prove run hit sby timeout (300s)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 301.8683700149995,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h43m50s_t006_d0_007_604bd2/without/packet_vc_demux_prove_8d554b15/job",
+      "log_excerpt": "SBY 19:49:50 [job] engine_0.induction: ##   0:00:00  Trying induction in step 9..\nSBY 19:49:50 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY 19:49:50 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY 19:49:50 [job] engine_0.induction: ##   0:00:00  Trying induction in step 8..\nSBY 19:49:50 [job] engine_0.induction: ##   0:00:00  Trying induction in step 7..\nSBY 19:49:50 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY 19:49:50 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY 19:49:50 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY 19:49:50 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY 19:49:50 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY 19:49:50 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY 19:49:50 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY 19:49:50 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 19:49:50 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY 19:49:50 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 9..\nSBY 19:49:50 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 19:49:50 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 19:49:50 [job] engine_0.induction: ##   0:00:00  Assert failed in packet_vc_demux: packet_vc_demux.sv:203.13-203.43 (_witness_.check_assert_packet_vc_demux_sv_203_18)\nSBY 19:49:50 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 19:49:50 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 19:49:51 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 19:49:51 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 19:49:51 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY 19:49:51 [job] engine_0.induction: finished (returncode=1)\nSBY 19:49:51 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 19:49:51 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 10..\nSBY 19:49:51 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 10..\nSBY 19:49:54 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 11..\nSBY 19:49:54 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 11..\nSBY 19:50:23 [job] engine_0.basecase: ##   0:00:33  Checking assumptions in step 12..\nSBY 19:50:23 [job] engine_0.basecase: ##   0:00:33  Checking assertions in step 12..\nSBY 19:51:23 [job] engine_0.basecase: ##   0:01:33  waiting for solver (1 minute)\nSBY 19:54:51 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY 19:54:51 [job] engine_0.basecase: terminating process\nSBY 19:54:51 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY 19:54:51 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 19:54:51 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 19:54:51 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 19:54:51 [job] summary:   failed assertion packet_vc_demux._witness_.check_assert_packet_vc_demux_sv_203_18 at packet_vc_demux.sv:203.13-203.43\nSBY 19:54:51 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h43m50s_t006_d0_007_604bd2/without/packet_vc_demux_prove_8d554b15/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": "sby",
+      "notes": [
+       "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       203
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    clk = 1\n    current_vc = 32'h00000000\n    in_data = 32'h00000000\n    in_last = 0\n    in_ready = 1\n    in_valid = 0\n    in_vc = 32'h00000004\n    active = 5'h06\n    clk = 1\n    count = 3'h2\n    data<0> = 32'h00000000\n    data<1> = 32'h00000000\n    data<2> = 32'h00000000\n    data<3> = 32'h00000000\n    data<4> = 32'h00000000\n    head = 3'h6\n    last = 5'h00\n    m_data = 32'h00000000\n    m_last = 0\n    m_route = 32'h00000000\n    m_valid = 0\n    push = 0\n    released = 8'h00\n    reserved = 8'h01\n    route<0> = 32'h00000005\n    route<1> = 32'h00000000\n    route<2> = 32'h00000000\n    route<3> = 32'h00000000\n    route<4> = 32'h00000000\n    rst_n = 1\n    s_data = 32'h00000000\n    s_last = 0\n    s_ready = 1\n    s_route = 32'h00000004\n    s_valid = 0\n    slot = 3'h4\n    tags = 160'h0000000000000000000000000000000000000005\n    tail = 3'h4\n    occupancy = 32'h80000001\n    out_data = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    out_last = 8'h00\n    out_occupancy = 32'h80000001\n    out_ready = 8'h00\n    out_valid = 8'h00\n    pop = 8'h00\n    pop_sum<0> = 32'h00000000\n    pop_sum<1> = 2'h0\n    pop_sum<2> = 3'h0\n    pop_sum<3> = 4'h0\n    pop_sum<4> = 5'h00\n    pop_sum<5> = 6'h00\n    pop_sum<6> = 7'h00\n    pop_sum<7> = 8'h00\n    pop_sum<8> = 9'h000\n    popped_count = 9'h000\n    q_active = 5'h06\n    q_count = 3'h2\n    q_data = 32'h00000000\n    q_dispatch = 0\n    q_head = 3'h6\n    q_last = 0\n    q_ready = 1\n    q_reserved = 8'h01\n    q_route = 32'h00000000\n    q_slot = 3'h4\n    q_tags = 160'h0000000000000000000000000000000000000005\n    q_tail = 3'h4\n    route_ok = 1\n    rst_n = 1\n    selected_vc = 32'h00000004\n    take = 0\n    valid_sum<0> = 32'h00000000\n    vc_data<0> = 32'h00000000\n    vc_data<1> = 32'h00000000\n    vc_data<2> = 32'h00000000\n    vc_data<3> = 32'h00000000\n    vc_data<4> = 32'h00000000\n    vc_data<5> = 32'h00000000\n    vc_data<6> = 32'h00000000\n    vc_data<7> = 32'h00000000\n    vc_last = 8'h00\n    vc_valid = 8'h00\n    window_open = 0\n  At failure (step 21):\n    clk = 1\n    current_vc = 32'h00000000\n    in_data = 32'h00000000\n    in_last = 0\n    in_ready = 1\n    in_valid = 0\n    in_vc = 32'h00000000\n    active = 5'h00\n    clk = 1\n    count = 3'h0\n    data<0> = 32'h00000000\n    data<1> = 32'h00000000\n    data<2> = 32'h00000000\n    data<3> = 32'h00000000\n    data<4> = 32'h00000000\n    head = 3'h0\n    last = 5'h00\n    m_data = 32'h00000000\n    m_last = 0\n    m_route = 32'h00000000\n    m_valid = 0\n    push = 0\n    released = 8'h00\n    reserved = 8'h00\n    route<0> = 32'h00000000\n    route<1> = 32'h00000000\n    route<2> = 32'h00000000\n    route<3> = 32'h00000000\n    route<4> = 32'h00000000\n    rst_n = 0\n    s_data = 32'h00000000\n    s_last = 0\n    s_ready = 1\n    s_route = 32'h00000000\n    s_valid = 0\n    slot = 3'h0\n    tags = 160'h0000000000000000000000000000000000000000\n    tail = 3'h0\n    occupancy = 32'h00000000\n    out_data = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    out_last = 8'h00\n    out_occupancy = 32'h00000000\n    out_ready = 8'h00\n    out_valid = 8'h00\n    pop = 8'h00\n    pop_sum<0> = 32'h00000000\n    pop_sum<1> = 2'h0\n    pop_sum<2> = 3'h0\n    pop_sum<3> = 4'h0\n    pop_sum<4> = 5'h00\n    pop_sum<5> = 6'h00\n    pop_sum<6> = 7'h00\n    pop_sum<7> = 8'h00\n    pop_sum<8> = 9'h000\n    popped_count = 9'h000\n    q_active = 5'h00\n    q_count = 3'h0\n    q_data = 32'h00000000\n    q_dispatch = 0\n    q_head = 3'h0\n    q_last = 0\n    q_ready = 1\n    q_reserved = 8'h00\n    q_route = 32'h00000000\n    q_slot = 3'h0\n    q_tags = 160'h0000000000000000000000000000000000000000\n    q_tail = 3'h0\n    route_ok = 1\n    rst_n = 0\n    selected_vc = 32'h00000000\n    take = 0\n    valid_sum<0> = 32'h00000000\n    vc_data<0> = 32'h00000000\n    vc_data<1> = 32'h00000000\n    vc_data<2> = 32'h00000000\n    vc_data<3> = 32'h00000000\n    vc_data<4> = 32'h00000000\n    vc_data<5> = 32'h00000000\n    vc_data<6> = 32'h00000000\n    vc_data<7> = 32'h00000000\n    vc_last = 8'h00\n    vc_valid = 8'h00\n    window_open = 0",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h43m50s_t006_d0_007_604bd2/without/packet_vc_demux_prove_8d554b15/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "new_shapes": [
+   "! id [ N ] || ( id [ N * N + : N ] < id )",
+   "( ( id [ N ] ? N : N ) + ( ( id [ N ] && id [ N * N + : N ] == N ) ? N : N ) + ( ( id [ N ] && id [ N * N + : N ] == N ) ? N : N ) + ( ( id [ N ] && id [ N * N + : N ] == N ) ? N : N ) + ( ( id [ N ] && id [ N * N + : N ] == N ) ? N : N ) + ( ( id [ N ] && id [ N * N + : N ] == N ) ? N : N ) ) == ( id [ N ] ? N : N )",
+   "id < N",
+   "id <= N",
+   "id == ( ( ( id + id ) >= N ) ? ( id + id - N ) : ( id + id ) )",
+   "id == id + id"
+  ],
+  "grew_by": 1.024,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2027-01-01_run1_d1_004",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 7471,
+   "output": 458
+  },
+  "stop": "ok",
+  "parent_key": "2027-01-01_run1_d0_007",
+  "parent_label": "good",
+  "reason": "The calendar scheduler safely stages incoming data, with meaningful facts connecting stored destinations to reserved channel buffers.",
+  "concern": "Checked that reservations prevent dispatch from overwriting occupied buffers and that the rotating calendar advances queued items without waiting for output readiness.",
+  "stored_data_facts": true,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "Virtual-channel input demultiplexer: Places each arriving flit into the buffer of the virtual channel named in its header, keeping per-VC flit buffers and a current-VC register for multi-flit packets."
+ ],
+ "parents": [
+  {
+   "id": "2027-01-01_run1_d0_007",
+   "invariants": [
+    "occupancy == buffered_count",
+    "current_vc < VC_LIMIT"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2027-01-01_run1_d0_007",
+  "verilog": "module packet_vc_demux #(\n    parameter [31:0] NUM_VC = 32'd8\n) (\n    input  wire clk,\n    input  wire rst_n,\n    input  wire in_valid,\n    output wire in_ready,\n    input  wire [31:0] in_data,\n    input  wire [31:0] in_vc,\n    input  wire in_last,\n    output wire [NUM_VC-32'd1:0] out_valid,\n    input  wire [NUM_VC-32'd1:0] out_ready,\n    output wire [NUM_VC*32'd32-32'd1:0] out_data,\n    output wire [NUM_VC-32'd1:0] out_last,\n    output wire [31:0] out_occupancy\n);\n    localparam [31:0] VC_LIMIT = NUM_VC;\n\n    // One independently drained, one-flit buffer per virtual channel.\n    reg [NUM_VC-32'd1:0] vc_valid;\n    reg [NUM_VC-32'd1:0] vc_last;\n    reg [31:0] vc_data [0:NUM_VC-32'd1];\n    reg [31:0] occupancy;\n    reg [31:0] current_vc;\n\n    // Q: accept a non-final header. R: accept the packet's final flit.\n    // This register also preserves routing context between those events.\n    reg window_open;\n\n    wire [31:0] selected_vc;\n    wire route_ok;\n    wire take;\n    wire [NUM_VC-32'd1:0] pop;\n    wire [31:0] buffered_count;\n    wire [31:0] popped_count;\n    wire [31:0] valid_sum [0:NUM_VC];\n    wire [31:0] pop_sum [0:NUM_VC];\n\n    assign selected_vc = window_open ? current_vc : in_vc;\n    assign route_ok = selected_vc < VC_LIMIT;\n    assign in_ready = route_ok\n                    ? (!vc_valid[selected_vc] || out_ready[selected_vc])\n                    : 1'b0;\n    assign take = in_valid && in_ready;\n    assign out_valid = vc_valid;\n    assign out_last = vc_last;\n    assign pop = vc_valid & out_ready;\n    assign out_occupancy = occupancy;\n\n    assign valid_sum[0] = 32'd0;\n    assign pop_sum[0] = 32'd0;\n    assign buffered_count = valid_sum[NUM_VC];\n    assign popped_count = pop_sum[NUM_VC];\n\n    genvar g;\n    generate\n        for (g = 0; g < NUM_VC; g = g + 1) begin : channels\n            localparam [31:0] CHANNEL_ID = g;\n\n            assign valid_sum[g+1] = valid_sum[g]\n                                  + (vc_valid[g] ? 32'd1 : 32'd0);\n            assign pop_sum[g+1] = pop_sum[g]\n                                + (pop[g] ? 32'd1 : 32'd0);\n            assign out_data[g*32 +: 32] = vc_data[g];\n\n            initial begin\n                vc_valid[g] = 1'b0;\n                vc_last[g] = 1'b0;\n                vc_data[g] = 32'd0;\n            end\n\n            always @(posedge clk or negedge rst_n) begin\n                if (!rst_n) begin\n                    vc_valid[g] <= 1'b0;\n                    vc_last[g] <= 1'b0;\n                    vc_data[g] <= 32'd0;\n                end else begin\n                    if (pop[g])\n                        vc_valid[g] <= 1'b0;\n                    // Replacement is permitted only when the old flit transfers.\n                    if (take && selected_vc == CHANNEL_ID) begin\n                        vc_valid[g] <= 1'b1;\n                        vc_last[g] <= in_last;\n                        vc_data[g] <= in_data;\n                    end\n                end\n            end\n        end\n    endgenerate\n\n    initial begin\n        occupancy = 32'd0;\n        current_vc = 32'd0;\n        window_open = 1'b0;\n    end\n\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            occupancy <= 32'd0;\n            current_vc <= 32'd0;\n            window_open <= 1'b0;\n        end else begin\n            occupancy <= occupancy + (take ? 32'd1 : 32'd0)\n                                     - popped_count;\n            if (take) begin\n                if (!window_open)\n                    current_vc <= in_vc;\n                window_open <= !in_last;\n            end\n        end\n    end\n\n    always @(posedge clk)\n        if (window_open)\n            assert (occupancy <= VC_LIMIT);\nendmodule\n"
+ },
+ "closest_logic": [
+  {
+   "id": "2027-01-01_run1_d0_007",
+   "verilog": "module packet_vc_demux #(\n    parameter [31:0] NUM_VC = 32'd8\n) (\n    input  wire clk,\n    input  wire rst_n,\n    input  wire in_valid,\n    output wire in_ready,\n    input  wire [31:0] in_data,\n    input  wire [31:0] in_vc,\n    input  wire in_last,\n    output wire [NUM_VC-32'd1:0] out_valid,\n    input  wire [NUM_VC-32'd1:0] out_ready,\n    output wire [NUM_VC*32'd32-32'd1:0] out_data,\n    output wire [NUM_VC-32'd1:0] out_last,\n    output wire [31:0] out_occupancy\n);\n    localparam [31:0] VC_LIMIT = NUM_VC;\n\n    // One independently drained, one-flit buffer per virtual channel.\n    reg [NUM_VC-32'd1:0] vc_valid;\n    reg [NUM_VC-32'd1:0] vc_last;\n    reg [31:0] vc_data [0:NUM_VC-32'd1];\n    reg [31:0] occupancy;\n    reg [31:0] current_vc;\n\n    // Q: accept a non-final header. R: accept the packet's final flit.\n    // This register also preserves routing context between those events.\n    reg window_open;\n\n    wire [31:0] selected_vc;\n    wire route_ok;\n    wire take;\n    wire [NUM_VC-32'd1:0] pop;\n    wire [31:0] buffered_count;\n    wire [31:0] popped_count;\n    wire [31:0] valid_sum [0:NUM_VC];\n    wire [31:0] pop_sum [0:NUM_VC];\n\n    assign selected_vc = window_open ? current_vc : in_vc;\n    assign route_ok = selected_vc < VC_LIMIT;\n    assign in_ready = route_ok\n                    ? (!vc_valid[selected_vc] || out_ready[selected_vc])\n                    : 1'b0;\n    assign take = in_valid && in_ready;\n    assign out_valid = vc_valid;\n    assign out_last = vc_last;\n    assign pop = vc_valid & out_ready;\n    assign out_occupancy = occupancy;\n\n    assign valid_sum[0] = 32'd0;\n    assign pop_sum[0] = 32'd0;\n    assign buffered_count = valid_sum[NUM_VC];\n    assign popped_count = pop_sum[NUM_VC];\n\n    genvar g;\n    generate\n        for (g = 0; g < NUM_VC; g = g + 1) begin : channels\n            localparam [31:0] CHANNEL_ID = g;\n\n            assign valid_sum[g+1] = valid_sum[g]\n                                  + (vc_valid[g] ? 32'd1 : 32'd0);\n            assign pop_sum[g+1] = pop_sum[g]\n                                + (pop[g] ? 32'd1 : 32'd0);\n            assign out_data[g*32 +: 32] = vc_data[g];\n\n            initial begin\n                vc_valid[g] = 1'b0;\n                vc_last[g] = 1'b0;\n                vc_data[g] = 32'd0;\n            end\n\n            always @(posedge clk or negedge rst_n) begin\n                if (!rst_n) begin\n                    vc_valid[g] <= 1'b0;\n                    vc_last[g] <= 1'b0;\n                    vc_data[g] <= 32'd0;\n                end else begin\n                    if (pop[g])\n                        vc_valid[g] <= 1'b0;\n                    // Replacement is permitted only when the old flit transfers.\n                    if (take && selected_vc == CHANNEL_ID) begin\n                        vc_valid[g] <= 1'b1;\n                        vc_last[g] <= in_last;\n                        vc_data[g] <= in_data;\n                    end\n                end\n            end\n        end\n    endgenerate\n\n    initial begin\n        occupancy = 32'd0;\n        current_vc = 32'd0;\n        window_open = 1'b0;\n    end\n\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            occupancy <= 32'd0;\n            current_vc <= 32'd0;\n            window_open <= 1'b0;\n        end else begin\n            occupancy <= occupancy + (take ? 32'd1 : 32'd0)\n                                     - popped_count;\n            if (take) begin\n                if (!window_open)\n                    current_vc <= in_vc;\n                window_open <= !in_last;\n            end\n        end\n    end\n\n    always @(posedge clk)\n        if (window_open)\n            assert (occupancy <= VC_LIMIT);\nendmodule\n",
+   "top_module": "packet_vc_demux"
+  }
+ ]
+}

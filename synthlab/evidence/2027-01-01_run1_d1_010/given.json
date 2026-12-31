@@ -1,0 +1,488 @@
+{
+ "row": {
+  "id": "2027-01-01_run1_d1_010",
+  "generation": 1,
+  "parent": "2027-01-01_run1_d0_008",
+  "parent2": null,
+  "source_extension_id": "2026-12-31_19h47m52s_t007",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "added": "A four-entry completion scheduler stores each finished packet's resume PC. Its entries, occupancy, service tick, and retired-byte accumulator are exported to top-level signals as completion_entries, completion_count, completion_tick, and o_retired_bytes.",
+  "content_hash": "ccef802ef4f8b5a6f6233f445a3626da152538645cc119cb9182da14a90b574f",
+  "top_module": "fetch_pingpong_order",
+  "clock": "clk",
+  "antecedents": [
+   "o_finish"
+  ],
+  "sanity_covers": [
+   "o_start",
+   "o_finish && (read_sel == 1'b0)",
+   "o_finish && (read_sel == 1'b1)"
+  ],
+  "verilog": "module fetch_completion_queue #(\n    parameter integer DEPTH = 4,\n    parameter [31:0] PACKET_BYTES = 32'd8,\n    parameter integer SERVICE_PERIOD = 8\n) (\n    input wire clk, i_reset, i_ce,\n    input wire i_valid,\n    input wire [31:0] i_resume_pc,\n    output wire o_ready, o_valid,\n    output wire [31:0] o_resume_pc,\n    output reg [31:0] o_retired_bytes,\n    output reg [$clog2(DEPTH+1)-1:0] o_count,\n    output reg [$clog2(SERVICE_PERIOD)-1:0] o_tick,\n    output reg [DEPTH*32-1:0] o_entries\n);\n    reg [31:0] entries [0:DEPTH-1];\n    wire due = (o_count != 0) && (o_tick == SERVICE_PERIOD - 1);\n    wire push = i_valid && o_ready;\n    assign o_ready = (o_count < DEPTH) || due;\n    assign o_valid = i_ce && due;\n    assign o_resume_pc = entries[0];\n    always @(*) begin\n        for (integer n = 32'd0; n < DEPTH; n = n + 32'd1)\n            o_entries[n*32 +: 32] = entries[n];\n    end\n    initial begin\n        o_retired_bytes = 32'd0;\n        o_count = 0;\n        o_tick = 0;\n        for (integer n = 32'd0; n < DEPTH; n = n + 32'd1)\n            entries[n] = 32'd0;\n    end\n    always @(posedge clk) begin\n        if (i_ce) begin\n            if (i_reset) begin\n                o_retired_bytes <= 32'd0;\n                o_count <= 0;\n                o_tick <= 0;\n                for (integer n = 32'd0; n < DEPTH; n = n + 32'd1)\n                    entries[n] <= 32'd0;\n            end else begin\n                if (o_tick == SERVICE_PERIOD - 1) o_tick <= 0;\n                else o_tick <= o_tick + 1'b1;\n                case ({push, due})\n                    2'b10: o_count <= o_count + 1'b1;\n                    2'b01: o_count <= o_count - 1'b1;\n                    default: begin end\n                endcase\n                if (due) begin\n                    o_retired_bytes <= o_retired_bytes + PACKET_BYTES;\n                    for (integer n = 32'd0; n < DEPTH-1; n = n + 32'd1)\n                        entries[n] <= entries[n+1];\n                end\n                if (push)\n                    entries[o_count - (due ? 1'b1 : 1'b0)] <= i_resume_pc;\n            end\n        end\n    end\nendmodule\n\nmodule fetch_pingpong_order #(\n    parameter integer ENTRIES = 32'd4\n) (\n    input  wire        clk,\n    input  wire        i_reset,\n    input  wire        i_ce,\n    output reg         o_arm,\n    output reg         o_start,\n    output reg         o_finish,\n    output reg         o_word_valid,\n    output reg  [31:0] o_word,\n    output wire        o_completion_valid,\n    output wire [31:0] o_completion_pc,\n    output wire [31:0] o_retired_bytes,\n    output wire        o_fetch_wait\n);\n    // ENTRIES is even and at least four. Each half holds a fetch packet.\n    // Words are generated internally; there is no request handshake.\n    // Outputs and event flags are sampled on enabled clock cycles.\n    localparam [31:0] HALF_WORDS = ENTRIES / 32'd2;\n    localparam integer COMPLETION_DEPTH = 4;\n    localparam integer COMPLETION_PERIOD = 8;\n    localparam [31:0] PACKET_BYTES = 32'd4 * HALF_WORDS;\n\n    reg [31:0] packet [32'd0:ENTRIES-32'd1];\n    reg [31:0] next_pc;\n    reg [31:0] read_index;\n    reg [31:0] phase;\n    reg write_sel;\n    reg read_sel;\n    reg [1:0] bank_armed;\n    reg [1:0] bank_started;\n\n    // Phase 0: initial arm; 1: exchange; 2: start; 3: drain/finish.\n    wire [31:0] write_base = write_sel ? HALF_WORDS : 32'd0;\n    wire [31:0] read_base  = read_sel  ? HALF_WORDS : 32'd0;\n    wire arm_cycle = (phase == 32'd0) ||\n                     ((phase == 32'd3) &&\n                      (read_index == HALF_WORDS - 32'd1));\n    wire finish_offer = (phase == 32'd3) &&\n                        (read_index == HALF_WORDS - 32'd1);\n    wire completion_ready;\n    wire [$clog2(COMPLETION_DEPTH+1)-1:0] completion_count;\n    wire [$clog2(COMPLETION_PERIOD)-1:0] completion_tick;\n    wire [COMPLETION_DEPTH*32-1:0] completion_entries;\n    wire fetch_step = !finish_offer || completion_ready;\n    assign o_fetch_wait = finish_offer && !completion_ready;\n\n    // Completion reporting has its own service cadence and keeps running\n    // while the fetch stream waits for descriptor space.\n    fetch_completion_queue #(\n        .DEPTH(COMPLETION_DEPTH), .PACKET_BYTES(PACKET_BYTES),\n        .SERVICE_PERIOD(COMPLETION_PERIOD)\n    ) completion_queue (\n        .clk(clk), .i_reset(i_reset), .i_ce(i_ce),\n        .i_valid(finish_offer), .i_resume_pc(next_pc),\n        .o_ready(completion_ready), .o_valid(o_completion_valid),\n        .o_resume_pc(o_completion_pc), .o_retired_bytes(o_retired_bytes),\n        .o_count(completion_count), .o_tick(completion_tick),\n        .o_entries(completion_entries)\n    );\n\n    initial begin\n        next_pc = 32'd0;\n        read_index = 32'd0;\n        phase = 32'd0;\n        write_sel = 1'b0;\n        read_sel = 1'b1;\n        bank_armed = 2'b00;\n        bank_started = 2'b00;\n        o_arm = 1'b0;\n        o_start = 1'b0;\n        o_finish = 1'b0;\n        o_word_valid = 1'b0;\n        o_word = 32'd0;\n        for (integer n = 32'd0; n < ENTRIES; n = n + 32'd1)\n            packet[n] = 32'd0;\n    end\n\n    always @(posedge clk) begin\n        // Even synchronous reset waits for the global clock enable.\n        if (i_ce) begin\n            if (i_reset) begin\n                next_pc <= 32'd0;\n                read_index <= 32'd0;\n                phase <= 32'd0;\n                write_sel <= 1'b0;\n                read_sel <= 1'b1;\n                bank_armed <= 2'b00;\n                bank_started <= 2'b00;\n                o_arm <= 1'b0;\n                o_start <= 1'b0;\n                o_finish <= 1'b0;\n                o_word_valid <= 1'b0;\n                o_word <= 32'd0;\n                for (integer n = 32'd0; n < ENTRIES; n = n + 32'd1)\n                    packet[n] <= 32'd0;\n            end else begin\n                o_arm <= 1'b0;\n                o_start <= 1'b0;\n                o_finish <= 1'b0;\n                o_word_valid <= 1'b0;\n                if (fetch_step) begin\n\n                // Arming creates a fresh packet and invalidates its old start.\n                // During steady operation this overlaps the other half's finish.\n                if (arm_cycle) begin\n                    for (integer n = 32'd0; n < HALF_WORDS; n = n + 32'd1)\n                        packet[write_base + n] <= next_pc + (32'd4 * n);\n                    next_pc <= next_pc + (32'd4 * HALF_WORDS);\n                    bank_armed[write_sel] <= 1'b1;\n                    bank_started[write_sel] <= 1'b0;\n                    o_arm <= 1'b1;\n                end\n\n                case (phase)\n                    32'd0: begin\n                        phase <= 32'd1;\n                    end\n                    32'd1: begin\n                        write_sel <= ~write_sel;\n                        read_sel <= ~read_sel;\n                        read_index <= 32'd0;\n                        phase <= 32'd2;\n                    end\n                    32'd2: begin\n                        // A start records that this half was already armed.\n                        bank_started[read_sel] <= bank_armed[read_sel];\n                        o_start <= 1'b1;\n                        o_word_valid <= 1'b1;\n                        o_word <= packet[read_base];\n                        read_index <= 32'd1;\n                        phase <= 32'd3;\n                    end\n                    32'd3: begin\n                        o_word_valid <= 1'b1;\n                        o_word <= packet[read_base + read_index];\n                        if (read_index == HALF_WORDS - 32'd1) begin\n                            o_finish <= 1'b1;\n                            read_index <= 32'd0;\n                            phase <= 32'd1;\n                        end else begin\n                            read_index <= read_index + 32'd1;\n                        end\n                    end\n                    default: begin\n                        phase <= 32'd0;\n                    end\n                endcase\n                end\n            end\n        end\n    end\n\n    // Globally, a finishing half must have been armed and then started.\n    always @(posedge clk)\n        assert (!o_finish ||\n                (bank_armed[read_sel] && bank_started[read_sel]));\n\n    always @(posedge clk)\n        assert (!o_completion_valid ||\n                (o_completion_pc == o_retired_bytes + PACKET_BYTES));\nendmodule\n",
+  "property": [
+   "!o_finish ||\n                (bank_armed[read_sel] && bank_started[read_sel])",
+   "!o_completion_valid ||\n                (o_completion_pc == o_retired_bytes + PACKET_BYTES)"
+  ],
+  "invariants": [
+   "read_sel != write_sel",
+   "phase <= 32'd3",
+   "read_index < HALF_WORDS",
+   "(phase != 32'd3) || (read_index >= 32'd1)",
+   "(bank_started & ~bank_armed) == 2'b00",
+   "(phase != 32'd1) || (bank_armed[write_sel] && !bank_started[write_sel])",
+   "(phase != 32'd2) || (bank_armed[read_sel] && !bank_started[read_sel])",
+   "(phase != 32'd3) || (bank_armed[read_sel] && bank_started[read_sel])",
+   "!o_finish || (phase == 32'd1)",
+   "completion_count <= COMPLETION_DEPTH",
+   "next_pc == o_retired_bytes + PACKET_BYTES * (32'd0 + completion_count + ((phase == 32'd0) ? 32'd0 : 32'd1))",
+   "(completion_count <= 0) || (completion_entries[32*0 +: 32] == o_retired_bytes + PACKET_BYTES * (0 + 1))",
+   "(completion_count <= 1) || (completion_entries[32*1 +: 32] == o_retired_bytes + PACKET_BYTES * (1 + 1))",
+   "(completion_count <= 2) || (completion_entries[32*2 +: 32] == o_retired_bytes + PACKET_BYTES * (2 + 1))",
+   "(completion_count <= 3) || (completion_entries[32*3 +: 32] == o_retired_bytes + PACKET_BYTES * (3 + 1))"
+  ],
+  "metrics": {
+   "state_bits": 403,
+   "coi_ratio": 0.184,
+   "pdr_wall_s": 121.2433793250002,
+   "engine_alone": "timed_out",
+   "without_main_s": 36.95343404399955,
+   "clause_count": 15,
+   "invariant_templates": [
+    "id != id",
+    "id <= N",
+    "id < id",
+    "( id != N ) || ( id >= N )",
+    "( id & ~ id ) == N",
+    "( id != N ) || ( id [ id ] && ! id [ id ] )",
+    "( id != N ) || ( id [ id ] && ! id [ id ] )",
+    "( id != N ) || ( id [ id ] && id [ id ] )",
+    "! id || ( id == N )",
+    "id <= id",
+    "id == id + id * ( N + id + ( ( id == N ) ? N : N ) )",
+    "( id <= N ) || ( id [ N * N + : N ] == id + id * ( N + N ) )",
+    "( id <= N ) || ( id [ N * N + : N ] == id + id * ( N + N ) )",
+    "( id <= N ) || ( id [ N * N + : N ] == id + id * ( N + N ) )",
+    "( id <= N ) || ( id [ N * N + : N ] == id + id * ( N + N ) )"
+   ]
+  },
+  "invariants_compact": [
+   "read_sel != write_sel",
+   "phase <= 32'd3",
+   "read_index < HALF_WORDS",
+   "(phase != 32'd3) || (read_index >= 32'd1)",
+   "(bank_started & ~bank_armed) == 2'b00",
+   "(phase != 32'd1) || (bank_armed[write_sel] && !bank_started[write_sel])",
+   "(phase != 32'd2) || (bank_armed[read_sel] && !bank_started[read_sel])",
+   "(phase != 32'd3) || (bank_armed[read_sel] && bank_started[read_sel])",
+   "!o_finish || (phase == 32'd1)",
+   "completion_count <= COMPLETION_DEPTH",
+   "next_pc == o_retired_bytes + PACKET_BYTES * (32'd0 + completion_count + ((phase == 32'd0) ? 32'd0 : 32'd1))",
+   "forall k in 0..3: (completion_count <= k) || (completion_entries[32*k +: 32] == o_retired_bytes + PACKET_BYTES * (k + 1))"
+  ]
+ },
+ "record": {
+  "extension_id": "2026-12-31_19h47m52s_t007",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "k": 1,
+  "parent_id": "2027-01-01_run1_d0_008",
+  "parent2_id": null,
+  "batch_task": 7,
+  "batch_attempt": 2,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "42afabd74e0c",
+  "retry_lesson": "stream 'autonomously generated continuation PCs': offer (1'b1) reads no signal.",
+  "usage": {
+   "input": 6383,
+   "output": 9392
+  },
+  "new_state": "A four-entry completion scheduler stores each finished packet's resume PC. Its entries, occupancy, service tick, and retired-byte accumulator are exported to top-level signals as completion_entries, completion_count, completion_tick, and o_retired_bytes. Queue readiness gates only the existing fetch stream's arming and phase transitions, holding packet, next_pc, read_index, phase, bank selectors, and bank flags when the final word must wait. The scheduler continues servicing completions independently. It reads next_pc and the existing phase/read_index completion condition. The new top-level assertion checks that every delivered resume PC equals the retired-byte frontier plus one packet.",
+  "coupling": "The queued completion addresses must follow the retired-byte frontier in packet order, while next_pc accounts for both queued completions and the packet currently traversing the existing fetch phases.",
+  "induction_gap": "With ENTRIES=4, take phase=1, read_index=0, read_sel=0, write_sel=1, bank_armed=2'b11, bank_started=2'b01, next_pc=16, and all existing event outputs low. Set completion_count=1, completion_tick=7, o_retired_bytes=0, and completion_entries[31:0]=0. All parent invariants hold, and even the new next_pc accounting relation holds, but the queued head should be 8 rather than 0. Holding i_ce=0 and i_reset=0 preserves this state indefinitely, including a twenty-step induction prefix. Raising i_ce makes o_completion_valid true with o_completion_pc=0, immediately violating the new assertion, which requires 8.",
+  "why_parent_insufficient": "Every parent clause constrains only fetch phases, bank bookkeeping, indexes, or the existing finish pulse. All remain true in the proposed induction state, but none constrains completion_entries, completion_count, or the retired-byte frontier. They therefore cannot establish the new delivery-order assertion.",
+  "patch": "+ module fetch_completion_queue #(\n+     parameter integer DEPTH = 4,\n+     parameter [31:0] PACKET_BYTES = 32'd8,\n+     parameter integer SERVICE_PERIOD = 8\n+ ) (\n+     input wire clk, i_reset, i_ce,\n+     input wire i_valid,\n+     input wire [31:0] i_resume_pc,\n+     output wire o_ready, o_valid,\n+     output wire [31:0] o_resume_pc,\n+     output reg [31:0] o_retired_bytes,\n+     output reg [$clog2(DEPTH+1)-1:0] o_count,\n+     output reg [$clog2(SERVICE_PERIOD)-1:0] o_tick,\n+     output reg [DEPTH*32-1:0] o_entries\n+ );\n+     reg [31:0] entries [0:DEPTH-1];\n+     wire due = (o_count != 0) && (o_tick == SERVICE_PERIOD - 1);\n+     wire push = i_valid && o_ready;\n+     assign o_ready = (o_count < DEPTH) || due;\n+     assign o_valid = i_ce && due;\n+     assign o_resume_pc = entries[0];\n+     always @(*) begin\n+         for (integer n = 32'd0; n < DEPTH; n = n + 32'd1)\n+             o_entries[n*32 +: 32] = entries[n];\n+     end\n+     initial begin\n+         o_retired_bytes = 32'd0;\n+         o_count = 0;\n+         o_tick = 0;\n+         for (integer n = 32'd0; n < DEPTH; n = n + 32'd1)\n+             entries[n] = 32'd0;\n+     end\n+     always @(posedge clk) begin\n+         if (i_ce) begin\n+             if (i_reset) begin\n+                 o_retired_bytes <= 32'd0;\n+                 o_count <= 0;\n+                 o_tick <= 0;\n+                 for (integer n = 32'd0; n < DEPTH; n = n + 32'd1)\n+                     entries[n] <= 32'd0;\n+             end else begin\n+                 if (o_tick == SERVICE_PERIOD - 1) o_tick <= 0;\n+                 else o_tick <= o_tick + 1'b1;\n+                 case ({push, due})\n+                     2'b10: o_count <= o_count + 1'b1;\n+                     2'b01: o_count <= o_count - 1'b1;\n+                     default: begin end\n+                 endcase\n+                 if (due) begin\n+                     o_retired_bytes <= o_retired_bytes + PACKET_BYTES;\n+                     for (integer n = 32'd0; n < DEPTH-1; n = n + 32'd1)\n+                         entries[n] <= entries[n+1];\n+                 end\n+                 if (push)\n+                     entries[o_count - (due ? 1'b1 : 1'b0)] <= i_resume_pc;\n+             end\n+         end\n+     end\n+ endmodule\n+\n@@     output reg         o_word_valid, @@\n-     output reg  [31:0] o_word\n+     output reg  [31:0] o_word,\n+     output wire        o_completion_valid,\n+     output wire [31:0] o_completion_pc,\n+     output wire [31:0] o_retired_bytes,\n+     output wire        o_fetch_wait\n@@     localparam [31:0] HALF_WORDS = ENTRIES / 32'd2; @@\n+     localparam integer COMPLETION_DEPTH = 4;\n+     localparam integer COMPLETION_PERIOD = 8;\n+     localparam [31:0] PACKET_BYTES = 32'd4 * HALF_WORDS;\n@@     wire arm_cycle = (phase == 32'd0) || @@\n@@                      ((phase == 32'd3) && @@\n@@                       (read_index == HALF_WORDS - 32'd1)); @@\n+     wire finish_offer = (phase == 32'd3) &&\n+                         (read_index == HALF_WORDS - 32'd1);\n+     wire completion_ready;\n+     wire [$clog2(COMPLETION_DEPTH+1)-1:0] completion_count;\n+     wire [$clog2(COMPLETION_PERIOD)-1:0] completion_tick;\n+     wire [COMPLETION_DEPTH*32-1:0] completion_entries;\n+     wire fetch_step = !finish_offer || completion_ready;\n+     assign o_fetch_wait = finish_offer && !completion_ready;\n+\n+     // Completion reporting has its own service cadence and keeps running\n+     // while the fetch stream waits for descriptor space.\n+     fetch_completion_queue #(\n+         .DEPTH(COMPLETION_DEPTH), .PACKET_BYTES(PACKET_BYTES),\n+         .SERVICE_PERIOD(COMPLETION_PERIOD)\n+     ) completion_queue (\n+         .clk(clk), .i_reset(i_reset), .i_ce(i_ce),\n+         .i_valid(finish_offer), .i_resume_pc(next_pc),\n+         .o_ready(completion_ready), .o_valid(o_completion_valid),\n+         .o_resume_pc(o_completion_pc), .o_retired_bytes(o_retired_bytes),\n+         .o_count(completion_count), .o_tick(completion_tick),\n+         .o_entries(completion_entries)\n+     );\n@@             end else begin @@\n=                 o_arm <= 1'b0;\n=                 o_start <= 1'b0;\n=                 o_finish <= 1'b0;\n=                 o_word_valid <= 1'b0;\n+                 if (fetch_step) begin\n@@                 endcase @@\n+                 end\n@@                 (bank_armed[read_sel] && bank_started[read_sel])); @@\n+\n+     always @(posedge clk)\n+         assert (!o_completion_valid ||\n+                 (o_completion_pc == o_retired_bytes + PACKET_BYTES));",
+  "dispositions": [
+   {
+    "reason": "The completion queue can pause the fetch path but does not change bank selection.",
+    "status": "kept",
+    "clause": "read_sel != write_sel",
+    "replaced_by": []
+   },
+   {
+    "reason": "Backpressure holds the phase rather than introducing another phase.",
+    "status": "kept",
+    "clause": "phase <= 32'd3",
+    "replaced_by": []
+   },
+   {
+    "reason": "A paused final word retains its existing valid index.",
+    "status": "kept",
+    "clause": "read_index < HALF_WORDS",
+    "replaced_by": []
+   },
+   {
+    "reason": "The drain phase still begins after the first word.",
+    "status": "kept",
+    "clause": "(phase != 32'd3) || (read_index >= 32'd1)",
+    "replaced_by": []
+   },
+   {
+    "reason": "The existing arm and start updates are unchanged.",
+    "status": "kept",
+    "clause": "(bank_started & ~bank_armed) == 2'b00",
+    "replaced_by": []
+   },
+   {
+    "reason": "Arming and entry into the exchange phase still advance together.",
+    "status": "kept",
+    "clause": "(phase != 32'd1) || (bank_armed[write_sel] && !bank_started[write_sel])",
+    "replaced_by": []
+   },
+   {
+    "reason": "The exchange and start transitions are unchanged.",
+    "status": "kept",
+    "clause": "(phase != 32'd2) || (bank_armed[read_sel] && !bank_started[read_sel])",
+    "replaced_by": []
+   },
+   {
+    "reason": "Waiting for completion space preserves the armed and started bank state.",
+    "status": "kept",
+    "clause": "(phase != 32'd3) || (bank_armed[read_sel] && bank_started[read_sel])",
+    "replaced_by": []
+   },
+   {
+    "reason": "A finish pulse is still generated only when advancing into phase 1.",
+    "status": "kept",
+    "clause": "!o_finish || (phase == 32'd1)",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "o_completion_valid",
+    "held": "completion_count",
+    "inputs": [
+     {
+      "offer": "finish_offer",
+      "ready": "i_ce && completion_ready"
+     }
+    ],
+    "flush": "",
+    "name": "packet completion resume addresses"
+   }
+  ],
+  "invariants": [
+   "read_sel != write_sel",
+   "phase <= 32'd3",
+   "read_index < HALF_WORDS",
+   "(phase != 32'd3) || (read_index >= 32'd1)",
+   "(bank_started & ~bank_armed) == 2'b00",
+   "(phase != 32'd1) || (bank_armed[write_sel] && !bank_started[write_sel])",
+   "(phase != 32'd2) || (bank_armed[read_sel] && !bank_started[read_sel])",
+   "(phase != 32'd3) || (bank_armed[read_sel] && bank_started[read_sel])",
+   "!o_finish || (phase == 32'd1)",
+   "completion_count <= COMPLETION_DEPTH",
+   "next_pc == o_retired_bytes + PACKET_BYTES * (32'd0 + completion_count + ((phase == 32'd0) ? 32'd0 : 32'd1))",
+   "(completion_count <= 0) || (completion_entries[32*0 +: 32] == o_retired_bytes + PACKET_BYTES * (0 + 1))",
+   "(completion_count <= 1) || (completion_entries[32*1 +: 32] == o_retired_bytes + PACKET_BYTES * (1 + 1))",
+   "(completion_count <= 2) || (completion_entries[32*2 +: 32] == o_retired_bytes + PACKET_BYTES * (2 + 1))",
+   "(completion_count <= 3) || (completion_entries[32*3 +: 32] == o_retired_bytes + PACKET_BYTES * (3 + 1))"
+  ],
+  "invariants_compact": [
+   "read_sel != write_sel",
+   "phase <= 32'd3",
+   "read_index < HALF_WORDS",
+   "(phase != 32'd3) || (read_index >= 32'd1)",
+   "(bank_started & ~bank_armed) == 2'b00",
+   "(phase != 32'd1) || (bank_armed[write_sel] && !bank_started[write_sel])",
+   "(phase != 32'd2) || (bank_armed[read_sel] && !bank_started[read_sel])",
+   "(phase != 32'd3) || (bank_armed[read_sel] && bank_started[read_sel])",
+   "!o_finish || (phase == 32'd1)",
+   "completion_count <= COMPLETION_DEPTH",
+   "next_pc == o_retired_bytes + PACKET_BYTES * (32'd0 + completion_count + ((phase == 32'd0) ? 32'd0 : 32'd1))",
+   "forall k in 0..3: (completion_count <= k) || (completion_entries[32*k +: 32] == o_retired_bytes + PACKET_BYTES * (k + 1))"
+  ],
+  "child_verilog": "module fetch_completion_queue #(\n    parameter integer DEPTH = 4,\n    parameter [31:0] PACKET_BYTES = 32'd8,\n    parameter integer SERVICE_PERIOD = 8\n) (\n    input wire clk, i_reset, i_ce,\n    input wire i_valid,\n    input wire [31:0] i_resume_pc,\n    output wire o_ready, o_valid,\n    output wire [31:0] o_resume_pc,\n    output reg [31:0] o_retired_bytes,\n    output reg [$clog2(DEPTH+1)-1:0] o_count,\n    output reg [$clog2(SERVICE_PERIOD)-1:0] o_tick,\n    output reg [DEPTH*32-1:0] o_entries\n);\n    reg [31:0] entries [0:DEPTH-1];\n    wire due = (o_count != 0) && (o_tick == SERVICE_PERIOD - 1);\n    wire push = i_valid && o_ready;\n    assign o_ready = (o_count < DEPTH) || due;\n    assign o_valid = i_ce && due;\n    assign o_resume_pc = entries[0];\n    always @(*) begin\n        for (integer n = 32'd0; n < DEPTH; n = n + 32'd1)\n            o_entries[n*32 +: 32] = entries[n];\n    end\n    initial begin\n        o_retired_bytes = 32'd0;\n        o_count = 0;\n        o_tick = 0;\n        for (integer n = 32'd0; n < DEPTH; n = n + 32'd1)\n            entries[n] = 32'd0;\n    end\n    always @(posedge clk) begin\n        if (i_ce) begin\n            if (i_reset) begin\n                o_retired_bytes <= 32'd0;\n                o_count <= 0;\n                o_tick <= 0;\n                for (integer n = 32'd0; n < DEPTH; n = n + 32'd1)\n                    entries[n] <= 32'd0;\n            end else begin\n                if (o_tick == SERVICE_PERIOD - 1) o_tick <= 0;\n                else o_tick <= o_tick + 1'b1;\n                case ({push, due})\n                    2'b10: o_count <= o_count + 1'b1;\n                    2'b01: o_count <= o_count - 1'b1;\n                    default: begin end\n                endcase\n                if (due) begin\n                    o_retired_bytes <= o_retired_bytes + PACKET_BYTES;\n                    for (integer n = 32'd0; n < DEPTH-1; n = n + 32'd1)\n                        entries[n] <= entries[n+1];\n                end\n                if (push)\n                    entries[o_count - (due ? 1'b1 : 1'b0)] <= i_resume_pc;\n            end\n        end\n    end\nendmodule\n\nmodule fetch_pingpong_order #(\n    parameter integer ENTRIES = 32'd4\n) (\n    input  wire        clk,\n    input  wire        i_reset,\n    input  wire        i_ce,\n    output reg         o_arm,\n    output reg         o_start,\n    output reg         o_finish,\n    output reg         o_word_valid,\n    output reg  [31:0] o_word,\n    output wire        o_completion_valid,\n    output wire [31:0] o_completion_pc,\n    output wire [31:0] o_retired_bytes,\n    output wire        o_fetch_wait\n);\n    // ENTRIES is even and at least four. Each half holds a fetch packet.\n    // Words are generated internally; there is no request handshake.\n    // Outputs and event flags are sampled on enabled clock cycles.\n    localparam [31:0] HALF_WORDS = ENTRIES / 32'd2;\n    localparam integer COMPLETION_DEPTH = 4;\n    localparam integer COMPLETION_PERIOD = 8;\n    localparam [31:0] PACKET_BYTES = 32'd4 * HALF_WORDS;\n\n    reg [31:0] packet [32'd0:ENTRIES-32'd1];\n    reg [31:0] next_pc;\n    reg [31:0] read_index;\n    reg [31:0] phase;\n    reg write_sel;\n    reg read_sel;\n    reg [1:0] bank_armed;\n    reg [1:0] bank_started;\n\n    // Phase 0: initial arm; 1: exchange; 2: start; 3: drain/finish.\n    wire [31:0] write_base = write_sel ? HALF_WORDS : 32'd0;\n    wire [31:0] read_base  = read_sel  ? HALF_WORDS : 32'd0;\n    wire arm_cycle = (phase == 32'd0) ||\n                     ((phase == 32'd3) &&\n                      (read_index == HALF_WORDS - 32'd1));\n    wire finish_offer = (phase == 32'd3) &&\n                        (read_index == HALF_WORDS - 32'd1);\n    wire completion_ready;\n    wire [$clog2(COMPLETION_DEPTH+1)-1:0] completion_count;\n    wire [$clog2(COMPLETION_PERIOD)-1:0] completion_tick;\n    wire [COMPLETION_DEPTH*32-1:0] completion_entries;\n    wire fetch_step = !finish_offer || completion_ready;\n    assign o_fetch_wait = finish_offer && !completion_ready;\n\n    // Completion reporting has its own service cadence and keeps running\n    // while the fetch stream waits for descriptor space.\n    fetch_completion_queue #(\n        .DEPTH(COMPLETION_DEPTH), .PACKET_BYTES(PACKET_BYTES),\n        .SERVICE_PERIOD(COMPLETION_PERIOD)\n    ) completion_queue (\n        .clk(clk), .i_reset(i_reset), .i_ce(i_ce),\n        .i_valid(finish_offer), .i_resume_pc(next_pc),\n        .o_ready(completion_ready), .o_valid(o_completion_valid),\n        .o_resume_pc(o_completion_pc), .o_retired_bytes(o_retired_bytes),\n        .o_count(completion_count), .o_tick(completion_tick),\n        .o_entries(completion_entries)\n    );\n\n    initial begin\n        next_pc = 32'd0;\n        read_index = 32'd0;\n        phase = 32'd0;\n        write_sel = 1'b0;\n        read_sel = 1'b1;\n        bank_armed = 2'b00;\n        bank_started = 2'b00;\n        o_arm = 1'b0;\n        o_start = 1'b0;\n        o_finish = 1'b0;\n        o_word_valid = 1'b0;\n        o_word = 32'd0;\n        for (integer n = 32'd0; n < ENTRIES; n = n + 32'd1)\n            packet[n] = 32'd0;\n    end\n\n    always @(posedge clk) begin\n        // Even synchronous reset waits for the global clock enable.\n        if (i_ce) begin\n            if (i_reset) begin\n                next_pc <= 32'd0;\n                read_index <= 32'd0;\n                phase <= 32'd0;\n                write_sel <= 1'b0;\n                read_sel <= 1'b1;\n                bank_armed <= 2'b00;\n                bank_started <= 2'b00;\n                o_arm <= 1'b0;\n                o_start <= 1'b0;\n                o_finish <= 1'b0;\n                o_word_valid <= 1'b0;\n                o_word <= 32'd0;\n                for (integer n = 32'd0; n < ENTRIES; n = n + 32'd1)\n                    packet[n] <= 32'd0;\n            end else begin\n                o_arm <= 1'b0;\n                o_start <= 1'b0;\n                o_finish <= 1'b0;\n                o_word_valid <= 1'b0;\n                if (fetch_step) begin\n\n                // Arming creates a fresh packet and invalidates its old start.\n                // During steady operation this overlaps the other half's finish.\n                if (arm_cycle) begin\n                    for (integer n = 32'd0; n < HALF_WORDS; n = n + 32'd1)\n                        packet[write_base + n] <= next_pc + (32'd4 * n);\n                    next_pc <= next_pc + (32'd4 * HALF_WORDS);\n                    bank_armed[write_sel] <= 1'b1;\n                    bank_started[write_sel] <= 1'b0;\n                    o_arm <= 1'b1;\n                end\n\n                case (phase)\n                    32'd0: begin\n                        phase <= 32'd1;\n                    end\n                    32'd1: begin\n                        write_sel <= ~write_sel;\n                        read_sel <= ~read_sel;\n                        read_index <= 32'd0;\n                        phase <= 32'd2;\n                    end\n                    32'd2: begin\n                        // A start records that this half was already armed.\n                        bank_started[read_sel] <= bank_armed[read_sel];\n                        o_start <= 1'b1;\n                        o_word_valid <= 1'b1;\n                        o_word <= packet[read_base];\n                        read_index <= 32'd1;\n                        phase <= 32'd3;\n                    end\n                    32'd3: begin\n                        o_word_valid <= 1'b1;\n                        o_word <= packet[read_base + read_index];\n                        if (read_index == HALF_WORDS - 32'd1) begin\n                            o_finish <= 1'b1;\n                            read_index <= 32'd0;\n                            phase <= 32'd1;\n                        end else begin\n                            read_index <= read_index + 32'd1;\n                        end\n                    end\n                    default: begin\n                        phase <= 32'd0;\n                    end\n                endcase\n                end\n            end\n        end\n    end\n\n    // Globally, a finishing half must have been armed and then started.\n    always @(posedge clk)\n        assert (!o_finish ||\n                (bank_armed[read_sel] && bank_started[read_sel]));\n\n    always @(posedge clk)\n        assert (!o_completion_valid ||\n                (o_completion_pc == o_retired_bytes + PACKET_BYTES));\nendmodule\n",
+  "new_inputs": [],
+  "own_property": "!o_completion_valid ||\n                (o_completion_pc == o_retired_bytes + PACKET_BYTES)",
+  "p2_new_ids": [
+   "o_completion_pc",
+   "o_completion_valid",
+   "o_retired_bytes"
+  ],
+  "parent_state_bits": 237,
+  "child_state_bits": 403,
+  "state_grew": true,
+  "new_identifiers": [
+   "COMPLETION_DEPTH",
+   "COMPLETION_PERIOD",
+   "DEPTH",
+   "PACKET_BYTES",
+   "SERVICE_PERIOD",
+   "clog2",
+   "completion_count",
+   "completion_entries",
+   "completion_queue",
+   "completion_ready",
+   "completion_tick",
+   "due",
+   "entries",
+   "fetch_completion_queue",
+   "fetch_step",
+   "finish_offer",
+   "i_resume_pc",
+   "i_valid",
+   "o_completion_pc",
+   "o_completion_valid",
+   "o_count",
+   "o_entries",
+   "o_fetch_wait",
+   "o_ready",
+   "o_resume_pc",
+   "o_retired_bytes",
+   "o_tick",
+   "o_valid",
+   "push"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2026-12-31_19h47m52s_t007_d0_008_fd7878",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 1.2,
+   "reset": "(i_reset)",
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h47m52s_t007_d0_008_fd7878/nothing_lost/nothing_lost_bmc_4bb2d66e/job"
+  },
+  "freeze_check": {
+   "result": "not_checked",
+   "why": "no valid/ready pair"
+  },
+  "p2_unaided_tier": "NOT_INDUCTIVE",
+  "p2_unaided_result": {
+   "tier": 4,
+   "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+   "runs": [
+    {
+     "mode": "prove",
+     "rc": 4,
+     "depth": 20,
+     "engine": "smtbmc yices",
+     "duration_s": 22.16830871499951,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h47m52s_t007_d0_008_fd7878/p2_alone/fetch_pingpong_order_prove_c4167edb/job",
+     "log_excerpt": "SBY 20:01:34 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 11..\nSBY 20:01:34 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY 20:01:34 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 20:01:34 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 11..\nSBY 20:01:34 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 20:01:34 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 20:01:34 [job] engine_0.induction: ##   0:00:00  Assert failed in fetch_pingpong_order: fetch_pingpong_order.sv:220.9-221.69 (_witness_.check_assert_fetch_pingpong_order_sv_220_157)\nSBY 20:01:34 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 20:01:34 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 20:01:34 [job] engine_0.induction: ##   0:00:01  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 20:01:34 [job] engine_0.induction: ##   0:00:01  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 20:01:34 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 12..\nSBY 20:01:34 [job] engine_0.induction: ##   0:00:01  Status: failed\nSBY 20:01:34 [job] engine_0.induction: finished (returncode=1)\nSBY 20:01:34 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 20:01:34 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 12..\nSBY 20:01:35 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 13..\nSBY 20:01:35 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 13..\nSBY 20:01:35 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 14..\nSBY 20:01:36 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 14..\nSBY 20:01:37 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 15..\nSBY 20:01:37 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 15..\nSBY 20:01:39 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 16..\nSBY 20:01:39 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 16..\nSBY 20:01:41 [job] engine_0.basecase: ##   0:00:07  Checking assumptions in step 17..\nSBY 20:01:41 [job] engine_0.basecase: ##   0:00:07  Checking assertions in step 17..\nSBY 20:01:43 [job] engine_0.basecase: ##   0:00:10  Checking assumptions in step 18..\nSBY 20:01:44 [job] engine_0.basecase: ##   0:00:10  Checking assertions in step 18..\nSBY 20:01:47 [job] engine_0.basecase: ##   0:00:14  Checking assumptions in step 19..\nSBY 20:01:48 [job] engine_0.basecase: ##   0:00:15  Checking assertions in step 19..\nSBY 20:01:55 [job] engine_0.basecase: ##   0:00:21  Status: passed\nSBY 20:01:55 [job] engine_0.basecase: finished (returncode=0)\nSBY 20:01:55 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 20:01:55 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:22 (22)\nSBY 20:01:55 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:22 (22)\nSBY 20:01:55 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 20:01:55 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 20:01:55 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 20:01:55 [job] summary:   failed assertion fetch_pingpong_order._witness_.check_assert_fetch_pingpong_order_sv_220_157 at fetch_pingpong_order.sv:220.9-221.69\nSBY 20:01:55 [job] DONE (UNKNOWN, rc=4)",
+     "trace_paths": [
+      "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h47m52s_t007_d0_008_fd7878/p2_alone/fetch_pingpong_order_prove_c4167edb/job/engine_0/trace_induct.vcd"
+     ],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": null,
+     "notes": [
+      "vacuity_check: not_applicable (no antecedent)"
+     ],
+     "failed_assert_lines": [
+      220
+     ],
+     "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    arm_cycle = 1\n    clk = 1\n    completion_count = 3'h4\n    completion_entries = 128'h00000000000000008000000000000000\n    clk = 1\n    due = 1\n    entries<0> = 32'h00000000\n    entries<1> = 32'h80000000\n    entries<2> = 32'h00000000\n    entries<3> = 32'h00000000\n    i_ce = 0\n    i_reset = 0\n    i_resume_pc = 32'h00000000\n    i_valid = 0\n    o_count = 3'h4\n    o_entries = 128'h00000000000000008000000000000000\n    o_ready = 1\n    o_resume_pc = 32'h00000000\n    o_retired_bytes = 32'h00000000\n    o_tick = 3'h7\n    o_valid = 0\n    push = 0\n    completion_ready = 1\n    completion_tick = 3'h7\n    fetch_step = 1\n    finish_offer = 0\n    i_ce = 0\n    i_reset = 0\n    next_pc = 32'h00000000\n    o_arm = 0\n    o_completion_pc = 32'h00000000\n    o_completion_valid = 0\n    o_fetch_wait = 0\n    o_finish = 0\n    o_retired_bytes = 32'h00000000\n    o_start = 0\n    o_word = 32'h00000000\n    o_word_valid = 0\n    packet<0> = 32'h00000000\n    packet<1> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    packet<2> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    packet<3> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    phase = 32'h00000000\n    read_base = 2'h0\n    read_index = 32'h00000000\n    read_sel = 0\n    write_base = 2'h0\n    write_sel = 0\n  At failure (step 21):\n    arm_cycle = 0\n    clk = 1\n    completion_count = 3'h3\n    completion_entries = 128'h00000000000000000000000080000000\n    clk = 1\n    due = 0\n    entries<0> = 32'h80000000\n    entries<1> = 32'h00000000\n    entries<2> = 32'h00000000\n    entries<3> = 32'h00000000\n    i_ce = 0\n    i_reset = 0\n    i_resume_pc = 32'h00000008\n    i_valid = 0\n    o_count = 3'h3\n    o_entries = 128'h00000000000000000000000080000000\n    o_ready = 1\n    o_resume_pc = 32'h80000000\n    o_retired_bytes = 32'h00000008\n    o_tick = 3'h0\n    o_valid = 0\n    push = 0\n    completion_ready = 1\n    completion_tick = 3'h0\n    fetch_step = 1\n    finish_offer = 0\n    i_ce = 0\n    i_reset = 0\n    next_pc = 32'h00000008\n    o_arm = 1\n    o_completion_pc = 32'h80000000\n    o_completion_valid = 0\n    o_fetch_wait = 0\n    o_finish = 0\n    o_retired_bytes = 32'h00000008\n    o_start = 0\n    o_word = 32'h00000000\n    o_word_valid = 0\n    packet<0> = 32'h00000000\n    packet<1> = 32'h00000004\n    packet<2> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    packet<3> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    phase = 32'h00000001\n    read_base = 2'h0\n    read_index = 32'h00000000\n    read_sel = 0\n    write_base = 2'h0\n    write_sel = 0",
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h47m52s_t007_d0_008_fd7878/p2_alone/fetch_pingpong_order_prove_c4167edb/job/logfile.txt"
+    },
+    {
+     "mode": "prove",
+     "rc": 8,
+     "depth": 20,
+     "engine": "abc pdr",
+     "duration_s": 121.21554387499964,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h47m52s_t007_d0_008_fd7878/p2_alone/fetch_pingpong_order_pdr2nd_prove_928bfff3/job",
+     "log_excerpt": "SBY 20:03:52 [job] engine_0: 366 : ... 15 11 13 13 12 31 24 27 31 31 26 30 74 145 148 163 485 ~178     30   118     73.98 sec  T/O =  0  PRV =  0\nSBY 20:03:52 [job] engine_0: 366 : ... 16 11 13 13 13 31 24 27 32 32 26 30 75 148 148 169 499 ~178     36   118     74.03 sec  T/O =  0  PRV =  0\nSBY 20:03:52 [job] engine_0: 366 : ... 16 11 13 13 13 31 24 27 32 32 26 30 75 148 148 171 503 ~178      3   118     74.03 sec  T/O =  0  PRV =  0\nSBY 20:03:52 [job] engine_0: 367 : ... 6 4 10 6 7 7 8 13 11 9 14 18 12 16 19 14 12 14 72 842 ~178       3   118     74.32 sec  T/O =  0  PRV =  0\nSBY 20:03:52 [job] engine_0: 368 : ... 4 10 6 7 8 8 13 11 9 15 20 14 17 20 15 14 19 16 20 871 ~178     30   118     74.74 sec  T/O =  0  PRV =  0\nSBY 20:03:52 [job] engine_0: 368 : ... 11 6 7 8 8 13 13 12 21 22 18 21 21 15 14 21 16 20 872 ~178      32   118     74.77 sec  T/O =  0  PRV =  0\nSBY 20:03:52 [job] engine_0: 368 : ... 11 6 7 8 8 13 13 12 21 22 19 24 26 20 16 26 21 23 876 ~178      22   118     74.82 sec  T/O =  0  PRV =  0\nSBY 20:03:52 [job] engine_0: 368 : ... 11 6 7 8 8 13 13 13 21 22 20 26 27 22 19 29 25 26 882 ~178      30   118     74.86 sec  T/O =  0  PRV =  0\nSBY 20:03:52 [job] engine_0: 368 : ... 11 6 7 8 8 13 13 13 21 22 20 26 27 22 19 29 25 27 884 ~178       5   118     74.86 sec  T/O =  0  PRV =  0\nSBY 20:03:53 [job] engine_0: 369 : ... 11 6 7 6 9 9 13 10 16 11 9 16 20 14 12 17 23 23 26 878 ~178      6   118     75.24 sec  T/O =  0  PRV =  0\nSBY 20:03:53 [job] engine_0: 370 : ... 7 6 9 9 13 10 16 11 9 16 20 14 12 14 22 27 28 120 780 ~178      14   118     75.61 sec  T/O =  0  PRV =  0\nSBY 20:03:53 [job] engine_0: 370 : ... 7 6 9 9 13 10 16 11 9 16 20 14 15 22 31 34 33 122 787 ~178      23   118     75.66 sec  T/O =  0  PRV =  0\nSBY 20:03:53 [job] engine_0: 370 : ... 7 6 9 9 13 10 16 11 9 16 20 14 15 22 31 34 33 123 789 ~178       2   118     75.66 sec  T/O =  0  PRV =  0\nSBY 20:03:54 [job] engine_0: 371 : ... 11 12 16 12 17 11 9 16 24 18 13 11 19 27 26 64 135 722 ~178     28   118     76.00 sec  T/O =  0  PRV =  0\nSBY 20:03:54 [job] engine_0: 371 : ... 12 16 12 17 11 10 17 24 25 21 22 28 29 27 64 135 722 ~178       31   118     76.05 sec  T/O =  0  PRV =  0\nSBY 20:03:54 [job] engine_0: 371 : ... 12 16 12 17 12 11 19 25 25 23 23 30 37 35 70 137 726 ~178       39   118     76.09 sec  T/O =  0  PRV =  0\nSBY 20:03:54 [job] engine_0: 371 : ... 12 16 12 20 16 13 21 27 26 28 27 35 40 35 71 137 729 ~178       30   118     76.14 sec  T/O =  0  PRV =  0\nSBY 20:03:54 [job] engine_0: 371 : ... 12 16 12 20 17 13 23 28 27 31 30 39 41 36 71 141 732 ~178       31   118     76.17 sec  T/O =  0  PRV =  0\nSBY 20:03:54 [job] engine_0: 371 : ... 12 16 12 21 17 13 25 28 27 32 30 39 43 38 73 145 744 ~178       34   118     76.21 sec  T/O =  0  PRV =  0\nSBY 20:03:54 [job] engine_0: 371 : ... 12 17 12 21 17 13 25 29 27 32 30 39 43 38 73 147 752 ~178       36   118     76.22 sec  T/O =  0  PRV =  0\nSBY 20:03:54 [job] engine_0: 372 : ... 15 13 14 13 12 12 12 22 15 15 15 22 25 68 140 139 637 ~178      17   118     76.56 sec  T/O =  0  PRV =  0\nSBY 20:03:54 [job] engine_0: 372 : ... 15 13 14 13 12 12 13 22 15 16 16 23 25 68 140 141 642 ~178      17   118     76.58 sec  T/O =  0  PRV =  0\nSBY 20:03:54 [job] engine_0: 373 : ... 13 14 13 11 11 12 21 13 14 14 22 20 66 146 149 167 506 ~178     10   118     76.91 sec  T/O =  0  PRV =  0\nSBY 20:03:55 [job] engine_0: 373 : ... 13 14 13 11 11 12 21 13 14 16 26 26 73 153 152 173 516 ~178     18   118     76.96 sec  T/O =  0  PRV =  0\nSBY 20:03:55 [job] engine_0: 373 : ... 15 15 14 12 11 12 22 13 14 17 26 26 75 156 155 180 528 ~178     25   118     76.99 sec  T/O =  0  PRV =  0\nSBY 20:03:55 [job] engine_0: 373 : ... 16 19 23 16 13 12 23 13 14 17 27 26 75 158 156 182 530 ~178     37   118     77.04 sec  T/O =  0  PRV =  0\nSBY 20:03:55 [job] engine_0: 373 : ... 16 19 24 18 14 15 28 20 19 19 28 26 75 159 156 182 532 ~178     38   118     77.07 sec  T/O =  0  PRV =  0\nSBY 20:03:55 [job] engine_0: 373 : ... 16 19 24 18 14 15 29 21 23 23 33 32 77 164 158 182 534 ~178     35   118     77.12 sec  T/O =  0  PRV =  0\nSBY 20:03:55 [job] engine_0: 373 : ... 16 19 24 18 14 15 30 22 24 24 33 33 78 169 169 188 547 ~178     37   118     77.15 sec  T/O =  0  PRV =  0\nSBY 20:03:55 [job] engine_0: 373 : ... 16 19 24 18 14 15 30 22 24 24 33 33 78 169 169 188 547 ~178      0   118     77.16 sec  T/O =  0  PRV =  0\nSBY 20:03:55 [job] engine_0: Timing out on output 0 in frame 373 (retrying in next anytime pass).\nSBY 20:03:55 [job] engine_0: 373 : ... 16 19 24 18 14 15 30 22 24 24 33 33 78 169 169 188 547 ~178      0   118     77.16 sec  T/O =  1  PRV =  0\nSBY 20:03:55 [job] engine_0: 374 : ... 5 8 5 7 6 12 7 7 7 8 5 5 4 20 9 8 7 5 16 7 12 6 7 965 ~178       0   118     77.45 sec  T/O =  1  PRV =  0\nSBY 20:03:56 [job] Reached TIMEOUT (120 seconds). Terminating all subprocesses.\nSBY 20:03:56 [job] engine_0: terminating process\nSBY 20:03:56 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:02:01 (121)\nSBY 20:03:56 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 20:03:56 [job] summary: engine_0 (abc pdr) did not return a status\nSBY 20:03:56 [job] summary: engine_0 did not produce any traces\nSBY 20:03:56 [job] DONE (TIMEOUT, rc=8)",
+     "trace_paths": [],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": null,
+     "notes": [
+      "pdr_second_opinion: inconclusive (rc=8) - NOT_INDUCTIVE retained; safe error direction is yield, not contamination"
+     ],
+     "failed_assert_lines": [],
+     "trace_text": null,
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h47m52s_t007_d0_008_fd7878/p2_alone/fetch_pingpong_order_pdr2nd_prove_928bfff3/job/logfile.txt"
+    }
+   ]
+  },
+  "grade_wall_s": 185.74,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 26.514252084999498,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h47m52s_t007_d0_008_fd7878/with/fetch_pingpong_order_prove_3bf5e75b/job",
+      "log_excerpt": "SBY 20:03:57 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY 20:03:57 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY 20:03:57 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY 20:03:57 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY 20:03:57 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY 20:03:57 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 9..\nSBY 20:03:58 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 10..\nSBY 20:03:58 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 10..\nSBY 20:03:58 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 11..\nSBY 20:03:58 [job] engine_0.induction: ##   0:00:01  Temporal induction successful.\nSBY 20:03:58 [job] engine_0.induction: ##   0:00:01  Status: passed\nSBY 20:03:58 [job] engine_0.induction: finished (returncode=0)\nSBY 20:03:58 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY 20:03:58 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 11..\nSBY 20:03:58 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 12..\nSBY 20:03:59 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 12..\nSBY 20:03:59 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 13..\nSBY 20:04:00 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 13..\nSBY 20:04:00 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 14..\nSBY 20:04:01 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 14..\nSBY 20:04:02 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 15..\nSBY 20:04:02 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 15..\nSBY 20:04:04 [job] engine_0.basecase: ##   0:00:07  Checking assumptions in step 16..\nSBY 20:04:05 [job] engine_0.basecase: ##   0:00:08  Checking assertions in step 16..\nSBY 20:04:07 [job] engine_0.basecase: ##   0:00:10  Checking assumptions in step 17..\nSBY 20:04:08 [job] engine_0.basecase: ##   0:00:11  Checking assertions in step 17..\nSBY 20:04:11 [job] engine_0.basecase: ##   0:00:14  Checking assumptions in step 18..\nSBY 20:04:12 [job] engine_0.basecase: ##   0:00:15  Checking assertions in step 18..\nSBY 20:04:15 [job] engine_0.basecase: ##   0:00:18  Checking assumptions in step 19..\nSBY 20:04:17 [job] engine_0.basecase: ##   0:00:20  Checking assertions in step 19..\nSBY 20:04:23 [job] engine_0.basecase: ##   0:00:26  Status: passed\nSBY 20:04:23 [job] engine_0.basecase: finished (returncode=0)\nSBY 20:04:23 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 20:04:23 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:26 (26)\nSBY 20:04:23 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:27 (27)\nSBY 20:04:23 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 20:04:23 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 20:04:23 [job] summary: engine_0 did not produce any traces\nSBY 20:04:23 [job] summary: successful proof by k-induction.\nSBY 20:04:23 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h47m52s_t007_d0_008_fd7878/with/fetch_pingpong_order_prove_3bf5e75b/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.7867999469999631,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h47m52s_t007_d0_008_fd7878/with/fetch_pingpong_order_cover_3d09a8f6/job",
+      "log_excerpt": "SBY 20:04:23 [job] engine_0: ##   0:00:00  Checking cover reachability in step 1..\nSBY 20:04:23 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 20:04:23 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY 20:04:23 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY 20:04:23 [job] engine_0: ##   0:00:00  Reached cover statement in step 4 at fetch_pingpong_order: fetch_pingpong_order.sv:244.5-244.20 (_witness_.check_cover_fetch_pingpong_order_sv_244_239)\nSBY 20:04:23 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace0.vcd\nSBY 20:04:23 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace0_tb.v\nSBY 20:04:23 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace0.smtc\nSBY 20:04:23 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace0.yw\nSBY 20:04:23 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY 20:04:23 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY 20:04:23 [job] engine_0: ##   0:00:00  Reached cover statement in step 5 at fetch_pingpong_order: fetch_pingpong_order.sv:243.5-243.21 (_witness_.check_cover_fetch_pingpong_order_sv_243_238)\nSBY 20:04:23 [job] engine_0: ##   0:00:00  Reached cover statement in step 5 at fetch_pingpong_order: fetch_pingpong_order.sv:245.5-245.43 (_witness_.check_cover_fetch_pingpong_order_sv_245_240)\nSBY 20:04:23 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY 20:04:23 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY 20:04:23 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY 20:04:23 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY 20:04:23 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY 20:04:23 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY 20:04:23 [job] engine_0: ##   0:00:00  Checking cover reachability in step 7..\nSBY 20:04:23 [job] engine_0: ##   0:00:00  Checking cover reachability in step 8..\nSBY 20:04:23 [job] engine_0: ##   0:00:00  Reached cover statement in step 8 at fetch_pingpong_order: fetch_pingpong_order.sv:246.5-246.43 (_witness_.check_cover_fetch_pingpong_order_sv_246_243)\nSBY 20:04:23 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY 20:04:23 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY 20:04:23 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY 20:04:24 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY 20:04:24 [job] engine_0: ##   0:00:00  Status: passed\nSBY 20:04:24 [job] engine_0: finished (returncode=0)\nSBY 20:04:24 [job] engine_0: Status returned by engine: pass\nSBY 20:04:24 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 20:04:24 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 20:04:24 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY 20:04:24 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 20:04:24 [job] summary:   reached cover statement fetch_pingpong_order._witness_.check_cover_fetch_pingpong_order_sv_244_239 at fetch_pingpong_order.sv:244.5-244.20 step 4\nSBY 20:04:24 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 20:04:24 [job] summary:   reached cover statement fetch_pingpong_order._witness_.check_cover_fetch_pingpong_order_sv_243_238 at fetch_pingpong_order.sv:243.5-243.21 step 5\nSBY 20:04:24 [job] summary:   reached cover statement fetch_pingpong_order._witness_.check_cover_fetch_pingpong_order_sv_245_240 at fetch_pingpong_order.sv:245.5-245.43 step 5\nSBY 20:04:24 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY 20:04:24 [job] summary:   reached cover statement fetch_pingpong_order._witness_.check_cover_fetch_pingpong_order_sv_246_243 at fetch_pingpong_order.sv:246.5-246.43 step 8\nSBY 20:04:24 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h47m52s_t007_d0_008_fd7878/with/fetch_pingpong_order_cover_3d09a8f6/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h47m52s_t007_d0_008_fd7878/with/fetch_pingpong_order_cover_3d09a8f6/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h47m52s_t007_d0_008_fd7878/with/fetch_pingpong_order_cover_3d09a8f6/job/engine_0/trace2.vcd"
+      ],
+      "reached_covers": [
+       "o_finish",
+       "o_start",
+       "o_finish && (read_sel == 1'b0)",
+       "o_finish && (read_sel == 1'b1)"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    arm_cycle = 1\n    clk = 1\n    completion_count = 3'h0\n    completion_entries = 128'h00000000000000000000000000000000\n    clk = 1\n    due = 0\n    entries<0> = 32'h00000000\n    entries<1> = 32'h00000000\n    entries<2> = 32'h00000000\n    entries<3> = 32'h00000000\n    i_ce = 1\n    i_reset = 0\n    i_resume_pc = 32'h00000000\n    i_valid = 0\n    o_count = 3'h0\n    o_entries = 128'h00000000000000000000000000000000\n    o_ready = 1\n    o_resume_pc = 32'h00000000\n    o_retired_bytes = 32'h00000000\n    o_tick = 3'h0\n    o_valid = 0\n    push = 0\n    completion_ready = 1\n    completion_tick = 3'h0\n    fetch_step = 1\n    finish_offer = 0\n    i_ce = 1\n    i_reset = 0\n    next_pc = 32'h00000000\n    o_arm = 0\n    o_completion_pc = 32'h00000000\n    o_completion_valid = 0\n    o_fetch_wait = 0\n    o_finish = 0\n    o_retired_bytes = 32'h00000000\n    o_start = 0\n    o_word = 32'h00000000\n    o_word_valid = 0\n    packet<0> = 32'h00000000\n    packet<1> = 32'h00000004\n    packet<2> = 32'h00000000\n    packet<3> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    phase = 32'h00000000\n    read_base = 2'h2\n    read_index = 32'h00000000\n    read_sel = 1\n    write_base = 2'h0\n    write_sel = 0\n  At cover reached (step 5):\n    arm_cycle = 1\n    clk = 1\n    completion_count = 3'h0\n    completion_entries = 128'h00000000000000000000000000000000\n    clk = 1\n    due = 0\n    entries<0> = 32'h00000000\n    entries<1> = 32'h00000000\n    entries<2> = 32'h00000000\n    entries<3> = 32'h00000000\n    i_ce = 0\n    i_reset = 0\n    i_resume_pc = 32'h00000008\n    i_valid = 1\n    o_count = 3'h0\n    o_entries = 128'h00000000000000000000000000000000\n    o_ready = 1\n    o_resume_pc = 32'h00000000\n    o_retired_bytes = 32'h00000000\n    o_tick = 3'h3\n    o_valid = 0\n    push = 1\n    completion_ready = 1\n    completion_tick = 3'h3\n    fetch_step = 1\n    finish_offer = 1\n    i_ce = 0\n    i_reset = 0\n    next_pc = 32'h00000008\n    o_arm = 0\n    o_completion_pc = 32'h00000000\n    o_completion_valid = 0\n    o_fetch_wait = 0\n    o_finish = 0\n    o_retired_bytes = 32'h00000000\n    o_start = 1\n    o_word = 32'h00000000\n    o_word_valid = 1\n    packet<0> = 32'h00000000\n    packet<1> = 32'h00000004\n    packet<2> = 32'h00000000\n    packet<3> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    phase = 32'h00000003\n    read_base = 2'h0\n    read_index = 32'h00000001\n    read_sel = 0\n    write_base = 2'h2\n    write_sel = 1",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h47m52s_t007_d0_008_fd7878/with/fetch_pingpong_order_cover_3d09a8f6/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 4,
+    "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 4,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 36.95343404399955,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h47m52s_t007_d0_008_fd7878/without/fetch_pingpong_order_prove_96b5a418/job",
+      "log_excerpt": "SBY 20:04:25 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY 20:04:25 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY 20:04:25 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 20:04:25 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 20:04:25 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 20:04:25 [job] engine_0.induction: ##   0:00:00  Assert failed in fetch_pingpong_order: fetch_pingpong_order.sv:221.9-222.69 (_witness_.check_assert_fetch_pingpong_order_sv_221_163)\nSBY 20:04:25 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 20:04:25 [job] engine_0.induction: ##   0:00:01  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 20:04:25 [job] engine_0.induction: ##   0:00:01  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 20:04:25 [job] engine_0.induction: ##   0:00:01  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 20:04:25 [job] engine_0.induction: ##   0:00:01  Status: failed\nSBY 20:04:25 [job] engine_0.induction: finished (returncode=1)\nSBY 20:04:25 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 20:04:25 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 11..\nSBY 20:04:25 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 12..\nSBY 20:04:26 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 12..\nSBY 20:04:26 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 13..\nSBY 20:04:26 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 13..\nSBY 20:04:27 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 14..\nSBY 20:04:28 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 14..\nSBY 20:04:29 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 15..\nSBY 20:04:29 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 15..\nSBY 20:04:32 [job] engine_0.basecase: ##   0:00:08  Checking assumptions in step 16..\nSBY 20:04:32 [job] engine_0.basecase: ##   0:00:08  Checking assertions in step 16..\nSBY 20:04:36 [job] engine_0.basecase: ##   0:00:12  Checking assumptions in step 17..\nSBY 20:04:37 [job] engine_0.basecase: ##   0:00:12  Checking assertions in step 17..\nSBY 20:04:43 [job] engine_0.basecase: ##   0:00:19  Checking assumptions in step 18..\nSBY 20:04:44 [job] engine_0.basecase: ##   0:00:19  Checking assertions in step 18..\nSBY 20:04:50 [job] engine_0.basecase: ##   0:00:25  Checking assumptions in step 19..\nSBY 20:04:50 [job] engine_0.basecase: ##   0:00:25  Checking assertions in step 19..\nSBY 20:05:00 [job] engine_0.basecase: ##   0:00:36  Status: passed\nSBY 20:05:01 [job] engine_0.basecase: finished (returncode=0)\nSBY 20:05:01 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 20:05:01 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:36 (36)\nSBY 20:05:01 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:36 (36)\nSBY 20:05:01 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 20:05:01 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 20:05:01 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 20:05:01 [job] summary:   failed assertion fetch_pingpong_order._witness_.check_assert_fetch_pingpong_order_sv_221_163 at fetch_pingpong_order.sv:221.9-222.69\nSBY 20:05:01 [job] DONE (UNKNOWN, rc=4)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h47m52s_t007_d0_008_fd7878/without/fetch_pingpong_order_prove_96b5a418/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "vacuity_check: not_applicable (no antecedent)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       221
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    arm_cycle = 1\n    bank_armed = 2'h0\n    bank_started = 2'h0\n    clk = 1\n    completion_count = 3'h4\n    completion_entries = 128'h00000000000000008000000000000000\n    clk = 1\n    due = 1\n    entries<0> = 32'h00000000\n    entries<1> = 32'h80000000\n    entries<2> = 32'h00000000\n    entries<3> = 32'h00000000\n    i_ce = 0\n    i_reset = 0\n    i_resume_pc = 32'h00000000\n    i_valid = 0\n    o_count = 3'h4\n    o_entries = 128'h00000000000000008000000000000000\n    o_ready = 1\n    o_resume_pc = 32'h00000000\n    o_retired_bytes = 32'h00000000\n    o_tick = 3'h7\n    o_valid = 0\n    push = 0\n    completion_ready = 1\n    completion_tick = 3'h7\n    fetch_step = 1\n    finish_offer = 0\n    i_ce = 0\n    i_reset = 0\n    next_pc = 32'h00000000\n    o_arm = 0\n    o_completion_pc = 32'h00000000\n    o_completion_valid = 0\n    o_fetch_wait = 0\n    o_finish = 0\n    o_retired_bytes = 32'h00000000\n    o_start = 0\n    o_word = 32'h00000000\n    o_word_valid = 0\n    packet<0> = 32'h00000000\n    packet<1> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    packet<2> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    packet<3> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    phase = 32'h00000000\n    read_base = 2'h0\n    read_index = 32'h00000000\n    read_sel = 0\n    write_base = 2'h0\n    write_sel = 0\n  At failure (step 21):\n    arm_cycle = 0\n    bank_armed = 2'h1\n    bank_started = 2'h0\n    clk = 1\n    completion_count = 3'h3\n    completion_entries = 128'h00000000000000000000000080000000\n    clk = 1\n    due = 0\n    entries<0> = 32'h80000000\n    entries<1> = 32'h00000000\n    entries<2> = 32'h00000000\n    entries<3> = 32'h00000000\n    i_ce = 0\n    i_reset = 0\n    i_resume_pc = 32'h00000008\n    i_valid = 0\n    o_count = 3'h3\n    o_entries = 128'h00000000000000000000000080000000\n    o_ready = 1\n    o_resume_pc = 32'h80000000\n    o_retired_bytes = 32'h00000008\n    o_tick = 3'h0\n    o_valid = 0\n    push = 0\n    completion_ready = 1\n    completion_tick = 3'h0\n    fetch_step = 1\n    finish_offer = 0\n    i_ce = 0\n    i_reset = 0\n    next_pc = 32'h00000008\n    o_arm = 1\n    o_completion_pc = 32'h80000000\n    o_completion_valid = 0\n    o_fetch_wait = 0\n    o_finish = 0\n    o_retired_bytes = 32'h00000008\n    o_start = 0\n    o_word = 32'h00000000\n    o_word_valid = 0\n    packet<0> = 32'h00000000\n    packet<1> = 32'h00000004\n    packet<2> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    packet<3> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    phase = 32'h00000001\n    read_base = 2'h0\n    read_index = 32'h00000000\n    read_sel = 0\n    write_base = 2'h0\n    write_sel = 0",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h47m52s_t007_d0_008_fd7878/without/fetch_pingpong_order_prove_96b5a418/job/logfile.txt"
+     },
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "abc pdr",
+      "duration_s": 121.2433793250002,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h47m52s_t007_d0_008_fd7878/without/fetch_pingpong_order_pdr2nd_prove_829505a0/job",
+      "log_excerpt": "SBY 20:07:00 [job] engine_0: 731 : ... 1 4 5 6 4 4 4 8 12 19 24 34 45 47 47 37 50 50 42 40 41 ~730     39    71     34.71 sec  T/O =  0  PRV =  1\nSBY 20:07:00 [job] engine_0: 731 : ... 1 4 5 6 4 4 4 8 12 19 24 34 45 47 47 37 50 51 42 41 44 ~730      8    71     34.71 sec  T/O =  0  PRV =  1\nSBY 20:07:00 [job] engine_0: 732 : ... 1 4 5 6 4 4 4 4 7 7 7 9 10 13 14 14 21 28 35 38 31 60 ~729      20    71     34.87 sec  T/O =  0  PRV =  1\nSBY 20:07:00 [job] engine_0: 732 : ... 1 4 5 6 4 4 4 4 7 7 7 9 10 13 14 14 21 30 39 44 35 66 ~729      15    71     34.89 sec  T/O =  0  PRV =  1\nSBY 20:07:00 [job] engine_0: 733 : ... 4 4 4 7 7 7 9 10 13 14 13 17 19 23 21 20 95 -22 ~731      5    71     35.03 sec  T/O =  0  PRV =  1\nSBY 20:07:00 [job] engine_0: 734 : ... 6 4 4 4 4 7 7 7 9 10 13 14 13 17 19 23 21 20 20 21 36 ~729       3    71     35.13 sec  T/O =  0  PRV =  1\nSBY 20:07:00 [job] engine_0: 735 : ... 7 7 7 9 10 13 14 13 17 22 29 27 24 21 21 95 -41 ~729     19    71     35.29 sec  T/O =  0  PRV =  1\nSBY 20:07:00 [job] engine_0: 735 : ... 7 7 10 12 17 17 16 21 26 33 30 27 22 23 96 -40 ~729      29    71     35.33 sec  T/O =  0  PRV =  1\nSBY 20:07:00 [job] engine_0: 735 : ... 7 7 12 17 21 20 19 22 27 38 34 33 25 24 96 -40 ~729      33    71     35.36 sec  T/O =  0  PRV =  1\nSBY 20:07:00 [job] engine_0: 735 : ... 7 7 12 17 21 20 20 22 28 38 36 37 29 32 102 -36 ~729     32    71     35.40 sec  T/O =  0  PRV =  1\nSBY 20:07:00 [job] engine_0: 735 : ... 7 7 12 17 23 21 22 24 33 41 37 40 29 32 106 -24 ~729     32    71     35.44 sec  T/O =  0  PRV =  1\nSBY 20:07:01 [job] engine_0: 736 : ... 4 4 7 7 7 11 12 16 16 15 18 21 25 24 22 24 25 23 26 43 ~729      6    73     35.56 sec  T/O =  0  PRV =  1\nSBY 20:07:01 [job] engine_0: 737 : ... 12 16 16 15 18 21 25 26 25 22 23 27 24 97 -35 ~729       13    74     35.71 sec  T/O =  0  PRV =  1\nSBY 20:07:01 [job] engine_0: 737 : ... 12 17 17 15 19 23 27 27 26 23 26 28 25 97 -34 ~729       36    74     35.75 sec  T/O =  0  PRV =  1\nSBY 20:07:01 [job] engine_0: 737 : ... 13 17 17 15 19 24 31 32 31 26 26 28 26 99 -29 ~729       29    74     35.78 sec  T/O =  0  PRV =  1\nSBY 20:07:01 [job] engine_0: 737 : ... 13 17 17 17 22 29 34 36 36 31 33 33 28 100 -29 ~729      29    74     35.82 sec  T/O =  0  PRV =  1\nSBY 20:07:01 [job] engine_0: 737 : ... 13 17 17 17 23 29 34 36 36 32 34 39 36 108 -20 ~729      20    74     35.85 sec  T/O =  0  PRV =  1\nSBY 20:07:01 [job] engine_0: 737 : ... 13 17 17 23 28 32 34 37 38 34 35 39 36 108 -20 ~729      33    74     35.89 sec  T/O =  0  PRV =  1\nSBY 20:07:01 [job] engine_0: 737 : ... 14 18 18 25 30 37 40 41 38 34 35 39 36 108 -20 ~729      38    74     35.92 sec  T/O =  0  PRV =  1\nSBY 20:07:01 [job] engine_0: 737 : ... 14 19 22 27 31 37 41 48 40 34 35 39 36 108 -20 ~729      45    74     35.95 sec  T/O =  0  PRV =  1\nSBY 20:07:01 [job] engine_0: 737 : ... 15 19 24 28 32 39 44 54 50 38 35 39 36 108 -20 ~729      49    74     35.99 sec  T/O =  0  PRV =  1\nSBY 20:07:01 [job] engine_0: 737 : ... 15 20 24 29 33 39 44 54 51 43 45 48 37 108 -20 ~729      50    74     36.03 sec  T/O =  0  PRV =  1\nSBY 20:07:01 [job] engine_0: 737 : ... 15 20 24 29 34 40 45 54 52 44 48 56 47 118 -18 ~729      34    74     36.07 sec  T/O =  0  PRV =  1\nSBY 20:07:01 [job] engine_0: 737 : ... 15 20 24 29 34 40 45 56 55 51 59 67 50 120 -18 ~729      30    74     36.11 sec  T/O =  0  PRV =  1\nSBY 20:07:01 [job] engine_0: 737 : ... 15 20 24 29 34 41 45 56 55 52 60 69 59 129 -15 ~729      48    74     36.15 sec  T/O =  0  PRV =  1\nSBY 20:07:01 [job] engine_0: 737 : ... 15 20 24 29 35 41 45 57 55 52 60 69 59 130 -10 ~729      39    74     36.15 sec  T/O =  0  PRV =  1\nSBY 20:07:01 [job] engine_0: 738 : ... 2 10 4 5 5 8 10 11 17 16 25 22 23 19 20 24 31 32 32 90 ~729     12    74     36.33 sec  T/O =  0  PRV =  1\nSBY 20:07:01 [job] engine_0: 738 : ... 2 10 4 5 5 8 10 11 17 16 26 28 28 24 28 28 35 34 33 90 ~729     25    74     36.37 sec  T/O =  0  PRV =  1\nSBY 20:07:01 [job] engine_0: 738 : ... 2 10 4 5 5 8 10 11 17 16 26 28 30 27 32 33 38 40 35 94 ~729     29    74     36.40 sec  T/O =  0  PRV =  1\nSBY 20:07:01 [job] engine_0: 738 : ... 2 10 4 5 5 8 10 11 17 16 26 28 30 27 32 33 39 40 38 99 ~729     11    74     36.41 sec  T/O =  0  PRV =  1\nSBY 20:07:02 [job] engine_0: 739 : ... 4 5 5 8 10 11 17 16 25 22 24 19 21 24 29 33 33 102 14 ~734      16    76     36.58 sec  T/O =  0  PRV =  1\nSBY 20:07:02 [job] engine_0: 739 : ... 4 5 5 8 10 11 17 16 25 22 24 19 21 26 32 36 37 108 24 ~734      10    77     36.61 sec  T/O =  0  PRV =  1\nSBY 20:07:02 [job] engine_0: 740 : ... 5 5 8 10 11 17 18 26 28 29 22 21 23 24 27 29 28 27 81 ~733      25    78     36.76 sec  T/O =  0  PRV =  1\nSBY 20:07:02 [job] Reached TIMEOUT (120 seconds). Terminating all subprocesses.\nSBY 20:07:02 [job] engine_0: terminating process\nSBY 20:07:02 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:02:01 (121)\nSBY 20:07:02 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 20:07:02 [job] summary: engine_0 (abc pdr) did not return a status\nSBY 20:07:02 [job] summary: engine_0 did not produce any traces\nSBY 20:07:02 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "pdr_second_opinion: inconclusive (rc=8) - NOT_INDUCTIVE retained; safe error direction is yield, not contamination"
+      ],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run1/grow/proofs/2026-12-31_19h47m52s_t007_d0_008_fd7878/without/fetch_pingpong_order_pdr2nd_prove_829505a0/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "new_shapes": [
+   "( id <= N ) || ( id [ N * N + : N ] == id + id * ( N + N ) )",
+   "id <= id",
+   "id == id + id * ( N + id + ( ( id == N ) ? N : N ) )"
+  ],
+  "grew_by": 0.839,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.026
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2027-01-01_run1_d1_010",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 6165,
+   "output": 199
+  },
+  "stop": "ok",
+  "parent_key": "2027-01-01_run1_d0_008",
+  "parent_label": "weak",
+  "reason": "The step adds a meaningful completion queue that preserves packet order, stalls fetching when full, and has facts relating stored completion addresses to retired work.",
+  "concern": "Checked full-queue stalls and simultaneous enqueue/dequeue: entries shift and append correctly, and independent servicing lets fetching resume.",
+  "stored_data_facts": true,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "a ping-pong double buffer with a select bit; the writer and reader never address the same half: a ping-pong double buffer with a select bit; the writer and reader never address the same half"
+ ],
+ "parents": [
+  {
+   "id": "2027-01-01_run1_d0_008",
+   "invariants": [
+    "read_sel != write_sel",
+    "phase <= 32'd3",
+    "read_index < HALF_WORDS",
+    "(phase != 32'd3) || (read_index >= 32'd1)",
+    "(bank_started & ~bank_armed) == 2'b00",
+    "(phase != 32'd1) || (bank_armed[write_sel] && !bank_started[write_sel])",
+    "(phase != 32'd2) || (bank_armed[read_sel] && !bank_started[read_sel])",
+    "(phase != 32'd3) || (bank_armed[read_sel] && bank_started[read_sel])",
+    "!o_finish || (phase == 32'd1)"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2027-01-01_run1_d0_008",
+  "verilog": "module fetch_pingpong_order #(\n    parameter integer ENTRIES = 32'd4\n) (\n    input  wire        clk,\n    input  wire        i_reset,\n    input  wire        i_ce,\n    output reg         o_arm,\n    output reg         o_start,\n    output reg         o_finish,\n    output reg         o_word_valid,\n    output reg  [31:0] o_word\n);\n    // ENTRIES is even and at least four. Each half holds a fetch packet.\n    // Words are generated internally; there is no request handshake.\n    // Outputs and event flags are sampled on enabled clock cycles.\n    localparam [31:0] HALF_WORDS = ENTRIES / 32'd2;\n\n    reg [31:0] packet [32'd0:ENTRIES-32'd1];\n    reg [31:0] next_pc;\n    reg [31:0] read_index;\n    reg [31:0] phase;\n    reg write_sel;\n    reg read_sel;\n    reg [1:0] bank_armed;\n    reg [1:0] bank_started;\n\n    // Phase 0: initial arm; 1: exchange; 2: start; 3: drain/finish.\n    wire [31:0] write_base = write_sel ? HALF_WORDS : 32'd0;\n    wire [31:0] read_base  = read_sel  ? HALF_WORDS : 32'd0;\n    wire arm_cycle = (phase == 32'd0) ||\n                     ((phase == 32'd3) &&\n                      (read_index == HALF_WORDS - 32'd1));\n\n    initial begin\n        next_pc = 32'd0;\n        read_index = 32'd0;\n        phase = 32'd0;\n        write_sel = 1'b0;\n        read_sel = 1'b1;\n        bank_armed = 2'b00;\n        bank_started = 2'b00;\n        o_arm = 1'b0;\n        o_start = 1'b0;\n        o_finish = 1'b0;\n        o_word_valid = 1'b0;\n        o_word = 32'd0;\n        for (integer n = 32'd0; n < ENTRIES; n = n + 32'd1)\n            packet[n] = 32'd0;\n    end\n\n    always @(posedge clk) begin\n        // Even synchronous reset waits for the global clock enable.\n        if (i_ce) begin\n            if (i_reset) begin\n                next_pc <= 32'd0;\n                read_index <= 32'd0;\n                phase <= 32'd0;\n                write_sel <= 1'b0;\n                read_sel <= 1'b1;\n                bank_armed <= 2'b00;\n                bank_started <= 2'b00;\n                o_arm <= 1'b0;\n                o_start <= 1'b0;\n                o_finish <= 1'b0;\n                o_word_valid <= 1'b0;\n                o_word <= 32'd0;\n                for (integer n = 32'd0; n < ENTRIES; n = n + 32'd1)\n                    packet[n] <= 32'd0;\n            end else begin\n                o_arm <= 1'b0;\n                o_start <= 1'b0;\n                o_finish <= 1'b0;\n                o_word_valid <= 1'b0;\n\n                // Arming creates a fresh packet and invalidates its old start.\n                // During steady operation this overlaps the other half's finish.\n                if (arm_cycle) begin\n                    for (integer n = 32'd0; n < HALF_WORDS; n = n + 32'd1)\n                        packet[write_base + n] <= next_pc + (32'd4 * n);\n                    next_pc <= next_pc + (32'd4 * HALF_WORDS);\n                    bank_armed[write_sel] <= 1'b1;\n                    bank_started[write_sel] <= 1'b0;\n                    o_arm <= 1'b1;\n                end\n\n                case (phase)\n                    32'd0: begin\n                        phase <= 32'd1;\n                    end\n                    32'd1: begin\n                        write_sel <= ~write_sel;\n                        read_sel <= ~read_sel;\n                        read_index <= 32'd0;\n                        phase <= 32'd2;\n                    end\n                    32'd2: begin\n                        // A start records that this half was already armed.\n                        bank_started[read_sel] <= bank_armed[read_sel];\n                        o_start <= 1'b1;\n                        o_word_valid <= 1'b1;\n                        o_word <= packet[read_base];\n                        read_index <= 32'd1;\n                        phase <= 32'd3;\n                    end\n                    32'd3: begin\n                        o_word_valid <= 1'b1;\n                        o_word <= packet[read_base + read_index];\n                        if (read_index == HALF_WORDS - 32'd1) begin\n                            o_finish <= 1'b1;\n                            read_index <= 32'd0;\n                            phase <= 32'd1;\n                        end else begin\n                            read_index <= read_index + 32'd1;\n                        end\n                    end\n                    default: begin\n                        phase <= 32'd0;\n                    end\n                endcase\n            end\n        end\n    end\n\n    // Globally, a finishing half must have been armed and then started.\n    always @(posedge clk)\n        assert (!o_finish ||\n                (bank_armed[read_sel] && bank_started[read_sel]));\nendmodule\n"
+ },
+ "closest_logic": [
+  {
+   "id": "2027-01-01_run1_d0_008",
+   "verilog": "module fetch_pingpong_order #(\n    parameter integer ENTRIES = 32'd4\n) (\n    input  wire        clk,\n    input  wire        i_reset,\n    input  wire        i_ce,\n    output reg         o_arm,\n    output reg         o_start,\n    output reg         o_finish,\n    output reg         o_word_valid,\n    output reg  [31:0] o_word\n);\n    // ENTRIES is even and at least four. Each half holds a fetch packet.\n    // Words are generated internally; there is no request handshake.\n    // Outputs and event flags are sampled on enabled clock cycles.\n    localparam [31:0] HALF_WORDS = ENTRIES / 32'd2;\n\n    reg [31:0] packet [32'd0:ENTRIES-32'd1];\n    reg [31:0] next_pc;\n    reg [31:0] read_index;\n    reg [31:0] phase;\n    reg write_sel;\n    reg read_sel;\n    reg [1:0] bank_armed;\n    reg [1:0] bank_started;\n\n    // Phase 0: initial arm; 1: exchange; 2: start; 3: drain/finish.\n    wire [31:0] write_base = write_sel ? HALF_WORDS : 32'd0;\n    wire [31:0] read_base  = read_sel  ? HALF_WORDS : 32'd0;\n    wire arm_cycle = (phase == 32'd0) ||\n                     ((phase == 32'd3) &&\n                      (read_index == HALF_WORDS - 32'd1));\n\n    initial begin\n        next_pc = 32'd0;\n        read_index = 32'd0;\n        phase = 32'd0;\n        write_sel = 1'b0;\n        read_sel = 1'b1;\n        bank_armed = 2'b00;\n        bank_started = 2'b00;\n        o_arm = 1'b0;\n        o_start = 1'b0;\n        o_finish = 1'b0;\n        o_word_valid = 1'b0;\n        o_word = 32'd0;\n        for (integer n = 32'd0; n < ENTRIES; n = n + 32'd1)\n            packet[n] = 32'd0;\n    end\n\n    always @(posedge clk) begin\n        // Even synchronous reset waits for the global clock enable.\n        if (i_ce) begin\n            if (i_reset) begin\n                next_pc <= 32'd0;\n                read_index <= 32'd0;\n                phase <= 32'd0;\n                write_sel <= 1'b0;\n                read_sel <= 1'b1;\n                bank_armed <= 2'b00;\n                bank_started <= 2'b00;\n                o_arm <= 1'b0;\n                o_start <= 1'b0;\n                o_finish <= 1'b0;\n                o_word_valid <= 1'b0;\n                o_word <= 32'd0;\n                for (integer n = 32'd0; n < ENTRIES; n = n + 32'd1)\n                    packet[n] <= 32'd0;\n            end else begin\n                o_arm <= 1'b0;\n                o_start <= 1'b0;\n                o_finish <= 1'b0;\n                o_word_valid <= 1'b0;\n\n                // Arming creates a fresh packet and invalidates its old start.\n                // During steady operation this overlaps the other half's finish.\n                if (arm_cycle) begin\n                    for (integer n = 32'd0; n < HALF_WORDS; n = n + 32'd1)\n                        packet[write_base + n] <= next_pc + (32'd4 * n);\n                    next_pc <= next_pc + (32'd4 * HALF_WORDS);\n                    bank_armed[write_sel] <= 1'b1;\n                    bank_started[write_sel] <= 1'b0;\n                    o_arm <= 1'b1;\n                end\n\n                case (phase)\n                    32'd0: begin\n                        phase <= 32'd1;\n                    end\n                    32'd1: begin\n                        write_sel <= ~write_sel;\n                        read_sel <= ~read_sel;\n                        read_index <= 32'd0;\n                        phase <= 32'd2;\n                    end\n                    32'd2: begin\n                        // A start records that this half was already armed.\n                        bank_started[read_sel] <= bank_armed[read_sel];\n                        o_start <= 1'b1;\n                        o_word_valid <= 1'b1;\n                        o_word <= packet[read_base];\n                        read_index <= 32'd1;\n                        phase <= 32'd3;\n                    end\n                    32'd3: begin\n                        o_word_valid <= 1'b1;\n                        o_word <= packet[read_base + read_index];\n                        if (read_index == HALF_WORDS - 32'd1) begin\n                            o_finish <= 1'b1;\n                            read_index <= 32'd0;\n                            phase <= 32'd1;\n                        end else begin\n                            read_index <= read_index + 32'd1;\n                        end\n                    end\n                    default: begin\n                        phase <= 32'd0;\n                    end\n                endcase\n            end\n        end\n    end\n\n    // Globally, a finishing half must have been armed and then started.\n    always @(posedge clk)\n        assert (!o_finish ||\n                (bank_armed[read_sel] && bank_started[read_sel]));\nendmodule\n",
+   "top_module": "fetch_pingpong_order"
+  },
+  {
+   "id": "2027-01-01_run1_d1_007",
+   "verilog": "module plru_victim_serial_queue #(\n    parameter DEPTH = 7\n) (\n    input  wire clk,\n    input  wire ce,\n    input  wire rst,\n    input  wire in_valid,\n    input  wire [31:0] in_set,\n    input  wire [31:0] in_way,\n    output wire in_ready,\n    output wire serial_valid,\n    output wire serial_data,\n    output wire serial_last,\n    output reg [$clog2(DEPTH+1)-1:0] pending,\n    output reg [$clog2(DEPTH)-1:0] head_index,\n    output reg [$clog2(DEPTH)-1:0] tail_index,\n    output wire [DEPTH*32-1:0] stored_sets,\n    output wire [DEPTH*32-1:0] stored_ways\n);\n    reg [31:0] set_words [0:DEPTH-1];\n    reg [31:0] way_words [0:DEPTH-1];\n    reg [5:0] bit_number;\n    wire push = ce && in_valid && in_ready;\n\n    // The trace sink consumes one bit on each enabled valid cycle.\n    assign serial_valid = ce && (pending != 0);\n    assign serial_last = serial_valid && (bit_number == 6'd63);\n    assign serial_data = !serial_valid ? 1'b0 :\n                         (bit_number[5] ? way_words[head_index][bit_number[4:0]] :\n                                          set_words[head_index][bit_number[4:0]]);\n    assign in_ready = (pending < DEPTH) || serial_last;\n\n    integer slot;\n    initial begin\n        head_index = 0;\n        tail_index = 0;\n        pending = 0;\n        bit_number = 6'd0;\n        for (slot = 0; slot < DEPTH; slot = slot + 1) begin\n            set_words[slot] = 32'd0;\n            way_words[slot] = 32'd0;\n        end\n    end\n\n    genvar word_index;\n    generate\n        for (word_index = 0; word_index < DEPTH; word_index = word_index + 1) begin : export_words\n            assign stored_sets[word_index*32 +: 32] = set_words[word_index];\n            assign stored_ways[word_index*32 +: 32] = way_words[word_index];\n        end\n    endgenerate\n\n    always @(posedge clk) begin\n        if (ce) begin\n            if (rst) begin\n                head_index <= 0;\n                tail_index <= 0;\n                pending <= 0;\n                bit_number <= 6'd0;\n                for (slot = 0; slot < DEPTH; slot = slot + 1) begin\n                    set_words[slot] <= 32'd0;\n                    way_words[slot] <= 32'd0;\n                end\n            end else begin\n                // Retain the entire record until its final bit has left.\n                if (serial_valid) begin\n                    if (serial_last) begin\n                        bit_number <= 6'd0;\n                        head_index <= (head_index == DEPTH-1)\n                                      ? 0 : head_index + 1'b1;\n                    end else\n                        bit_number <= bit_number + 6'd1;\n                end\n                if (push) begin\n                    set_words[tail_index] <= in_set;\n                    way_words[tail_index] <= in_way;\n                    tail_index <= (tail_index == DEPTH-1)\n                                  ? 0 : tail_index + 1'b1;\n                end\n                case ({push, serial_last})\n                    2'b10: pending <= pending + 1'b1;\n                    2'b01: pending <= pending - 1'b1;\n                    default: pending <= pending;\n                endcase\n            end\n        end\n    end\nendmodule\n\nmodule scoped_plru_scanner #(\n    parameter [31:0] SETS = 32'd128,\n    parameter [31:0] WAYS = 32'd8,\n    parameter TRACE_DEPTH = 7\n) (\n    input  wire        clk,\n    input  wire        ce,\n    input  wire        rst,\n    input  wire        access_valid,\n    input  wire [31:0] access_set,\n    input  wire [31:0] access_way,\n    output reg         arm_event,\n    output reg         start_event,\n    output reg         finish_event,\n    output reg  [31:0] victim_set,\n    output reg  [31:0] victim_way,\n    output wire        trace_valid,\n    output wire        trace_data,\n    output wire        trace_last,\n    output wire        scan_wait,\n    output wire [$clog2(TRACE_DEPTH+1)-1:0] trace_pending\n);\n    // Supported configurations: SETS >= 1; WAYS is a power of two, 2 through 32.\n    localparam [31:0] LEVELS = $clog2(WAYS);\n    localparam [31:0] TREE_LIMIT = 32'd1 << (WAYS - 32'd1);\n    localparam [31:0] PH_OPEN  = 32'd0;\n    localparam [31:0] PH_ARM   = 32'd1;\n    localparam [31:0] PH_START = 32'd2;\n    localparam [31:0] PH_WALK  = 32'd3;\n    localparam [31:0] PH_CLOSE = 32'd4;\n\n    // Each 32-bit word contains one set's binary-tree direction bits.\n    // Nodes use zero-based heap numbering; unused upper bits remain zero.\n    reg [31:0] plru_tree [0:SETS-32'd1];\n    wire [SETS-32'd1:0] tree_word_bounded;\n    reg [31:0] phase;\n    reg [31:0] scan_set;\n    reg [31:0] snapshot;\n    reg [31:0] walk_depth;\n    reg [31:0] walk_node;\n    reg [31:0] walk_prefix;\n    reg window;\n    reg arm_seen;\n    reg start_seen;\n\n    wire trace_accept_ready;\n    wire [$clog2(TRACE_DEPTH)-1:0] trace_read_index;\n    wire [$clog2(TRACE_DEPTH)-1:0] trace_write_index;\n    wire [TRACE_DEPTH*32-1:0] trace_sets;\n    wire [TRACE_DEPTH*32-1:0] trace_ways;\n    wire [31:0] trace_head_set = trace_sets[trace_read_index*32 +: 32];\n    wire [31:0] trace_head_way = trace_ways[trace_read_index*32 +: 32];\n\n    plru_victim_serial_queue #(.DEPTH(TRACE_DEPTH)) trace_queue (\n        .clk(clk), .ce(ce), .rst(rst),\n        .in_valid(finish_event),\n        .in_set(victim_set), .in_way(victim_way),\n        .in_ready(trace_accept_ready),\n        .serial_valid(trace_valid), .serial_data(trace_data),\n        .serial_last(trace_last), .pending(trace_pending),\n        .head_index(trace_read_index), .tail_index(trace_write_index),\n        .stored_sets(trace_sets), .stored_ways(trace_ways)\n    );\n    assign scan_wait = (phase == PH_CLOSE) && !trace_accept_ready;\n\n    wire q_open = ce && (phase == PH_OPEN);\n    wire r_close = ce && (phase == PH_CLOSE) && trace_accept_ready;\n    wire chosen_direction = snapshot[walk_node];\n    wire [31:0] next_prefix = (walk_prefix << 32'd1)\n                              + (chosen_direction ? 32'd1 : 32'd0);\n    wire [31:0] next_node = (walk_node << 32'd1) + 32'd1\n                            + (chosen_direction ? 32'd1 : 32'd0);\n\n    function automatic [31:0] record_access;\n        input [31:0] old_tree;\n        input [31:0] way;\n        reg [31:0] node;\n        reg [31:0] direction;\n        reg [31:0] level;\n        begin\n            record_access = old_tree;\n            node = 32'd0;\n            for (level = 32'd0; level < LEVELS; level = level + 32'd1) begin\n                direction = (way >> (LEVELS - 32'd1 - level)) & 32'd1;\n                // Point replacement away from the branch just accessed.\n                record_access[node] = !direction[0];\n                node = (node << 32'd1) + 32'd1 + direction;\n            end\n        end\n    endfunction\n\n    // Every enabled access is recorded, independently of scanner activity.\n    // Inputs describe observed accesses, not queued data transactions.\n    genvar s;\n    generate\n        for (s = 32'd0; s < SETS; s = s + 32'd1) begin : per_set\n            initial plru_tree[s] = 32'd0;\n            always @(posedge clk) begin\n                if (ce) begin\n                    if (rst)\n                        plru_tree[s] <= 32'd0;\n                    else if (access_valid && ((access_set % SETS) == s))\n                        plru_tree[s] <= record_access(plru_tree[s], access_way % WAYS);\n                end\n            end\n            assign tree_word_bounded[s] = plru_tree[s] < TREE_LIMIT;\n        end\n    endgenerate\n\n    initial begin\n        phase = PH_OPEN;\n        scan_set = 32'd0;\n        snapshot = 32'd0;\n        walk_depth = 32'd0;\n        walk_node = 32'd0;\n        walk_prefix = 32'd0;\n        window = 1'b0;\n        arm_seen = 1'b0;\n        start_seen = 1'b0;\n        arm_event = 1'b0;\n        start_event = 1'b0;\n        finish_event = 1'b0;\n        victim_set = 32'd0;\n        victim_way = 32'd0;\n    end\n\n    // The scanner runs autonomously: no subsequent access or receiver action\n    // is needed to finish a walk. Finish waits for trace acceptance.\n    // ce also qualifies synchronous reset, so ce=0 freezes every register.\n    always @(posedge clk) begin\n        if (ce) begin\n            if (rst) begin\n                phase <= PH_OPEN;\n                scan_set <= 32'd0;\n                snapshot <= 32'd0;\n                walk_depth <= 32'd0;\n                walk_node <= 32'd0;\n                walk_prefix <= 32'd0;\n                window <= 1'b0;\n                arm_seen <= 1'b0;\n                start_seen <= 1'b0;\n                arm_event <= 1'b0;\n                start_event <= 1'b0;\n                finish_event <= 1'b0;\n                victim_set <= 32'd0;\n                victim_way <= 32'd0;\n            end else begin\n                arm_event <= 1'b0;\n                start_event <= 1'b0;\n                finish_event <= 1'b0;\n\n                // Q opens a latched scope; R closes it after publication.\n                if (q_open)\n                    window <= 1'b1;\n                else if (r_close)\n                    window <= 1'b0;\n\n                case (phase)\n                    PH_OPEN: begin\n                        arm_seen <= 1'b0;\n                        start_seen <= 1'b0;\n                        phase <= PH_ARM;\n                    end\n                    PH_ARM: begin\n                        snapshot <= plru_tree[scan_set];\n                        arm_seen <= 1'b1;\n                        arm_event <= 1'b1;\n                        phase <= PH_START;\n                    end\n                    PH_START: begin\n                        walk_depth <= 32'd0;\n                        walk_node <= 32'd0;\n                        walk_prefix <= 32'd0;\n                        start_seen <= 1'b1;\n                        start_event <= 1'b1;\n                        phase <= PH_WALK;\n                    end\n                    PH_WALK: begin\n                        walk_node <= next_node;\n                        walk_prefix <= next_prefix;\n                        walk_depth <= walk_depth + 32'd1;\n                        if (walk_depth == LEVELS - 32'd1) begin\n                            victim_set <= scan_set;\n                            victim_way <= next_prefix;\n                            finish_event <= 1'b1;\n                            phase <= PH_CLOSE;\n                        end\n                    end\n                    PH_CLOSE: begin\n                        if (trace_accept_ready) begin\n                            arm_seen <= 1'b0;\n                            start_seen <= 1'b0;\n                            scan_set <= (scan_set == SETS - 32'd1)\n                                        ? 32'd0 : scan_set + 32'd1;\n                            phase <= PH_OPEN;\n                        end else begin\n                            finish_event <= 1'b1;\n                        end\n                    end\n                    default: begin\n                        phase <= PH_OPEN;\n                        window <= 1'b0;\n                        arm_seen <= 1'b0;\n                        start_seen <= 1'b0;\n                    end\n                endcase\n            end\n        end\n    end\n\n    // The oldest trace record must precede the next scan by the backlog.\n    always @(*) begin\n        if (trace_valid) begin\n            assert ((trace_head_set < SETS) &&\n                    (trace_head_way < WAYS) &&\n                    (((trace_head_set + trace_pending) % SETS) == scan_set));\n        end\n    end\n\n    // Within each Q-to-R window: arm precedes start, and both precede finish.\n    assert property (!window ||\n                     ((!start_event || arm_seen) &&\n                      (!finish_event || (arm_seen && start_seen))));\nendmodule\n",
+   "top_module": "scoped_plru_scanner"
+  }
+ ]
+}
