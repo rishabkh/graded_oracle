@@ -129,6 +129,10 @@ For when the sprint has about 1,000 kept designs. Two steps, both free.
    caffeinate -i venv/bin/python training/sprint_training_set.py
    ```
 
+   At most 40% of the designs it adds, and of the HARD ones, are memory designs:
+   those whose proof mainly leans on stored data (`synthlab/done/leans_on.py`). The
+   others are kept aside in a second file, which is not trained on.
+
    Commit the file it names, so that Cannon can pull it.
 
 2. On a Cannon login node, one line. It sends two trainings (seeds 0 and 1)

@@ -55,7 +55,16 @@ Leave out what you don't use. One change does one thing. It can:
   (`MULTIPLIER_RATE`), or change how often it takes each kind of step
   (`MOVE_WEIGHTS`);
 - have the initiator write from a short description (`"mode": "two-step"`);
-- ask for bigger designs (`"scales": "scales_biggest_for_trials.txt"`).
+- ask for bigger designs (`"scales": "scales_biggest_for_trials.txt"`);
+- let a start that had N steps wait while others have had fewer
+  (`"batch": {"most_from_one_start": 3}`).
+
+Mind the mix. Rishab wants memory designs to be 30 to 40% of the HARD designs and of
+the kept ones, never more, and the others to be of many different kinds. A design is
+a memory design when its proof mainly leans on stored entries or on a queue's pointers
+and counts, not whenever it holds a memory. `status` shows the mix. Reach it by making
+other kinds come out HARD more often, never by making fewer HARD memory designs. A
+change whose two batches together move the mix away from that range is not kept.
 
 Then test that it fits, and take it as this run's job:
 
@@ -76,7 +85,8 @@ and half. (One that broke off with less than 40% of either, or with
 fewer than 60 tries, can't judge a change; `status` says so. After two runs that
 gave nothing to judge it by, a change is set aside.) The extender grows no design
 that was labeled wrong or that stands still (rule 5a). Then the script labels the
-tries, scores them, saves the evidence and judges the change. If an earlier run
+tries, scores them, asks what each proof mainly leans on, saves the evidence and
+judges the change. If an earlier run
 had no time to check its HARD designs a second time, it does that beside the making
 and says what came of it: name it in your entry. It takes 3 to 5 hours. Each call
 waits 9 minutes at most: call it again until it prints `BATCH DONE`. Don't do other work
@@ -107,7 +117,8 @@ Add this to the end of `synthlab/NOTES.md`, with this run's name in the heading:
     - Before: <hard, kept and variety shares of the version compared with>
     - After: <the same for this batch>
     - Kept: <yes, no, or needs its second batch; if no, why>
-    - Memory designs: <tried, kept, hard>
+    - Memory designs: <what `status` says of this batch's mix: the memory share of the
+      HARD and of the kept designs, how many kinds, the biggest family>
     - Why designs failed: <the two biggest reasons, with numbers, and what you saw>
     - Spent: <dollars, and dollars per try>
     - Next: <the next thing to try, and why>
