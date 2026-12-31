@@ -1,19 +1,23 @@
-"""What the proof of a kept design mainly leans on: stored data or something
-else (31 Dec 2026, Rishab).
+"""What the property of a kept design rests most directly on: stored data or
+something else (31 Dec 2026, Rishab).
 
 Rishab wants 30 to 40% memory designs among the HARD and among the kept ones. A
-design counts as one when its proof mainly leans on stored entries or on a
-queue's pointers and counts, not whenever it holds a memory somewhere: by
-that second count 35 of the first 39 HARD designs were memory designs, by
-the first 22. No script could tell the two apart well enough (31 of 39), so
-GPT is asked, one design a question, after the batch is scored. It costs
-about a cent a design. The answer changes no label and no score.
+design counts as one only when its property rests most directly on stored
+entries or a queue's pointers and counts, not whenever it holds a memory
+somewhere. No script could tell the two apart well enough, so GPT is asked,
+one design a question, after the batch is scored. It costs about a cent a
+design. The answer changes no label and no score.
+
+The first wording of the question agreed with 37 of 45 designs read one by
+one. In 6 of the other 8 GPT was right to say "other": the property rested on
+a countdown, a mask or a deadline, with a queue only on the side. So the
+question now says that, and it is tested on designs GPT was not asked about.
 
   venv/bin/python synthlab/done/leans_on.py --check
-      on Rishab's laptop, once: asks about the 45 HARD designs that were read
+      on Rishab's laptop, once: asks about the 47 HARD designs that were read
       one by one first (leans_on_read_one_by_one.json). When at least 9 in 10
-      answers agree, it asks about every other kept design so far, and from
-      then on the runs ask too. If fewer do, no run asks.
+      answers agree, it asks about every kept design of the sprint so far, and
+      from then on the runs ask too. If fewer do, no run asks.
   python synthlab/done/leans_on.py --designs F --evidence DIR --out F
       in a run (make_batch.py): every design of F without an answer
 """
@@ -43,18 +47,18 @@ WAYS = ("memory", "other")
 RUBRIC = """\
 You are sorting hardware designs for a formal-verification research project.
 
-Each design comes with a property (what a prover proves about it) and helper facts (relations that always hold and that the prover needs for it). Say what the proof MAINLY LEANS ON: stored data, or something else. Many designs hold a small queue or table somewhere; that alone does not count.
+Each design comes with a property (what a prover proves about it) and helper facts (relations that always hold and that the prover needs for it). Say whether it is a memory design. A design counts as memory only when its property rests most directly on stored entries or a queue's pointers and counts. Many designs hold a queue or a table on the side; that alone does not count, however many of the facts are about it.
 
 Read the design, then go through the facts one by one and count each as one of these:
 - stored: it is about what the entries of a memory, table, register file, cache, stack, FIFO or queue hold, about which entries are valid, or about the storage's own bookkeeping: its read and write pointers, or how many of its entries are in use.
-- other: anything else. For example time passed or time left, items counted at several points of a pipeline, credits, requests in flight, running sums, the phase of a state machine, the bits of a shift register, how far a search or a serial transfer has come, who holds a grant, or arithmetic on registers.
+- other: anything else. For example a countdown, a deadline, time passed or time left, a mask, items counted at several points of a pipeline, credits, requests in flight, running sums, the phase of a state machine, the bits of a shift register, how far a search or a serial transfer has come, who holds a grant, or arithmetic on registers.
 
 Three points:
 - A fact written out once for each entry (entry 0, entry 1, and so on) is one fact: count it once.
 - An array counts as storage when its entries are written at one time and read or looked up later. Settings registers, pipeline stages and the one word being worked on now are not storage.
 - Go by the facts and the property, not by the design's name.
 
-Then decide. "memory": the stored facts carry the proof. "other": the others do. When the two counts are close, let the facts the property rests on most directly decide.
+Then decide, and not by the two counts. Start from the property and ask which facts give it most directly: those that tie the very signals it names to the rest of the design. "memory": those are stored facts. "other": the property rests mainly on something else, like a countdown, a mask or a deadline, with a queue only on the side, or it rests on both alike. When there are several properties, go by what most of them rest on.
 
 Reply with JSON: {"stored_facts": how many, "other_facts": how many, "why": "one sentence in plain English", "leans_on": "memory" or "other"}
 """
@@ -192,17 +196,29 @@ def sprint_designs(root):
 
 def check(root=ROOT, call=None):
     """Ask about the designs read one by one, and say whether 9 in 10 answers
-    agree. Only then the other designs are asked about."""
+    agree. Only then the sprint's other designs are asked about."""
     from run import Spinner
     root = Path(root)
-    was = json.loads((root / READ).read_text())["designs"]
+    given = json.loads((root / READ).read_text())
+    if given["wording"] != wording():
+        sys.exit("the question was reworded after these designs were read: "
+                 "others must be read first; nothing was called")
+    if call is None:
+        try:
+            llm_client._openai()
+        except RuntimeError as exc:         # no key
+            sys.exit(str(exc))
+    was = {i: d["leans_on"] for i, d in given["designs"].items()}
     out, now = root / EARLIER, {"done": 0, "of": 0}
 
     def count(_):
         now["done"] += 1
     with Spinner(lambda: "asking GPT: {done} of {of} designs".format(**now)):
         rows, needed = sprint_designs(root)
-        first = [r for r in rows if r["id"] in was]
+        first = [r for r in rows + _rows(root / given["from"])
+                 if r["id"] in was]
+        needed = {**needed, **{i: d["facts"] for i, d in
+                               given["designs"].items() if d.get("facts")}}
         now["of"] = len(first)
         ask_all(first, needed, out, call, on_answer=count)
     got = read(out)
@@ -218,17 +234,17 @@ def check(root=ROOT, call=None):
     why = {r["key"]: r.get("why") or r.get("error") or "no usable answer"
            for r in _rows(out)}
     for i in differ:
-        print(f"  {i}: read as {was[i]}, GPT says {got.get(i)}: "
-              f"{why.get(i, 'not on the branch')}")
+        print(f"  {i}: read as {was[i]} ({given['designs'][i]['why']})\n"
+              f"    GPT says {got.get(i)}: {why.get(i, 'it was not found')}")
     if len(was.keys() - got.keys()) > 0 and not passed:
         print("some designs got no answer: run the same command again, it "
               "asks only about those")
         return False
     if not passed:
-        print("NOT GOOD ENOUGH: no run will ask this question. The other "
-              "designs were not asked about")
+        print("NOT GOOD ENOUGH: no run will ask this question. The sprint's "
+              "other designs were not asked about")
         return False
-    now.update(done=0, of=len(rows) - len(first))
+    now.update(done=0, of=sum(r["id"] not in got for r in rows))
     with Spinner(lambda: "asking GPT: {done} of {of} designs".format(**now)):
         ask_all(rows, needed, out, call, on_answer=count)
     got = read(out)
@@ -239,8 +255,8 @@ def check(root=ROOT, call=None):
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(description="Does a design's proof lean on "
-                                            "stored data?")
+    p = argparse.ArgumentParser(description="Does a design's property "
+                                            "rest on stored data?")
     p.add_argument("--check", action="store_true")
     p.add_argument("--designs")
     p.add_argument("--evidence")

@@ -39,7 +39,10 @@ def test_the_question_shows_the_design_its_property_and_the_facts_needed():
     assert "c == a" not in q                 # the proof does without it
     assert "- c == a" in leans_on.question(design("d1"))
     # Rishab's definition, 31 Dec, and not the kind the design began from
-    assert "that alone does not count" in q
+    assert ("A design counts as memory only when its property rests most "
+            "directly on stored entries or a queue's pointers and counts.") in q
+    assert "that alone does not count" in q and "a queue only on the side" in q
+    assert "not by the two counts" in q
     assert "Widget FIFO" not in q
 
 
@@ -78,13 +81,33 @@ def test_one_call_that_breaks_does_not_stop_the_others(tmp_path):
 
 @pytest.fixture
 def lab(tmp_path, monkeypatch):
-    """40 designs that were read, 20 of them memory, and 5 more."""
+    """40 designs that were read, 20 of them memory: 30 of the sprint and 10
+    from a file of older ones. And 5 more of the sprint."""
     (tmp_path / "synthlab/done").mkdir(parents=True)
-    read = {f"r{n:02d}": "memory" if n < 20 else "other" for n in range(40)}
-    (tmp_path / leans_on.READ).write_text(json.dumps({"designs": read}))
-    rows = [design(i) for i in [*read, *(f"x{n}" for n in range(5))]]
-    monkeypatch.setattr(leans_on, "sprint_designs", lambda root: (rows, {}))
+    read = {f"r{n:02d}": {"leans_on": "memory" if n < 20 else "other",
+                          "why": "its queue"} for n in range(40)}
+    old = [i for i in read if i >= "r30"]
+    for i in old:
+        read[i]["facts"] = ["b < 4"]
+    write_read(tmp_path, read)
+    (tmp_path / "older.jsonl").write_text("".join(
+        json.dumps(design(i)) + "\n" for i in [*old, "never_read"]))
+    rows = [design(i) for i in [*(i for i in read if i not in old),
+                                *(f"x{n}" for n in range(5))]]
+    monkeypatch.setattr(leans_on, "sprint_designs",
+                        lambda root: (rows, {"r00": ["a < 4"]}))
     return tmp_path
+
+
+def write_read(root, designs, wording=None):
+    (root / leans_on.READ).write_text(json.dumps(
+        {"wording": wording or leans_on.wording(), "from": "older.jsonl",
+         "designs": designs}))
+
+
+def was_read(root):
+    return {i: d["leans_on"] for i, d in json.loads(
+        (root / leans_on.READ).read_text())["designs"].items()}
 
 
 def says(read, wrong=()):
@@ -99,13 +122,14 @@ def says(read, wrong=()):
 @pytest.mark.parametrize("wrong, passed", [(4, True), (5, False)])
 def test_the_question_is_used_only_when_9_in_10_answers_agree(
         lab, wrong, passed, capsys):
-    read = json.loads((lab / leans_on.READ).read_text())["designs"]
+    read = was_read(lab)
     assert not leans_on.is_checked(lab)
     gpt = says(read, wrong=[f"r{n:02d}" for n in range(wrong)])
     assert leans_on.check(lab, call=gpt) is passed
     assert leans_on.is_checked(lab) is passed
     # the others are paid for only once the question is known to work
     assert len(gpt.asked) == (45 if passed else 40)
+    assert not any("never_read" in q for q in gpt.asked)
     said = capsys.readouterr().out
     assert f"{40 - wrong} of 40" in said and "r00" in said
     saved = json.loads((lab / leans_on.CHECKED).read_text())
@@ -113,7 +137,7 @@ def test_the_question_is_used_only_when_9_in_10_answers_agree(
 
 
 def test_a_design_without_an_answer_fails_the_check(lab):
-    read = json.loads((lab / leans_on.READ).read_text())["designs"]
+    read = was_read(lab)
     gpt = says(read)
     say = gpt.say
     gpt.say = lambda user: None if "m_r3" in user else say(user)
@@ -121,7 +145,7 @@ def test_a_design_without_an_answer_fails_the_check(lab):
 
 
 def test_another_wording_has_to_be_checked_again(lab, monkeypatch):
-    read = json.loads((lab / leans_on.READ).read_text())["designs"]
+    read = was_read(lab)
     leans_on.check(lab, call=says(read))
     assert leans_on.is_checked(lab)
     monkeypatch.setattr(leans_on, "RUBRIC", leans_on.RUBRIC + "More.\n")
@@ -138,8 +162,47 @@ def test_the_answers_of_every_batch_are_read_together(tmp_path):
     assert leans_on.known(tmp_path) == {"a": "memory", "b": "other"}
 
 
-def test_the_45_designs_read_one_by_one():
-    read = json.loads((ROOT / leans_on.READ).read_text())["designs"]
-    first = {i: v for i, v in read.items() if "12-31_run4" not in i}
-    assert (len(first), list(first.values()).count("memory")) == (39, 22)
-    assert len(read) == 45
+def test_the_older_designs_are_asked_about_with_the_facts_they_need(lab):
+    gpt = says(was_read(lab))
+    leans_on.check(lab, call=gpt)
+    old = next(q for q in gpt.asked if "m_r30;" in q)
+    assert "can't do without:\n- b < 4\n" in old and "a < 4" not in old
+    new = next(q for q in gpt.asked if "m_r00;" in q)
+    assert "can't do without:\n- a < 4\n" in new
+
+
+def test_designs_read_before_the_question_was_reworded_are_no_check(lab):
+    """Rishab, 31 Dec 2026: a fair test needs designs read with the question
+    as it is, and that GPT was not asked about."""
+    write_read(lab, {"r00": {"leans_on": "memory", "why": "x"}}, "older")
+    gpt = Gpt()
+    with pytest.raises(SystemExit, match="reworded"):
+        leans_on.check(lab, call=gpt)
+    assert not gpt.asked and not (lab / leans_on.CHECKED).exists()
+
+
+def test_without_a_key_the_check_stops_and_writes_nothing(lab, monkeypatch):
+    """On 31 Dec 2026 it wrote 45 lines that said there was no key, and that
+    the question had failed."""
+    for k in ("OPENAI_API_KEY", "OPENAI_KEY_FROM_NETWORK"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setattr(leans_on.llm_client, "_oa_client", None)
+    with pytest.raises(SystemExit, match="no OpenAI key"):
+        leans_on.check(lab)
+    assert not (lab / leans_on.CHECKED).exists()
+    assert not (lab / leans_on.EARLIER).exists()
+
+
+def test_the_47_designs_read_one_by_one():
+    got = json.loads((ROOT / leans_on.READ).read_text())
+    read = got["designs"]
+    ways = [d["leans_on"] for d in read.values()]
+    assert (ways.count("memory"), ways.count("other")) == (27, 20)
+    assert all(d["why"].endswith(".") for d in read.values())
+    # 39 of the pilot, whose facts are here; 8 are on the sprint's branch
+    old = {i for i, d in read.items() if d.get("facts")}
+    rows = {r["id"]: r for r in leans_on._rows(ROOT / got["from"])}
+    assert len(old) == 39 and old <= set(rows)
+    for i in old:
+        assert set(read[i]["facts"]) <= set(rows[i]["invariants"])
+    assert all(i.startswith("2026-12-30_run") for i in set(read) - old)

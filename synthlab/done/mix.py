@@ -3,10 +3,10 @@ Dec 2026, Rishab).
 
 Memory designs are to be 30 to 40% of the HARD designs and of the kept ones,
 not more and not fewer, and the others spread over many different kinds. A
-design is a memory design when its proof mainly leans on stored entries or on a
-queue's pointers and counts (leans_on.py asks GPT), not whenever it holds a
-memory. The range is to be reached by making other kinds come out HARD more
-often, not by making fewer HARD memory designs.
+design is a memory design only when its property rests most directly on stored
+entries or a queue's pointers and counts (leans_on.py asks GPT), not whenever
+it holds a memory. The range is to be reached by making other kinds come out
+HARD more often, not by making fewer HARD memory designs.
 
 A change is judged by it once, on its two batches together: one batch has only
 about ten HARD designs, too few to go by. It is dropped when it lands further
@@ -15,6 +15,10 @@ points of the kept designs or 10 of the HARD ones. The two sides are watched
 apart: that the starting setup is far over is no reason to let a change go far
 under. The starting setup is outside the range itself, so a plain limit would
 drop every change.
+
+The mix can also keep a change that does not get HARD up by 5 points: when HARD
+on its two batches together is not lower than before, and the memory share of
+the HARD designs is at least 15 points closer to the range (sprint.py).
 """
 import json
 from collections import Counter
@@ -26,6 +30,7 @@ import memory
 
 LOW, HIGH = 0.30, 0.40
 FURTHER = {"kept": 0.05, "hard": 0.10}
+CLOSER = 0.15                   # what keeps a change that HARD alone does not
 ANSWERED = 0.9                  # of the designs, for a share to be known
 SAID = {"kept": "kept", "hard": "HARD"}
 SHOWN = {"memory": "storage blocks"}    # the family, not what a proof leans on
@@ -111,6 +116,15 @@ SIDES = {"over 40%": lambda share: max(0.0, share - HIGH),
          "under 30%": lambda share: max(0.0, LOW - share)}
 
 
+def outside(share):
+    """How far a share is from the range, on whichever side."""
+    return max(by(share) for by in SIDES.values())
+
+
+def known(m):
+    return all(m[w]["share"] is not None for w in FURTHER)
+
+
 def too_far(now, start):
     """Why a mix is too far on either side, in words. [] when it is not."""
     return [f"memory designs are {now[w]['share']:.0%} of the {SAID[w]} ones, "
@@ -123,6 +137,6 @@ def too_far(now, start):
 def verdict(now, start):
     """(why the mix of a change's two batches drops it, what else to say).
     `start`: the mix of the starting setup."""
-    if any(m[w]["share"] is None for m in (now, start) for w in FURTHER):
+    if not (known(now) and known(start)):
         return [], "not known: too few designs have an answer"
     return too_far(now, start), words(now)
