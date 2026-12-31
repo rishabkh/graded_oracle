@@ -21,12 +21,12 @@ the repo stays on its own branch. A design is trained on only if:
   benchmark's checker can read them (build_sft.leave_out_unreadable). A check
   that ran out of time is no pass; run this again to ask those once more.
 
-Of the designs that are left, at most 40% are memory designs, and at most 40%
-of the HARD ones (31 Dec 2026, Rishab). A design is one when its proof mainly
+Of the designs that are left, 30 to 40% are memory designs, and 30 to 40% of
+the HARD ones (31 Dec 2026, Rishab). A design is one when its proof mainly
 leans on stored entries or on a queue's pointers and counts, which GPT was
-asked (synthlab/done/leans_on.py). The memory designs taken are of as many
-kinds as there are; the others are kept aside in a file of their own. The best
-set's own designs are not counted.
+asked (synthlab/done/leans_on.py). Where there are too many of one sort, those
+taken are of as many kinds as there are, and the rest are kept aside in a file
+of their own. The best set's own designs are not counted.
 
 The best set's file comes first, line for line, with its own held-back lines.
 Every added design is asked with the benchmark's question, its facts as the
@@ -74,7 +74,8 @@ MUST = ("made_by_gpt", "kind_allowed", "short_enough", "not_a_copy",
 HELD_OUT = "synthlab/done/held_out_kinds_as_codes.txt"
 LEAST_KINDS = 100               # so many are set aside; fewer is half a list
 TOO_ALIKE = 0.8                 # as synthlab/done/checks.py
-MOST_MEMORY = 0.4               # of the designs added, and of the HARD ones
+# memory designs, of the designs added and of the HARD ones
+LEAST_MEMORY, MOST_MEMORY = 0.3, 0.4
 ANSWERED = ("INDUCTIVE", "NOT_INDUCTIVE")
 
 
@@ -221,7 +222,7 @@ def usable(designs, set_aside):
     return kept, out
 
 
-# --- at most 40% memory designs --------------------------------------------
+# --- 30 to 40% memory designs ----------------------------------------------
 
 def _many_kinds_first(designs):
     """One of each kind, then a second of each, and so on."""
@@ -233,19 +234,30 @@ def _many_kinds_first(designs):
     return [d for _, _, d in sorted(turn, key=lambda x: x[:2])]
 
 
-def cap_memory(designs, most=MOST_MEMORY):
-    """(the designs to train on, the memory designs kept aside): at most
-    `most` of all, and of the HARD ones, are memory designs."""
-    def room(others):
-        return int(others * most / (1 - most) + 1e-9)
-    others = [d for d in designs if d["leans_on"] != "memory"]
-    memory = _many_kinds_first([d for d in designs
-                                if d["leans_on"] == "memory"])
-    hard = [d for d in memory if d["hard"]][
-        :room(sum(d["hard"] for d in others))]
-    rest = [d for d in memory if not d["hard"]][
-        :max(0, room(len(others)) - len(hard))]
-    taken = {d["row"]["id"] for d in [*others, *hard, *rest]}
+def hold_the_mix(designs, least=LEAST_MEMORY, most=MOST_MEMORY):
+    """(the designs to train on, those kept aside): `least` to `most` of all,
+    and of the HARD ones, are memory designs. Without any memory design the
+    others all stay: 30% of nothing would leave no file."""
+    def sort(memory, hard):
+        return _many_kinds_first([
+            d for d in designs if (d["leans_on"] == "memory") is memory
+            and d["hard"] is hard])
+
+    def fit(memory, others, had=(0, 0)):
+        """How many of each may be taken, `had` being among them already."""
+        memory = max(had[0], min(memory, int(
+            others * most / (1 - most) + 1e-9)))
+        if memory:
+            others = max(had[1], min(others, int(
+                memory * (1 - least) / least + 1e-9)))
+        return memory, others
+    m_hard, o_hard = sort(True, True), sort(False, True)
+    m_rest, o_rest = sort(True, False), sort(False, False)
+    had = fit(len(m_hard), len(o_hard))
+    m_hard, o_hard = m_hard[:had[0]], o_hard[:had[1]]
+    m, o = fit(had[0] + len(m_rest), had[1] + len(o_rest), had)
+    taken = {d["row"]["id"] for d in [*m_hard, *o_hard, *m_rest[:m - had[0]],
+                                      *o_rest[:o - had[1]]]}
     return ([d for d in designs if d["row"]["id"] in taken],
             [d for d in designs if d["row"]["id"] not in taken])
 
@@ -260,7 +272,9 @@ def say_mix(words, designs):
                   "no answer yet on what their proof leans on")
         elif of:
             print(f"{words}: memory designs are {n} of {len(of)} "
-                  f"({n / len(of):.0%}) {what} ones")
+                  f"({n / len(of):.0%}) {what} ones" + (
+                      "" if LEAST_MEMORY <= round(n / len(of), 9)
+                      <= MOST_MEMORY else ", not 30 to 40%"))
 
 
 # --- the 1-step check ------------------------------------------------------
@@ -344,7 +358,7 @@ def main(argv=None, root=ROOT, prove=None):
     no_answer = sum(d["leans_on"] is None for d in kept)
     if no_answer:
         sys.exit(f"{no_answer} of {len(kept)} designs have no answer on what "
-                 "their proof leans on, so the 40% cannot be kept to: run "
+                 "their proof leans on, so 30 to 40% cannot be kept to: run "
                  "`venv/bin/python synthlab/done/leans_on.py --check` first "
                  "(about a cent a design); nothing was made")
     if prove is None:
@@ -361,15 +375,18 @@ def main(argv=None, root=ROOT, prove=None):
     for i in report["failed"]:
         print(f"  left out, the 1-step check said {tiers[i]}: {i}")
     build_sft.say_left_out("designs", report["unreadable"])
-    # last, so that what the checks left out makes no room for a memory design
+    # last, so that what the checks left out is not counted
     gone = {*report["failed"], *(i for i, _ in report["unreadable"])}
-    chosen, spare = cap_memory([d for d in kept if d["row"]["id"] not in gone])
+    chosen, spare = hold_the_mix(
+        [d for d in kept if d["row"]["id"] not in gone])
     added, _ = add_designs_to_set.add(base, [d["row"] for d in chosen],
                                       results, passing)
-    aside = out.with_name(out.stem + "_memory_designs_kept_aside.jsonl")
+    aside = out.with_name(out.stem + "_kept_aside_for_the_mix.jsonl")
     if spare:
         aside.write_text("".join(json.dumps(d["row"]) + "\n" for d in spare))
-        print(f"{len(spare)} more memory designs are kept aside: {aside}")
+        n = sum(d["leans_on"] == "memory" for d in spare)
+        print(f"{len(spare)} designs are kept aside for the mix ({n} memory, "
+              f"{len(spare) - n} other): {aside}")
     say_mix("in the file", chosen)
     out.write_text(text + ("" if text.endswith("\n") else "\n")
                    + "".join(line + "\n" for line in added))

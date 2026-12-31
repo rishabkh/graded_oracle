@@ -2,17 +2,19 @@
 Dec 2026, Rishab).
 
 Memory designs are to be 30 to 40% of the HARD designs and of the kept ones,
-never more, and the others spread over many different kinds. A design is a
-memory design when its proof mainly leans on stored entries or on a queue's
-pointers and counts (leans_on.py asks GPT), not whenever it holds a memory.
-The range is to be reached by making other kinds come out HARD more often, not
-by making fewer HARD memory designs.
+not more and not fewer, and the others spread over many different kinds. A
+design is a memory design when its proof mainly leans on stored entries or on a
+queue's pointers and counts (leans_on.py asks GPT), not whenever it holds a
+memory. The range is to be reached by making other kinds come out HARD more
+often, not by making fewer HARD memory designs.
 
 A change is judged by it once, on its two batches together: one batch has only
 about ten HARD designs, too few to go by. It is dropped when it lands further
-outside the range than the starting setup does, by more than 5 points of the
-kept designs or 10 of the HARD ones. The starting setup is outside the range
-itself, so a plain limit would drop every change.
+over 40%, or further under 30%, than the starting setup does, by more than 5
+points of the kept designs or 10 of the HARD ones. The two sides are watched
+apart: that the starting setup is far over is no reason to let a change go far
+under. The starting setup is outside the range itself, so a plain limit would
+drop every change.
 """
 import json
 from collections import Counter
@@ -105,9 +107,17 @@ def words(m):
         + spread("kept")
 
 
-def outside(share):
-    """How far a share is from the range, 0 inside it."""
-    return max(0.0, LOW - share, share - HIGH)
+SIDES = {"over 40%": lambda share: max(0.0, share - HIGH),
+         "under 30%": lambda share: max(0.0, LOW - share)}
+
+
+def too_far(now, start):
+    """Why a mix is too far on either side, in words. [] when it is not."""
+    return [f"memory designs are {now[w]['share']:.0%} of the {SAID[w]} ones, "
+            f"further {side} (30 to 40% is wanted) than the starting setup's "
+            f"{start[w]['share']:.0%} by more than {most * 100:.0f} points"
+            for w, most in FURTHER.items() for side, by in SIDES.items()
+            if by(now[w]["share"]) > by(start[w]["share"]) + most + 1e-9]
 
 
 def verdict(now, start):
@@ -115,11 +125,4 @@ def verdict(now, start):
     `start`: the mix of the starting setup."""
     if any(m[w]["share"] is None for m in (now, start) for w in FURTHER):
         return [], "not known: too few designs have an answer"
-    why = []
-    for w, most in FURTHER.items():
-        is_, was = now[w]["share"], start[w]["share"]
-        if outside(is_) > outside(was) + most + 1e-9:
-            why.append(f"memory designs are {is_:.0%} of the {SAID[w]} ones, "
-                       f"further from 30 to 40% than the starting setup's "
-                       f"{was:.0%} by more than {most * 100:.0f} points")
-    return why, words(now)
+    return too_far(now, start), words(now)
