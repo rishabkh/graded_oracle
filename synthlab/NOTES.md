@@ -162,19 +162,20 @@ entries are in the branch `synthlab-first-three-runs`.
 - Why designs failed: of the 11 kept designs that are not HARD,
   - None needed fewer than 3 of its facts. Before it was 30 of 62, so what the change
     is aimed at did go away in this batch.
-  - 5 were solved by pdr, all starts. I opened all five. In each, every fact pins a register
-    to a plain function of other registers in the same cycle: d0_001 three copies of a table
+  - 5 were solved by pdr, all starts, and the run opened all five. In each, the facts are
+    bounds or pin a register to a plain function of other registers in the same cycle: d0_001 three copies of a table
     entry, d0_011 three stages of one xorshift, d0_013 each row's image is the inverse of
     its bitmap, d0_010 two counts equal to two indexes. d0_009 is a 6-step chain of phases
     where each result is a function of the one before, plus one small sum of two timers. So
     three facts are needed, but each is easy to find by itself. d0_013 has 899 bits of
     state and two arrays, so size did not help.
   - 3 got no answer from the search for a run of 300 cycles that changes an output (rule 5a):
-    d0_007 `out_valid`, d1_002 `stage_full`, d1_003 `out_ack_failures`. In d1_002 and d1_003
-    the output looks slow to reach: the staging queue fills only when the 128-place queue
-    behind it is full, and a missing acknowledgement comes only after a whole CAN frame of
-    4 cycles a bit. In d0_007 a response needs only a search through 16 slots, so there I
-    can't say why. They may be good designs that the check can't settle.
+    d0_007 `out_valid`, d1_002 `stage_full`, d1_003 `out_ack_failures`. By reading the
+    text, two of them can't change in 300 cycles. In d1_002 every queue place is reserved
+    before a word comes in, so the staging queue is emptied each cycle and never fills. In
+    d1_003 a missing acknowledgement is seen only after about 100 bits of a CAN frame at 4
+    cycles a bit, some 400 cycles. In d0_007 a response needs only a search through 16
+    slots, so there the reason is not clear.
   - The other 3: 2 labeled "wrong", and d2_001 stands still (18 of its 22 registers never
     change in the 30-cycle run).
   - The bigger loss is among the 19 tries that were not kept: 15 of them (6 starts, 9 steps)
