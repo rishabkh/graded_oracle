@@ -114,3 +114,38 @@ A run's steps are in the notes at the top of the job file. The word
 runs at once. Kinds lists for a run that may use a kind again are drawn
 on the laptop (`initiator/catalog_kinds.py --draw-reusable 0 --name ...`),
 where the held-out test kinds are, and reach the cluster with the code.
+
+## Training on the sprint's designs (31 Dec 2026)
+
+For when the sprint has about 1,000 kept designs. Two steps, both free.
+
+1. On the laptop, make the training file: the best set, line for line, plus
+   the sprint's designs that keep every training rule (the list is at the top
+   of the tool). `--count` only says how many there are so far.
+
+   ```bash
+   hwtools
+   venv/bin/python training/sprint_training_set.py --count
+   caffeinate -i venv/bin/python training/sprint_training_set.py
+   ```
+
+   Commit the file it names, so that Cannon can pull it.
+
+2. On a Cannon login node, one line. It sends two trainings (seeds 0 and 1)
+   and, for each, a job that puts the model through the benchmark three times:
+
+   ```bash
+   cd ~/graded_oracle && git pull
+   bash training/train_and_test.sh extender/sft_train_<set>.jsonl
+   ```
+
+   The same line again later says where the jobs are, sends again what broke
+   off, and shows the scores once they are in. A finished model is never
+   trained over.
+
+Each design weighs the same in these trainings (`pair`). The sprint's answers
+are about five times as long as the best set's, and with each word weighing
+the same (`word`, every training before this one) they would take over, as
+the storage designs' answers did in November. The best set's own scores were
+made with `word`, so a fair comparison needs the best set trained this way
+too: the same line with its file.

@@ -8,9 +8,10 @@ DONE: it goes on where it stopped, also after a crash.
   3. starts    the initiator writes a start for each kind
   4. labels    the labeler marks the wrong ones
   5. grow      the extender takes a step for every start, from kept designs
-               that really do something (3 to 5 happen twice, half the batch
-               each time; no more starts are asked for than there is money
-               for with their steps, so a batch is half and half always)
+               that really do something (3 to 5 happen twice: 32 starts and
+               their steps, then as many more as still fit in the run's 6
+               hours. No more starts are asked for than there is money for
+               with their steps, so a batch is half and half always)
   6. score     every rule of DEFINITION.md, with evidence for each HARD one
   7. save      everything goes to synthlab/batches/<run>/, and is pushed
 
@@ -43,18 +44,36 @@ from extender import moves_check                                 # noqa: E402
 # half and half (Rishab, 29 Dec): in the pilot 16% of the steps came out HARD
 # and 5% of the starts. 42 starts and as many steps are what a run's share of
 # the day pays for, with the steps that add unneeded logic left out (30 Dec)
-STARTS, ROUNDS = 42, 2
+STARTS = 42
+# 32 of them first (30 when money is short), and a step for each: the 60 tries
+# a change needs to be judged by. With 21 first the clock ended three batches in
+# a row at 42 tries, as the last slow proofs of each part, with the other cores
+# idle, had to be sat out twice to get to 60 (31 Dec 2026)
+FIRST = 32
 # whatever the money buys, a step for every start (Rishab, 30 Dec): what a
-# try cost on the sprint's first day, until this batch's own prices are known
-START_COST, STEP_COST = 0.10, 0.13
+# try costs, until this batch's own prices are known: the dearest of the first
+# four runs, where a start cost $0.09 to $0.13 and a step $0.14 to $0.18
+START_COST, STEP_COST = 0.135, 0.18
 HELD = 0.45                     # free money needed to ask one more question
 LEAST_ROUND = 4                 # starts; fewer are not worth another round
-ROUND_S = 75 * 60               # how long half a batch took on that day
 MEMORY_SHARE = 1 / 3
 KINDS = "initiator/catalog/kinds_reusable_911_even_2026-11-16.txt"
 SCALES = "scales_real_hardware.txt"
 FOR_LABELS = 0.7                # dollars kept back so all can be labeled
-ASK_FOR_S = 4 * 3600            # no new question later than this in a run
+# --- the clock, in seconds; measured in the sprint's first four runs
+RUN_S = sprint.RUN_TIME.total_seconds()
+ASK_FOR_S = 280 * 60            # no new question later than this in a run
+LONGEST_S = 20 * 60             # what the slowest try of a part takes
+START_S, STEP_S = 85 * 60, 130 * 60     # a first part's, before it is measured
+LABEL_S = 5 * 60                # reading and labeling a part's starts
+SCORE_S, SCORE_EACH_S = 120, 30         # a batch, and each kept design
+AGAIN_S, AGAIN_EACH_S = 300, 18         # the second check of the HARD ones
+SPARE_S = 10 * 60               # the notes, and what goes slower than thought
+# A design with many facts is checked without each of them, two or three times
+# over, on one core: 138 facts took an hour and a half. So these checks start
+# while the rest is still being made.
+SLOW_FACTS, FACT_S, SLOW_S = 30, 50, 90 * 60
+LEFT_OVER_S = 4 * 60            # the second check of an earlier run's design
 SAVE_EVERY_S = 600              # the spend log goes to GitHub this often
 HELD_OUT = "synthlab/done/held_out_kinds_as_codes.txt"
 BEFORE = "synthlab/done/designs_before_the_sprint.jsonl.gz"
@@ -121,9 +140,8 @@ def make_plan(root, run, work):
     path = work / "plan.json"
     if not path.exists():
         kinds = draw_kinds(root, run)
-        size = -(-len(kinds) // ROUNDS)
         sprint._write(path, {"run": run, "starts": [
-            kinds[i:i + size] for i in range(0, len(kinds), size)]})
+            part for part in (kinds[:FIRST], kinds[FIRST:]) if part]})
     return json.loads(path.read_text())
 
 
@@ -276,6 +294,63 @@ def what_is_asked(root, run, version, work):
 
 # --- 3 to 5. making the designs --------------------------------------------
 
+class Beside:
+    """Checks made one at a time beside the making, on a core the programs
+    leave free. Left for later they would hold everything up, with the other
+    cores idle."""
+
+    def __init__(self, say):
+        self.say, self.todo, self.now = say, [], None
+        self.lock, self.thread = threading.Lock(), None
+
+    def add(self, what, seconds, work):
+        """`seconds`: how long it may take."""
+        with self.lock:
+            self.todo.append((what, seconds, work))
+        self.start()
+
+    def start(self):
+        with self.lock:
+            if self.thread is None and self.todo:
+                self.thread = threading.Thread(target=self.go, daemon=True)
+                self.thread.start()
+
+    def go(self):
+        while True:
+            with self.lock:
+                if not self.todo:
+                    self.thread = self.now = None
+                    return
+                what, seconds, work = self.todo.pop(0)
+                self.now = time.time(), seconds
+            try:
+                work()
+            except (Exception, SystemExit) as exc:
+                self.say(f"{what} stopped: {exc}")
+
+    def busy(self):
+        return self.thread is not None
+
+    def left_s(self):
+        """How long until it has done all it has to do."""
+        with self.lock:
+            left = sum(seconds for _, seconds, _ in self.todo)
+            if self.now:
+                left += max(60, sum(self.now) - time.time())
+            return left
+
+    def finish(self):
+        """The making is over: only what is being checked is waited for."""
+        with self.lock:
+            self.todo.clear()
+        self.finish_all()
+
+    def finish_all(self):
+        thread = self.thread
+        if thread:
+            thread.join()
+
+
 class Run:
     def __init__(self, claim, root=ROOT, work=None):
         self.claim, self.root = claim, Path(root)
@@ -288,10 +363,20 @@ class Run:
         self.labels = self.work / "labels.jsonl"
         self.grow = self.work / "grow"
         self.steps = self.grow / "extensions.jsonl"
-        self.costs, self.round_s = self.work / "costs.jsonl", ROUND_S
-        self.pushing = Pushing(self)
-        self.until = datetime.fromisoformat(
-            claim["claimed"]).timestamp() + ASK_FOR_S
+        self.costs = self.work / "costs.jsonl"
+        self.pushing, self.beside = Pushing(self), self.make_beside()
+        self.looked = {}        # {a design with many facts: its checks' time}
+        self.began = datetime.fromisoformat(claim["claimed"]).timestamp()
+        self.until = self.began + ASK_FOR_S
+
+    def make_beside(self):
+        return Beside(self.say)
+
+    def slots(self):
+        """How many proofs a program may run at once: never more checks than
+        the machine has cores, those beside it counted."""
+        import score
+        return max(1, score.cores() - self.beside.busy())
 
     def say(self, text):
         now = datetime.now(sprint.INDIA).strftime("%H:%M")
@@ -330,13 +415,15 @@ class Run:
     # --- how many starts the money buys, each with a step of its own -------
 
     def priced(self, what, log, *cmd, **more):
-        """Run a program, and note what its tries cost."""
+        """Run a program, and note what its tries cost, in money and time."""
         spent, tried = spend_guard.spent(self.spend), len(_lines(log))
+        began = time.time()
         self.call(*cmd, **more)
         with open(self.costs, "a") as f:
             f.write(json.dumps({
                 "what": what, "tries": len(_lines(log)) - tried,
-                "dollars": spend_guard.spent(self.spend) - spent}) + "\n")
+                "dollars": spend_guard.spent(self.spend) - spent,
+                "seconds": round(time.time() - began, 1)}) + "\n")
 
     def cost(self, what):
         rows = [r for r in _lines(self.costs) if r["what"] == what]
@@ -345,6 +432,36 @@ class Run:
             return {"start": START_COST, "step": STEP_COST}[what]
         return dollars / tries
 
+    # --- and how many the run's 6 hours have room for ----------------------
+
+    def seconds_for(self, what, n):
+        """How long `n` starts or steps take. However few there are, the
+        slowest one has to be sat out."""
+        rows = [r for r in _lines(self.costs) if r["what"] == what
+                and "seconds" in r]
+        tries, took = (sum(r[k] for r in rows) for k in ("tries", "seconds"))
+        if tries < 5:                           # too little to go by
+            tries, took = FIRST, {"start": START_S, "step": STEP_S}[what]
+        return LONGEST_S + max(0, took - LONGEST_S) * n / tries
+
+    def fits(self, n):
+        """Would the run still end inside its 6 hours with `n` more starts and
+        a step for each: scored, its HARD designs checked a second time, and
+        its notes written? Also if one of the new starts has as many facts as
+        the slowest design so far: then all but that design's second check,
+        which the next run can do beside its own work (gate.py)."""
+        now = time.time()
+        tries = len(_lines(self.starts)) + len(_lines(self.steps))
+        kept = len(_lines(self.corpus)) * (1 + 2 * n / max(1, tries))
+        after = SCORE_S + kept * SCORE_EACH_S + SPARE_S
+        again = max([AGAIN_S + kept * AGAIN_EACH_S, *self.looked.values()])
+        beside = now + self.beside.left_s()
+        started = now + self.seconds_for("start", n) + LABEL_S
+        made = started + self.seconds_for("step", n)
+        return max(max(made, beside) + after + again,
+                   max(started, beside) + SLOW_S + after) \
+            <= self.began + RUN_S
+
     def next_starts(self, plan):
         """(the kinds to ask for now, what the run may have spent when they
         are made). No kinds when the plan is done, or when there is no money
@@ -352,20 +469,25 @@ class Run:
         starts, steps = _lines(self.starts), _lines(self.steps)
         done = {r["construct"] for r in starts}
         left = [k for part in plan["starts"] for k in part if k not in done]
-        if self.over() or starts and time.time() + self.round_s > self.until:
+        if self.over():
             return [], 0
         spent = spend_guard.spent(self.spend)
         start, step = self.cost("start"), self.cost("step")
         room = self.claim["may_spend"] - FOR_LABELS - HELD - spent \
             - step * max(0, len(starts) - len(steps))
         half = len(plan["starts"][0])
-        n = min(int(room / (start + step)), half)
-        if n < min(LEAST_ROUND, half, len(left)):
+        n = min(int(room / (start + step)), half, len(left))
+        while starts and n > 0 and not self.fits(n):
+            n -= 1
+        short = sprint.FEWEST_TRIES // 2 - len(starts)
+        least = min(LEAST_ROUND, half, len(left),
+                    short if starts and short > 0 else LEAST_ROUND)
+        if n < max(1, least):
             return [], 0
         # should they cost more than thought, their steps still get theirs
         return left[:n], spent + room * start / (start + step) + HELD
 
-    def make_starts(self, kinds, limit, batch, slots):
+    def make_starts(self, kinds, limit, batch):
         n = len(_lines(self.starts))
         file = self.work / f"kinds_after_{n}.txt"
         file.write_text("\n".join(kinds) + "\n")
@@ -381,7 +503,7 @@ class Run:
                     "--mode", batch.get("mode", "initiate"), "--even-seeds",
                     "--repairs", 2, "--freeze-check",
                     "--recheck-timeout-s", 900,
-                    "--workers", 12, "--grade-slots", slots,
+                    "--workers", 12, "--grade-slots", self.slots(),
                     "--seed", number(self.run, "starts", n, len(kinds)),
                     *more, limit=limit)
 
@@ -413,7 +535,62 @@ class Run:
                 and (r.get("parent") or r["id"] in labels)
                 and moves.get(moves_check.key(r), True)]
 
-    def grow_some(self, target, slots):
+    # --- the slow checks, early --------------------------------------------
+
+    def look_ahead(self):
+        """Have the designs with many facts checked beside the making."""
+        labels = {r["key"]: r.get("label") for r in _lines(self.labels)}
+        rows = [r for r in _lines(self.corpus) if r["id"] not in self.looked
+                and len(r.get("invariants") or ()) >= SLOW_FACTS
+                and labels.get(r["id"]) != "wrong"]
+        for r in sorted(rows, key=lambda r: -len(r["invariants"])):
+            n = len(r["invariants"])
+            self.looked[r["id"]] = n * FACT_S       # until it is measured
+            self.say(f"{r['id']} has {n} facts: its checks start now, on one "
+                     "core")
+            self.beside.add(f"the checks of {r['id']}", n * FACT_S,
+                            lambda r=r: self.look(r))
+
+    def look(self, row):
+        """What the scorer will ask of its facts, asked now. The scorer uses
+        an answer again only for the same design, facts and checker."""
+        import score
+        saved, facts = score.Saved(self.work / "score"), []
+        given, took = {"row": {**row, "id": self.name(row["id"])}}, 0
+        for rule in ("proven", "each_fact_needed"):
+            key = saved.key(rule, given, score.SCREEN_S)
+            got = saved.get(rule, key)
+            if got is None:
+                t = time.monotonic()
+                got = score.ask(rule, given, facts, score.SCREEN_S,
+                                self.work / "score")
+                saved.put(rule, key, given["row"]["id"], got,
+                          time.monotonic() - t)
+            if got.ok is not True:      # it is not HARD: no second check
+                self.looked[row["id"]] = 0
+                return
+            facts = got.numbers.get("facts", facts)
+            took += saved.lines[(key, rule)]["seconds"]
+        self.looked[row["id"]] = took
+
+    def left_by_earlier_runs(self):
+        """The second check of HARD designs whose run had no time for it."""
+        import gate             # it reads this file too
+        state, seconds = sprint.State(self.root), 0
+        for run in self.claim["recheck"]:
+            for i in state.unchecked(run):
+                given = self.root / "synthlab/evidence" / i / "given.json"
+                facts = len(json.loads(given.read_text())["row"]["invariants"]
+                            ) if given.exists() else 0
+                seconds += max(LEFT_OVER_S, facts * FACT_S)
+
+        def check():
+            for line in gate.check_left_over(self.root, self.claim, at_once=1):
+                self.say(line)
+        self.beside.add("the second check of an earlier run's designs",
+                        seconds, check)
+
+    def grow_some(self, target):
         """Steps until `target` were tried in all, from designs no step was
         tried on yet; when those are few, from the others after them."""
         steps, may = _lines(self.steps), self.may_grow()
@@ -429,11 +606,11 @@ class Run:
                     "extender/batch.py", "--max-calls", n, "--corpus",
                     self.corpus, "--log-dir", self.grow, "--labels",
                     self.labels, "--freeze-check", "--moves-check",
-                    "--workers", 8, "--grade-slots", slots,
+                    "--workers", 8, "--grade-slots", self.slots(),
                     "--seed", number(self.run, "grow", len(steps)),
                     "--start", ",".join(first))
 
-    def even_up(self, slots):
+    def even_up(self):
         """Label the starts and take a step for each. False when that many
         steps could not be made: then more starts would only tip the batch."""
         self.gather()
@@ -441,7 +618,9 @@ class Run:
         starts, steps = len(_lines(self.starts)), -1
         while steps < len(_lines(self.steps)) < starts:
             steps = len(_lines(self.steps))
-            self.grow_some(starts, slots)
+            self.look_ahead()
+            self.grow_some(starts)
+        self.look_ahead()
         return len(_lines(self.steps)) >= starts
 
     def must(self, *cmd):
@@ -516,29 +695,27 @@ class Run:
             sprint._catch_up(self.root)
 
     def go(self):
-        import score
         if (self.folder() / "scores.json").exists():
             self.say("this run's batch is made and scored")
             return
         if self.claim.get("recheck"):
-            import gate             # it reads this file too
-            for line in gate.check_left_over(self.root, self.claim):
-                self.say(line)
-        slots = score.cores()
+            self.left_by_earlier_runs()
         plan = make_plan(self.root, self.run, self.work)
         batch = what_is_asked(self.root, self.run, self.claim["version"],
                               self.work)
-        even = not _lines(self.starts) or self.even_up(slots)
+        even = not _lines(self.starts) or self.even_up()
         while even:
-            began, n = time.time(), len(_lines(self.starts))
+            n = len(_lines(self.starts))
             kinds, limit = self.next_starts(plan)
             if kinds:
-                self.make_starts(kinds, limit, batch, slots)
+                self.make_starts(kinds, limit, batch)
             if len(_lines(self.starts)) == n:
                 break
-            even = self.even_up(slots)
-            self.round_s = time.time() - began
+            even = self.even_up()
         self.label()
+        if self.beside.busy():
+            self.say("waiting for the check that is still running")
+        self.beside.finish()
         self.pushing.stop()
         if not _lines(self.corpus):
             sys.exit("no design was kept, so there is nothing to score; see "
@@ -549,7 +726,7 @@ class Run:
                  f"${spend_guard.spent(self.spend):.2f}")
         s = self.score()
         s["designs_file"] = f"synthlab/batches/{self.run}/designs.jsonl"
-        s["starts"], s["steps"] = starts, steps
+        s["starts"], s["steps"], s[sprint.SIZED] = starts, steps, True
         s["dollars"] = round(spend_guard.spent(self.spend), 4)
         shapes = self.work / "score/shapes.jsonl"
         mine = {r["id"] for r in _lines(self.folder() / "designs.jsonl")}
