@@ -24,6 +24,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 sys.path[:0] = [str(HERE), str(ROOT)]
 import make_batch                                                # noqa: E402
+import mix                                                       # noqa: E402
 import score                                                     # noqa: E402
 import spend_guard                                               # noqa: E402
 import sprint                                                    # noqa: E402
@@ -121,7 +122,8 @@ def withdraw(root, run, gone):
         if any(b["run"] == run for b in r["batches"]):
             r["batches"] = [b for b in r["batches"] if b["run"] != run]
             r["kept"] = None
-            for k in ("place", "waits", "aside"):
+            for k in ("place", "waits", "aside", "mix", "why_not_the_mix",
+                      "memory_of_hard"):
                 r.pop(k, None)
             sprint._write(path, r)
     sprint.save(root, list(MAY_CHANGE), f"{run}: checked again and "
@@ -249,6 +251,20 @@ def money_problems(root, claim, state):
     return out
 
 
+def for_the_mix(state, r):
+    """Was a change under the bar rightly kept for the mix? By the memory
+    shares it was judged with, and the later of the two must be near what its
+    batches say now: a few answers may have come in since."""
+    if not r.get("memory_of_hard"):
+        return False
+    was, then = r["memory_of_hard"]
+    now = mix.of(state.root, [b["run"] for b in r["batches"]],
+                 state.scores)["hard"]["share"]
+    return sprint.open_for_the_mix(r["batches"]) and \
+        sprint.closer(r["batches"], was, then)[0] and \
+        (now is None or abs(now - then) <= 1 - mix.ANSWERED + 1e-9)
+
+
 def rule_problems(state, claim, now):
     """Was the change kept or dropped by the rule, and by nothing else?"""
     out = []
@@ -266,10 +282,10 @@ def rule_problems(state, claim, now):
             elif sprint.compare(s, b["compared_with"], b["starting_setup"])[
                     0] != b["passed"]:
                 out.append(f"{name}: {b['run']} was not judged by the rule")
-        over = sum(b["passed"] for b in r["batches"])
-        if r["kept"] is True and (over < 2 or over < len(r["batches"])):
+        if r["kept"] is True and not (len(r["batches"]) >= 2 and (
+                sprint.cleared(r["batches"]) or for_the_mix(state, r))):
             out.append(f"{name} is kept without clearing the bar on two "
-                       "batches")
+                       "batches, and not for the mix either")
         tried = {c["run"] for c in state.claims if c["change"] == name}
         if "aside" in r and len(tried & set(r["aside"])) < sprint.CHANCES:
             out.append(f"{name} is set aside, but not after two runs of it "

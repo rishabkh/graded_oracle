@@ -315,7 +315,9 @@ def test_the_bar(lab, scores, passed, why):
     lab.claim(at(hour=8), "first try", "c", ["c"], scores=scores)
     r = sprint.judge(lab.state, at(hour=14))["c"]
     assert r["batches"][0]["passed"] is passed
-    assert r["kept"] is (None if passed else False)
+    # under the bar on HARD alone, the mix may still keep it (31 Dec 2026)
+    assert r["kept"] is (None if passed or why == "hard share" else False)
+    assert ("waits" in r) is (why == "hard share")
     if why:
         assert why in r["batches"][0]["why_not"][0]
 
@@ -340,7 +342,7 @@ def test_a_batch_is_compared_with_the_version_it_was_built_on(lab):
     lab.result("a", kept=True, place=1)
     lab.change("b")
     lab.claim(at(2, 4), "first try", "b", ["a", "b"],
-              scores=(100, 70, 15, 0.95))
+              scores=(100, 70, 14, 0.95))
     r = sprint.judge(lab.state, at(2, 10))["b"]
     assert r["kept"] is False
     assert r["batches"][0]["compared_with"]["hard_share"] == 0.2
