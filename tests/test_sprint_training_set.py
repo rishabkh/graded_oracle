@@ -278,7 +278,7 @@ def test_it_reads_the_finished_batches_and_the_hard_designs_kept_before(here):
     assert len(kept) == 3 and list(out) == ["2026-12-30_run4_ccc"]
 
 
-# --- at most 40% memory designs --------------------------------------------
+# --- 30 to 40% memory designs ----------------------------------------------
 
 def many(memory_hard, memory, other_hard, other):
     """That many designs of each sort; the HARD ones are among the kept."""
@@ -292,32 +292,54 @@ def many(memory_hard, memory, other_hard, other):
     return out
 
 
-@pytest.mark.parametrize("counts, hard, kept", [
-    ((28, 60, 17, 110), 11, 60),        # HARD: 11 of 28; the kept are fine
-    ((28, 90, 17, 90), 11, 60),         # both are over
-    ((5, 90, 17, 90), 5, 60),           # only the kept are
-    ((5, 40, 17, 90), 5, 40),           # neither is: nothing is left out
-    ((3, 9, 0, 0), 0, 0)])              # with no others there is no room
-def test_memory_designs_are_at_most_40_percent_of_both(counts, hard, kept):
+@pytest.mark.parametrize("counts, taken", [
+    # (memory HARD, memory, other HARD, other): there, and taken
+    ((28, 60, 17, 110), (11, 43, 17, 100)),     # too many HARD ones
+    ((28, 90, 17, 90), (11, 60, 17, 90)),       # too many of both
+    ((5, 90, 11, 90), (5, 60, 11, 90)),         # too many of the kept
+    ((7, 40, 14, 90), (7, 40, 14, 90)),         # in the range: all of them
+    ((7, 30, 14, 100), (7, 30, 14, 70)),        # too few of the kept
+    ((3, 40, 20, 90), (3, 40, 7, 77)),          # too few HARD ones
+    ((3, 12, 20, 90), (3, 12, 7, 28)),          # too few of both
+    ((0, 9, 0, 0), (0, 0, 0, 0))])              # nothing to go with them
+def test_memory_designs_are_30_to_40_percent_of_both(counts, taken):
     designs = many(*counts)
-    chosen, spare = S.cap_memory(designs)
-    of_memory = [d for d in chosen if d["leans_on"] == "memory"]
+    chosen, spare = S.hold_the_mix(designs)
+    memory = [d for d in chosen if d["leans_on"] == "memory"]
+    others = [d for d in chosen if d["leans_on"] == "other"]
+    assert (sum(d["hard"] for d in memory), len(memory),
+            sum(d["hard"] for d in others), len(others)) == taken
     for of in (chosen, [d for d in chosen if d["hard"]]):
         n = sum(d["leans_on"] == "memory" for d in of)
-        assert n <= 0.4 * len(of)
-    assert sum(d["hard"] for d in of_memory) == hard
-    assert len(of_memory) == min(kept, hard + counts[1] - counts[0])
-    # nothing is lost, nothing of another kind is left out, the order stays
+        assert 0.3 * len(of) <= n + 1e-9 and n <= 0.4 * len(of) + 1e-9
+    # nothing is lost, and the order stays
     assert ids([d for d in designs if d in chosen]) == ids(chosen)
     assert len(chosen) + len(spare) == len(designs)
-    assert all(d["leans_on"] == "memory" for d in spare)
+
+
+def test_with_no_memory_design_at_all_the_others_are_not_thrown_away(capsys):
+    """30% of nothing would leave an empty file. It says so instead."""
+    designs = many(0, 6, 5, 14)
+    chosen, _ = S.hold_the_mix(designs)
+    assert sum(d["hard"] for d in chosen) == 5
+    S.say_mix("in the file", chosen)
+    assert "0 of 5 (0%) HARD ones, not 30 to 40%" in capsys.readouterr().out
 
 
 def test_the_memory_designs_taken_are_of_many_kinds():
     designs = many(0, 40, 0, 12)
-    chosen, _ = S.cap_memory(designs)
+    chosen, _ = S.hold_the_mix(designs)
     of_memory = [d["kinds"][0] for d in chosen if d["leans_on"] == "memory"]
     assert len(of_memory) == 8 and len(set(of_memory)) == 7
+
+
+def test_the_others_left_out_are_of_the_kinds_there_are_most_of():
+    designs = many(0, 3, 0, 12)
+    for d in designs[-6:]:
+        d["kinds"] = ["a crowded kind: x"]
+    chosen, _ = S.hold_the_mix(designs)
+    others = [d["kinds"][0] for d in chosen if d["leans_on"] == "other"]
+    assert len(others) == 7 and others.count("a crowded kind: x") == 1
 
 
 # --- the 1-step check ------------------------------------------------------
@@ -427,7 +449,7 @@ def test_it_never_writes_over_a_file(here, tmp_path):
     assert (tmp_path / "set.jsonl").read_text() == "mine"
 
 
-def test_the_file_is_capped_after_all_checks_and_the_spare_are_kept(
+def test_the_mix_is_held_after_all_checks_and_the_spare_are_kept(
         here, tmp_path, monkeypatch, capsys):
     """A design of another kind that fails a check makes no room."""
     designs = many(0, 6, 0, 7)
@@ -438,11 +460,12 @@ def test_the_file_is_capped_after_all_checks_and_the_spare_are_kept(
         else "INDUCTIVE"})
     assert len(out.read_text().splitlines()) == 2 + 6 + 4
     spare = [json.loads(l) for l in Path(
-        str(out)[:-6] + "_memory_designs_kept_aside.jsonl"
+        str(out)[:-6] + "_kept_aside_for_the_mix.jsonl"
     ).read_text().splitlines()]
     assert len(spare) == 2 and spare[0]["verilog"]
     said = capsys.readouterr().out
-    assert "4 of 10 (40%)" in said and "2 more" in said
+    assert "4 of 10 (40%)" in said
+    assert "2 designs are kept aside" in said and "2 memory, 0 other" in said
 
 
 def test_no_file_is_made_while_some_designs_have_no_answer(

@@ -96,7 +96,9 @@ def test_the_real_kinds_get_a_family():
     ((14, 40), (44, 100), None),            # 4 points outside
     ((14, 40), (46, 100), "kept"),          # 6 points outside
     ((14, 40), (24, 100), "kept"),          # too few is outside as well
-    ((2, 40), (35, 100), None)])            # 25 points under, was 20 over
+    ((8, 40), (35, 100), None),             # 10 points under
+    ((7, 40), (35, 100), "HARD"),           # 12.5 points under
+    ((2, 40), (35, 100), "HARD")])          # that it was 20 over is no excuse
 def test_a_change_may_not_move_the_mix_away_from_the_range(
         lab, hard, kept, dropped):
     lab.change("c")
@@ -116,6 +118,20 @@ def test_a_change_may_not_move_the_mix_away_from_the_range(
         assert any(dropped in w for w in r["why_not_the_mix"])
         lab.result("c", **r)
         assert "30 to 40%" in sprint.status(lab.state, at(2, 15))
+
+
+@pytest.mark.parametrize("was, now, dropped", [
+    (0.75, 0.86, "over"), (0.75, 0.84, None), (0.75, 0.21, None),
+    (0.75, 0.19, "under"),
+    # where the starting setup is under the range itself, only further counts
+    (0.10, 0.02, None), (0.15, 0.04, "under"), (0.10, 0.49, None),
+    (0.10, 0.51, "over")])
+def test_the_guard_works_both_ways(was, now, dropped):
+    """31 Dec 2026, Rishab: under 30% is watched like over 40%."""
+    def m(hard):
+        return {"hard": {"share": hard}, "kept": {"share": 0.35}}
+    why = mix.too_far(m(now), m(was))
+    assert [dropped in w for w in why] == [True] * (dropped is not None)
 
 
 def test_the_mix_is_judged_on_two_batches_never_on_one(lab):
