@@ -146,3 +146,62 @@ entries are in the branch `synthlab-first-three-runs`.
   design, d0_017: it came with 138 facts, 136 stayed, and they are tried for removal one
   at a time, twice over, then each checked once more. run4 saw the same on its own d0_017.
   If batches of this size come again, the first tries of changes can't be judged.
+
+## 2026-12-31_run2
+- Changed: first try of `tell-common-reasons`: GPT is told the three most common reasons
+  why earlier designs did not count, starting with needing fewer than 3 facts.
+- Before: the starting setup, both batches together (116 tries): 17.2% hard, 70.7% kept,
+  variety 100%.
+- After: 42 tries (21 starts, 21 steps): 28.6% hard (12), 54.8% kept (23), variety 100%.
+  Of the starts 7 of 21 came out HARD (before: 5 of 58), of the extender's steps 5 of 21
+  (before: 15 of 58).
+- Kept: not judged. The batch has 42 tries, under the 60 that are needed to judge a change,
+  and not because of the change's merit: see "For the time" below.
+- Memory designs: 16 tried, 5 kept, 2 hard. By what the design really holds: with an array
+  10 hard of 15 kept, without one 2 of 8.
+- Why designs failed: of the 11 kept designs that are not HARD,
+  - None needed fewer than 3 of its facts. Before it was 30 of 62, so what the change
+    is aimed at did go away in this batch.
+  - 5 were solved by pdr, all starts. I opened all five. In each, every fact pins a register
+    to a plain function of other registers in the same cycle: d0_001 three copies of a table
+    entry, d0_011 three stages of one xorshift, d0_013 each row's image is the inverse of
+    its bitmap, d0_010 two counts equal to two indexes. d0_009 is a 6-step chain of phases
+    where each result is a function of the one before, plus one small sum of two timers. So
+    three facts are needed, but each is easy to find by itself. d0_013 has 899 bits of
+    state and two arrays, so size did not help.
+  - 3 got no answer from the search for a run of 300 cycles that changes an output (rule 5a):
+    d0_007 `out_valid`, d1_002 `stage_full`, d1_003 `out_ack_failures`. In d1_002 and d1_003
+    the output looks slow to reach: the staging queue fills only when the 128-place queue
+    behind it is full, and a missing acknowledgement comes only after a whole CAN frame of
+    4 cycles a bit. In d0_007 a response needs only a search through 16 slots, so there I
+    can't say why. They may be good designs that the check can't settle.
+  - The other 3: 2 labeled "wrong", and d2_001 stands still (18 of its 22 registers never
+    change in the 30-cycle run).
+  - The bigger loss is among the 19 tries that were not kept: 15 of them (6 starts, 9 steps)
+    ran out of time in their own proof, 36% of the tries. Before it was 18 of 116 (16%). Of
+    the 6 starts, 4 hold a queue or memory and say one long fact of every place in it, with
+    the distance from the read pointer worked out inside each fact; the other 2 are read
+    from tables of computed constants. All 9 steps added a store of 4 to 8 places, with 15
+    to 42 facts. The change may be the cause, since it asks for "sums over several entries,
+    and stored data that must match other state", but 42 tries can't show that.
+  - The last 4: two steps with an invalid input rule, one that gets stuck, one patch that
+    did not fit.
+  - By kind of step: a sub-unit 2 hard of 8 tried, a memory 1 of 8, a second lane 2 of 5.
+- Spent: $6.68, $0.16 per try, of the $12.28 it could spend. No call to GPT failed.
+- Next: `tell-common-reasons` again, on a batch big enough to judge. Its share of HARD
+  designs is the best so far, but it is one small batch. No new change was written, since
+  five are waiting. An idea for when there is room: tell GPT that the proof must also finish
+  fast (at most 4 places in a queue, a power of two, so that a pointer distance is a plain
+  subtraction), aimed at the 36% that ran out of time. A second: facts that build up over
+  time (a sum, a count, an order) and not only registers that are a function of others.
+- Look at: d0_012 is HARD by the rules, but the scores list it as having fewer than 3
+  different facts.
+- For the time (Rishab, please look): this is the second batch in a row that stopped at half
+  its size because of time and not money. Half a batch is planned at 75 minutes; it took 129
+  in run1 and 147 here (58 for the starts, 89 for the steps), because each of the 15 proofs
+  that ran out of time was tried again with a 15-minute limit. The second half then no
+  longer fits before the 4-hour limit for new questions. Scoring took 64 minutes, most of
+  them on one design, d1_003, with 39 facts. A change is set aside after two runs that gave
+  nothing to judge it by, and this was one of them for `tell-common-reasons`. If the next try
+  is cut in half too, the most promising change so far is dropped without being judged. The
+  scripts are closed to the runs, so nothing was changed.
