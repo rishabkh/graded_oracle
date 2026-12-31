@@ -410,3 +410,62 @@ entries are in the branch `synthlab-first-three-runs`.
   watched, and the keep rule can't use it when this change is judged on its two batches.
 - For the time: the batch had its full size. Making it took 3 hours 53 minutes and scoring
   40 minutes.
+
+## 2027-01-01_run1
+- Changed: nothing. It is the day's batch of the best version, which is still the starting
+  setup, to compare with.
+- Before: the starting setup, its two batches together (116 tries): 17.2% hard, 70.7% kept,
+  variety 100%.
+- After: 60 tries (30 starts, 30 steps): 6.7% hard (4), 78.3% kept (47), variety 100%. Of
+  the starts 0 of 30 came out HARD (before: 5 of 58), of the extender's steps 4 of 30
+  (before: 15 of 58). The three batches together are now 176 tries: 13.6% hard (24), 73.3%
+  kept.
+- Kept: no, there was no change to keep. The same setup gave 15%, 21% and now 7% HARD in
+  its three batches, so one batch can be far off by luck alone.
+- Memory designs: `status` can't say the memory share, of the HARD or of the kept designs:
+  "not known yet", as run6 explained. What is known: the 4 HARD ones began as 4 kinds, 2 of
+  them storage blocks, each from another start; the kept ones began as 24 kinds, the biggest
+  family is storage blocks (26%), at most 5 from one start. Asked to be about a memory: 26
+  tried, 20 kept, 2 hard. By what the design really holds: with an array 4 hard of 31 kept,
+  without one 0 of 16.
+- Why designs failed: of the 43 kept designs that are not HARD,
+  - 16 needed fewer than 3 of their facts, all of them starts: 16 of the 24 kept starts. 9
+    needed one fact, 7 needed two. The run opened three. In each the property compares two
+    records of the same event, and the fact that ties them is enough. In d0_002 a one-hot
+    word is stored next to the word it was decoded from. In d0_011 a code is stored next to
+    the measurement it came from; it came with 4 facts and needs 1. In d0_023 a 2-bit
+    countdown repeats what two valid bits say, and nothing is said about the 16 stored
+    128-bit samples; it also came with 4 facts and needs 1.
+  - 15 were solved by pdr: 5 starts and 10 steps. The run opened three steps. In each a queue
+    was added in front of or beside the parent, and the property is still about a few control
+    bits or a simple limit. In d1_009 the property is the parent's, word for word: full and
+    empty never both, 3 bits behind a five-entry queue of 64-bit words. In d1_011 it is the
+    parent's too (a stored position does not move), and the facts are about one bit an entry.
+    In d1_013 the new property is that a value just cut off at a limit is not over the limit.
+    Of the 10 steps, 5 kept the parent's property and added none.
+  - 8 were labeled "wrong": 2 starts and 6 steps. The run read the reason for all 8. Both
+    starts (d0_010, d0_012) drop a result while they are paused. In the steps the added part
+    holds up or changes what the parent did: a queue that traps the token (d1_002), a clock
+    that no longer starts by itself (d1_000), a one-time signal that repeats (d1_007), one
+    stalled channel that blocks the others (d1_015), a lost release pulse (d1_016). d2_001
+    grew from d1_016 and has its fault.
+  - The other 4 got no answer from a check: d0_018 and d1_017, grown from it, in their own
+    proof, which has 120 seconds when it is scored, d2_002 with no facts, d2_000 in the
+    search for a run that changes an output.
+  - Of the 13 tries that were not kept, 9 ran out of time in their own proof (6 starts, 3
+    steps), 15% of the tries, as in the first two batches. The other 4 are steps: one with no
+    answer without its facts, one that gets stuck, one with an invalid stream rule, and one
+    with a syntax error.
+  - By kind of step: a sub-unit 4 hard of 17 tried, a memory 0 of 8, a second lane 0 of 5.
+    Two of the 4 HARD steps grew from starts that needed too few facts (d0_007, d0_015), two
+    from starts that pdr had solved (d0_008, d0_013).
+- Spent: $7.82, $0.13 per try, of the $10.66 it could spend. All 109 calls to GPT were
+  answered.
+- Next: the second batch of `common-reasons-and-quick-proofs`. It is aimed at the biggest
+  reason here, too few facts needed, which in run6 stopped no design at all. No new change
+  was written, since more than 4 are waiting. Two ideas for when there is room, both seen in
+  run4 or run6 too: tell the extender that the new property must be about what the added part
+  stores (aimed at the 10 steps solved by pdr), and that the added part may never hold up,
+  repeat or lose what the parent did (aimed at the 6 steps labeled "wrong").
+- For the time: making the batch took 2 hours 46 minutes and scoring 14 minutes. The last
+  steps were slow: 3 proofs ran out after 15 minutes or more.
