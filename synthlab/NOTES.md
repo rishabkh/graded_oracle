@@ -347,3 +347,66 @@ entries are in the branch `synthlab-first-three-runs`.
 - Spent: $0. No call to GPT was made. So this run does not count against
   `tell-common-reasons`, and its job is free again.
 - Next: fix the name, then the first try of `tell-common-reasons` as planned.
+
+## 2026-12-31_run6
+- Changed: first try of `common-reasons-and-quick-proofs`: GPT is told the most common
+  reasons why earlier designs did not count, and is also asked for few facts whose proof
+  finishes quickly.
+- Before: the starting setup, both batches together (116 tries): 17.2% hard, 70.7% kept,
+  variety 100%.
+- After: 84 tries (42 starts, 42 steps): 38.1% hard (32), 71.4% kept (60), variety 100%.
+  Of the starts 20 of 42 came out HARD (before: 5 of 58), of the extender's steps 12 of 42
+  (before: 15 of 58). So the gain is in the starts; the steps did about as before.
+- Kept: needs its second batch. It cleared the first of the two.
+- Memory designs: `status` can't say the memory share, of the HARD or of the kept designs:
+  "not known yet". The reworded question of `leans_on.py` agreed with 37 of the 47 designs
+  read one by one, under the 9 in 10 it needs, so no run asks it. What is known: the HARD
+  ones began as 25 kinds, the biggest family is storage blocks (41%), and at most 2 grew
+  from one start; the kept ones began as 39 kinds, 37% of them storage blocks, at most 3
+  from one start. Asked to be about a memory: 33 tried, 21 kept, 13 hard. By what the
+  design really holds: with an array 24 hard of 43 kept, without one 8 of 17.
+- Why designs failed: of the 28 kept designs that are not HARD,
+  - 17 were solved by pdr (14 starts, 3 steps), now the biggest reason. The run opened
+    three. In each the property is an upper limit on a small count, however wide the
+    registers. In d0_001 the counts are 64 bits wide but never pass 12. In d0_016 (2068 bits)
+    the property is about a 3-bit count that is copied from stage to stage, and the 128-bit
+    words play no part. In d0_032 (20751 bits, the biggest one solved) it is a count of
+    used lines that stays under 64, and no fact is about what the 64 lines hold. So size
+    alone does not help. 9 of the 14 starts were already solved in under 6 seconds when they
+    were made.
+  - 5 were labeled "wrong": 1 start and 4 steps. The run read the reason for all 5 and the
+    text of three. In those the added queue or lane holds up what the parent did: in d1_008 a
+    full queue keeps the reset from ever being released, in d1_013 a full audit queue stops
+    the sampling, in d1_014 steady traffic on the new lane shuts out the old input. In d1_003
+    and in the start d0_036 something moves on while the design is paused. run3 and run4 saw
+    the same fault in steps.
+  - The other 6: 2 stand still (d0_024, d0_028), and 4 got no answer from a check (d0_020 and
+    d0_026 in the search for a run that changes an output, d2_000 when one fact is left
+    out, d1_019 because its parent's facts could not all be tried).
+  - None needed fewer than 3 of its facts, of the 54 that got an answer to that. In the
+    starting setup it was 30 of 82 kept.
+  - Of the 24 tries that were not kept, 13 ran out of time in their own proof (3 starts, 10
+    steps), 15% of the tries. With `tell-common-reasons` it was 32 of 84 (38%), in the
+    starting setup 17 of 116 (15%). So the part about quick proofs did what it is meant to.
+    The other 11 are all steps: 3 with facts that do not hold up in the proof, 4 whose new
+    property read no register the old ones did not (3 of them grew from d0_012), 2 that
+    needed no new kind of fact, and 2 that combined two designs.
+  - By kind of step: a sub-unit 8 hard of 17 tried, a second lane 2 of 12, a memory 2 of 10,
+    combining two designs 0 of 3. Of the 9 kept steps that grew from a design pdr had solved,
+    5 came out HARD, so such a start is still worth a step.
+- Spent: $12.47, $0.15 per try, of the $30.26 it could spend. All 147 calls to GPT were
+  answered.
+- Next: the second batch of `common-reasons-and-quick-proofs`, because it more than doubled
+  the share of HARD designs, and one batch is still few tries. No new change was written,
+  since six others are waiting. Two ideas for when there is room. First, tell GPT that a
+  property which only limits a small count is solved by pdr at once, and that it should tie
+  together values that range widely (aimed at the 17 solved by pdr). Second, tell the
+  extender that what it adds may never hold up or shut out what the parent did (aimed at the
+  4 steps labeled "wrong").
+- Look at: d0_000 is HARD by the 60-second screening, but pdr proved it in 67 seconds when
+  it was made, so it will likely fall at the final 10-minute bar. It is also the one HARD
+  design that the scores list as having fewer than 3 different facts.
+- For Rishab: the memory question needs another wording or another bar, or the mix can't be
+  watched, and the keep rule can't use it when this change is judged on its two batches.
+- For the time: the batch had its full size. Making it took 3 hours 53 minutes and scoring
+  40 minutes.
