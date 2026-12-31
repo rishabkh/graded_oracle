@@ -21,6 +21,13 @@ the repo stays on its own branch. A design is trained on only if:
   benchmark's checker can read them (build_sft.leave_out_unreadable). A check
   that ran out of time is no pass; run this again to ask those once more.
 
+Of the designs that are left, at most 40% are memory designs, and at most 40%
+of the HARD ones (31 Dec 2026, Rishab). A design is one when its proof mainly
+leans on stored entries or on a queue's pointers and counts, which GPT was
+asked (synthlab/done/leans_on.py). The memory designs taken are of as many
+kinds as there are; the others are kept aside in a file of their own. The best
+set's own designs are not counted.
+
 The best set's file comes first, line for line, with its own held-back lines.
 Every added design is asked with the benchmark's question, its facts as the
 answer, and all of them are trained on (add_designs_to_set.add).
@@ -51,6 +58,7 @@ import add_designs_to_set                                     # noqa: E402
 import build_sft                                              # noqa: E402
 import checks                                                 # noqa: E402
 import kept_out_designs                                       # noqa: E402
+import leans_on                                               # noqa: E402
 import model_check                                            # noqa: E402
 import one_step                                               # noqa: E402
 import score                                                  # noqa: E402
@@ -66,6 +74,7 @@ MUST = ("made_by_gpt", "kind_allowed", "short_enough", "not_a_copy",
 HELD_OUT = "synthlab/done/held_out_kinds_as_codes.txt"
 LEAST_KINDS = 100               # so many are set aside; fewer is half a list
 TOO_ALIKE = 0.8                 # as synthlab/done/checks.py
+MOST_MEMORY = 0.4               # of the designs added, and of the HARD ones
 ANSWERED = ("INDUCTIVE", "NOT_INDUCTIVE")
 
 
@@ -105,15 +114,23 @@ def kinds_of(row, rows):
 def collect(root=ROOT):
     """Every kept design, in the order the batches were scored: {run, row,
     label, kinds, answers: {rule: yes?}, shapes: the logic behind each
-    property}."""
+    property, hard, leans_on: "memory", "other" or None}."""
     git = model_check._git
     git(root, "fetch", "-q", "origin", model_check.BRANCH)
     names = git(root, "ls-tree", "-r", "--name-only", "FETCH_HEAD",
-                "synthlab/batches/", "synthlab/evidence/").splitlines()
+                "synthlab/batches/", "synthlab/evidence/",
+                leans_on.EARLIER).splitlines()
     files = model_check._files(root, [
         n for n in names if n.startswith("synthlab/batches/")
         and n.endswith(("/designs.jsonl", "/labels.jsonl", "/logic.jsonl",
-                        "/scores.json"))])
+                        "/scores.json", "/leans_on.jsonl"))
+        or n == leans_on.EARLIER])
+    lean = leans_on.read(root / leans_on.EARLIER)
+    lean.update(leans_on.answers(
+        r for n, text in files.items()
+        if n == leans_on.EARLIER or n.endswith("/leans_on.jsonl")
+        for r in _rows(text)))
+    files.pop(leans_on.EARLIER, None)
     runs = {n.split("/")[2]: json.loads(t) for n, t in files.items()
             if n.endswith("/scores.json")}
     out = _hard_from_before(root, names, {n.split("/")[2] for n in files})
@@ -129,8 +146,10 @@ def collect(root=ROOT):
                         "kinds": kinds_of(row, rows),
                         "answers": runs[run]["designs"].get(i, {}).get(
                             "answers", {}),
-                        "shapes": shapes.get(i, [])})
-    return out
+                        "shapes": shapes.get(i, []),
+                        "hard": runs[run]["designs"].get(i, {}).get(
+                            "hard") is True})
+    return [{**d, "leans_on": lean.get(d["row"]["id"])} for d in out]
 
 
 def _hard_from_before(root, names, runs):
@@ -150,7 +169,8 @@ def _hard_from_before(root, names, runs):
         out.append({"run": row["id"].rsplit("_d", 1)[0], "row": row,
                     "label": (given.get("label") or {}).get("label"),
                     "kinds": given.get("kinds") or [],
-                    "answers": dict.fromkeys(MUST, True), "shapes": []})
+                    "answers": dict.fromkeys(MUST, True), "shapes": [],
+                    "hard": True})
     return out
 
 
@@ -199,6 +219,48 @@ def usable(designs, set_aside):
         else:
             kept.append(d)
     return kept, out
+
+
+# --- at most 40% memory designs --------------------------------------------
+
+def _many_kinds_first(designs):
+    """One of each kind, then a second of each, and so on."""
+    seen, turn = Counter(), []
+    for n, d in enumerate(designs):
+        kind = (d["kinds"] or [None])[0]
+        turn.append((seen[kind], n, d))
+        seen[kind] += 1
+    return [d for _, _, d in sorted(turn, key=lambda x: x[:2])]
+
+
+def cap_memory(designs, most=MOST_MEMORY):
+    """(the designs to train on, the memory designs kept aside): at most
+    `most` of all, and of the HARD ones, are memory designs."""
+    def room(others):
+        return int(others * most / (1 - most) + 1e-9)
+    others = [d for d in designs if d["leans_on"] != "memory"]
+    memory = _many_kinds_first([d for d in designs
+                                if d["leans_on"] == "memory"])
+    hard = [d for d in memory if d["hard"]][
+        :room(sum(d["hard"] for d in others))]
+    rest = [d for d in memory if not d["hard"]][
+        :max(0, room(len(others)) - len(hard))]
+    taken = {d["row"]["id"] for d in [*others, *hard, *rest]}
+    return ([d for d in designs if d["row"]["id"] in taken],
+            [d for d in designs if d["row"]["id"] not in taken])
+
+
+def say_mix(words, designs):
+    for what, of in (("kept", designs),
+                     ("HARD", [d for d in designs if d["hard"]])):
+        n = sum(d["leans_on"] == "memory" for d in of)
+        asked = sum(d["leans_on"] is not None for d in of)
+        if asked < len(of):
+            print(f"{words}: {len(of) - asked} of {len(of)} {what} ones have "
+                  "no answer yet on what their proof leans on")
+        elif of:
+            print(f"{words}: memory designs are {n} of {len(of)} "
+                  f"({n / len(of):.0%}) {what} ones")
 
 
 # --- the 1-step check ------------------------------------------------------
@@ -276,8 +338,15 @@ def main(argv=None, root=ROOT, prove=None):
         print(f"  left out, {why}: {n}")
     print(f"{len(kept)} may be trained on, if their facts pass the 1-step "
           "check")
+    say_mix("of these", kept)
     if args.count:
         return
+    no_answer = sum(d["leans_on"] is None for d in kept)
+    if no_answer:
+        sys.exit(f"{no_answer} of {len(kept)} designs have no answer on what "
+                 "their proof leans on, so the 40% cannot be kept to: run "
+                 "`venv/bin/python synthlab/done/leans_on.py --check` first "
+                 "(about a cent a design); nothing was made")
     if prove is None:
         tools_ready()
 
@@ -288,10 +357,20 @@ def main(argv=None, root=ROOT, prove=None):
     results = {r["id"]: {-2: {"n_clauses": len(r["invariants"])}}
                for r in rows}
     passing = {i for i, tier in tiers.items() if tier == "INDUCTIVE"}
-    added, report = add_designs_to_set.add(base, rows, results, passing)
+    _, report = add_designs_to_set.add(base, rows, results, passing)
     for i in report["failed"]:
         print(f"  left out, the 1-step check said {tiers[i]}: {i}")
     build_sft.say_left_out("designs", report["unreadable"])
+    # last, so that what the checks left out makes no room for a memory design
+    gone = {*report["failed"], *(i for i, _ in report["unreadable"])}
+    chosen, spare = cap_memory([d for d in kept if d["row"]["id"] not in gone])
+    added, _ = add_designs_to_set.add(base, [d["row"] for d in chosen],
+                                      results, passing)
+    aside = out.with_name(out.stem + "_memory_designs_kept_aside.jsonl")
+    if spare:
+        aside.write_text("".join(json.dumps(d["row"]) + "\n" for d in spare))
+        print(f"{len(spare)} more memory designs are kept aside: {aside}")
+    say_mix("in the file", chosen)
     out.write_text(text + ("" if text.endswith("\n") else "\n")
                    + "".join(line + "\n" for line in added))
     old, new = (add_designs_to_set.answer_chars(x) for x in (base, added))

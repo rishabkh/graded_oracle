@@ -34,8 +34,9 @@ from zoneinfo import ZoneInfo
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
-sys.path.insert(0, str(ROOT))
+sys.path[:0] = [str(HERE), str(ROOT)]
 import asking                                                    # noqa: E402
+import mix                                                       # noqa: E402
 import spend_guard                                               # noqa: E402
 
 BRANCH = "synthlab-sprint"
@@ -316,8 +317,9 @@ def compare(scores, base, start):
 
 def judge(state, now):
     """{change: its results} for every change with a batch not judged yet.
-    One batch under the bar ends a change; two over it keep it. One that has
-    not cleared it twice is set aside after two runs in vain."""
+    One batch under the bar ends a change; two over it keep it, unless both
+    together move the mix of kinds away from what Rishab wants (mix.py). One
+    that has not cleared it twice is set aside after two runs in vain."""
     out = {}
     for name in state.changes:
         r = state.results.get(name) or {"kept": None, "batches": []}
@@ -357,7 +359,12 @@ def judge(state, now):
         if not new:
             continue
         if r["kept"] is None and over >= 2:
-            if needs_ok(state.root, name, state.changes[name]):
+            why, r["mix"] = mix.verdict(*(
+                mix.of(state.root, runs, state.scores) for runs in (
+                    [b["run"] for b in r["batches"]], pool(state, [])["runs"])))
+            if why:
+                r["kept"], r["why_not_the_mix"] = False, why
+            elif needs_ok(state.root, name, state.changes[name]):
                 r["waits"] = WAITS_FOR_OK
             else:
                 r["kept"], r["place"] = True, 1 + max(
@@ -669,6 +676,7 @@ BATCH_SETTINGS = {
                                  "scales_biggest_for_trials.txt"),
     "hard_examples": lambda v, _: type(v) is int and 1 <= v <= 8,
     "common_reasons": lambda v, _: v is True,
+    "most_from_one_start": lambda v, _: type(v) is int and 1 <= v <= 10,
     "readmes": lambda v, folder: v == "readmes.jsonl"
     and (folder / v).exists(),
 }
@@ -758,6 +766,9 @@ def status(state, now):
     out.append(f"its {len(p['runs'])} batches: {p['tries']} tries, kept "
                f"{_pct(p['kept_share'])}, hard {_pct(p['hard_share'])}, "
                f"variety {_pct(p['variety'])}")
+    out += [f"  {words}: {mix.words(mix.of(state.root, runs, state.scores))}"
+            for words, runs in (("its mix", p["runs"]), (
+                "all batches", list(state.scores))) if runs]
     out.append(f"today: ${sum(state.spent(c) for c in state.today(now)):.2f}"
                f" of ${DAY_CAP:.0f} set aside or spent, "
                f"{len(state.today(now))} runs started")
@@ -769,12 +780,17 @@ def status(state, now):
             + "".join(f"; {w}" for w in [not_compared(s)] if w)
             if s else "running" if
             state.running(c, now) else "ended with no scores"))
+        if s:
+            out.append("    " + mix.words(mix.of(state.root, [c["run"]],
+                                                 state.scores)))
     for n in sorted(state.changes):
         r = state.results.get(n)
         out.append(f"  change {n}: " + (verdict(r) if r else "waiting"))
         out += [f"    {w}" for w in (r or {}).get("cannot", [])]
         for b in (r or {"batches": []})["batches"]:
             out += [f"    {b['run']}: {w}" for w in b["why_not"]]
+        out += [f"    both batches: {w}"
+                for w in (r or {}).get("why_not_the_mix", [])]
     return "\n".join(out)
 
 

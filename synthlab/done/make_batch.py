@@ -12,7 +12,8 @@ DONE: it goes on where it stopped, also after a crash.
                their steps, then as many more as still fit in the run's 6
                hours. No more starts are asked for than there is money for
                with their steps, so a batch is half and half always)
-  6. score     every rule of DEFINITION.md, with evidence for each HARD one
+  6. score     every rule of DEFINITION.md, with evidence for each HARD one;
+               then what each proof mainly leans on, for the mix of kinds
   7. save      everything goes to synthlab/batches/<run>/, and is pushed
 
 Every design comes from the initiator or the extender through GPT. This
@@ -35,6 +36,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 sys.path[:0] = [str(HERE), str(ROOT)]
+import leans_on                                                  # noqa: E402
 import llm_client                                                # noqa: E402
 import memory                                                    # noqa: E402
 import spend_guard                                               # noqa: E402
@@ -67,6 +69,7 @@ LONGEST_S = 20 * 60             # what the slowest try of a part takes
 START_S, STEP_S = 85 * 60, 130 * 60     # a first part's, before it is measured
 LABEL_S = 5 * 60                # reading and labeling a part's starts
 SCORE_S, SCORE_EACH_S = 120, 30         # a batch, and each kept design
+LEAN_S = 3 * 60                 # asking what the proofs lean on
 AGAIN_S, AGAIN_EACH_S = 300, 18         # the second check of the HARD ones
 SPARE_S = 10 * 60               # the notes, and what goes slower than thought
 # A design with many facts is checked without each of them, two or three times
@@ -189,7 +192,7 @@ ADVICE = {
         "ever.",) * 2,
     "short_enough": ("It was over 1,500 lines.",) * 2,
 }
-FIRST = "each_fact_needed"
+TOLD_FIRST = "each_fact_needed"
 IN_WORDS = {
     "each_fact_needed": "fewer than 3 of its facts were needed",
     "too_hard_for_pdr": "an automatic prover solved it alone",
@@ -210,7 +213,7 @@ def reasons_text(scores, program):
         return ""
     which = 0 if program == "initiator" else 1
     top = sorted((k for k in why if ADVICE[k][which]),
-                 key=lambda k: (k != FIRST, -why[k]))[:5]
+                 key=lambda k: (k != TOLD_FIRST, -why[k]))[:5]
     return "\n".join([
         "## Why earlier designs were not good enough", "",
         f"Of the last {kept} designs made this way that passed the checks "
@@ -366,6 +369,7 @@ class Run:
         self.costs = self.work / "costs.jsonl"
         self.pushing, self.beside = Pushing(self), self.make_beside()
         self.looked = {}        # {a design with many facts: its checks' time}
+        self.most_from_one_start = None     # a change can set it
         self.began = datetime.fromisoformat(claim["claimed"]).timestamp()
         self.until = self.began + ASK_FOR_S
 
@@ -453,7 +457,7 @@ class Run:
         now = time.time()
         tries = len(_lines(self.starts)) + len(_lines(self.steps))
         kept = len(_lines(self.corpus)) * (1 + 2 * n / max(1, tries))
-        after = SCORE_S + kept * SCORE_EACH_S + SPARE_S
+        after = SCORE_S + kept * SCORE_EACH_S + LEAN_S + SPARE_S
         again = max([AGAIN_S + kept * AGAIN_EACH_S, *self.looked.values()])
         beside = now + self.beside.left_s()
         started = now + self.seconds_for("start", n) + LABEL_S
@@ -608,7 +612,9 @@ class Run:
                     self.labels, "--freeze-check", "--moves-check",
                     "--workers", 8, "--grade-slots", self.slots(),
                     "--seed", number(self.run, "grow", len(steps)),
-                    "--start", ",".join(first))
+                    "--start", ",".join(first), *(
+                        ["--most-from-one-start", self.most_from_one_start]
+                        if self.most_from_one_start else []))
 
     def even_up(self):
         """Label the starts and take a step for each. False when that many
@@ -694,6 +700,30 @@ class Run:
                       "--out", plain / "scores.json")
             sprint._catch_up(self.root)
 
+    def lean(self):
+        """Ask what the proof of each kept design mainly leans on, for the mix
+        of kinds (mix.py), with the money that is left: about a cent each.
+        First this batch's, then those an earlier run had no money for. Not
+        before the question has passed its check."""
+        if not leans_on.is_checked(self.root):
+            return
+        mine, out = self.folder(), self.folder() / "leans_on.jsonl"
+        rows = _lines(mine / "designs.jsonl") + [
+            r for p in sorted(self.root.glob("synthlab/batches/*/designs.jsonl"))
+            if p.parent != mine and (p.parent / "scores.json").exists()
+            for r in _lines(p)]
+        todo = self.work / "to_ask_what_they_lean_on.jsonl"
+        for _ in range(3):
+            have = leans_on.known(self.root)
+            left = [r for r in rows if r["id"] not in have]
+            if not left:
+                return
+            self.say(f"asking what the proofs of {len(left)} designs lean on")
+            _put(todo, left)
+            self.call("synthlab/done/leans_on.py", "--designs", todo,
+                      "--evidence", self.root / "synthlab/evidence", "--out",
+                      out, labels=True)
+
     def go(self):
         if (self.folder() / "scores.json").exists():
             self.say("this run's batch is made and scored")
@@ -703,6 +733,7 @@ class Run:
         plan = make_plan(self.root, self.run, self.work)
         batch = what_is_asked(self.root, self.run, self.claim["version"],
                               self.work)
+        self.most_from_one_start = batch.get("most_from_one_start")
         even = not _lines(self.starts) or self.even_up()
         while even:
             n = len(_lines(self.starts))
@@ -725,6 +756,7 @@ class Run:
                  f"{len(_lines(self.corpus))}, spent "
                  f"${spend_guard.spent(self.spend):.2f}")
         s = self.score()
+        self.lean()
         s["designs_file"] = f"synthlab/batches/{self.run}/designs.jsonl"
         s["starts"], s["steps"], s[sprint.SIZED] = starts, steps, True
         s["dollars"] = round(spend_guard.spent(self.spend), 4)

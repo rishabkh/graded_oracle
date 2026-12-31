@@ -457,3 +457,45 @@ def test_the_extender_logs_every_call_next_to_its_logs(monkeypatch, tmp_path):
     logs = tmp_path / "logs"
     batch.main(["--max-calls", "1", "--corpus", str(corpus), "--log-dir", str(logs)])
     assert seen["call_log"] == logs / "calls.jsonl"
+
+
+# --- at most so many steps from one start (31 Dec 2026) ---
+
+def _tried(pool, max_calls, **more):
+    import collections
+    tried = collections.Counter()
+    seq = iter(range(1000))
+
+    def exe(task, corpus):
+        """Every step fails but for g0_000 and what grows from it."""
+        p = next(r for r in corpus if r["id"] == task["parent_id"])
+        while p.get("parent"):
+            p = next(r for r in corpus if r["id"] == p["parent"])
+        tried[p["id"]] += 1
+        if p["id"] != "g0_000":
+            return {"verdict": "NO_PARTNER", "extension_id": f"n{next(seq)}",
+                    "parent_id": task["parent_id"], "result": {}}
+        return necessary(task, corpus)
+    run_loop(pool, exe, max_calls=max_calls, rng=random.Random(3), **more)
+    return tried
+
+
+def test_no_start_takes_more_than_its_share_of_the_steps():
+    """Of the sprint's first 39 HARD designs 5 came from one start."""
+    pool = [row(id=f"g0_{i:03d}", top=f"m{i}") for i in range(4)]
+    tried = _tried(pool, 11, most_from_one_start=3)
+    assert sum(tried.values()) == 11 and max(tried.values()) == 3
+
+
+def test_steps_of_an_earlier_part_count_too():
+    pool = [row(id=f"g0_{i:03d}", top=f"m{i}") for i in range(4)]
+    tried = _tried(pool, 6, most_from_one_start=3,
+                   steps_before=["g0_001"] * 3 + ["g0_002"] * 2)
+    assert tried["g0_001"] == 0 and tried["g0_002"] <= 1
+
+
+def test_the_limit_never_costs_a_step():
+    """As many steps as starts matters more: with every start at its limit,
+    the next one in line is grown all the same."""
+    pool = [row(id=f"g0_{i:03d}", top=f"m{i}") for i in range(2)]
+    assert sum(_tried(pool, 9, most_from_one_start=2).values()) == 9
