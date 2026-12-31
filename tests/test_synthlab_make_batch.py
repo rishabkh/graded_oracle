@@ -3,6 +3,7 @@ happens after a stop, and what is saved (29 Dec 2026). The paid programs
 are stand-ins here."""
 import json
 import sys
+import threading
 import time
 from collections import Counter
 from datetime import datetime, timezone
@@ -186,6 +187,7 @@ class Fake(make_batch.Run):
 @pytest.fixture
 def run(root, monkeypatch):
     monkeypatch.setattr(make_batch, "STARTS", 20)
+    monkeypatch.setattr(make_batch, "FIRST", 10)
     monkeypatch.setattr(sprint, "save", lambda *a: None)
     monkeypatch.setattr(sprint, "settle", lambda *a: {})
     monkeypatch.setattr(Fake, "dies_at", None)
@@ -194,7 +196,7 @@ def run(root, monkeypatch):
     return lambda **more: Fake(claim(**more), root)
 
 
-def test_a_batch_is_made_in_two_even_halves(run):
+def test_a_batch_is_made_in_two_parts_each_half_steps(run):
     r = run()
     r.go()
     programs = [c[0].split("/")[-1] for c in r.calls]
@@ -238,16 +240,36 @@ def test_a_run_that_dies_anywhere_goes_on_without_asking_twice(run, n,
     assert len(make_batch._lines(r.steps)) == 20
 
 
-def test_what_an_earlier_run_left_is_checked_before_anything_is_asked(
-        run, monkeypatch):
+def test_what_an_earlier_run_left_is_checked_beside_the_making(
+        run, root, monkeypatch):
+    """Before it, a slow design would cost this run its second part."""
     import gate
-    r, said = run(recheck=["an_earlier_run"]), []
-    monkeypatch.setattr(gate, "check_left_over", lambda root, claim: [
-        f"checked {claim['recheck']} after {len(getattr(r, 'calls', []))} "
-        "calls"])
+    r, said, go_on = run(recheck=["an_earlier_run"]), [], threading.Event()
+    slots = []
+
+    def left(root_, claim, at_once=None):
+        assert at_once == 1
+        go_on.wait(10)
+        return [f"checked {claim['recheck']}"]
+    monkeypatch.setattr(gate, "check_left_over", left)
     monkeypatch.setattr(r, "say", said.append)
+    real = r.call
+
+    def call(*cmd, **more):
+        if "--grade-slots" in cmd:
+            slots.append(cmd[cmd.index("--grade-slots") + 1])
+        if len(slots) == 2:
+            go_on.set()         # it ends while the first steps are made
+        got = real(*cmd, **more)
+        if len(slots) == 2:
+            time.sleep(0.2)
+        return got
+    r.call = call
+    import score
+    monkeypatch.setattr(score, "cores", lambda: 4)
     r.go()
-    assert said[0] == "checked ['an_earlier_run'] after 0 calls"
+    assert "checked ['an_earlier_run']" in said
+    assert slots == [3, 3, 4, 4]        # one core is its, until it is over
 
 
 def test_a_finished_batch_is_not_made_again(run):
@@ -322,6 +344,7 @@ class Paid(Fake):
 @pytest.fixture
 def paid(run, root, monkeypatch):
     monkeypatch.setattr(make_batch, "STARTS", 42)
+    monkeypatch.setattr(make_batch, "FIRST", 32)
     with open(root / make_batch.KINDS, "a") as fh:
         fh.write("".join(f"\nGadget {i}: does" for i in range(30)))
 
@@ -338,15 +361,40 @@ def paid(run, root, monkeypatch):
 
 @pytest.mark.parametrize("start, step, least", [
     (0.099, 0.126, 82),         # the prices of the sprint's first run
+    (0.133, 0.182, 60),         # the dearest of its first four batches
     (0.12, 0.16, 60), (0.15, 0.25, 40), (0.3, 0.4, 20), (0.05, 0.3, 40),
     (0.4, 0.2, 20)])
 def test_a_batch_is_half_steps_whatever_its_tries_cost(paid, start, step,
                                                        least):
     starts, steps, r = paid(start, step)
-    assert abs(starts - steps) <= max(2, 0.1 * starts), (starts, steps)
+    # near even at the prices seen so far, even enough at any
+    near = 0.1 if start < 0.14 and step < 0.19 else 0.2
+    assert abs(starts - steps) <= max(2, near * starts), (starts, steps)
+    assert sprint.even({"starts": starts, "steps": steps,
+                        "tries": starts + steps})
     assert starts + steps >= least
     assert make_batch.spend_guard.spent(r.spend) <= 10.66 - \
         make_batch.FOR_LABELS
+
+
+def test_one_pair_short_of_enough_is_made_after_all(paid):
+    """A part of fewer than 4 starts is worth its time only when a batch
+    could not be judged without it."""
+    starts, steps, r = paid(0.1, 0.13)
+    make_batch._put(r.starts, make_batch._lines(r.starts)[:28])
+    make_batch._put(r.steps, make_batch._lines(r.steps)[:28])
+    plan = json.loads((r.work / "plan.json").read_text())
+    r.over, r.cost = (lambda: False), (lambda what: 0.12)
+
+    def spent(dollars):
+        r.spend.write_text(json.dumps({"kind": "paid", "id": "a",
+                                       "dollars": dollars}) + "\n")
+        return len(r.next_starts(plan)[0])
+    assert spent(9.0) == 2              # for 60 tries
+    assert spent(9.2) == 0              # money for one more is not enough
+    make_batch._put(r.starts, make_batch._lines(r.starts) * 2)
+    make_batch._put(r.steps, make_batch._lines(r.steps) * 2)
+    assert spent(9.0) == 0
 
 
 def test_little_money_buys_a_small_batch_that_is_still_even(paid):
@@ -356,32 +404,263 @@ def test_little_money_buys_a_small_batch_that_is_still_even(paid):
 
 def test_a_batch_no_step_can_be_made_for_ends(paid):
     starts, steps, r = paid(0.1, 0.13, parents=False)
-    assert steps == 0 and starts <= 21          # no second half of starts
+    assert steps == 0 and starts <= 32          # no second part of starts
     assert make_batch._lines(r.folder() / "designs.jsonl")
 
 
-@pytest.mark.parametrize("hours, starts", [(3, 21), (5, 41)])
-def test_no_round_is_begun_that_the_time_is_too_short_for(
-        paid, root, monkeypatch, hours, starts):
-    """Its starts would be made and their steps would not."""
-    now = [time.time()]
-    monkeypatch.setattr(make_batch.time, "time", lambda: now[0])
-    r = Paid(claim(may_spend=10.66), root)
-    r.until, real = now[0] + hours * 3600, r.call
+# --- a batch that fits in the run's 6 hours (31 Dec 2026) ---------------------
+# The second half used to need the time of a whole one: three batches in a row
+# ended at 42 tries, too few to judge a change by. And one design with 138
+# facts holds up the scoring for an hour and a half, and the second check too.
 
-    def call(*cmd, **more):             # half an hour each: 2 hours a round
-        now[0] += 1800
-        return real(*cmd, **more)
-    r.call = call
-    r.go()
-    assert len(make_batch._lines(r.starts)) == starts
-    assert len(make_batch._lines(r.steps)) == starts
+class Clock:
+    """A day in a moment. What is done beside the making takes its time."""
+
+    def __init__(self, monkeypatch):
+        self.now = time.time()
+        monkeypatch.setattr(make_batch.time, "time", lambda: self.now)
+
+
+class SlowBeside(make_batch.Beside):
+    """The same queue, with its work timed by the clock and not a thread."""
+    clock, until = None, 0
+
+    def start(self):
+        self.catch_up()
+
+    def catch_up(self):
+        while self.todo and self.until <= self.clock.now:
+            what, seconds, work = self.todo.pop(0)
+            began = max(self.until, self.added.pop(0))
+            self.until = began + work()
+            self.now = began, seconds
+
+    def add(self, *a):
+        self.added = getattr(self, "added", []) + [self.clock.now]
+        super().add(*a)
+
+    def busy(self):
+        self.catch_up()
+        return self.until > self.clock.now
+
+    def left_s(self):
+        self.catch_up()
+        return super().left_s() if self.busy() else 0
+
+    def finish(self):
+        self.catch_up()
+        self.todo.clear()
+        self.clock.now = max(self.clock.now, self.until)
+
+
+class Timed(Paid):
+    """A run whose programs take the time they took in the cloud: `minutes`
+    are those of 21 starts and of 21 steps, of which 20 are the slowest
+    try's. `slow`: the start with 138 facts, 90 minutes a check."""
+    minutes, slow, longest = (60, 70), None, 20
+
+    def __init__(self, claim, root, clock):
+        super().__init__(claim, root)
+        self.clock, self.beside.clock = clock, clock
+        self.began = datetime.fromisoformat(claim["claimed"]).timestamp()
+        self.parts = []
+
+    def make_beside(self):
+        return SlowBeside(self.say)
+
+    def hours(self):
+        return (self.clock.now - self.began) / 3600
+
+    def call(self, *cmd, **more):
+        got = super().call(*cmd, **more)
+        flag = {"run.py": 0, "batch.py": 1}.get(cmd[0].split("/")[-1])
+        if flag is not None:
+            n = int(cmd[cmd.index(("--n", "--max-calls")[flag]) + 1])
+            self.parts.append(n)
+            self.clock.now += 60 * (self.longest + n / 21 * (
+                self.minutes[flag] - self.longest))
+            if flag == 1:               # two of three are kept, as in the cloud
+                rows = make_batch._lines(self.corpus)
+                make_batch._put(self.corpus, rows + [
+                    {"id": f"d2_{len(rows) + i:03d}", "parent": "d0_000",
+                     "verilog": "z", "top_module": "m"}
+                    for i in range(n // 3)])
+        elif cmd[0].endswith("label_designs.py"):
+            self.clock.now += 120
+        elif self.slow is not None:
+            rows = make_batch._lines(self.corpus)
+            for r in rows:
+                if r["id"] == f"d0_{self.slow:03d}":
+                    r["invariants"] = ["x"] * 138
+            make_batch._put(self.corpus, rows)
+        return got
+
+    def look(self, row):
+        self.looked[row["id"]] = 5400
+        return 5400
+
+
+@pytest.fixture
+def timed(paid, root, monkeypatch):
+    clock = Clock(monkeypatch)
+
+    def made(minutes, slow=None, **more):
+        r = Timed(claim(may_spend=16.0, claimed=datetime.fromtimestamp(
+            clock.now, timezone.utc).isoformat()), root, clock)
+        r.minutes, r.slow = minutes, slow
+        for k, v in more.items():
+            setattr(r, k, v)
+        r.go()
+        return r
+    return made
+
+
+def ends(r):
+    """When the run is over, in hours: scored, and also its HARD designs
+    checked a second time."""
+    n = len(make_batch._lines(r.corpus))
+    done = r.hours() + (2 + 0.5 * n + 5) / 60
+    again = max([5 + 0.3 * n] + [s / 60 for s in r.looked.values()]) / 60
+    return done, done + again
+
+
+# what 21 starts and 21 steps took in the sprint's first four runs
+REAL = [(46, 72), (66, 62), (59, 88), (84, 107)]
+
+
+@pytest.mark.parametrize("minutes", REAL)
+def test_every_batch_so_far_would_have_been_big_enough_to_judge(timed,
+                                                                minutes):
+    r = timed(minutes)
+    starts, steps = (len(make_batch._lines(f)) for f in (r.starts, r.steps))
+    assert starts == steps and starts + steps >= sprint.FEWEST_TRIES
+    assert ends(r)[1] <= 6
+
+
+@pytest.mark.parametrize("minutes", REAL)
+@pytest.mark.parametrize("slow", [0, 31, 33, 41])
+def test_a_slow_design_does_not_push_the_run_over_its_time(timed, minutes,
+                                                           slow):
+    """It may come in the first part or in the second one. The batch is
+    scored in time always; its own second check goes to the next run when it
+    doesn't fit."""
+    r = timed(minutes, slow)
+    n = len(make_batch._lines(r.starts))
+    assert 2 * n >= sprint.FEWEST_TRIES
+    assert ends(r)[0] <= 6
+    if slow == 0 and sum(minutes) < 150:
+        assert ends(r)[1] <= 6          # known early, so there is room for it
+
+
+def test_the_second_part_is_as_big_as_the_time_left_allows(timed):
+    assert timed((46, 72)).parts == [32, 32, 10, 10]
+
+
+def test_with_less_time_left_the_second_part_is_smaller(timed):
+    """Here for the second check of a slow design, known from the start."""
+    r = timed((46, 72), slow=0)
+    first, _, n, m = r.parts
+    assert first == 32 and n == m and make_batch.LEAST_ROUND <= n < 10
+    assert ends(r)[1] <= 6
+
+
+def test_with_no_time_left_there_is_no_second_part(timed):
+    assert timed((84, 107)).parts == [32, 32]
+
+
+def test_the_times_are_still_known_after_a_stop(paid, root, monkeypatch):
+    """A machine that started again goes by what the first part took."""
+    _, _, r = paid(0.1, 0.13)
+    make_batch._put(r.costs, [
+        {"what": "start", "tries": 32, "dollars": 3, "seconds": 6000},
+        {"what": "step", "tries": 30, "dollars": 3, "seconds": 7000},
+        {"what": "step", "tries": 2, "dollars": 3, "seconds": 1400}])
+    again = Paid(claim(), root)
+    whole = again.seconds_for("start", 32), again.seconds_for("step", 32)
+    assert whole == (6000, 8400)
+    assert make_batch.LONGEST_S < again.seconds_for("start", 8) < 3000
+    # a batch begun by the old scripts noted no times: then the usual ones
+    make_batch._put(r.costs, [{"what": "start", "tries": 21, "dollars": 2}])
+    assert again.seconds_for("start", 32) == make_batch.START_S
+
+
+def test_the_checks_of_a_design_with_many_facts_start_early(run, monkeypatch):
+    """On one core, beside the making, where the scorer finds them: it asks
+    the same questions, and an answer is used again for the same design,
+    facts and checker only."""
+    import score
+    asked, r = [], run()
+    monkeypatch.setattr(score, "fingerprint", lambda: "checker 1")
+
+    def ask(rule, given, facts, limit_s, work, *a):
+        asked.append((rule, given["row"]["id"], len(facts), limit_s))
+        return checks.Result(True, numbers={"facts": ["a", "b", "c"]})
+    monkeypatch.setattr(score, "ask", ask)
+    many = ["f"] * make_batch.SLOW_FACTS
+    rows = [{"id": f"d0_{i:03d}", "parent": None, "top_module": "m",
+             "verilog": str(i), "invariants": f}
+            for i, f in enumerate((many, ["f"], many, many + ["g"]))]
+    make_batch._put(r.corpus, rows)
+    make_batch._put(r.labels, [{"key": "d0_002", "label": "wrong"}])
+    r.look_ahead()
+    r.beside.finish_all()
+    assert asked == [("proven", f"{RUN}_d0_003", 0, 60),
+                     ("each_fact_needed", f"{RUN}_d0_003", 3, 60),
+                     ("proven", f"{RUN}_d0_000", 0, 60),
+                     ("each_fact_needed", f"{RUN}_d0_000", 3, 60)]
+    assert set(r.looked) == {"d0_000", "d0_003"}
+    r.look_ahead()                      # each design once
+    again = run()                       # and not again after a stop
+    again.look_ahead()
+    again.beside.finish_all()
+    assert len(asked) == 4
+    saved = score.Saved(r.work / "score")
+    given = {"row": {**rows[0], "id": "any"}}
+    assert saved.get("proven", saved.key("proven", given, 60)).ok is True
+
+
+def test_a_design_that_cannot_be_hard_gets_no_second_check(run, monkeypatch):
+    import score
+    r = run()
+    monkeypatch.setattr(score, "fingerprint", lambda: "checker 1")
+    monkeypatch.setattr(score, "ask", lambda *a: checks.Result(None, "time"))
+    make_batch._put(r.corpus, [{"id": "d0_000", "parent": None, "verilog": "",
+                                "top_module": "m", "invariants": ["f"] * 50}])
+    r.look_ahead()
+    r.beside.finish_all()
+    assert r.looked == {"d0_000": 0}
+
+
+def test_what_runs_beside_the_making_never_stops_it():
+    said = []
+    b = make_batch.Beside(said.append)
+
+    def breaks():
+        raise SystemExit("it broke")
+    done = []
+    b.add("the first", 5, breaks)
+    b.add("the second", 5, lambda: done.append(1))
+    b.finish_all()
+    assert said == ["the first stopped: it broke"] and done == [1]
+    assert not b.busy() and b.left_s() == 0
+
+
+def test_when_the_making_ends_only_the_check_that_runs_is_waited_for():
+    """The scorer does the others itself, on all cores."""
+    b, go_on, done = make_batch.Beside(print), threading.Event(), []
+    b.add("a", 100, lambda: (go_on.wait(10), done.append("a")))
+    b.add("b", 200, lambda: done.append("b"))
+    assert b.busy() and 290 < b.left_s() <= 300
+    threading.Timer(0.1, go_on.set).start()
+    b.finish()
+    assert done == ["a"] and not b.busy()
 
 
 def test_the_batch_says_how_many_of_each_it_holds(paid):
     _, _, r = paid(0.1, 0.13)
     s = json.loads((r.folder() / "scores.json").read_text())
     assert (s["starts"], s["steps"]) == (42, 42) or s["starts"] == s["steps"]
+    assert s[sprint.SIZED] is True      # if it is small, it still counts
 
 
 def test_only_designs_that_may_grow_are_named_as_parents(run):

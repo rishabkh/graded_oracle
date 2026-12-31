@@ -5,8 +5,9 @@ and exits 0.
 
 It trusts no claim. It looks at what is on disk and at GitHub, and runs
 every check again for each of the run's HARD designs. A rerun that agreed is
-not repeated the next time. When a run's time is over before that, the next
-run does it before its own work (check_left_over).
+not repeated the next time. When a run's time is over before that, or a check
+cannot end within it, the next run does it beside its own work
+(check_left_over).
 """
 import json
 import os
@@ -32,6 +33,7 @@ BUDGET = sprint.RUN_TIME
 # all a run may change; its designs, instructions and results live here
 MAY_CHANGE = ("synthlab/NOTES.md", "synthlab/changes/", "synthlab/claims/",
               "synthlab/spend/", "synthlab/batches/", "synthlab/evidence/")
+OUT_OF_TIME = " ran out of time"        # heads a second entry of the run
 # what a run's entry in NOTES.md says, a line each
 NOTE_LINES = ("Changed", "Before", "After", "Kept", "Memory designs",
               "Why designs failed", "Spent", "Next")
@@ -128,7 +130,30 @@ def withdraw(root, run, gone):
     return s
 
 
-def check_again(root, run, ids, mine):
+def took_s(root, run):
+    """{design: the seconds its checks took} when this machine scored it: the
+    second time takes as long."""
+    path, took = root / "runs/synthlab" / run / "score/results.jsonl", {}
+    for r in make_batch._lines(path):
+        took[(r["id"], r["rule"])] = r["seconds"]
+    out = {}
+    for (i, _), s in took.items():
+        out[i] = out.get(i, 0) + s
+    return out
+
+
+def no_time_for(root, claim, now):
+    """The run's HARD designs whose second check could not end within its 6
+    hours. One with 138 facts took an hour and a half, and that run went 20
+    minutes over its time (31 Dec 2026)."""
+    left = (BUDGET - (now - datetime.fromisoformat(claim["claimed"]))
+            ).total_seconds()
+    took = took_s(root, claim["run"])
+    return [i for i in sprint.State(root).unchecked(claim["run"])
+            if took.get(i, 0) > left]
+
+
+def check_again(root, run, ids, mine, at_once=None):
     """Every check of these claims once more: {design: what is not the same}
     for those that do not agree. The others are noted on the branch."""
     path = root / "synthlab/batches" / run / "checked_again.json"
@@ -147,8 +172,9 @@ def check_again(root, run, ids, mine):
                 agreed[i] = key
                 sprint._write(path, agreed)
         return got
-    ids = sorted(ids)
-    with ThreadPoolExecutor(score.workers(None)) as ex:
+    took = took_s(root, run)            # the slow ones first
+    ids = sorted(ids, key=lambda i: (-took.get(i, 0), i))
+    with ThreadPoolExecutor(score.workers(at_once)) as ex:
         out = {i: got for i, got in zip(ids, ex.map(one, ids)) if got}
     if agreed != had:
         sprint.save(root, [str(path.relative_to(root))], f"{run}: "
@@ -179,7 +205,7 @@ def reruns(root, run, hard):
     return out
 
 
-def check_left_over(root, claim):
+def check_left_over(root, claim, at_once=None):
     """The HARD designs of runs whose time was over before they were checked
     again. Nobody is there to look into a claim that does not come out the
     same, so it falls; one that gets no answer waits for the next run."""
@@ -188,7 +214,7 @@ def check_left_over(root, claim):
         ids = sprint.State(root).unchecked(run)
         if not ids:
             continue
-        wrong = check_again(root, run, ids, claim["run"])
+        wrong = check_again(root, run, ids, claim["run"], at_once)
         gone = {}
         for i, got in wrong.items():
             real = [g.split(": ", 1)[-1] for g in got
@@ -258,7 +284,8 @@ def note_problems(root, claim):
     text = (root / "synthlab/NOTES.md").read_text() \
         if (root / "synthlab/NOTES.md").exists() else ""
     parts = re.split(r"^## ", text, flags=re.M)
-    mine = [p for p in parts if p.startswith(claim["run"])]
+    mine = [p for p in parts if p.startswith(claim["run"])
+            and not p.startswith(f"{claim['run']}{OUT_OF_TIME}")]
     if len(mine) != 1:
         return [f"NOTES.md has {len(mine) or 'no'} entry headed "
                 f"`## {claim['run']}`; it needs one"]
@@ -285,8 +312,9 @@ def push_problems(root):
 
 # --- all of it -------------------------------------------------------------
 
-def missing(root, claim, now, rerun=True):
-    """Everything that stands between this run and DONE."""
+def missing(root, claim, now, rerun=True, later=()):
+    """Everything that stands between this run and DONE. `later`: designs
+    whose second check is left to the next run."""
     sprint.fetch(root, ok=True)
     state = sprint.State(root)
     out = hole_open() + touched(root, claim["start_commit"])
@@ -305,14 +333,15 @@ def missing(root, claim, now, rerun=True):
         + push_problems(root)
     if rerun and not got:       # last, and only on evidence that is whole
         out += reruns(root, claim["run"],
-                      [i for i, d in s["designs"].items() if d["hard"]])
+                      [i for i, d in s["designs"].items()
+                       if d["hard"] and i not in later])
     return out
 
 
 def give_up(root, claim, left):
     """The run's time is over: say what is missing, for the next run."""
     path = root / "synthlab/NOTES.md"
-    head = f"## {claim['run']} ran out of time"
+    head = f"## {claim['run']}{OUT_OF_TIME}"
     if head not in path.read_text():
         with open(path, "a") as fh:
             fh.write(f"\n{head}\n\nStill missing:\n"
@@ -335,7 +364,15 @@ def check(root=ROOT, now=None, rerun=True):
         return f"DONE: {claim['why']}", 0
     over = now - datetime.fromisoformat(claim["claimed"]) > BUDGET
     # past its time a run is not kept waiting for reruns
-    left = missing(root, claim, now, rerun and not over)
+    rerun = rerun and not over
+    later = no_time_for(root, claim, now) if rerun else []
+    left = missing(root, claim, now, rerun, later)
+    if later and not left:
+        why = f"{len(later)} HARD design{'s' * (len(later) > 1)} not checked " \
+              "again, because that takes longer than the run has left; the " \
+              "next run does it"
+        give_up(root, claim, [why])
+        return f"BUDGET: {why}", 0
     if over:
         n = len(sprint.State(root).unchecked(claim["run"]))
         left += [f"{n} HARD designs were not checked again; the next run "

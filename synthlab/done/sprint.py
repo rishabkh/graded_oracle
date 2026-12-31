@@ -26,6 +26,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -60,6 +61,10 @@ FEWEST_TRIES = 60               # a smaller batch says too little to judge by
 # often; one that broke off with less of either is not compared (30 Dec 2026)
 LEAST_OF_EACH = 0.4
 CHANCES = 2                     # runs of a change that give nothing to judge
+# in the scores of a batch whose size was fitted to the run's time. Those made
+# before that (31 Dec 2026) were cut short at 42 tries by the clock, so a small
+# one of them is no chance used up (Rishab)
+SIZED = "sized_to_the_time"
 FIRST_TRIES_ON_LAST_DAY = 4     # later ones have no time for a second batch
 APPROVED = "synthlab/done/approved_changes.txt"
 # Rishab, 30 Dec: nothing committed says which tool made it. Every commit has
@@ -90,6 +95,11 @@ def can_be_judged(scores):
     return scores["tries"] >= FEWEST_TRIES and even(scores)
 
 
+def says_nothing(scores):
+    """Is this a chance the change had and that gave nothing to judge?"""
+    return not can_be_judged(scores) and bool(scores.get(SIZED))
+
+
 def not_compared(scores):
     """Why a batch says nothing about a change, in a few words."""
     if not even(scores):
@@ -113,8 +123,18 @@ class State:
                         for p in lab.glob("batches/*/checked_again.json")}
         self.changes = {p.parent.name: _json(p)
                         for p in lab.glob("changes/*/change.json")}
-        self.results = {p.parent.name: _json(p)
+        self.results = {p.parent.name: self.in_line(_json(p))
                         for p in lab.glob("changes/*/results.json")}
+
+    def in_line(self, r):
+        """A change's results; one that was set aside for batches the old
+        scripts cut short is back in line. `judge` puts its file right."""
+        cut = [run for run in r.get("aside", ()) if run in self.scores
+               and not says_nothing(self.scores[run])]
+        if not cut:
+            return r
+        return {**{k: v for k, v in r.items() if k not in ("aside", "judged")},
+                "kept": None, "back_in_line": cut}
 
     # versions: the starting setup is [], and each kept change adds its name
     def best(self):
@@ -135,7 +155,7 @@ class State:
         30 Dec 2026), or it would be tried again for ever."""
         def nothing(c):
             if c["run"] in self.scores:
-                return not can_be_judged(self.scores[c["run"]])
+                return says_nothing(self.scores[c["run"]])
             return not self.running(c, now) and \
                 spend_guard.spent(self.root / spend_file(c)) > 0
         return [c["run"] for c in self.claims
@@ -304,7 +324,9 @@ def judge(state, now):
         if r["kept"] is not None:
             continue
         r = {**r, "batches": list(r["batches"])}
-        done, new = {b["run"] for b in r["batches"]}, False
+        done = {b["run"] for b in r["batches"]}
+        path = state.root / f"synthlab/changes/{name}/results.json"
+        new = "back_in_line" in r and "aside" in _json(path)
         for c in state.claims:
             run = c["run"]
             if c["change"] != name or run in done or run not in state.scores:
@@ -359,6 +381,10 @@ def needs_ok(root, name, change):
 
 class NotHere(SystemExit):
     pass
+
+
+# the spend log and an earlier run's second check are saved beside the making
+_ONE_AT_A_TIME = threading.RLock()
 
 
 def git(root, *args, ok=False):
@@ -474,16 +500,17 @@ def save(root, paths, words, tries=8):
     """Commit a run's own files and push them, after whatever other runs
     pushed meanwhile. Files of different runs never clash."""
     _only_in_the_lab(root)
-    _commit(root, paths, words)
-    for _ in range(tries):
-        if _push(root):
-            return
-        if not _catch_up(root):
-            sys.exit("another run pushed something that clashes with this "
-                     "run's files; look at `git status` and settle it by "
-                     "hand")
-    sys.exit(f"could not push to {BRANCH} after {tries} tries; the commit "
-             "is still here")
+    with _ONE_AT_A_TIME:
+        _commit(root, paths, words)
+        for _ in range(tries):
+            if _push(root):
+                return
+            if not _catch_up(root):
+                sys.exit("another run pushed something that clashes with this "
+                         "run's files; look at `git status` and settle it by "
+                         "hand")
+        sys.exit(f"could not push to {BRANCH} after {tries} tries; the commit "
+                 "is still here")
 
 
 def _decide_and_push(root, decide, tries=12):
@@ -608,7 +635,6 @@ def settle(root=ROOT, clock=lambda: datetime.now(timezone.utc)):
     """Judge what can be judged and push it: {change: its results}."""
     root = Path(root)
     _only_in_the_lab(root)
-    _catch_up(root)
 
     def decide():
         got, paths = judge(State(root), clock()), []
@@ -617,7 +643,9 @@ def settle(root=ROOT, clock=lambda: datetime.now(timezone.utc)):
             _write(root / paths[-1], r)
         return got, paths, "judged: " + ", ".join(
             f"{n} {verdict(r)}" for n, r in got.items())
-    return _decide_and_push(root, decide)
+    with _ONE_AT_A_TIME:
+        _catch_up(root)
+        return _decide_and_push(root, decide)
 
 
 def verdict(r):
@@ -627,6 +655,9 @@ def verdict(r):
         return "set aside: no batch to judge from " + ", ".join(r["aside"])
     if r["kept"] is False:
         return "not kept"
+    if not r["batches"]:
+        return "back in line: its batches were cut short by the clock" \
+            if r.get("back_in_line") else "waiting"
     return r.get("waits") or f"cleared {len(r['batches'])} batch of 2"
 
 
@@ -755,7 +786,7 @@ def tell(claim):
             + f"\nwhy: {claim['why']}\nmade with: "
             + " + ".join(["starting setup", *claim["version"]])
             + f"\nmay spend: ${claim['may_spend']:.2f}"
-            + (f"\nfirst checks again the HARD designs of "
+            + (f"\nchecks again, beside its own work, the HARD designs of "
                f"{', '.join(claim['recheck'])}, whose time ran out"
                if claim.get("recheck") else ""))
 
