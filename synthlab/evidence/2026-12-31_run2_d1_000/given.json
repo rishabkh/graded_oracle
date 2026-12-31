@@ -1,0 +1,518 @@
+{
+ "row": {
+  "id": "2026-12-31_run2_d1_000",
+  "generation": 1,
+  "parent": "2026-12-31_run2_d0_002",
+  "parent2": null,
+  "source_extension_id": "2026-12-30_23h40m05s_t002",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "added": "Add a four-bank acquisition backend as its own module. Its CODE_BITS-wide bank[0:3] registers retain one measurement window's bank contributions; cursor selects the next bank; total accumulates their counts; active and result_valid implement request/result handshakes.",
+  "content_hash": "78c31b55704e70d38bea3269c9d309800a0d3ab55fd35f7639a1d81d0d1bfde7",
+  "top_module": "dco_band_sar",
+  "clock": "clk",
+  "antecedents": [
+   "before_first_delivery"
+  ],
+  "sanity_covers": [
+   "before_first_delivery && busy && bit_position == 16'd0",
+   "before_first_delivery && busy && bit_position == 16'd8 && upper_seen && prefix_code != ZERO_CODE",
+   "before_first_delivery && out_valid && upper_seen && prefix_code == reference_count"
+  ],
+  "verilog": "module dco_bank_integrator #(\n    parameter integer CODE_BITS = 16,\n    parameter integer BANKS = 4,\n    parameter integer CURSOR_BITS = $clog2(BANKS + 1)\n) (\n    input  wire                              clk,\n    input  wire                              rst_n,\n    input  wire                              ce,\n    input  wire                              sample_valid,\n    output wire                              sample_ready,\n    input  wire [CODE_BITS-1:0]              sample_count,\n    input  wire                              result_ready,\n    output reg                               active,\n    output reg                               result_valid,\n    output reg [CODE_BITS-1:0]               total,\n    output reg [CURSOR_BITS-1:0]             cursor,\n    output reg [BANKS*CODE_BITS-1:0]         bank_words\n);\n    localparam integer BANK_BITS = (CODE_BITS + BANKS - 1) / BANKS;\n    localparam [CODE_BITS-1:0] BANK_MASK = {CODE_BITS{1'b1}} >> (CODE_BITS - BANK_BITS);\n    reg [CODE_BITS-1:0] bank [0:BANKS-1];\n    integer i;\n    integer j;\n    assign sample_ready = ce && !active && !result_valid;\n    always @(*) begin\n        for (j = 0; j < BANKS; j = j + 1) begin\n            bank_words[j*CODE_BITS +: CODE_BITS] = bank[j];\n        end\n    end\n    initial begin\n        active       = 1'b0;\n        result_valid = 1'b0;\n        total        = {CODE_BITS{1'b0}};\n        cursor       = {CURSOR_BITS{1'b0}};\n        for (i = 0; i < BANKS; i = i + 1) bank[i] = {CODE_BITS{1'b0}};\n    end\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            active       <= 1'b0;\n            result_valid <= 1'b0;\n            total        <= {CODE_BITS{1'b0}};\n            cursor       <= {CURSOR_BITS{1'b0}};\n            for (i = 0; i < BANKS; i = i + 1) bank[i] <= {CODE_BITS{1'b0}};\n        end else if (ce) begin\n            if (active) begin\n                total  <= total + bank[cursor];\n                cursor <= cursor + 1'b1;\n                if (cursor == BANKS - 1) begin\n                    active       <= 1'b0;\n                    result_valid <= 1'b1;\n                end\n            end else if (result_valid) begin\n                if (result_ready) begin\n                    result_valid <= 1'b0;\n                    total        <= {CODE_BITS{1'b0}};\n                    cursor       <= {CURSOR_BITS{1'b0}};\n                end\n            end else if (sample_valid) begin\n                active <= 1'b1;\n                total  <= {CODE_BITS{1'b0}};\n                cursor <= {CURSOR_BITS{1'b0}};\n                for (i = 0; i < BANKS; i = i + 1) begin\n                    bank[i] <= sample_count & (BANK_MASK << (i*BANK_BITS));\n                end\n            end\n        end\n    end\nendmodule\n\nmodule dco_band_sar #(\n    parameter integer CODE_BITS = 16\n) (\n    input  wire                     clk,\n    input  wire                     rst_n,\n    input  wire                     ce,\n    input  wire                     in_valid,\n    output wire                     in_ready,\n    input  wire [CODE_BITS-1:0]     requested_count,\n    output reg                      busy,\n    output reg                      out_valid,\n    input  wire                     out_ready,\n    output wire [CODE_BITS-1:0]     band_code\n);\n    localparam [CODE_BITS-1:0] ZERO_CODE = {CODE_BITS{1'b0}};\n    localparam [CODE_BITS-1:0] ONE_CODE = {{(CODE_BITS-1){1'b0}}, 1'b1};\n    localparam [CODE_BITS-1:0] TOP_BIT = {1'b1, {(CODE_BITS-1){1'b0}}};\n    localparam [15:0] CODE_LIMIT = CODE_BITS;\n    localparam [15:0] LAST_POSITION = CODE_LIMIT - 16'd1;\n    localparam integer SENSE_BANKS = 4;\n    localparam integer SENSE_CURSOR_BITS = $clog2(SENSE_BANKS + 1);\n    localparam integer SENSE_BANK_BITS = (CODE_BITS + SENSE_BANKS - 1) / SENSE_BANKS;\n    localparam [CODE_BITS-1:0] SENSE_MASK = {CODE_BITS{1'b1}} >> (CODE_BITS - SENSE_BANK_BITS);\n\n    reg [CODE_BITS-1:0] reference_count;\n    reg [CODE_BITS-1:0] prefix_code;\n    reg [CODE_BITS-1:0] trial_code;\n    reg [CODE_BITS-1:0] probe_mask;\n    reg [15:0]          bit_position;\n    reg [CODE_BITS-1:0] measured_count;\n    reg                 upper_seen;\n    reg [CODE_BITS-1:0] upper_code;\n    reg                 before_first_delivery;\n\n    assign in_ready = ce && !busy && !out_valid;\n    assign band_code = prefix_code;\n\n    wire sense_active, sense_valid, sense_ready;\n    wire [CODE_BITS-1:0] sense_total;\n    wire [SENSE_CURSOR_BITS-1:0] sense_cursor;\n    wire [SENSE_BANKS*CODE_BITS-1:0] sense_banks;\n\n    // Acquire a complete banked window before retiring a SAR probe.\n    dco_bank_integrator #(\n        .CODE_BITS(CODE_BITS), .BANKS(SENSE_BANKS),\n        .CURSOR_BITS(SENSE_CURSOR_BITS)\n    ) measurement_unit (\n        .clk(clk), .rst_n(rst_n), .ce(ce),\n        .sample_valid(busy), .sample_ready(sense_ready),\n        .sample_count(measured_count), .result_ready(busy),\n        .active(sense_active), .result_valid(sense_valid),\n        .total(sense_total), .cursor(sense_cursor), .bank_words(sense_banks)\n    );\n\n    wire take_trial = sense_total <= reference_count;\n    wire [CODE_BITS-1:0] chosen_prefix = take_trial ? trial_code : prefix_code;\n    wire [15:0] following_position = bit_position + 16'd1;\n    wire [CODE_BITS-1:0] following_mask = probe_mask >> 16'd1;\n    wire [CODE_BITS-1:0] following_trial = chosen_prefix | following_mask;\n\n    // Ideal additive DCO characterization model: each enabled band bit\n    // contributes its binary weight in pulses per reference window.\n    // The retained prefix and scheduled probe branch generate the sampled\n    // count independently of the registered trial-code presentation.\n    wire [CODE_BITS-1:0] following_measurement =\n        chosen_prefix + (TOP_BIT >> following_position);\n\n    initial begin\n        busy                  = 1'b0;\n        out_valid             = 1'b0;\n        reference_count       = ZERO_CODE;\n        prefix_code           = ZERO_CODE;\n        trial_code            = ZERO_CODE;\n        probe_mask            = ZERO_CODE;\n        bit_position          = CODE_LIMIT;\n        measured_count        = ZERO_CODE;\n        upper_seen            = 1'b0;\n        upper_code            = ZERO_CODE;\n        before_first_delivery = 1'b1;\n    end\n\n    // A request starts one MSB-first search. Once accepted, it advances on\n    // every enabled clock without requiring more requests or output ready.\n    // The completed result remains valid and stable until acknowledged.\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            busy                  <= 1'b0;\n            out_valid             <= 1'b0;\n            reference_count       <= ZERO_CODE;\n            prefix_code           <= ZERO_CODE;\n            trial_code            <= ZERO_CODE;\n            probe_mask            <= ZERO_CODE;\n            bit_position          <= CODE_LIMIT;\n            measured_count        <= ZERO_CODE;\n            upper_seen            <= 1'b0;\n            upper_code            <= ZERO_CODE;\n            before_first_delivery <= 1'b1;\n        end else if (ce) begin\n            if (busy) begin\n                if (sense_valid) begin\n                prefix_code    <= chosen_prefix;\n                trial_code     <= following_trial;\n                probe_mask     <= following_mask;\n                bit_position   <= following_position;\n                measured_count <= following_measurement;\n\n                if (!take_trial) begin\n                    upper_seen <= 1'b1;\n                    upper_code <= trial_code;\n                end\n\n                if (bit_position == LAST_POSITION) begin\n                    busy      <= 1'b0;\n                    out_valid <= 1'b1;\n                end\n                end\n            end else if (out_valid) begin\n                if (out_ready) begin\n                    out_valid             <= 1'b0;\n                    before_first_delivery <= 1'b0;\n                end\n            end else if (in_valid) begin\n                busy            <= 1'b1;\n                out_valid       <= 1'b0;\n                reference_count <= requested_count;\n                prefix_code     <= ZERO_CODE;\n                trial_code      <= TOP_BIT;\n                probe_mask      <= TOP_BIT;\n                bit_position    <= 16'd0;\n                measured_count  <= TOP_BIT;\n                upper_seen      <= 1'b0;\n                upper_code      <= ZERO_CODE;\n            end\n        end\n    end\n\n    // Before the first result transfer, the retained code is a lower\n    // bound and every recorded rejected code is a strict upper bound.\n    always @(posedge clk) begin\n        if (before_first_delivery) begin\n            assert (prefix_code <= reference_count);\n            assert (!upper_seen || (reference_count < upper_code));\n        end\n    end\nendmodule\n",
+  "property": [
+   "prefix_code <= reference_count",
+   "!upper_seen || (reference_count < upper_code)"
+  ],
+  "invariants": [
+   "bit_position <= CODE_LIMIT",
+   "!busy || (bit_position < CODE_LIMIT)",
+   "probe_mask == (TOP_BIT >> bit_position)",
+   "(probe_mask == ZERO_CODE) || ((prefix_code & (probe_mask | (probe_mask - ONE_CODE))) == ZERO_CODE)",
+   "trial_code == (prefix_code | probe_mask)",
+   "measured_count == (prefix_code + (TOP_BIT >> bit_position))",
+   "sense_cursor <= SENSE_BANKS",
+   "!sense_active || (sense_cursor < SENSE_BANKS)",
+   "!sense_valid || (!sense_active && (sense_cursor == SENSE_BANKS))",
+   "!(sense_active || sense_valid) || busy",
+   "sense_total == ((sense_cursor > 3'd0 ? sense_banks[0*CODE_BITS +: CODE_BITS] : ZERO_CODE) + (sense_cursor > 3'd1 ? sense_banks[1*CODE_BITS +: CODE_BITS] : ZERO_CODE) + (sense_cursor > 3'd2 ? sense_banks[2*CODE_BITS +: CODE_BITS] : ZERO_CODE) + (sense_cursor > 3'd3 ? sense_banks[3*CODE_BITS +: CODE_BITS] : ZERO_CODE))",
+   "!(sense_active || sense_valid) || (sense_banks[0*CODE_BITS +: CODE_BITS] == (measured_count & (SENSE_MASK << (0*SENSE_BANK_BITS))))",
+   "!(sense_active || sense_valid) || (sense_banks[1*CODE_BITS +: CODE_BITS] == (measured_count & (SENSE_MASK << (1*SENSE_BANK_BITS))))",
+   "!(sense_active || sense_valid) || (sense_banks[2*CODE_BITS +: CODE_BITS] == (measured_count & (SENSE_MASK << (2*SENSE_BANK_BITS))))",
+   "!(sense_active || sense_valid) || (sense_banks[3*CODE_BITS +: CODE_BITS] == (measured_count & (SENSE_MASK << (3*SENSE_BANK_BITS))))"
+  ],
+  "metrics": {
+   "state_bits": 152,
+   "coi_ratio": 0.121,
+   "pdr_wall_s": 121.59702463299982,
+   "engine_alone": "timed_out",
+   "without_main_s": 6.982305392000399,
+   "clause_count": 15,
+   "invariant_templates": [
+    "id <= id",
+    "! id || ( id < id )",
+    "id == ( id >> id )",
+    "( id == id ) || ( ( id & ( id | ( id - id ) ) ) == id )",
+    "id == ( id | id )",
+    "id == ( id + ( id >> id ) )",
+    "id <= id",
+    "! id || ( id < id )",
+    "! id || ( ! id && ( id == id ) )",
+    "! ( id || id ) || id",
+    "id == ( ( id > N ? id [ N * id + : id ] : id ) + ( id > N ? id [ N * id + : id ] : id ) + ( id > N ? id [ N * id + : id ] : id ) + ( id > N ? id [ N * id + : id ] : id ) )",
+    "! ( id || id ) || ( id [ N * id + : id ] == ( id & ( id << ( N * id ) ) ) )",
+    "! ( id || id ) || ( id [ N * id + : id ] == ( id & ( id << ( N * id ) ) ) )",
+    "! ( id || id ) || ( id [ N * id + : id ] == ( id & ( id << ( N * id ) ) ) )",
+    "! ( id || id ) || ( id [ N * id + : id ] == ( id & ( id << ( N * id ) ) ) )"
+   ]
+  },
+  "invariants_compact": [
+   "bit_position <= CODE_LIMIT",
+   "!busy || (bit_position < CODE_LIMIT)",
+   "probe_mask == (TOP_BIT >> bit_position)",
+   "(probe_mask == ZERO_CODE) || ((prefix_code & (probe_mask | (probe_mask - ONE_CODE))) == ZERO_CODE)",
+   "trial_code == (prefix_code | probe_mask)",
+   "measured_count == (prefix_code + (TOP_BIT >> bit_position))",
+   "sense_cursor <= SENSE_BANKS",
+   "!sense_active || (sense_cursor < SENSE_BANKS)",
+   "!sense_valid || (!sense_active && (sense_cursor == SENSE_BANKS))",
+   "!(sense_active || sense_valid) || busy",
+   "sense_total == ((sense_cursor > 3'd0 ? sense_banks[0*CODE_BITS +: CODE_BITS] : ZERO_CODE) + (sense_cursor > 3'd1 ? sense_banks[1*CODE_BITS +: CODE_BITS] : ZERO_CODE) + (sense_cursor > 3'd2 ? sense_banks[2*CODE_BITS +: CODE_BITS] : ZERO_CODE) + (sense_cursor > 3'd3 ? sense_banks[3*CODE_BITS +: CODE_BITS] : ZERO_CODE))",
+   "forall k in 0..3: !(sense_active || sense_valid) || (sense_banks[k*CODE_BITS +: CODE_BITS] == (measured_count & (SENSE_MASK << (k*SENSE_BANK_BITS))))"
+  ]
+ },
+ "record": {
+  "extension_id": "2026-12-30_23h40m05s_t002",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "k": 1,
+  "parent_id": "2026-12-31_run2_d0_002",
+  "parent2_id": null,
+  "batch_task": 2,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "77050c3c57a3",
+  "usage": {
+   "input": 6414,
+   "output": 16415
+  },
+  "new_state": "Add a four-bank acquisition backend as its own module. Its CODE_BITS-wide bank[0:3] registers retain one measurement window's bank contributions; cursor selects the next bank; total accumulates their counts; active and result_valid implement request/result handshakes. These registers are exposed through the top-level wires sense_banks, sense_cursor, sense_total, sense_active, and sense_valid. sense_total now drives take_trial, directly determining prefix_code and upper_code, while sense_valid gates advancement of the existing SAR registers, including measured_count. No new top-level inputs are needed: in_ready continues to backpressure external requests throughout acquisition.",
+  "coupling": "While a banked measurement is outstanding, the SAR holds measured_count unchanged, each bank retains its corresponding slice, and sense_total equals the sum of the banks already integrated, making a completed measurement equal to measured_count.",
+  "induction_gap": "For CODE_BITS=16, set busy=1, out_valid=0, before_first_delivery=1, reference_count=0, prefix_code=0, bit_position=0, probe_mask=16'h8000, trial_code=16'h8000, measured_count=16'h8000, upper_seen=0, and upper_code=0. Set sense_active=0, sense_valid=1, sense_cursor=4, sense_total=0, and all four sense_banks words to zero. Every parent invariant and both existing assertions hold. With ce=0 this state persists indefinitely, including twenty induction steps. On one enabled clock, the erroneous completed total makes take_trial true, so prefix_code becomes 16'h8000 and violates prefix_code <= reference_count. The bank-to-measured_count coupling excludes this unreachable state.",
+  "why_parent_insufficient": "All six parent clauses hold in the proposed induction state: they constrain the SAR's scheduled mask, trial, and independently generated measured_count, but say nothing about the banked response now used by take_trial. In particular, measured_count can correctly equal 16'h8000 while sense_total incorrectly equals zero. The parent clauses therefore do not exclude a response that accepts a trial larger than reference_count.",
+  "patch": "+ module dco_bank_integrator #(\n+     parameter integer CODE_BITS = 16,\n+     parameter integer BANKS = 4,\n+     parameter integer CURSOR_BITS = $clog2(BANKS + 1)\n+ ) (\n+     input  wire                              clk,\n+     input  wire                              rst_n,\n+     input  wire                              ce,\n+     input  wire                              sample_valid,\n+     output wire                              sample_ready,\n+     input  wire [CODE_BITS-1:0]              sample_count,\n+     input  wire                              result_ready,\n+     output reg                               active,\n+     output reg                               result_valid,\n+     output reg [CODE_BITS-1:0]               total,\n+     output reg [CURSOR_BITS-1:0]             cursor,\n+     output reg [BANKS*CODE_BITS-1:0]         bank_words\n+ );\n+     localparam integer BANK_BITS = (CODE_BITS + BANKS - 1) / BANKS;\n+     localparam [CODE_BITS-1:0] BANK_MASK = {CODE_BITS{1'b1}} >> (CODE_BITS - BANK_BITS);\n+     reg [CODE_BITS-1:0] bank [0:BANKS-1];\n+     integer i;\n+     integer j;\n+     assign sample_ready = ce && !active && !result_valid;\n+     always @(*) begin\n+         for (j = 0; j < BANKS; j = j + 1) begin\n+             bank_words[j*CODE_BITS +: CODE_BITS] = bank[j];\n+         end\n+     end\n+     initial begin\n+         active       = 1'b0;\n+         result_valid = 1'b0;\n+         total        = {CODE_BITS{1'b0}};\n+         cursor       = {CURSOR_BITS{1'b0}};\n+         for (i = 0; i < BANKS; i = i + 1) bank[i] = {CODE_BITS{1'b0}};\n+     end\n+     always @(posedge clk or negedge rst_n) begin\n+         if (!rst_n) begin\n+             active       <= 1'b0;\n+             result_valid <= 1'b0;\n+             total        <= {CODE_BITS{1'b0}};\n+             cursor       <= {CURSOR_BITS{1'b0}};\n+             for (i = 0; i < BANKS; i = i + 1) bank[i] <= {CODE_BITS{1'b0}};\n+         end else if (ce) begin\n+             if (active) begin\n+                 total  <= total + bank[cursor];\n+                 cursor <= cursor + 1'b1;\n+                 if (cursor == BANKS - 1) begin\n+                     active       <= 1'b0;\n+                     result_valid <= 1'b1;\n+                 end\n+             end else if (result_valid) begin\n+                 if (result_ready) begin\n+                     result_valid <= 1'b0;\n+                     total        <= {CODE_BITS{1'b0}};\n+                     cursor       <= {CURSOR_BITS{1'b0}};\n+                 end\n+             end else if (sample_valid) begin\n+                 active <= 1'b1;\n+                 total  <= {CODE_BITS{1'b0}};\n+                 cursor <= {CURSOR_BITS{1'b0}};\n+                 for (i = 0; i < BANKS; i = i + 1) begin\n+                     bank[i] <= sample_count & (BANK_MASK << (i*BANK_BITS));\n+                 end\n+             end\n+         end\n+     end\n+ endmodule\n+\n@@ localparam [15:0] LAST_POSITION = CODE_LIMIT - 16'd1; @@\n+     localparam integer SENSE_BANKS = 4;\n+     localparam integer SENSE_CURSOR_BITS = $clog2(SENSE_BANKS + 1);\n+     localparam integer SENSE_BANK_BITS = (CODE_BITS + SENSE_BANKS - 1) / SENSE_BANKS;\n+     localparam [CODE_BITS-1:0] SENSE_MASK = {CODE_BITS{1'b1}} >> (CODE_BITS - SENSE_BANK_BITS);\n@@ assign band_code = prefix_code; @@\n+\n+     wire sense_active, sense_valid, sense_ready;\n+     wire [CODE_BITS-1:0] sense_total;\n+     wire [SENSE_CURSOR_BITS-1:0] sense_cursor;\n+     wire [SENSE_BANKS*CODE_BITS-1:0] sense_banks;\n+\n+     // Acquire a complete banked window before retiring a SAR probe.\n+     dco_bank_integrator #(\n+         .CODE_BITS(CODE_BITS), .BANKS(SENSE_BANKS),\n+         .CURSOR_BITS(SENSE_CURSOR_BITS)\n+     ) measurement_unit (\n+         .clk(clk), .rst_n(rst_n), .ce(ce),\n+         .sample_valid(busy), .sample_ready(sense_ready),\n+         .sample_count(measured_count), .result_ready(busy),\n+         .active(sense_active), .result_valid(sense_valid),\n+         .total(sense_total), .cursor(sense_cursor), .bank_words(sense_banks)\n+     );\n-     wire take_trial = measured_count <= reference_count;\n+     wire take_trial = sense_total <= reference_count;\n@@ end else if (ce) begin @@\n=             if (busy) begin\n+                 if (sense_valid) begin\n@@ if (bit_position == LAST_POSITION) begin @@\n=                     busy      <= 1'b0;\n=                     out_valid <= 1'b1;\n=                 end\n+                 end",
+  "dispositions": [
+   {
+    "reason": "A completed measurement advances the position exactly once; waiting leaves it unchanged.",
+    "status": "kept",
+    "clause": "bit_position <= CODE_LIMIT",
+    "replaced_by": []
+   },
+   {
+    "reason": "The search remains busy only before its final probe has completed.",
+    "status": "kept",
+    "clause": "!busy || (bit_position < CODE_LIMIT)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Position and mask still advance together.",
+    "status": "kept",
+    "clause": "probe_mask == (TOP_BIT >> bit_position)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Waiting does not change the retained prefix or scheduled probe.",
+    "status": "kept",
+    "clause": "(probe_mask == ZERO_CODE) || ((prefix_code & (probe_mask | (probe_mask - ONE_CODE))) == ZERO_CODE)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Trial and prefix updates retain their original relationship.",
+    "status": "kept",
+    "clause": "trial_code == (prefix_code | probe_mask)",
+    "replaced_by": []
+   },
+   {
+    "reason": "The independently generated next-window count still updates together with the prefix and position.",
+    "status": "kept",
+    "clause": "measured_count == (prefix_code + (TOP_BIT >> bit_position))",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "ce && out_valid && out_ready",
+    "held": "{1'b0, busy} + {1'b0, out_valid}",
+    "inputs": [
+     {
+      "offer": "ce && in_valid",
+      "ready": "in_ready"
+     }
+    ],
+    "flush": "",
+    "name": "SAR requests through banked acquisition"
+   },
+   {
+    "delivered": "ce && sense_valid && busy",
+    "held": "{1'b0, sense_active} + {1'b0, sense_valid}",
+    "inputs": [
+     {
+      "offer": "busy",
+      "ready": "sense_ready"
+     }
+    ],
+    "flush": "",
+    "name": "probe measurement windows"
+   }
+  ],
+  "invariants": [
+   "bit_position <= CODE_LIMIT",
+   "!busy || (bit_position < CODE_LIMIT)",
+   "probe_mask == (TOP_BIT >> bit_position)",
+   "(probe_mask == ZERO_CODE) || ((prefix_code & (probe_mask | (probe_mask - ONE_CODE))) == ZERO_CODE)",
+   "trial_code == (prefix_code | probe_mask)",
+   "measured_count == (prefix_code + (TOP_BIT >> bit_position))",
+   "sense_cursor <= SENSE_BANKS",
+   "!sense_active || (sense_cursor < SENSE_BANKS)",
+   "!sense_valid || (!sense_active && (sense_cursor == SENSE_BANKS))",
+   "!(sense_active || sense_valid) || busy",
+   "sense_total == ((sense_cursor > 3'd0 ? sense_banks[0*CODE_BITS +: CODE_BITS] : ZERO_CODE) + (sense_cursor > 3'd1 ? sense_banks[1*CODE_BITS +: CODE_BITS] : ZERO_CODE) + (sense_cursor > 3'd2 ? sense_banks[2*CODE_BITS +: CODE_BITS] : ZERO_CODE) + (sense_cursor > 3'd3 ? sense_banks[3*CODE_BITS +: CODE_BITS] : ZERO_CODE))",
+   "!(sense_active || sense_valid) || (sense_banks[0*CODE_BITS +: CODE_BITS] == (measured_count & (SENSE_MASK << (0*SENSE_BANK_BITS))))",
+   "!(sense_active || sense_valid) || (sense_banks[1*CODE_BITS +: CODE_BITS] == (measured_count & (SENSE_MASK << (1*SENSE_BANK_BITS))))",
+   "!(sense_active || sense_valid) || (sense_banks[2*CODE_BITS +: CODE_BITS] == (measured_count & (SENSE_MASK << (2*SENSE_BANK_BITS))))",
+   "!(sense_active || sense_valid) || (sense_banks[3*CODE_BITS +: CODE_BITS] == (measured_count & (SENSE_MASK << (3*SENSE_BANK_BITS))))"
+  ],
+  "invariants_compact": [
+   "bit_position <= CODE_LIMIT",
+   "!busy || (bit_position < CODE_LIMIT)",
+   "probe_mask == (TOP_BIT >> bit_position)",
+   "(probe_mask == ZERO_CODE) || ((prefix_code & (probe_mask | (probe_mask - ONE_CODE))) == ZERO_CODE)",
+   "trial_code == (prefix_code | probe_mask)",
+   "measured_count == (prefix_code + (TOP_BIT >> bit_position))",
+   "sense_cursor <= SENSE_BANKS",
+   "!sense_active || (sense_cursor < SENSE_BANKS)",
+   "!sense_valid || (!sense_active && (sense_cursor == SENSE_BANKS))",
+   "!(sense_active || sense_valid) || busy",
+   "sense_total == ((sense_cursor > 3'd0 ? sense_banks[0*CODE_BITS +: CODE_BITS] : ZERO_CODE) + (sense_cursor > 3'd1 ? sense_banks[1*CODE_BITS +: CODE_BITS] : ZERO_CODE) + (sense_cursor > 3'd2 ? sense_banks[2*CODE_BITS +: CODE_BITS] : ZERO_CODE) + (sense_cursor > 3'd3 ? sense_banks[3*CODE_BITS +: CODE_BITS] : ZERO_CODE))",
+   "forall k in 0..3: !(sense_active || sense_valid) || (sense_banks[k*CODE_BITS +: CODE_BITS] == (measured_count & (SENSE_MASK << (k*SENSE_BANK_BITS))))"
+  ],
+  "child_verilog": "module dco_bank_integrator #(\n    parameter integer CODE_BITS = 16,\n    parameter integer BANKS = 4,\n    parameter integer CURSOR_BITS = $clog2(BANKS + 1)\n) (\n    input  wire                              clk,\n    input  wire                              rst_n,\n    input  wire                              ce,\n    input  wire                              sample_valid,\n    output wire                              sample_ready,\n    input  wire [CODE_BITS-1:0]              sample_count,\n    input  wire                              result_ready,\n    output reg                               active,\n    output reg                               result_valid,\n    output reg [CODE_BITS-1:0]               total,\n    output reg [CURSOR_BITS-1:0]             cursor,\n    output reg [BANKS*CODE_BITS-1:0]         bank_words\n);\n    localparam integer BANK_BITS = (CODE_BITS + BANKS - 1) / BANKS;\n    localparam [CODE_BITS-1:0] BANK_MASK = {CODE_BITS{1'b1}} >> (CODE_BITS - BANK_BITS);\n    reg [CODE_BITS-1:0] bank [0:BANKS-1];\n    integer i;\n    integer j;\n    assign sample_ready = ce && !active && !result_valid;\n    always @(*) begin\n        for (j = 0; j < BANKS; j = j + 1) begin\n            bank_words[j*CODE_BITS +: CODE_BITS] = bank[j];\n        end\n    end\n    initial begin\n        active       = 1'b0;\n        result_valid = 1'b0;\n        total        = {CODE_BITS{1'b0}};\n        cursor       = {CURSOR_BITS{1'b0}};\n        for (i = 0; i < BANKS; i = i + 1) bank[i] = {CODE_BITS{1'b0}};\n    end\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            active       <= 1'b0;\n            result_valid <= 1'b0;\n            total        <= {CODE_BITS{1'b0}};\n            cursor       <= {CURSOR_BITS{1'b0}};\n            for (i = 0; i < BANKS; i = i + 1) bank[i] <= {CODE_BITS{1'b0}};\n        end else if (ce) begin\n            if (active) begin\n                total  <= total + bank[cursor];\n                cursor <= cursor + 1'b1;\n                if (cursor == BANKS - 1) begin\n                    active       <= 1'b0;\n                    result_valid <= 1'b1;\n                end\n            end else if (result_valid) begin\n                if (result_ready) begin\n                    result_valid <= 1'b0;\n                    total        <= {CODE_BITS{1'b0}};\n                    cursor       <= {CURSOR_BITS{1'b0}};\n                end\n            end else if (sample_valid) begin\n                active <= 1'b1;\n                total  <= {CODE_BITS{1'b0}};\n                cursor <= {CURSOR_BITS{1'b0}};\n                for (i = 0; i < BANKS; i = i + 1) begin\n                    bank[i] <= sample_count & (BANK_MASK << (i*BANK_BITS));\n                end\n            end\n        end\n    end\nendmodule\n\nmodule dco_band_sar #(\n    parameter integer CODE_BITS = 16\n) (\n    input  wire                     clk,\n    input  wire                     rst_n,\n    input  wire                     ce,\n    input  wire                     in_valid,\n    output wire                     in_ready,\n    input  wire [CODE_BITS-1:0]     requested_count,\n    output reg                      busy,\n    output reg                      out_valid,\n    input  wire                     out_ready,\n    output wire [CODE_BITS-1:0]     band_code\n);\n    localparam [CODE_BITS-1:0] ZERO_CODE = {CODE_BITS{1'b0}};\n    localparam [CODE_BITS-1:0] ONE_CODE = {{(CODE_BITS-1){1'b0}}, 1'b1};\n    localparam [CODE_BITS-1:0] TOP_BIT = {1'b1, {(CODE_BITS-1){1'b0}}};\n    localparam [15:0] CODE_LIMIT = CODE_BITS;\n    localparam [15:0] LAST_POSITION = CODE_LIMIT - 16'd1;\n    localparam integer SENSE_BANKS = 4;\n    localparam integer SENSE_CURSOR_BITS = $clog2(SENSE_BANKS + 1);\n    localparam integer SENSE_BANK_BITS = (CODE_BITS + SENSE_BANKS - 1) / SENSE_BANKS;\n    localparam [CODE_BITS-1:0] SENSE_MASK = {CODE_BITS{1'b1}} >> (CODE_BITS - SENSE_BANK_BITS);\n\n    reg [CODE_BITS-1:0] reference_count;\n    reg [CODE_BITS-1:0] prefix_code;\n    reg [CODE_BITS-1:0] trial_code;\n    reg [CODE_BITS-1:0] probe_mask;\n    reg [15:0]          bit_position;\n    reg [CODE_BITS-1:0] measured_count;\n    reg                 upper_seen;\n    reg [CODE_BITS-1:0] upper_code;\n    reg                 before_first_delivery;\n\n    assign in_ready = ce && !busy && !out_valid;\n    assign band_code = prefix_code;\n\n    wire sense_active, sense_valid, sense_ready;\n    wire [CODE_BITS-1:0] sense_total;\n    wire [SENSE_CURSOR_BITS-1:0] sense_cursor;\n    wire [SENSE_BANKS*CODE_BITS-1:0] sense_banks;\n\n    // Acquire a complete banked window before retiring a SAR probe.\n    dco_bank_integrator #(\n        .CODE_BITS(CODE_BITS), .BANKS(SENSE_BANKS),\n        .CURSOR_BITS(SENSE_CURSOR_BITS)\n    ) measurement_unit (\n        .clk(clk), .rst_n(rst_n), .ce(ce),\n        .sample_valid(busy), .sample_ready(sense_ready),\n        .sample_count(measured_count), .result_ready(busy),\n        .active(sense_active), .result_valid(sense_valid),\n        .total(sense_total), .cursor(sense_cursor), .bank_words(sense_banks)\n    );\n\n    wire take_trial = sense_total <= reference_count;\n    wire [CODE_BITS-1:0] chosen_prefix = take_trial ? trial_code : prefix_code;\n    wire [15:0] following_position = bit_position + 16'd1;\n    wire [CODE_BITS-1:0] following_mask = probe_mask >> 16'd1;\n    wire [CODE_BITS-1:0] following_trial = chosen_prefix | following_mask;\n\n    // Ideal additive DCO characterization model: each enabled band bit\n    // contributes its binary weight in pulses per reference window.\n    // The retained prefix and scheduled probe branch generate the sampled\n    // count independently of the registered trial-code presentation.\n    wire [CODE_BITS-1:0] following_measurement =\n        chosen_prefix + (TOP_BIT >> following_position);\n\n    initial begin\n        busy                  = 1'b0;\n        out_valid             = 1'b0;\n        reference_count       = ZERO_CODE;\n        prefix_code           = ZERO_CODE;\n        trial_code            = ZERO_CODE;\n        probe_mask            = ZERO_CODE;\n        bit_position          = CODE_LIMIT;\n        measured_count        = ZERO_CODE;\n        upper_seen            = 1'b0;\n        upper_code            = ZERO_CODE;\n        before_first_delivery = 1'b1;\n    end\n\n    // A request starts one MSB-first search. Once accepted, it advances on\n    // every enabled clock without requiring more requests or output ready.\n    // The completed result remains valid and stable until acknowledged.\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            busy                  <= 1'b0;\n            out_valid             <= 1'b0;\n            reference_count       <= ZERO_CODE;\n            prefix_code           <= ZERO_CODE;\n            trial_code            <= ZERO_CODE;\n            probe_mask            <= ZERO_CODE;\n            bit_position          <= CODE_LIMIT;\n            measured_count        <= ZERO_CODE;\n            upper_seen            <= 1'b0;\n            upper_code            <= ZERO_CODE;\n            before_first_delivery <= 1'b1;\n        end else if (ce) begin\n            if (busy) begin\n                if (sense_valid) begin\n                prefix_code    <= chosen_prefix;\n                trial_code     <= following_trial;\n                probe_mask     <= following_mask;\n                bit_position   <= following_position;\n                measured_count <= following_measurement;\n\n                if (!take_trial) begin\n                    upper_seen <= 1'b1;\n                    upper_code <= trial_code;\n                end\n\n                if (bit_position == LAST_POSITION) begin\n                    busy      <= 1'b0;\n                    out_valid <= 1'b1;\n                end\n                end\n            end else if (out_valid) begin\n                if (out_ready) begin\n                    out_valid             <= 1'b0;\n                    before_first_delivery <= 1'b0;\n                end\n            end else if (in_valid) begin\n                busy            <= 1'b1;\n                out_valid       <= 1'b0;\n                reference_count <= requested_count;\n                prefix_code     <= ZERO_CODE;\n                trial_code      <= TOP_BIT;\n                probe_mask      <= TOP_BIT;\n                bit_position    <= 16'd0;\n                measured_count  <= TOP_BIT;\n                upper_seen      <= 1'b0;\n                upper_code      <= ZERO_CODE;\n            end\n        end\n    end\n\n    // Before the first result transfer, the retained code is a lower\n    // bound and every recorded rejected code is a strict upper bound.\n    always @(posedge clk) begin\n        if (before_first_delivery) begin\n            assert (prefix_code <= reference_count);\n            assert (!upper_seen || (reference_count < upper_code));\n        end\n    end\nendmodule\n",
+  "new_inputs": [],
+  "parent_state_bits": 115,
+  "child_state_bits": 152,
+  "state_grew": true,
+  "new_identifiers": [
+   "BANKS",
+   "BANK_BITS",
+   "BANK_MASK",
+   "CURSOR_BITS",
+   "SENSE_BANKS",
+   "SENSE_BANK_BITS",
+   "SENSE_CURSOR_BITS",
+   "SENSE_MASK",
+   "active",
+   "bank",
+   "bank_words",
+   "clog2",
+   "cursor",
+   "dco_bank_integrator",
+   "for",
+   "i",
+   "j",
+   "measurement_unit",
+   "result_ready",
+   "result_valid",
+   "sample_count",
+   "sample_ready",
+   "sample_valid",
+   "sense_active",
+   "sense_banks",
+   "sense_cursor",
+   "sense_ready",
+   "sense_total",
+   "sense_valid",
+   "total"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2026-12-30_23h40m05s_t002_d0_002_649ae0",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 2.8,
+   "reset": "(!rst_n)",
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run2/grow/proofs/2026-12-30_23h40m05s_t002_d0_002_649ae0/nothing_lost/nothing_lost_bmc_a77f7538/job"
+  },
+  "freeze_check": {
+   "result": "moves",
+   "moved": 28,
+   "still": 24,
+   "last_move": 1975,
+   "quiet": {
+    "bursts": [
+     1,
+     2,
+     4
+    ],
+    "stuck": false
+   },
+   "channels": [
+    {
+     "name": "in",
+     "valid": "in_valid",
+     "ready": "in_ready",
+     "side": "in"
+    },
+    {
+     "name": "out",
+     "valid": "out_valid",
+     "ready": "out_ready",
+     "side": "out"
+    }
+   ]
+  },
+  "grade_wall_s": 258.53,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 1.651728501999969,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run2/grow/proofs/2026-12-30_23h40m05s_t002_d0_002_649ae0/with/dco_band_sar_prove_49f71d69/job",
+      "log_excerpt": "SBY 23:46:24 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY 23:46:24 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY 23:46:24 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY 23:46:24 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY 23:46:24 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY 23:46:24 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 9..\nSBY 23:46:24 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 10..\nSBY 23:46:24 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 10..\nSBY 23:46:24 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 11..\nSBY 23:46:24 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 11..\nSBY 23:46:24 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 12..\nSBY 23:46:24 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 12..\nSBY 23:46:24 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 13..\nSBY 23:46:24 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 13..\nSBY 23:46:24 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 14..\nSBY 23:46:24 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 14..\nSBY 23:46:24 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 15..\nSBY 23:46:24 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 15..\nSBY 23:46:24 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 16..\nSBY 23:46:24 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 16..\nSBY 23:46:24 [job] engine_0.induction: ##   0:00:00  Temporal induction successful.\nSBY 23:46:24 [job] engine_0.induction: ##   0:00:00  Status: passed\nSBY 23:46:24 [job] engine_0.induction: finished (returncode=0)\nSBY 23:46:24 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY 23:46:24 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 17..\nSBY 23:46:24 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 17..\nSBY 23:46:24 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 18..\nSBY 23:46:24 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 18..\nSBY 23:46:24 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 19..\nSBY 23:46:24 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 19..\nSBY 23:46:25 [job] engine_0.basecase: ##   0:00:00  Status: passed\nSBY 23:46:25 [job] engine_0.basecase: finished (returncode=0)\nSBY 23:46:25 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 23:46:25 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 23:46:25 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 23:46:25 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 23:46:25 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 23:46:25 [job] summary: engine_0 did not produce any traces\nSBY 23:46:25 [job] summary: successful proof by k-induction.\nSBY 23:46:25 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run2/grow/proofs/2026-12-30_23h40m05s_t002_d0_002_649ae0/with/dco_band_sar_prove_49f71d69/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 2,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 1.194171981999716,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run2/grow/proofs/2026-12-30_23h40m05s_t002_d0_002_649ae0/with/dco_band_sar_cover_10de4f0a/job",
+      "log_excerpt": "SBY 23:46:25 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 23:46:25 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at dco_band_sar: dco_band_sar.sv:235.5-235.67 (_witness_.check_cover_dco_band_sar_sv_235_106)\nSBY 23:46:25 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY 23:46:25 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY 23:46:25 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY 23:46:25 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY 23:46:25 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 23:46:25 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY 23:46:25 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY 23:46:25 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY 23:46:25 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY 23:46:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 7..\nSBY 23:46:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 8..\nSBY 23:46:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 9..\nSBY 23:46:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 10..\nSBY 23:46:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 11..\nSBY 23:46:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 12..\nSBY 23:46:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 13..\nSBY 23:46:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 14..\nSBY 23:46:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 15..\nSBY 23:46:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 16..\nSBY 23:46:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 17..\nSBY 23:46:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 18..\nSBY 23:46:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 19..\nSBY 23:46:26 [job] engine_0: ##   0:00:00  Unreached cover statement at dco_band_sar: dco_band_sar.sv:236.5-236.109 (_witness_.check_cover_dco_band_sar_sv_236_110)\nSBY 23:46:26 [job] engine_0: ##   0:00:00  Unreached cover statement at dco_band_sar: dco_band_sar.sv:237.5-237.95 (_witness_.check_cover_dco_band_sar_sv_237_117)\nSBY 23:46:26 [job] engine_0: ##   0:00:00  Status: failed\nSBY 23:46:26 [job] engine_0: finished (returncode=1)\nSBY 23:46:26 [job] engine_0: Status returned by engine: FAIL\nSBY 23:46:26 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 23:46:26 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 23:46:26 [job] summary: engine_0 (smtbmc yices) returned FAIL\nSBY 23:46:26 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 23:46:26 [job] summary:   reached cover statement dco_band_sar._witness_.check_cover_dco_band_sar_sv_234_105 at dco_band_sar.sv:234.5-234.34 step 1\nSBY 23:46:26 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 23:46:26 [job] summary:   reached cover statement dco_band_sar._witness_.check_cover_dco_band_sar_sv_235_106 at dco_band_sar.sv:235.5-235.67 step 2\nSBY 23:46:26 [job] summary: unreached cover statements:\nSBY 23:46:26 [job] summary:   dco_band_sar._witness_.check_cover_dco_band_sar_sv_236_110 at dco_band_sar.sv:236.5-236.109\nSBY 23:46:26 [job] summary:   dco_band_sar._witness_.check_cover_dco_band_sar_sv_237_117 at dco_band_sar.sv:237.5-237.95\nSBY 23:46:26 [job] DONE (FAIL, rc=2)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run2/grow/proofs/2026-12-30_23h40m05s_t002_d0_002_649ae0/with/dco_band_sar_cover_10de4f0a/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run2/grow/proofs/2026-12-30_23h40m05s_t002_d0_002_649ae0/with/dco_band_sar_cover_10de4f0a/job/engine_0/trace1.vcd"
+      ],
+      "reached_covers": [
+       "before_first_delivery",
+       "before_first_delivery && busy && bit_position == 16'd0"
+      ],
+      "unreached_covers": [
+       "before_first_delivery && busy && bit_position == 16'd8 && upper_seen && prefix_code != ZERO_CODE",
+       "before_first_delivery && out_valid && upper_seen && prefix_code == reference_count"
+      ],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    band_code = 16'h0000\n    before_first_delivery = 1\n    bit_position = 16'h0010\n    busy = 0\n    ce = 0\n    chosen_prefix = 16'h0000\n    clk = 1\n    following_mask = 15'h0000\n    following_measurement = 16'h0000\n    following_position = 16'h0011\n    following_trial = 16'h0000\n    in_ready = 0\n    in_valid = 0\n    measured_count = 16'h0000\n    active = 0\n    bank<0> = 16'h0000\n    bank<1> = 16'h0000\n    bank<2> = 16'h0000\n    bank<3> = 16'h0000\n    bank_words = 64'h0000000000000000\n    ce = 0\n    clk = 1\n    cursor = 3'h0\n    j = 32'h00000004\n    result_ready = 0\n    result_valid = 0\n    rst_n = 0\n    sample_count = 16'h0000\n    sample_ready = 0\n    sample_valid = 0\n    total = 16'h0000\n    out_ready = 0\n    out_valid = 0\n    prefix_code = 16'h0000\n    probe_mask = 16'h0000\n    reference_count = 16'h0000\n    requested_count = 16'h0000\n    rst_n = 0\n    sense_active = 0\n    sense_banks = 64'h0000000000000000\n    sense_cursor = 3'h0\n    sense_ready = 0\n    sense_total = 16'h0000\n    sense_valid = 0\n    take_trial = 1\n    trial_code = 16'h0000\n    upper_seen = 0\n  At cover reached (step 2):\n    band_code = 16'h0000\n    before_first_delivery = 1\n    bit_position = 16'h0010\n    busy = 0\n    ce = 0\n    chosen_prefix = 16'h0000\n    clk = 1\n    following_mask = 15'h0000\n    following_measurement = 16'h0000\n    following_position = 16'h0011\n    following_trial = 16'h0000\n    in_ready = 0\n    in_valid = 0\n    measured_count = 16'h0000\n    active = 0\n    bank<0> = 16'h0000\n    bank<1> = 16'h0000\n    bank<2> = 16'h0000\n    bank<3> = 16'h0000\n    bank_words = 64'h0000000000000000\n    ce = 0\n    clk = 1\n    cursor = 3'h0\n    j = 32'h00000004\n    result_ready = 0\n    result_valid = 0\n    rst_n = 0\n    sample_count = 16'h0000\n    sample_ready = 0\n    sample_valid = 0\n    total = 16'h0000\n    out_ready = 0\n    out_valid = 0\n    prefix_code = 16'h0000\n    probe_mask = 16'h0000\n    reference_count = 16'h0000\n    requested_count = 16'h0000\n    rst_n = 0\n    sense_active = 0\n    sense_banks = 64'h0000000000000000\n    sense_cursor = 3'h0\n    sense_ready = 0\n    sense_total = 16'h0000\n    sense_valid = 0\n    take_trial = 1\n    trial_code = 16'h0000\n    upper_seen = 0",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run2/grow/proofs/2026-12-30_23h40m05s_t002_d0_002_649ae0/with/dco_band_sar_cover_10de4f0a/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 2,
+      "depth": 36,
+      "engine": "smtbmc yices",
+      "duration_s": 4.734087688999807,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run2/grow/proofs/2026-12-30_23h40m05s_t002_d0_002_649ae0/with/dco_band_sar_deep_cover_ba71e8ff/job",
+      "log_excerpt": "SBY 23:46:27 [job] engine_0: ##   0:00:00  Checking cover reachability in step 12..\nSBY 23:46:27 [job] engine_0: ##   0:00:00  Checking cover reachability in step 13..\nSBY 23:46:27 [job] engine_0: ##   0:00:00  Checking cover reachability in step 14..\nSBY 23:46:27 [job] engine_0: ##   0:00:00  Checking cover reachability in step 15..\nSBY 23:46:27 [job] engine_0: ##   0:00:00  Checking cover reachability in step 16..\nSBY 23:46:27 [job] engine_0: ##   0:00:00  Checking cover reachability in step 17..\nSBY 23:46:27 [job] engine_0: ##   0:00:00  Checking cover reachability in step 18..\nSBY 23:46:27 [job] engine_0: ##   0:00:00  Checking cover reachability in step 19..\nSBY 23:46:27 [job] engine_0: ##   0:00:00  Checking cover reachability in step 20..\nSBY 23:46:27 [job] engine_0: ##   0:00:00  Checking cover reachability in step 21..\nSBY 23:46:27 [job] engine_0: ##   0:00:00  Checking cover reachability in step 22..\nSBY 23:46:27 [job] engine_0: ##   0:00:00  Checking cover reachability in step 23..\nSBY 23:46:27 [job] engine_0: ##   0:00:00  Checking cover reachability in step 24..\nSBY 23:46:27 [job] engine_0: ##   0:00:00  Checking cover reachability in step 25..\nSBY 23:46:27 [job] engine_0: ##   0:00:00  Checking cover reachability in step 26..\nSBY 23:46:28 [job] engine_0: ##   0:00:01  Checking cover reachability in step 27..\nSBY 23:46:28 [job] engine_0: ##   0:00:01  Checking cover reachability in step 28..\nSBY 23:46:28 [job] engine_0: ##   0:00:01  Checking cover reachability in step 29..\nSBY 23:46:29 [job] engine_0: ##   0:00:01  Checking cover reachability in step 30..\nSBY 23:46:29 [job] engine_0: ##   0:00:02  Checking cover reachability in step 31..\nSBY 23:46:29 [job] engine_0: ##   0:00:02  Checking cover reachability in step 32..\nSBY 23:46:29 [job] engine_0: ##   0:00:02  Checking cover reachability in step 33..\nSBY 23:46:30 [job] engine_0: ##   0:00:03  Checking cover reachability in step 34..\nSBY 23:46:30 [job] engine_0: ##   0:00:03  Checking cover reachability in step 35..\nSBY 23:46:31 [job] engine_0: ##   0:00:04  Unreached cover statement at dco_band_sar: dco_band_sar.sv:236.5-236.109 (_witness_.check_cover_dco_band_sar_sv_236_110)\nSBY 23:46:31 [job] engine_0: ##   0:00:04  Unreached cover statement at dco_band_sar: dco_band_sar.sv:237.5-237.95 (_witness_.check_cover_dco_band_sar_sv_237_117)\nSBY 23:46:31 [job] engine_0: ##   0:00:04  Status: failed\nSBY 23:46:31 [job] engine_0: finished (returncode=1)\nSBY 23:46:31 [job] engine_0: Status returned by engine: FAIL\nSBY 23:46:31 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:04 (4)\nSBY 23:46:31 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:03 (3)\nSBY 23:46:31 [job] summary: engine_0 (smtbmc yices) returned FAIL\nSBY 23:46:31 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 23:46:31 [job] summary:   reached cover statement dco_band_sar._witness_.check_cover_dco_band_sar_sv_234_105 at dco_band_sar.sv:234.5-234.34 step 1\nSBY 23:46:31 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 23:46:31 [job] summary:   reached cover statement dco_band_sar._witness_.check_cover_dco_band_sar_sv_235_106 at dco_band_sar.sv:235.5-235.67 step 2\nSBY 23:46:31 [job] summary: unreached cover statements:\nSBY 23:46:31 [job] summary:   dco_band_sar._witness_.check_cover_dco_band_sar_sv_236_110 at dco_band_sar.sv:236.5-236.109\nSBY 23:46:31 [job] summary:   dco_band_sar._witness_.check_cover_dco_band_sar_sv_237_117 at dco_band_sar.sv:237.5-237.95\nSBY 23:46:31 [job] DONE (FAIL, rc=2)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run2/grow/proofs/2026-12-30_23h40m05s_t002_d0_002_649ae0/with/dco_band_sar_deep_cover_ba71e8ff/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run2/grow/proofs/2026-12-30_23h40m05s_t002_d0_002_649ae0/with/dco_band_sar_deep_cover_ba71e8ff/job/engine_0/trace1.vcd"
+      ],
+      "reached_covers": [
+       "before_first_delivery",
+       "before_first_delivery && busy && bit_position == 16'd0"
+      ],
+      "unreached_covers": [
+       "before_first_delivery && busy && bit_position == 16'd8 && upper_seen && prefix_code != ZERO_CODE",
+       "before_first_delivery && out_valid && upper_seen && prefix_code == reference_count"
+      ],
+      "timeout_source": null,
+      "notes": [
+       "deep_cover: looked to depth 36; reached 0 condition(s) unreached at depth 20"
+      ],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    band_code = 16'h0000\n    before_first_delivery = 1\n    bit_position = 16'h0010\n    busy = 0\n    ce = 0\n    chosen_prefix = 16'h0000\n    clk = 1\n    following_mask = 15'h0000\n    following_measurement = 16'h0000\n    following_position = 16'h0011\n    following_trial = 16'h0000\n    in_ready = 0\n    in_valid = 0\n    measured_count = 16'h0000\n    active = 0\n    bank<0> = 16'h0000\n    bank<1> = 16'h0000\n    bank<2> = 16'h0000\n    bank<3> = 16'h0000\n    bank_words = 64'h0000000000000000\n    ce = 0\n    clk = 1\n    cursor = 3'h0\n    j = 32'h00000004\n    result_ready = 0\n    result_valid = 0\n    rst_n = 0\n    sample_count = 16'h0000\n    sample_ready = 0\n    sample_valid = 0\n    total = 16'h0000\n    out_ready = 0\n    out_valid = 0\n    prefix_code = 16'h0000\n    probe_mask = 16'h0000\n    reference_count = 16'h0000\n    requested_count = 16'h0000\n    rst_n = 0\n    sense_active = 0\n    sense_banks = 64'h0000000000000000\n    sense_cursor = 3'h0\n    sense_ready = 0\n    sense_total = 16'h0000\n    sense_valid = 0\n    take_trial = 1\n    trial_code = 16'h0000\n    upper_seen = 0\n  At cover reached (step 2):\n    band_code = 16'h0000\n    before_first_delivery = 1\n    bit_position = 16'h0010\n    busy = 0\n    ce = 0\n    chosen_prefix = 16'h0000\n    clk = 1\n    following_mask = 15'h0000\n    following_measurement = 16'h0000\n    following_position = 16'h0011\n    following_trial = 16'h0000\n    in_ready = 0\n    in_valid = 0\n    measured_count = 16'h0000\n    active = 0\n    bank<0> = 16'h0000\n    bank<1> = 16'h0000\n    bank<2> = 16'h0000\n    bank<3> = 16'h0000\n    bank_words = 64'h0000000000000000\n    ce = 0\n    clk = 1\n    cursor = 3'h0\n    j = 32'h00000004\n    result_ready = 0\n    result_valid = 0\n    rst_n = 0\n    sample_count = 16'h0000\n    sample_ready = 0\n    sample_valid = 0\n    total = 16'h0000\n    out_ready = 0\n    out_valid = 0\n    prefix_code = 16'h0000\n    probe_mask = 16'h0000\n    reference_count = 16'h0000\n    requested_count = 16'h0000\n    rst_n = 0\n    sense_active = 0\n    sense_banks = 64'h0000000000000000\n    sense_cursor = 3'h0\n    sense_ready = 0\n    sense_total = 16'h0000\n    sense_valid = 0\n    take_trial = 1\n    trial_code = 16'h0000\n    upper_seen = 0",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run2/grow/proofs/2026-12-30_23h40m05s_t002_d0_002_649ae0/with/dco_band_sar_deep_cover_ba71e8ff/job/logfile.txt"
+     },
+     {
+      "mode": "prove",
+      "rc": 2,
+      "depth": 20,
+      "engine": "abc pdr",
+      "duration_s": 108.88068358500004,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run2/grow/proofs/2026-12-30_23h40m05s_t002_d0_002_649ae0/with/dco_band_sar_sanity_prove_7a2eb0fa/job",
+      "log_excerpt": "SBY 23:48:19 [job] engine_0: ##   0:00:00  Skipping step 24..\nSBY 23:48:19 [job] engine_0: ##   0:00:00  Skipping step 25..\nSBY 23:48:19 [job] engine_0: ##   0:00:00  Skipping step 26..\nSBY 23:48:19 [job] engine_0: ##   0:00:00  Skipping step 27..\nSBY 23:48:19 [job] engine_0: ##   0:00:00  Skipping step 28..\nSBY 23:48:19 [job] engine_0: ##   0:00:00  Skipping step 29..\nSBY 23:48:19 [job] engine_0: ##   0:00:00  Skipping step 30..\nSBY 23:48:19 [job] engine_0: ##   0:00:00  Skipping step 31..\nSBY 23:48:19 [job] engine_0: ##   0:00:00  Skipping step 32..\nSBY 23:48:19 [job] engine_0: ##   0:00:00  Skipping step 33..\nSBY 23:48:19 [job] engine_0: ##   0:00:00  Skipping step 34..\nSBY 23:48:19 [job] engine_0: ##   0:00:00  Skipping step 35..\nSBY 23:48:19 [job] engine_0: ##   0:00:00  Skipping step 36..\nSBY 23:48:19 [job] engine_0: ##   0:00:00  Skipping step 37..\nSBY 23:48:19 [job] engine_0: ##   0:00:00  Skipping step 38..\nSBY 23:48:19 [job] engine_0: ##   0:00:00  Skipping step 39..\nSBY 23:48:19 [job] engine_0: ##   0:00:00  Skipping step 40..\nSBY 23:48:19 [job] engine_0: ##   0:00:00  Skipping step 41..\nSBY 23:48:19 [job] engine_0: ##   0:00:00  Skipping step 42..\nSBY 23:48:19 [job] engine_0: ##   0:00:00  Skipping step 43..\nSBY 23:48:19 [job] engine_0: ##   0:00:00  Skipping step 44..\nSBY 23:48:19 [job] engine_0: ##   0:00:00  Skipping step 45..\nSBY 23:48:19 [job] engine_0: ##   0:00:00  Skipping step 46..\nSBY 23:48:19 [job] engine_0: ##   0:00:00  Skipping step 47..\nSBY 23:48:19 [job] engine_0: ##   0:00:00  Skipping step 48..\nSBY 23:48:19 [job] engine_0: ##   0:00:00  Checking assertions in step 49..\nSBY 23:48:19 [job] engine_0: ##   0:00:00  BMC failed!\nSBY 23:48:19 [job] engine_0: ##   0:00:00  Assert failed in dco_band_sar: dco_band_sar.sv:234.5-234.113 (_witness_.check_assert_dco_band_sar_sv_234_23)\nSBY 23:48:19 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace.vcd\nSBY 23:48:19 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_tb.v\nSBY 23:48:19 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace.smtc\nSBY 23:48:20 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace.yw\nSBY 23:48:20 [job] engine_0: ##   0:00:00  Status: FAILED\nSBY 23:48:20 [job] engine_0: finished (returncode=1)\nSBY 23:48:20 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:01:48 (108)\nSBY 23:48:20 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:01:27 (87)\nSBY 23:48:20 [job] summary: engine_0 (abc pdr) returned FAIL\nSBY 23:48:20 [job] summary: counterexample trace: job/engine_0/trace.vcd\nSBY 23:48:20 [job] summary:   failed assertion dco_band_sar._witness_.check_assert_dco_band_sar_sv_234_23 at dco_band_sar.sv:234.5-234.113 step 49\nSBY 23:48:20 [job] DONE (FAIL, rc=2)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run2/grow/proofs/2026-12-30_23h40m05s_t002_d0_002_649ae0/with/dco_band_sar_sanity_prove_7a2eb0fa/job/engine_0/trace.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "sanity_reachability: cover 'before_first_delivery && busy && bit_position == 16'd8 && upper_seen && prefix_code != ZERO_CODE' reachable beyond depth 20 (witness in evidence) - warning cleared"
+      ],
+      "failed_assert_lines": [
+       234
+      ],
+      "trace_text": "Trace summary (trace.vcd):\n  At start state (step 0):\n    band_code = 16'h0000\n    before_first_delivery = 1\n    bit_position = 16'h0010\n    busy = 0\n    ce = 1\n    chosen_prefix = 16'h0000\n    clk = 1\n    following_mask = 15'h0000\n    following_measurement = 16'h0000\n    following_position = 16'h0011\n    following_trial = 16'h0000\n    in_ready = 1\n    in_valid = 1\n    measured_count = 16'h0000\n    active = 0\n    bank<0> = 16'h0000\n    bank<1> = 16'h0000\n    bank<2> = 16'h0000\n    bank<3> = 16'h0000\n    bank_words = 64'h0000000000000000\n    ce = 1\n    clk = 1\n    cursor = 3'h0\n    j = 32'h00000004\n    result_ready = 0\n    result_valid = 0\n    rst_n = 1\n    sample_count = 16'h0000\n    sample_ready = 1\n    sample_valid = 0\n    total = 16'h0000\n    out_ready = 0\n    out_valid = 0\n    prefix_code = 16'h0000\n    probe_mask = 16'h0000\n    reference_count = 16'h0000\n    requested_count = 16'h8004\n    rst_n = 1\n    sense_active = 0\n    sense_banks = 64'h0000000000000000\n    sense_cursor = 3'h0\n    sense_ready = 1\n    sense_total = 16'h0000\n    sense_valid = 0\n    take_trial = 1\n    trial_code = 16'h0000\n    upper_seen = 0\n  At failure (step 50):\n    band_code = 16'h8000\n    before_first_delivery = 1\n    bit_position = 16'h0008\n    busy = 1\n    ce = 0\n    chosen_prefix = 16'h8080\n    clk = 1\n    following_mask = 15'h0040\n    following_measurement = 16'h80c0\n    following_position = 16'h0009\n    following_trial = 16'h80c0\n    in_ready = 0\n    in_valid = 0\n    measured_count = 16'h8080\n    active = 0\n    bank<0> = 16'h0000\n    bank<1> = 16'h0000\n    bank<2> = 16'h0100\n    bank<3> = 16'h8000\n    bank_words = 64'h8000010000000000\n    ce = 0\n    clk = 1\n    cursor = 3'h0\n    j = 32'h00000004\n    result_ready = 1\n    result_valid = 0\n    rst_n = 1\n    sample_count = 16'h8080\n    sample_ready = 0\n    sample_valid = 1\n    total = 16'h0000\n    out_ready = 0\n    out_valid = 0\n    prefix_code = 16'h8000\n    probe_mask = 16'h0080\n    reference_count = 16'h8004\n    requested_count = 16'h0000\n    rst_n = 1\n    sense_active = 0\n    sense_banks = 64'h8000010000000000\n    sense_cursor = 3'h0\n    sense_ready = 0\n    sense_total = 16'h0000\n    sense_valid = 0\n    take_trial = 1\n    trial_code = 16'h8080\n    upper_seen = 1",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run2/grow/proofs/2026-12-30_23h40m05s_t002_d0_002_649ae0/with/dco_band_sar_sanity_prove_7a2eb0fa/job/logfile.txt"
+     },
+     {
+      "mode": "prove",
+      "rc": 2,
+      "depth": 20,
+      "engine": "abc pdr",
+      "duration_s": 13.214013704000081,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run2/grow/proofs/2026-12-30_23h40m05s_t002_d0_002_649ae0/with/dco_band_sar_sanity_prove_0c19df46/job",
+      "log_excerpt": "SBY 23:48:32 [job] engine_0: ##   0:00:00  Skipping step 72..\nSBY 23:48:32 [job] engine_0: ##   0:00:00  Skipping step 73..\nSBY 23:48:32 [job] engine_0: ##   0:00:00  Skipping step 74..\nSBY 23:48:32 [job] engine_0: ##   0:00:00  Skipping step 75..\nSBY 23:48:32 [job] engine_0: ##   0:00:00  Skipping step 76..\nSBY 23:48:32 [job] engine_0: ##   0:00:00  Skipping step 77..\nSBY 23:48:32 [job] engine_0: ##   0:00:00  Skipping step 78..\nSBY 23:48:32 [job] engine_0: ##   0:00:00  Skipping step 79..\nSBY 23:48:32 [job] engine_0: ##   0:00:00  Skipping step 80..\nSBY 23:48:32 [job] engine_0: ##   0:00:00  Skipping step 81..\nSBY 23:48:32 [job] engine_0: ##   0:00:00  Skipping step 82..\nSBY 23:48:32 [job] engine_0: ##   0:00:00  Skipping step 83..\nSBY 23:48:32 [job] engine_0: ##   0:00:00  Skipping step 84..\nSBY 23:48:32 [job] engine_0: ##   0:00:00  Skipping step 85..\nSBY 23:48:32 [job] engine_0: ##   0:00:00  Skipping step 86..\nSBY 23:48:32 [job] engine_0: ##   0:00:00  Skipping step 87..\nSBY 23:48:32 [job] engine_0: ##   0:00:00  Skipping step 88..\nSBY 23:48:32 [job] engine_0: ##   0:00:00  Skipping step 89..\nSBY 23:48:32 [job] engine_0: ##   0:00:00  Skipping step 90..\nSBY 23:48:32 [job] engine_0: ##   0:00:00  Skipping step 91..\nSBY 23:48:32 [job] engine_0: ##   0:00:00  Skipping step 92..\nSBY 23:48:32 [job] engine_0: ##   0:00:00  Skipping step 93..\nSBY 23:48:32 [job] engine_0: ##   0:00:00  Skipping step 94..\nSBY 23:48:32 [job] engine_0: ##   0:00:00  Skipping step 95..\nSBY 23:48:32 [job] engine_0: ##   0:00:00  Skipping step 96..\nSBY 23:48:32 [job] engine_0: ##   0:00:00  Checking assertions in step 97..\nSBY 23:48:33 [job] engine_0: ##   0:00:00  BMC failed!\nSBY 23:48:33 [job] engine_0: ##   0:00:00  Assert failed in dco_band_sar: dco_band_sar.sv:234.5-234.99 (_witness_.check_assert_dco_band_sar_sv_234_23)\nSBY 23:48:33 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace.vcd\nSBY 23:48:33 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_tb.v\nSBY 23:48:33 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace.smtc\nSBY 23:48:33 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace.yw\nSBY 23:48:33 [job] engine_0: ##   0:00:00  Status: FAILED\nSBY 23:48:33 [job] engine_0: finished (returncode=1)\nSBY 23:48:33 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:13 (13)\nSBY 23:48:33 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:10 (10)\nSBY 23:48:33 [job] summary: engine_0 (abc pdr) returned FAIL\nSBY 23:48:33 [job] summary: counterexample trace: job/engine_0/trace.vcd\nSBY 23:48:33 [job] summary:   failed assertion dco_band_sar._witness_.check_assert_dco_band_sar_sv_234_23 at dco_band_sar.sv:234.5-234.99 step 97\nSBY 23:48:33 [job] DONE (FAIL, rc=2)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run2/grow/proofs/2026-12-30_23h40m05s_t002_d0_002_649ae0/with/dco_band_sar_sanity_prove_0c19df46/job/engine_0/trace.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "sanity_reachability: cover 'before_first_delivery && out_valid && upper_seen && prefix_code == reference_count' reachable beyond depth 20 (witness in evidence) - warning cleared"
+      ],
+      "failed_assert_lines": [
+       234
+      ],
+      "trace_text": "Trace summary (trace.vcd):\n  At start state (step 0):\n    band_code = 16'h0000\n    before_first_delivery = 1\n    bit_position = 16'h0010\n    busy = 0\n    ce = 1\n    chosen_prefix = 16'h0000\n    clk = 1\n    following_mask = 15'h0000\n    following_measurement = 16'h0000\n    following_position = 16'h0011\n    following_trial = 16'h0000\n    in_ready = 1\n    in_valid = 1\n    measured_count = 16'h0000\n    active = 0\n    bank<0> = 16'h0000\n    bank<1> = 16'h0000\n    bank<2> = 16'h0000\n    bank<3> = 16'h0000\n    bank_words = 64'h0000000000000000\n    ce = 1\n    clk = 1\n    cursor = 3'h0\n    j = 32'h00000004\n    result_ready = 0\n    result_valid = 0\n    rst_n = 1\n    sample_count = 16'h0000\n    sample_ready = 1\n    sample_valid = 0\n    total = 16'h0000\n    out_ready = 0\n    out_valid = 0\n    prefix_code = 16'h0000\n    probe_mask = 16'h0000\n    reference_count = 16'h0000\n    requested_count = 16'h0000\n    rst_n = 1\n    sense_active = 0\n    sense_banks = 64'h0000000000000000\n    sense_cursor = 3'h0\n    sense_ready = 1\n    sense_total = 16'h0000\n    sense_valid = 0\n    take_trial = 1\n    trial_code = 16'h0000\n    upper_seen = 0\n  At failure (step 98):\n    band_code = 16'h0000\n    before_first_delivery = 1\n    bit_position = 16'h0010\n    busy = 0\n    ce = 0\n    chosen_prefix = 16'h0000\n    clk = 1\n    following_mask = 15'h0000\n    following_measurement = 16'h0000\n    following_position = 16'h0011\n    following_trial = 16'h0000\n    in_ready = 0\n    in_valid = 0\n    measured_count = 16'h0000\n    active = 0\n    bank<0> = 16'h0001\n    bank<1> = 16'h0000\n    bank<2> = 16'h0000\n    bank<3> = 16'h0000\n    bank_words = 64'h0000000000000001\n    ce = 0\n    clk = 1\n    cursor = 3'h0\n    j = 32'h00000004\n    result_ready = 0\n    result_valid = 0\n    rst_n = 1\n    sample_count = 16'h0000\n    sample_ready = 0\n    sample_valid = 0\n    total = 16'h0000\n    out_ready = 0\n    out_valid = 1\n    prefix_code = 16'h0000\n    probe_mask = 16'h0000\n    reference_count = 16'h0000\n    requested_count = 16'h0000\n    rst_n = 1\n    sense_active = 0\n    sense_banks = 64'h0000000000000001\n    sense_cursor = 3'h0\n    sense_ready = 0\n    sense_total = 16'h0000\n    sense_valid = 0\n    take_trial = 1\n    trial_code = 16'h0000\n    upper_seen = 1",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run2/grow/proofs/2026-12-30_23h40m05s_t002_d0_002_649ae0/with/dco_band_sar_sanity_prove_0c19df46/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 4,
+    "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 4,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 6.982305392000399,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run2/grow/proofs/2026-12-30_23h40m05s_t002_d0_002_649ae0/without/dco_band_sar_prove_be69278d/job",
+      "log_excerpt": "SBY 23:48:34 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 13..\nSBY 23:48:34 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 13..\nSBY 23:48:34 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY 23:48:34 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY 23:48:34 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 14..\nSBY 23:48:34 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 14..\nSBY 23:48:34 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY 23:48:34 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY 23:48:34 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY 23:48:34 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 23:48:34 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 15..\nSBY 23:48:34 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 15..\nSBY 23:48:34 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 23:48:34 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 23:48:34 [job] engine_0.induction: ##   0:00:00  Assert failed in dco_band_sar: dco_band_sar.sv:211.13-211.67 (_witness_.check_assert_dco_band_sar_sv_211_23)\nSBY 23:48:34 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 23:48:34 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 23:48:34 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 23:48:34 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 23:48:34 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY 23:48:34 [job] engine_0.induction: finished (returncode=1)\nSBY 23:48:34 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 23:48:34 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 16..\nSBY 23:48:34 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 16..\nSBY 23:48:35 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 17..\nSBY 23:48:35 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 17..\nSBY 23:48:36 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 18..\nSBY 23:48:36 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 18..\nSBY 23:48:37 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 19..\nSBY 23:48:37 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 19..\nSBY 23:48:40 [job] engine_0.basecase: ##   0:00:06  Status: passed\nSBY 23:48:40 [job] engine_0.basecase: finished (returncode=0)\nSBY 23:48:40 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 23:48:40 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:06 (6)\nSBY 23:48:40 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:06 (6)\nSBY 23:48:40 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 23:48:40 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 23:48:40 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 23:48:40 [job] summary:   failed assertion dco_band_sar._witness_.check_assert_dco_band_sar_sv_211_23 at dco_band_sar.sv:211.13-211.67\nSBY 23:48:40 [job] DONE (UNKNOWN, rc=4)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2026-12-31_run2/grow/proofs/2026-12-30_23h40m05s_t002_d0_002_649ae0/without/dco_band_sar_prove_be69278d/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "vacuity_check: not_applicable (no antecedent)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       211
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    band_code = 16'h0000\n    before_first_delivery = 1\n    bit_position = 16'h000f\n    busy = 1\n    ce = 0\n    chosen_prefix = 16'h0000\n    clk = 1\n    following_mask = 15'h0000\n    following_measurement = 16'h0000\n    following_position = 16'h0010\n    following_trial = 16'h0000\n    in_ready = 0\n    in_valid = 0\n    measured_count = 16'h0000\n    active = 1\n    bank<0> = 16'h0000\n    bank<1> = 16'h0000\n    bank<2> = 16'h0000\n    bank<3> = 16'h0000\n    bank_words = 64'h0000000000000000\n    ce = 0\n    clk = 1\n    cursor = 3'h4\n    j = 32'h00000004\n    result_ready = 1\n    result_valid = 0\n    rst_n = 1\n    sample_count = 16'h0000\n    sample_ready = 0\n    sample_valid = 1\n    total = 16'hc000\n    out_ready = 1\n    out_valid = 0\n    prefix_code = 16'h0000\n    probe_mask = 16'h0000\n    reference_count = 16'hade0\n    requested_count = 16'h0000\n    rst_n = 1\n    sense_active = 1\n    sense_banks = 64'h0000000000000000\n    sense_cursor = 3'h4\n    sense_ready = 0\n    sense_total = 16'hc000\n    sense_valid = 0\n    take_trial = 0\n    trial_code = 16'hacf0\n    upper_code = 16'hbdf0\n    upper_seen = 1\n  At failure (step 21):\n    band_code = 16'h0000\n    before_first_delivery = 1\n    bit_position = 16'h0010\n    busy = 0\n    ce = 0\n    chosen_prefix = 16'h0000\n    clk = 1\n    following_mask = 15'h0000\n    following_measurement = 16'h0000\n    following_position = 16'h0011\n    following_trial = 16'h0000\n    in_ready = 0\n    in_valid = 0\n    measured_count = 16'h0000\n    active = 0\n    bank<0> = 16'h0000\n    bank<1> = 16'h0000\n    bank<2> = 16'h0000\n    bank<3> = 16'h0000\n    bank_words = 64'h0000000000000000\n    ce = 0\n    clk = 1\n    cursor = 3'h0\n    j = 32'h00000004\n    result_ready = 0\n    result_valid = 0\n    rst_n = 0\n    sample_count = 16'h0000\n    sample_ready = 0\n    sample_valid = 0\n    total = 16'h0000\n    out_ready = 0\n    out_valid = 0\n    prefix_code = 16'h0000\n    probe_mask = 16'h0000\n    reference_count = 16'h0000\n    requested_count = 16'h0000\n    rst_n = 0\n    sense_active = 0\n    sense_banks = 64'h0000000000000000\n    sense_cursor = 3'h0\n    sense_ready = 0\n    sense_total = 16'h0000\n    sense_valid = 0\n    take_trial = 1\n    trial_code = 16'h0000\n    upper_code = 16'h0000\n    upper_seen = 0",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run2/grow/proofs/2026-12-30_23h40m05s_t002_d0_002_649ae0/without/dco_band_sar_prove_be69278d/job/logfile.txt"
+     },
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "abc pdr",
+      "duration_s": 121.59702463299982,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run2/grow/proofs/2026-12-30_23h40m05s_t002_d0_002_649ae0/without/dco_band_sar_pdr2nd_prove_1b3baf6f/job",
+      "log_excerpt": "SBY 23:50:22 [job] engine_0: 74 : ... 11 12 15 14 22 854 55 292 185 217 273 1975 3858 1757 ~258        8   113     47.13 sec  T/O =  1  PRV =  0\nSBY 23:50:22 [job] engine_0: 74 : ... 11 12 15 14 22 854 55 292 185 217 274 1977 3863 1799 ~258        8   113     47.24 sec  T/O =  1  PRV =  0\nSBY 23:50:22 [job] engine_0: 74 : ... 11 12 15 14 22 854 55 292 185 217 274 1977 3870 1847 ~258        3   113     47.34 sec  T/O =  1  PRV =  0\nSBY 23:50:22 [job] engine_0: 74 : ... 11 12 15 14 22 854 55 292 185 217 274 1977 3884 1890 ~258        2   113     47.48 sec  T/O =  1  PRV =  0\nSBY 23:50:22 [job] engine_0: 74 : ... 11 12 15 14 22 854 55 292 186 218 274 1978 3896 1930 ~258        8   113     47.60 sec  T/O =  1  PRV =  0\nSBY 23:50:22 [job] engine_0: 74 : ... 11 12 15 14 22 854 55 292 186 218 274 1978 3896 1980 ~258        2   113     47.69 sec  T/O =  1  PRV =  0\nSBY 23:50:22 [job] engine_0: 74 : ... 11 12 15 14 22 854 55 292 186 218 274 1978 3896 2030 ~258        2   113     47.83 sec  T/O =  1  PRV =  0\nSBY 23:50:22 [job] engine_0: 74 : ... 11 12 15 14 22 854 55 292 186 218 274 1978 3896 2080 ~258        2   113     47.91 sec  T/O =  1  PRV =  0\nSBY 23:50:23 [job] engine_0: 74 : ... 11 12 15 14 22 854 55 292 186 218 274 1978 3896 2130 ~258        2   113     48.02 sec  T/O =  1  PRV =  0\nSBY 23:50:23 [job] engine_0: 74 : ... 11 12 15 14 22 854 55 292 186 218 274 1978 3896 2180 ~258        2   113     48.15 sec  T/O =  1  PRV =  0\nSBY 23:50:23 [job] engine_0: 74 : ... 11 12 15 14 22 854 55 292 186 218 274 1978 3896 2230 ~258        2   113     48.24 sec  T/O =  1  PRV =  0\nSBY 23:50:23 [job] engine_0: 74 : ... 11 12 15 14 22 854 55 292 186 218 274 1978 3896 2280 ~258        2   113     48.32 sec  T/O =  1  PRV =  0\nSBY 23:50:23 [job] engine_0: 74 : ... 11 12 15 14 22 854 55 292 186 218 274 1978 3896 2330 ~258        2   113     48.39 sec  T/O =  1  PRV =  0\nSBY 23:50:23 [job] engine_0: 74 : ... 11 12 15 14 22 854 55 292 186 218 274 1978 3896 2380 ~258        2   113     48.48 sec  T/O =  1  PRV =  0\nSBY 23:50:23 [job] engine_0: 74 : ... 11 12 15 14 22 854 55 292 186 218 274 1978 3896 2430 ~258        2   113     48.55 sec  T/O =  1  PRV =  0\nSBY 23:50:23 [job] engine_0: 74 : ... 11 12 15 14 22 854 55 292 186 218 274 1978 3896 2480 ~258        2   113     48.69 sec  T/O =  1  PRV =  0\nSBY 23:50:23 [job] engine_0: 74 : ... 11 12 15 14 22 854 55 292 186 218 274 1978 3896 2530 ~258        2   113     48.78 sec  T/O =  1  PRV =  0\nSBY 23:50:23 [job] engine_0: 74 : ... 11 12 15 14 22 854 55 292 186 218 274 1978 3896 2580 ~258        2   113     48.86 sec  T/O =  1  PRV =  0\nSBY 23:50:24 [job] engine_0: 74 : ... 11 12 15 14 22 854 55 292 186 218 274 1978 3896 2630 ~258        2   113     49.00 sec  T/O =  1  PRV =  0\nSBY 23:50:24 [job] engine_0: 74 : ... 11 12 15 14 22 854 55 292 186 218 274 1978 3896 2680 ~258        2   113     49.09 sec  T/O =  1  PRV =  0\nSBY 23:50:24 [job] engine_0: 74 : ... 11 12 15 14 22 854 55 292 186 218 274 1978 3898 2729 ~258        2   113     49.18 sec  T/O =  1  PRV =  0\nSBY 23:50:24 [job] engine_0: 74 : ... 11 12 15 14 22 854 55 292 186 218 274 1978 3901 2777 ~258        2   113     49.39 sec  T/O =  1  PRV =  0\nSBY 23:50:24 [job] engine_0: 74 : ... 11 12 15 14 22 854 55 292 186 218 274 1978 3901 2827 ~258        2   113     49.53 sec  T/O =  1  PRV =  0\nSBY 23:50:24 [job] engine_0: 74 : ... 11 12 15 14 22 854 55 292 186 218 274 1978 3901 2877 ~258        2   113     49.61 sec  T/O =  1  PRV =  0\nSBY 23:50:24 [job] engine_0: 74 : ... 11 12 15 14 22 854 55 292 186 218 274 1978 3901 2927 ~258        2   113     49.70 sec  T/O =  1  PRV =  0\nSBY 23:50:24 [job] engine_0: 74 : ... 11 12 15 14 22 854 55 292 186 218 274 1978 3901 2977 ~258        2   113     49.83 sec  T/O =  1  PRV =  0\nSBY 23:50:24 [job] engine_0: 74 : ... 11 12 15 14 22 854 55 292 186 218 274 1978 3901 3027 ~258        2   113     49.92 sec  T/O =  1  PRV =  0\nSBY 23:50:25 [job] engine_0: 74 : ... 11 12 15 14 22 854 55 292 186 218 276 1979 3904 3072 ~258        8   113     50.05 sec  T/O =  1  PRV =  0\nSBY 23:50:25 [job] engine_0: 74 : ... 11 12 15 14 22 854 55 292 186 218 276 1979 3904 3083 ~258        2   113     50.08 sec  T/O =  1  PRV =  0\nSBY 23:50:27 [job] engine_0: 75 : ... 12 15 14 22 854 46 201 219 207 248 1824 3423 2578 742 ~270       8   113     52.31 sec  T/O =  1  PRV =  0\nSBY 23:50:27 [job] engine_0: Timing out on output 0 in frame 75 (retrying in next anytime pass).\nSBY 23:50:27 [job] engine_0: 75 : ... 12 15 14 22 854 46 201 219 207 248 1824 3423 2578 742 ~270       0   113     52.31 sec  T/O =  2  PRV =  0\nSBY 23:50:28 [job] engine_0: 76 : ... 14 22 854 44 198 217 207 248 1794 3366 1959 1031 366 ~267        0   113     53.91 sec  T/O =  2  PRV =  0\nSBY 23:50:41 [job] Reached TIMEOUT (120 seconds). Terminating all subprocesses.\nSBY 23:50:41 [job] engine_0: terminating process\nSBY 23:50:41 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:02:01 (121)\nSBY 23:50:41 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 23:50:41 [job] summary: engine_0 (abc pdr) did not return a status\nSBY 23:50:41 [job] summary: engine_0 did not produce any traces\nSBY 23:50:41 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "pdr_second_opinion: inconclusive (rc=8) - NOT_INDUCTIVE retained; safe error direction is yield, not contamination"
+      ],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2026-12-31_run2/grow/proofs/2026-12-30_23h40m05s_t002_d0_002_649ae0/without/dco_band_sar_pdr2nd_prove_1b3baf6f/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "new_shapes": [
+   "! ( id || id ) || ( id [ N * id + : id ] == ( id & ( id << ( N * id ) ) ) )",
+   "! ( id || id ) || id",
+   "! id || ( ! id && ( id == id ) )",
+   "id == ( ( id > N ? id [ N * id + : id ] : id ) + ( id > N ? id [ N * id + : id ] : id ) + ( id > N ? id [ N * id + : id ] : id ) + ( id > N ? id [ N * id + : id ] : id ) )"
+  ],
+  "grew_by": 0.802,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2026-12-31_run2_d1_000",
+  "label": "weak",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 6037,
+   "output": 128
+  },
+  "stop": "ok",
+  "parent_key": "2026-12-31_run2_d0_002",
+  "parent_label": "weak",
+  "reason": "The added backend merely splits an internally fabricated measurement into four pieces and adds them back together, rather than acquiring independent measurements.",
+  "concern": "The unused sample_ready does not lose probes: measured_count stays unchanged until sense_valid, and the backend holds its result until consumed.",
+  "stored_data_facts": true,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "DCO band calibration engine: Selects the coarse frequency band of a digitally controlled oscillator by successive-approximation search against a reference count, keeping the trial code register, the bit-position pointer and the measured count."
+ ],
+ "parents": [
+  {
+   "id": "2026-12-31_run2_d0_002",
+   "invariants": [
+    "bit_position <= CODE_LIMIT",
+    "!busy || (bit_position < CODE_LIMIT)",
+    "probe_mask == (TOP_BIT >> bit_position)",
+    "(probe_mask == ZERO_CODE) || ((prefix_code & (probe_mask | (probe_mask - ONE_CODE))) == ZERO_CODE)",
+    "trial_code == (prefix_code | probe_mask)",
+    "measured_count == (prefix_code + (TOP_BIT >> bit_position))"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2026-12-31_run2_d0_002",
+  "verilog": "module dco_band_sar #(\n    parameter integer CODE_BITS = 16\n) (\n    input  wire                     clk,\n    input  wire                     rst_n,\n    input  wire                     ce,\n    input  wire                     in_valid,\n    output wire                     in_ready,\n    input  wire [CODE_BITS-1:0]     requested_count,\n    output reg                      busy,\n    output reg                      out_valid,\n    input  wire                     out_ready,\n    output wire [CODE_BITS-1:0]     band_code\n);\n    localparam [CODE_BITS-1:0] ZERO_CODE = {CODE_BITS{1'b0}};\n    localparam [CODE_BITS-1:0] ONE_CODE = {{(CODE_BITS-1){1'b0}}, 1'b1};\n    localparam [CODE_BITS-1:0] TOP_BIT = {1'b1, {(CODE_BITS-1){1'b0}}};\n    localparam [15:0] CODE_LIMIT = CODE_BITS;\n    localparam [15:0] LAST_POSITION = CODE_LIMIT - 16'd1;\n\n    reg [CODE_BITS-1:0] reference_count;\n    reg [CODE_BITS-1:0] prefix_code;\n    reg [CODE_BITS-1:0] trial_code;\n    reg [CODE_BITS-1:0] probe_mask;\n    reg [15:0]          bit_position;\n    reg [CODE_BITS-1:0] measured_count;\n    reg                 upper_seen;\n    reg [CODE_BITS-1:0] upper_code;\n    reg                 before_first_delivery;\n\n    assign in_ready = ce && !busy && !out_valid;\n    assign band_code = prefix_code;\n\n    wire take_trial = measured_count <= reference_count;\n    wire [CODE_BITS-1:0] chosen_prefix = take_trial ? trial_code : prefix_code;\n    wire [15:0] following_position = bit_position + 16'd1;\n    wire [CODE_BITS-1:0] following_mask = probe_mask >> 16'd1;\n    wire [CODE_BITS-1:0] following_trial = chosen_prefix | following_mask;\n\n    // Ideal additive DCO characterization model: each enabled band bit\n    // contributes its binary weight in pulses per reference window.\n    // The retained prefix and scheduled probe branch generate the sampled\n    // count independently of the registered trial-code presentation.\n    wire [CODE_BITS-1:0] following_measurement =\n        chosen_prefix + (TOP_BIT >> following_position);\n\n    initial begin\n        busy                  = 1'b0;\n        out_valid             = 1'b0;\n        reference_count       = ZERO_CODE;\n        prefix_code           = ZERO_CODE;\n        trial_code            = ZERO_CODE;\n        probe_mask            = ZERO_CODE;\n        bit_position          = CODE_LIMIT;\n        measured_count        = ZERO_CODE;\n        upper_seen            = 1'b0;\n        upper_code            = ZERO_CODE;\n        before_first_delivery = 1'b1;\n    end\n\n    // A request starts one MSB-first search. Once accepted, it advances on\n    // every enabled clock without requiring more requests or output ready.\n    // The completed result remains valid and stable until acknowledged.\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            busy                  <= 1'b0;\n            out_valid             <= 1'b0;\n            reference_count       <= ZERO_CODE;\n            prefix_code           <= ZERO_CODE;\n            trial_code            <= ZERO_CODE;\n            probe_mask            <= ZERO_CODE;\n            bit_position          <= CODE_LIMIT;\n            measured_count        <= ZERO_CODE;\n            upper_seen            <= 1'b0;\n            upper_code            <= ZERO_CODE;\n            before_first_delivery <= 1'b1;\n        end else if (ce) begin\n            if (busy) begin\n                prefix_code    <= chosen_prefix;\n                trial_code     <= following_trial;\n                probe_mask     <= following_mask;\n                bit_position   <= following_position;\n                measured_count <= following_measurement;\n\n                if (!take_trial) begin\n                    upper_seen <= 1'b1;\n                    upper_code <= trial_code;\n                end\n\n                if (bit_position == LAST_POSITION) begin\n                    busy      <= 1'b0;\n                    out_valid <= 1'b1;\n                end\n            end else if (out_valid) begin\n                if (out_ready) begin\n                    out_valid             <= 1'b0;\n                    before_first_delivery <= 1'b0;\n                end\n            end else if (in_valid) begin\n                busy            <= 1'b1;\n                out_valid       <= 1'b0;\n                reference_count <= requested_count;\n                prefix_code     <= ZERO_CODE;\n                trial_code      <= TOP_BIT;\n                probe_mask      <= TOP_BIT;\n                bit_position    <= 16'd0;\n                measured_count  <= TOP_BIT;\n                upper_seen      <= 1'b0;\n                upper_code      <= ZERO_CODE;\n            end\n        end\n    end\n\n    // Before the first result transfer, the retained code is a lower\n    // bound and every recorded rejected code is a strict upper bound.\n    always @(posedge clk) begin\n        if (before_first_delivery) begin\n            assert (prefix_code <= reference_count);\n            assert (!upper_seen || (reference_count < upper_code));\n        end\n    end\nendmodule\n"
+ },
+ "closest_logic": [
+  {
+   "id": "2026-12-31_run2_d0_002",
+   "verilog": "module dco_band_sar #(\n    parameter integer CODE_BITS = 16\n) (\n    input  wire                     clk,\n    input  wire                     rst_n,\n    input  wire                     ce,\n    input  wire                     in_valid,\n    output wire                     in_ready,\n    input  wire [CODE_BITS-1:0]     requested_count,\n    output reg                      busy,\n    output reg                      out_valid,\n    input  wire                     out_ready,\n    output wire [CODE_BITS-1:0]     band_code\n);\n    localparam [CODE_BITS-1:0] ZERO_CODE = {CODE_BITS{1'b0}};\n    localparam [CODE_BITS-1:0] ONE_CODE = {{(CODE_BITS-1){1'b0}}, 1'b1};\n    localparam [CODE_BITS-1:0] TOP_BIT = {1'b1, {(CODE_BITS-1){1'b0}}};\n    localparam [15:0] CODE_LIMIT = CODE_BITS;\n    localparam [15:0] LAST_POSITION = CODE_LIMIT - 16'd1;\n\n    reg [CODE_BITS-1:0] reference_count;\n    reg [CODE_BITS-1:0] prefix_code;\n    reg [CODE_BITS-1:0] trial_code;\n    reg [CODE_BITS-1:0] probe_mask;\n    reg [15:0]          bit_position;\n    reg [CODE_BITS-1:0] measured_count;\n    reg                 upper_seen;\n    reg [CODE_BITS-1:0] upper_code;\n    reg                 before_first_delivery;\n\n    assign in_ready = ce && !busy && !out_valid;\n    assign band_code = prefix_code;\n\n    wire take_trial = measured_count <= reference_count;\n    wire [CODE_BITS-1:0] chosen_prefix = take_trial ? trial_code : prefix_code;\n    wire [15:0] following_position = bit_position + 16'd1;\n    wire [CODE_BITS-1:0] following_mask = probe_mask >> 16'd1;\n    wire [CODE_BITS-1:0] following_trial = chosen_prefix | following_mask;\n\n    // Ideal additive DCO characterization model: each enabled band bit\n    // contributes its binary weight in pulses per reference window.\n    // The retained prefix and scheduled probe branch generate the sampled\n    // count independently of the registered trial-code presentation.\n    wire [CODE_BITS-1:0] following_measurement =\n        chosen_prefix + (TOP_BIT >> following_position);\n\n    initial begin\n        busy                  = 1'b0;\n        out_valid             = 1'b0;\n        reference_count       = ZERO_CODE;\n        prefix_code           = ZERO_CODE;\n        trial_code            = ZERO_CODE;\n        probe_mask            = ZERO_CODE;\n        bit_position          = CODE_LIMIT;\n        measured_count        = ZERO_CODE;\n        upper_seen            = 1'b0;\n        upper_code            = ZERO_CODE;\n        before_first_delivery = 1'b1;\n    end\n\n    // A request starts one MSB-first search. Once accepted, it advances on\n    // every enabled clock without requiring more requests or output ready.\n    // The completed result remains valid and stable until acknowledged.\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            busy                  <= 1'b0;\n            out_valid             <= 1'b0;\n            reference_count       <= ZERO_CODE;\n            prefix_code           <= ZERO_CODE;\n            trial_code            <= ZERO_CODE;\n            probe_mask            <= ZERO_CODE;\n            bit_position          <= CODE_LIMIT;\n            measured_count        <= ZERO_CODE;\n            upper_seen            <= 1'b0;\n            upper_code            <= ZERO_CODE;\n            before_first_delivery <= 1'b1;\n        end else if (ce) begin\n            if (busy) begin\n                prefix_code    <= chosen_prefix;\n                trial_code     <= following_trial;\n                probe_mask     <= following_mask;\n                bit_position   <= following_position;\n                measured_count <= following_measurement;\n\n                if (!take_trial) begin\n                    upper_seen <= 1'b1;\n                    upper_code <= trial_code;\n                end\n\n                if (bit_position == LAST_POSITION) begin\n                    busy      <= 1'b0;\n                    out_valid <= 1'b1;\n                end\n            end else if (out_valid) begin\n                if (out_ready) begin\n                    out_valid             <= 1'b0;\n                    before_first_delivery <= 1'b0;\n                end\n            end else if (in_valid) begin\n                busy            <= 1'b1;\n                out_valid       <= 1'b0;\n                reference_count <= requested_count;\n                prefix_code     <= ZERO_CODE;\n                trial_code      <= TOP_BIT;\n                probe_mask      <= TOP_BIT;\n                bit_position    <= 16'd0;\n                measured_count  <= TOP_BIT;\n                upper_seen      <= 1'b0;\n                upper_code      <= ZERO_CODE;\n            end\n        end\n    end\n\n    // Before the first result transfer, the retained code is a lower\n    // bound and every recorded rejected code is a strict upper bound.\n    always @(posedge clk) begin\n        if (before_first_delivery) begin\n            assert (prefix_code <= reference_count);\n            assert (!upper_seen || (reference_count < upper_code));\n        end\n    end\nendmodule\n",
+   "top_module": "dco_band_sar"
+  }
+ ]
+}
