@@ -800,3 +800,66 @@ entries are in the branch `synthlab-first-three-runs`.
   steps. `make_batch.sh` went on where it had stopped, with the 25 steps that were left. In
   the first minutes the run asked for news of the batch more often than the 9 minutes the
   script waits by itself. That changed nothing in the batch.
+
+## 2027-01-02_run1
+- Changed: nothing. This is the day's batch of the best version so far (the starting setup with
+  `common-reasons-and-quick-proofs`), to compare with.
+- Before: the same version, its two earlier batches together (148 tries): 36.5% hard, 67.6%
+  kept, variety 100%.
+- After: 60 tries (30 starts, 30 steps): 38.3% hard (23), 73.3% kept (44), variety 100%. Of
+  the starts 11 of 30 came out HARD (before: 33 of 74) and 27 were kept. Of the extender's
+  steps 12 of 30 came out HARD (before: 21 of 74) and 17 were kept (before: 32 of 74). So
+  the version gives about the same again. Its three batches together: 208 tries, 37.0% hard,
+  69.2% kept.
+- Kept: nothing to judge.
+- Memory designs: 3 of the 23 HARD ones (13%) and 4 of the 44 kept ones (9%), far under 30 to
+  40%. The HARD ones began as 15 kinds, the biggest family is storage blocks (30%), and at
+  most 3 grew from one start; the kept ones began as 27 kinds, 27% of them storage blocks, at
+  most 3 from one start. Asked to be about a memory: 30 tried, 18 kept, 11 hard.
+  - The 3 are all starts: d0_005, d0_019 and d0_022. None of the 12 HARD steps counts as a
+    memory design, though 5 of them added a memory.
+- Why designs failed: 16 of the 60 tries were not kept, and of the 44 kept ones 21 are not
+  HARD. Two reasons are the biggest, with 12 each.
+  - 12 kept designs were solved by pdr: 10 starts and 2 steps. The run looked at the property
+    and facts of all 12, and read three in full. In those three little is under way at a time:
+    d0_002 (59 bits) is one countdown of 8 steps, d0_024 (70 bits) one trip of 7 steps, and
+    d0_011 (527 bits) a free list whose property is about two totals that change together,
+    one command at a time, and not about the list. The two steps, d1_000 and d1_005, grew from
+    d0_002 and d0_012, which pdr had solved too, and keep the property of their parent beside
+    a new one.
+  - All 10 of these starts were grown. Of the 11 steps on them 4 came out HARD (on d0_000,
+    d0_004, d0_008 and d0_024). Of the 19 steps on a HARD start or step 8 did. So a start that
+    pdr solves is not lost for growing. These are small counts, not a test.
+  - 12 tries ran out of time in their own proof, 20% of them: 3 starts and 9 steps. The run
+    read the last four facts of each. In 7 of the 9 steps (on d0_009, d0_011, d0_014, d0_016,
+    d0_017, d0_025 and d1_009) those have a fact for each place of a queue, or a sum over
+    all places, as earlier runs saw. The start about a queue that takes several words at once
+    has the same.
+  - Steps by the length of their list of facts: with 10 or fewer 7 tried, none out of time, 4
+    HARD. With 11 to 15: 11 tried, 4 out of time, 5 HARD. With 16 or more: 12 tried, 5 out of
+    time, 3 HARD. That is the same picture as in run5 of 2027-01-01, and again a count of
+    what the extender chose, not a test.
+  - The other 4 not kept are all steps: 2 that could not be put into the parent's text, one
+    that needs no new kind of fact, and one that fails the check on its streams.
+  - 6 kept designs were labeled "wrong", and the run read the reason for each. The starts
+    d0_003 and d0_013 clear a finished result while the clock enable is low, the fault
+    earlier runs saw. In the starts d0_006 and d0_020 one sender can keep another from ever
+    being served. In the step d1_007 a warning can stay on after the queue is empty, and in
+    d1_008 the new queue lets a control of the parent stop requests it did not stop before.
+  - 2 failed the rule about busy designs. d0_023 works through 48 bits one by one before it
+    stores anything, longer than the 30 cycles of the run. The other is the step d2_000.
+  - The last one, d0_015 (7325 bits), ran out of time in the check without one of its facts.
+  - By kind of step: a memory 5 hard of 10 tried, a sub-unit 4 of 15, a second lane 3 of 5.
+- Spent: $9.60, $0.16 per try, of the $10.66 it could spend. All 153 calls to GPT were
+  answered.
+- Next: the second batch of `quick-proofs-for-the-starts-only`. Its first batch kept 21 of 32
+  steps, and here, with the words, 17 of 30 were kept, against 32 of 74 before. So part of
+  what it gained may be luck, and the second batch has to show it. 4 changes were waiting,
+  so the run wrote none. Of those, `steps-with-ten-facts` is aimed at the 9 steps that ran
+  out of time, and `memories-whose-property-is-about-the-memory` at the mix.
+- For Rishab: two HARD designs, d0_005 and d0_019, have fewer than 3 different facts once
+  names and numbers are hidden: each says the same thing for each of 4 banks, and one more
+  about the total. They pass the definition as it is written.
+- For the time: making the batch took 3 hours 2 minutes and scoring 32 minutes. The run looked
+  at the progress of the batch about once a minute, more often than the 9 minutes the script
+  waits by itself. It only read a few small files for that.
