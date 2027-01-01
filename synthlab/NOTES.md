@@ -727,3 +727,74 @@ entries are in the branch `synthlab-first-three-runs`.
 - For the time: making the batch took 3 hours 45 minutes and scoring 34 minutes. The run
   asked for news of it every minute or less, more often than the 9 minutes the script waits
   by itself. That changed nothing in the batch.
+
+## 2027-01-01_run6
+- Changed: first try of `quick-proofs-for-the-starts-only`: the words about common reasons and
+  quick proofs go to the initiator only, and the extender is asked as in the starting setup.
+  It is tried in place of `common-reasons-and-quick-proofs`, where both get them.
+- Before: the best version, its two batches together (148 tries): 36.5% hard, 67.6% kept,
+  variety 100%.
+- After: 64 tries (32 starts, 32 steps): 37.5% hard (24), 76.6% kept (49), variety 100%. Of
+  the starts 14 of 32 came out HARD (before: 33 of 74) and 28 were kept (before: 68 of 74).
+  Of the extender's steps 10 of 32 came out HARD (before: 21 of 74) and 21 were kept (before:
+  32 of 74).
+- Kept: needs its second batch. It cleared the first: as many HARD as the version it would
+  replace, and more designs kept. What the change is aimed at is what moved: the share of
+  the steps that were kept went from 43% to 66%, about what the starting setup gives (56 of
+  88). With 32 steps a part of that can be luck.
+- Memory designs: 4 of the 24 HARD ones (17%) and 5 of the 49 kept ones (10%), far under 30
+  to 40%. The HARD ones began as 16 kinds, the biggest family is storage blocks (62%), and at
+  most 4 grew from one start; the kept ones began as 28 kinds, 47% of them storage blocks, at
+  most 4 from one start. Asked to be about a memory: 27 tried, 22 kept, 14 hard.
+  - So many HARD designs begin as a memory and then rest on something else. The run counted
+    this over the four batches whose starts were made with the words about quick proofs (run6
+    of 2026-12-31, run2, run5, this one). Of the 45 kept starts of memory kinds only 12 rest
+    on the memory. In the others the property is about a phase, a countdown or items counted
+    along a pipeline. The 12 came out HARD about as often (6) as the other 33 (18). These
+    are small counts of what the initiator chose to do, not a test.
+- Why designs failed: 15 of the 64 tries were not kept, and of the 49 kept ones 25 are not
+  HARD.
+  - 8 kept designs were solved by pdr: 7 starts and 1 step. That is the biggest reason among
+    the kept ones. The run read the property and facts of all 8, and three in full. In those
+    three only one thing is under way at a time. d0_013 (1735 bits) has a queue, but its
+    property is about the request and busy bits of one transfer. d0_024 (563 bits, 64
+    places) passes one pixel at a time and compares it with a copy. d0_009 compares one
+    address with its copy from two steps before. d0_023 rests on counts that stop at a small
+    limit, d0_014 on one table lookup. The step d1_008 kept the property of its parent d0_012,
+    which pdr had solved too, word for word, with a second lane beside it.
+  - 7 kept designs were labeled "wrong": 4 starts and 3 steps. The run read the reason for
+    all 7, and the handshake lines of three. d0_006, d0_019 and d0_020 lose a finished result
+    during a pause, and so does the step d1_003. All three starts have the same fault: the
+    `ready` they give waits for the clock enable, but the `ready` they get clears the result
+    even while the enable is low. In each a comment says that every register holds when
+    the enable and that `ready` are both low. So GPT joins two of our rules, an enable that
+    stops everything and a handshake that is idle when valid and ready are low, in a way that
+    leaves a gap. Over all 12 scored batches 19 of the 26 starts labeled "wrong" have this
+    fault. The others here: d0_010 can block for good when all its checkpoints are taken,
+    the queue in d1_001 uses old settings, and d1_016 makes a setting of its parent do a
+    second job.
+  - 6 failed the rule about busy designs. d0_001, d0_025, d1_005 and d1_010 have no 30-cycle
+    run that changes enough registers, and d0_027 and d1_017 got no answer in that search.
+  - The last 4, all steps, ran out of time in their proof when they were scored: d1_002,
+    d1_011 and d2_001 with all their facts, d2_002 with one fact left out.
+  - Of the 15 not kept 4 are starts and 11 are steps. 8 ran out of time in their own proof (4
+    starts, 4 steps), 12% of the tries. The other 7 are all steps: 4 second lanes, 3 of them in
+    a row on d0_022, whose new property read no register the old ones did not, and one each
+    whose facts do not hold up in the proof, whose new property needs no facts, or that the
+    tool does not read.
+  - By kind of step: a memory 1 hard of 6 tried, a sub-unit 3 of 13, a second lane 6 of 13. Of
+    the 10 HARD steps 8 grew from a HARD start or step.
+- Spent: $10.99, $0.17 per try, of the $14.09 it could spend. All 170 calls to GPT were
+  answered.
+- Next: the second batch of this change. 3 untried changes were waiting, so the run wrote one:
+  `memories-whose-property-is-about-the-memory`. When the kind asked for is itself a memory,
+  the property is to be about what is stored or about its pointers and counts. It is aimed
+  at the mix: the memory share of the HARD designs was 25% or less in every batch, though
+  enough memories are asked for. The idea to write after it, for the starts: a result counts as
+  taken only while the enable is high, so the design shows `valid` only then, or has no enable
+  beside a handshake. It is aimed at the 19 starts above.
+- For the time: making the batch took 3 hours 29 minutes and scoring 43 minutes, longer than
+  in the earlier runs. The machine was restarted at about 16:22 UTC, in the middle of the
+  steps. `make_batch.sh` went on where it had stopped, with the 25 steps that were left. In
+  the first minutes the run asked for news of the batch more often than the 9 minutes the
+  script waits by itself. That changed nothing in the batch.
