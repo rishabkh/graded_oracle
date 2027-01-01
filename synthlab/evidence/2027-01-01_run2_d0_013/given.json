@@ -1,0 +1,363 @@
+{
+ "row": {
+  "id": "2027-01-01_run2_d0_013",
+  "generation": 0,
+  "parent": null,
+  "source_run_id": "2026-12-31_22h40m56s",
+  "source_attempt": 15,
+  "prompt_version": "nocap+size-params+plain-facts+no-async-reset-reads+explanation-after-design+senders-told-to-wait+items-delivered-unaided",
+  "readme_id": "riscv-software-src/riscv-perf-model",
+  "construct": "Breakpoint comparator unit: Compares instruction or data addresses against programmed watch values, keeping address, mask, and control registers.",
+  "style": "give the module TWO assertions that both need the same relation R: neither is inductive alone, and R closes both",
+  "pattern": "Precedence: if something is observed now, something else must have happened earlier - keep a shadow register recording the earlier event or value, and assert the relation between the shadow and the present state",
+  "scope": "before R: keep a register that starts high and is cleared the first time an event R happens; the property is required only while it is still high, that is, before R has ever occurred. List it in antecedents.",
+  "top_module": "breakpoint_ternary_reply",
+  "clock": "clk",
+  "antecedents": [
+   "before_disable && (state == RESPONSE) && !reply_program && reply_hit",
+   "before_disable && (state == RESPONSE) && !reply_program && !reply_hit"
+  ],
+  "sanity_covers": [
+   "before_disable && (state == RESPONSE) && !reply_program && reply_hit",
+   "before_disable && (state == RESPONSE) && !reply_program && !reply_hit"
+  ],
+  "verilog": "module breakpoint_ternary_reply #(\n    parameter integer WORD_W = 64\n) (\n    input  wire                  clk,\n    input  wire                  req_valid,\n    output wire                  req_ready,\n    input  wire                  req_program,\n    input  wire [WORD_W-1:0]     req_address,\n    input  wire [WORD_W-1:0]     req_mask,\n    input  wire [WORD_W-1:0]     req_control,\n    output wire                  rsp_valid,\n    input  wire                  rsp_ready,\n    output wire                  rsp_program,\n    output wire                  rsp_hit,\n    output wire [WORD_W-1:0]     rsp_address,\n    output wire [WORD_W-1:0]     rsp_classes\n);\n    localparam [WORD_W-1:0] WORD_ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] WORD_ALL  = {WORD_W{1'b1}};\n    localparam [WORD_W-1:0] CLASS_ZERO = {{(WORD_W-1){1'b0}}, 1'b1};\n\n    typedef enum logic [0:0] {\n        IDLE     = 1'b0,\n        RESPONSE = 1'b1\n    } state_t;\n    state_t state;\n\n    reg [WORD_W-1:0] watch_address;\n    reg [WORD_W-1:0] watch_mask;\n    reg [WORD_W-1:0] watch_control;\n    reg [WORD_W-1:0] match_ones;\n    reg [WORD_W-1:0] match_zeros;\n    reg [WORD_W-1:0] blocked_classes;\n\n    reg [WORD_W-1:0] shadow_address;\n    reg [WORD_W-1:0] shadow_classes;\n    reg reply_program;\n    reg reply_hit;\n    reg before_disable;\n\n    initial begin\n        state           = IDLE;\n        watch_address   = WORD_ZERO;\n        watch_mask      = WORD_ZERO;\n        watch_control   = CLASS_ZERO;\n        match_ones      = WORD_ZERO;\n        match_zeros     = WORD_ALL;\n        blocked_classes = ~CLASS_ZERO;\n        shadow_address  = WORD_ZERO;\n        shadow_classes  = WORD_ZERO;\n        reply_program   = 1'b0;\n        reply_hit       = 1'b0;\n        before_disable  = 1'b1;\n    end\n\n    // One programmed breakpoint and one outstanding response.\n    // Mask bits set to one are address wildcards.\n    // A programming request supplies the allowed access-class bitmap.\n    // A probe supplies its access-class bitmap in req_control; any overlap\n    // with the allowed bitmap qualifies. req_mask is unused for probes.\n    // Every accepted command, including a programming write, gets a response.\n    assign req_ready   = (state == IDLE);\n    assign rsp_valid   = (state == RESPONSE);\n    assign rsp_program = reply_program;\n    assign rsp_hit     = reply_hit;\n    assign rsp_address = shadow_address;\n    assign rsp_classes = shadow_classes;\n\n    always @(posedge clk) begin\n        case (state)\n            IDLE: begin\n                if (req_valid && req_ready) begin\n                    shadow_address <= req_address;\n                    shadow_classes <= req_control;\n                    reply_program  <= req_program;\n                    state          <= RESPONSE;\n\n                    if (req_program) begin\n                        watch_address   <= req_address;\n                        watch_mask      <= req_mask;\n                        watch_control   <= req_control;\n                        match_ones      <= req_address & ~req_mask;\n                        match_zeros     <= ~req_address & ~req_mask;\n                        blocked_classes <= ~req_control;\n                        reply_hit       <= 1'b0;\n\n                        // The checking window ends permanently at the first\n                        // accepted programming write that disables all classes.\n                        if (req_control == WORD_ZERO)\n                            before_disable <= 1'b0;\n                    end else begin\n                        reply_hit <=\n                            ((req_address & match_ones) == match_ones) &&\n                            ((req_address & match_zeros) == WORD_ZERO) &&\n                            ((req_control & ~blocked_classes) != WORD_ZERO);\n                    end\n                end\n            end\n\n            RESPONSE: begin\n                // No command can overwrite a response under back-pressure.\n                if (rsp_valid && rsp_ready)\n                    state <= IDLE;\n            end\n        endcase\n    end\n\n    // Precedence: a reported hit must be justified by the earlier accepted\n    // probe address and classes recorded in the shadow registers.\n    always @(*) begin\n        if (before_disable && (state == RESPONSE) &&\n            !reply_program && reply_hit)\n            assert (\n                (((shadow_address ^ watch_address) & ~watch_mask) == WORD_ZERO) &&\n                ((shadow_classes & watch_control) != WORD_ZERO)\n            );\n    end\n\n    // A reported miss must likewise follow an earlier nonqualifying probe.\n    always @(*) begin\n        if (before_disable && (state == RESPONSE) &&\n            !reply_program && !reply_hit)\n            assert (\n                (((shadow_address ^ watch_address) & ~watch_mask) != WORD_ZERO) ||\n                ((shadow_classes & watch_control) == WORD_ZERO)\n            );\n    end\nendmodule\n",
+  "property": [
+   "(((shadow_address ^ watch_address) & ~watch_mask) == WORD_ZERO) &&\n                ((shadow_classes & watch_control) != WORD_ZERO)",
+   "(((shadow_address ^ watch_address) & ~watch_mask) != WORD_ZERO) ||\n                ((shadow_classes & watch_control) == WORD_ZERO)"
+  ],
+  "invariants": [
+   "match_ones == (watch_address & ~watch_mask)",
+   "match_zeros == (~watch_address & ~watch_mask)",
+   "blocked_classes == ~watch_control"
+  ],
+  "metrics": {
+   "state_bits": 516,
+   "coi_ratio": 0.188,
+   "pdr_wall_s": null,
+   "engine_alone": "not_tried",
+   "clause_count": 3,
+   "invariant_templates": [
+    "id == ( id & ~ id )",
+    "id == ( ~ id & ~ id )",
+    "id == ~ id"
+   ]
+  },
+  "constructs_file": "kinds_after_0.txt",
+  "scale": "Make the design's counters and data words 64-bit (wider only where a count needs more); if it stores several items, give that storage 16 entries.",
+  "seed_weights": "even",
+  "model": "openai:gpt-6.1-sol",
+  "trait": "valid/ready handshake and named states: give the main input or the main output a valid/ready handshake with back-pressure: an item moves only on a cycle when valid and ready are both high; as the sender, the design holds valid and its data steady until the item moves; as the receiver, it lowers ready when it cannot take more instead of dropping data. With the incoming valid and ready held low nothing moves: that is the idle condition. Also name the states of the design's controller with typedef enum, declared inside the module with an explicit width, such as typedef enum logic [1:0] {IDLE, BUSY, DONE} state_t; give the state register an initial value, write the state names, not numbers, in the logic, the property and the invariants, and if the width allows codes no state uses, include an invariant ruling them out, as for any unreachable value.",
+  "parent2": null
+ },
+ "record": {
+  "run_id": "2026-12-31_22h40m56s",
+  "cmd": "pilot",
+  "attempt": 15,
+  "graded": true,
+  "timestamp": "2026-12-31T22:40:56.388522+00:00",
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "served_model": null,
+  "temperature": "n/a: removed from the API on this model; effort + seed rotation are the diversity knobs",
+  "prompt_version": "nocap+size-params+plain-facts+no-async-reset-reads+explanation-after-design+senders-told-to-wait+items-delivered-unaided",
+  "readme_id": "riscv-software-src/riscv-perf-model",
+  "construct": "Breakpoint comparator unit: Compares instruction or data addresses against programmed watch values, keeping address, mask, and control registers.",
+  "style": "give the module TWO assertions that both need the same relation R: neither is inductive alone, and R closes both",
+  "pattern": "Precedence: if something is observed now, something else must have happened earlier - keep a shadow register recording the earlier event or value, and assert the relation between the shadow and the present state",
+  "scope": "before R: keep a register that starts high and is cleared the first time an event R happens; the property is required only while it is still high, that is, before R has ever occurred. List it in antecedents.",
+  "trait": "valid/ready handshake and named states: give the main input or the main output a valid/ready handshake with back-pressure: an item moves only on a cycle when valid and ready are both high; as the sender, the design holds valid and its data steady until the item moves; as the receiver, it lowers ready when it cannot take more instead of dropping data. With the incoming valid and ready held low nothing moves: that is the idle condition. Also name the states of the design's controller with typedef enum, declared inside the module with an explicit width, such as typedef enum logic [1:0] {IDLE, BUSY, DONE} state_t; give the state register an initial value, write the state names, not numbers, in the logic, the property and the invariants, and if the width allows codes no state uses, include an invariant ruling them out, as for any unreachable value.",
+  "exemplar_id": "C_kitest",
+  "seed": 1774450480,
+  "patterns_file": "patterns.txt",
+  "exemplars_file": "exemplars.json",
+  "traits_file": "design_traits.txt",
+  "scales_file": "scales_real_hardware.txt",
+  "question_sha": "680927013c94",
+  "asking": "025f51e72942",
+  "constructs_file": "kinds_after_0.txt",
+  "scale": "Make the design's counters and data words 64-bit (wider only where a count needs more); if it stores several items, give that storage 16 entries.",
+  "seed_weights": "even",
+  "repairs_allowed": 2,
+  "mode": "initiate",
+  "usage": {
+   "input": 4285,
+   "output": 12631
+  },
+  "proof_dir": "initiator_proofs/2026-12-31_22h40m56s_a015",
+  "history": [
+   {
+    "verdict": "NECESSARY",
+    "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+    "result": {
+     "verdict": "NecessityVerdict.NECESSARY",
+     "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+     "with_invariants": {
+      "tier": 6,
+      "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+      "runs": [
+       {
+        "mode": "prove",
+        "rc": 0,
+        "depth": 20,
+        "engine": "smtbmc yices",
+        "duration_s": 5.956644939999933,
+        "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/initiator_proofs/2026-12-31_22h40m56s_a015/r0/with/breakpoint_ternary_reply_prove_ef498b97/job",
+        "log_excerpt": "SBY 22:54:06 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 5..\nSBY 22:54:06 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 5..\nSBY 22:54:06 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 6..\nSBY 22:54:06 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 6..\nSBY 22:54:07 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY 22:54:07 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY 22:54:07 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 8..\nSBY 22:54:07 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 8..\nSBY 22:54:08 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 9..\nSBY 22:54:08 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 9..\nSBY 22:54:08 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 10..\nSBY 22:54:08 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 10..\nSBY 22:54:08 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 11..\nSBY 22:54:08 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 11..\nSBY 22:54:09 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 12..\nSBY 22:54:09 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 12..\nSBY 22:54:09 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 13..\nSBY 22:54:09 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 13..\nSBY 22:54:09 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 14..\nSBY 22:54:09 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 14..\nSBY 22:54:10 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 15..\nSBY 22:54:10 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 15..\nSBY 22:54:10 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 16..\nSBY 22:54:10 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 16..\nSBY 22:54:10 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 17..\nSBY 22:54:10 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 17..\nSBY 22:54:10 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 18..\nSBY 22:54:11 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 18..\nSBY 22:54:11 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 19..\nSBY 22:54:11 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 19..\nSBY 22:54:11 [job] engine_0.basecase: ##   0:00:05  Status: passed\nSBY 22:54:11 [job] engine_0.basecase: finished (returncode=0)\nSBY 22:54:11 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 22:54:11 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:05 (5)\nSBY 22:54:11 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:04 (4)\nSBY 22:54:11 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 22:54:11 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 22:54:11 [job] summary: engine_0 did not produce any traces\nSBY 22:54:11 [job] summary: successful proof by k-induction.\nSBY 22:54:11 [job] DONE (PASS, rc=0)",
+        "trace_paths": [],
+        "reached_covers": [],
+        "unreached_covers": [],
+        "timeout_source": null,
+        "notes": [],
+        "failed_assert_lines": [],
+        "trace_text": null,
+        "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/initiator_proofs/2026-12-31_22h40m56s_a015/r0/with/breakpoint_ternary_reply_prove_ef498b97/job/logfile.txt"
+       },
+       {
+        "mode": "cover",
+        "rc": 0,
+        "depth": 20,
+        "engine": "smtbmc yices",
+        "duration_s": 0.4659502759999441,
+        "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/initiator_proofs/2026-12-31_22h40m56s_a015/r0/with/breakpoint_ternary_reply_cover_9006652d/job",
+        "log_excerpt": "SBY 22:54:12 [job] Removing directory '/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/initiator_proofs/2026-12-31_22h40m56s_a015/r0/with/breakpoint_ternary_reply_cover_9006652d/job'.\nSBY 22:54:12 [job] Copy '/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/initiator_proofs/2026-12-31_22h40m56s_a015/r0/with/breakpoint_ternary_reply_cover_9006652d/breakpoint_ternary_reply.sv' to '/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/initiator_proofs/2026-12-31_22h40m56s_a015/r0/with/breakpoint_ternary_reply_cover_9006652d/job/src/breakpoint_ternary_reply.sv'.\nSBY 22:54:12 [job] engine_0: smtbmc yices\nSBY 22:54:12 [job] base: starting process \"cd job/src; yosys -ql ../model/design.log ../model/design.ys\"\nSBY 22:54:12 [job] base: finished (returncode=0)\nSBY 22:54:12 [job] prep: starting process \"cd job/model; yosys -ql design_prep.log design_prep.ys\"\nSBY 22:54:12 [job] prep: finished (returncode=0)\nSBY 22:54:12 [job] smt2: starting process \"cd job/model; yosys -ql design_smt2.log design_smt2.ys\"\nSBY 22:54:12 [job] smt2: finished (returncode=0)\nSBY 22:54:12 [job] engine_0: starting process \"cd job; yosys-smtbmc -s yices --presat --unroll -c --noprogress -t 20  --append 0 --dump-vcd engine_0/trace%.vcd --dump-yw engine_0/trace%.yw --dump-vlogtb engine_0/trace%_tb.v --dump-smtc engine_0/trace%.smtc model/design_smt2.smt2\"\nSBY 22:54:12 [job] engine_0: ##   0:00:00  Solver: yices\nSBY 22:54:12 [job] engine_0: ##   0:00:00  Checking cover reachability in step 0..\nSBY 22:54:12 [job] engine_0: ##   0:00:00  Checking cover reachability in step 1..\nSBY 22:54:12 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 22:54:12 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at breakpoint_ternary_reply: breakpoint_ternary_reply.sv:136.5-136.81 (_witness_.check_cover_breakpoint_ternary_reply_sv_136_65)\nSBY 22:54:12 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at breakpoint_ternary_reply: breakpoint_ternary_reply.sv:138.5-138.81 (_witness_.check_cover_breakpoint_ternary_reply_sv_138_78)\nSBY 22:54:12 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace0.vcd\nSBY 22:54:12 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace0_tb.v\nSBY 22:54:12 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace0.smtc\nSBY 22:54:12 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace0.yw\nSBY 22:54:12 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 22:54:12 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at breakpoint_ternary_reply: breakpoint_ternary_reply.sv:137.5-137.82 (_witness_.check_cover_breakpoint_ternary_reply_sv_137_71)\nSBY 22:54:12 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at breakpoint_ternary_reply: breakpoint_ternary_reply.sv:139.5-139.82 (_witness_.check_cover_breakpoint_ternary_reply_sv_139_84)\nSBY 22:54:12 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY 22:54:12 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY 22:54:12 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY 22:54:12 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY 22:54:12 [job] engine_0: ##   0:00:00  Status: passed\nSBY 22:54:12 [job] engine_0: finished (returncode=0)\nSBY 22:54:12 [job] engine_0: Status returned by engine: pass\nSBY 22:54:12 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 22:54:12 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 22:54:12 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY 22:54:12 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 22:54:12 [job] summary:   reached cover statement breakpoint_ternary_reply._witness_.check_cover_breakpoint_ternary_reply_sv_136_65 at breakpoint_ternary_reply.sv:136.5-136.81 step 2\nSBY 22:54:12 [job] summary:   reached cover statement breakpoint_ternary_reply._witness_.check_cover_breakpoint_ternary_reply_sv_138_78 at breakpoint_ternary_reply.sv:138.5-138.81 step 2\nSBY 22:54:12 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 22:54:12 [job] summary:   reached cover statement breakpoint_ternary_reply._witness_.check_cover_breakpoint_ternary_reply_sv_137_71 at breakpoint_ternary_reply.sv:137.5-137.82 step 2\nSBY 22:54:12 [job] summary:   reached cover statement breakpoint_ternary_reply._witness_.check_cover_breakpoint_ternary_reply_sv_139_84 at breakpoint_ternary_reply.sv:139.5-139.82 step 2\nSBY 22:54:12 [job] DONE (PASS, rc=0)",
+        "trace_paths": [
+         "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/initiator_proofs/2026-12-31_22h40m56s_a015/r0/with/breakpoint_ternary_reply_cover_9006652d/job/engine_0/trace0.vcd",
+         "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/initiator_proofs/2026-12-31_22h40m56s_a015/r0/with/breakpoint_ternary_reply_cover_9006652d/job/engine_0/trace1.vcd"
+        ],
+        "reached_covers": [
+         "before_disable && (state == RESPONSE) && !reply_program && reply_hit",
+         "before_disable && (state == RESPONSE) && !reply_program && !reply_hit",
+         "before_disable && (state == RESPONSE) && !reply_program && reply_hit",
+         "before_disable && (state == RESPONSE) && !reply_program && !reply_hit"
+        ],
+        "unreached_covers": [],
+        "timeout_source": null,
+        "notes": [],
+        "failed_assert_lines": [],
+        "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    before_disable = 1\n    blocked_classes = 64'hfffffffffffffffe\n    clk = 1\n    match_ones = 64'h0000000000000000\n    match_zeros = 64'hffffffffffffffff\n    reply_hit = 0\n    reply_program = 0\n    req_address = 64'h0000000000000000\n    req_control = 64'h0000000000000001\n    req_mask = 64'h0000000000000000\n    req_program = 0\n    req_ready = 1\n    req_valid = 1\n    rsp_address = 64'h0000000000000000\n    rsp_classes = 64'h0000000000000000\n    rsp_hit = 0\n    rsp_program = 0\n    rsp_ready = 0\n    rsp_valid = 0\n    shadow_address = 64'h0000000000000000\n    shadow_classes = 64'h0000000000000000\n    state = 0\n  At cover reached (step 3):\n    before_disable = 1\n    blocked_classes = 64'hfffffffffffffffe\n    clk = 1\n    match_ones = 64'h0000000000000000\n    match_zeros = 64'hffffffffffffffff\n    reply_hit = 1\n    reply_program = 0\n    req_address = 64'h0000000000000000\n    req_control = 64'h0000000000000000\n    req_mask = 64'h0000000000000000\n    req_program = 0\n    req_ready = 0\n    req_valid = 0\n    rsp_address = 64'h0000000000000000\n    rsp_classes = 64'h0000000000000001\n    rsp_hit = 1\n    rsp_program = 0\n    rsp_ready = 0\n    rsp_valid = 1\n    shadow_address = 64'h0000000000000000\n    shadow_classes = 64'h0000000000000001\n    state = 1",
+        "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/initiator_proofs/2026-12-31_22h40m56s_a015/r0/with/breakpoint_ternary_reply_cover_9006652d/job/logfile.txt"
+       }
+      ]
+     },
+     "without_invariants": {
+      "tier": 1,
+      "reason": "prove run hit sby timeout (300s)",
+      "runs": [
+       {
+        "mode": "prove",
+        "rc": 8,
+        "depth": 20,
+        "engine": "smtbmc yices",
+        "duration_s": 301.5025060070001,
+        "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/initiator_proofs/2026-12-31_22h40m56s_a015/r0/without/breakpoint_ternary_reply_prove_c1967669/job",
+        "log_excerpt": "SBY 22:54:13 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY 22:54:13 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY 22:54:13 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY 22:54:13 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY 22:54:13 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY 22:54:13 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 22:54:13 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 22:54:13 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 22:54:13 [job] engine_0.induction: ##   0:00:00  Assert failed in breakpoint_ternary_reply: breakpoint_ternary_reply.sv:123.13-126.14 (_witness_.check_assert_breakpoint_ternary_reply_sv_123_43)\nSBY 22:54:13 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 22:54:13 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 22:54:13 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 22:54:13 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 22:54:13 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 5..\nSBY 22:54:13 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 5..\nSBY 22:54:13 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY 22:54:13 [job] engine_0.induction: finished (returncode=1)\nSBY 22:54:13 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 22:54:14 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 6..\nSBY 22:54:14 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 6..\nSBY 22:54:17 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 7..\nSBY 22:54:17 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 7..\nSBY 22:54:24 [job] engine_0.basecase: ##   0:00:11  Checking assumptions in step 8..\nSBY 22:54:24 [job] engine_0.basecase: ##   0:00:11  Checking assertions in step 8..\nSBY 22:54:44 [job] engine_0.basecase: ##   0:00:31  Checking assumptions in step 9..\nSBY 22:54:44 [job] engine_0.basecase: ##   0:00:31  Checking assertions in step 9..\nSBY 22:55:30 [job] engine_0.basecase: ##   0:01:17  Checking assumptions in step 10..\nSBY 22:55:30 [job] engine_0.basecase: ##   0:01:17  Checking assertions in step 10..\nSBY 22:56:30 [job] engine_0.basecase: ##   0:02:17  waiting for solver (1 minute)\nSBY 22:57:10 [job] engine_0.basecase: ##   0:02:57  Checking assumptions in step 11..\nSBY 22:57:10 [job] engine_0.basecase: ##   0:02:57  Checking assertions in step 11..\nSBY 22:58:10 [job] engine_0.basecase: ##   0:03:57  waiting for solver (1 minute)\nSBY 22:59:14 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY 22:59:14 [job] engine_0.basecase: terminating process\nSBY 22:59:14 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY 22:59:14 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 22:59:14 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 22:59:14 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 22:59:14 [job] summary:   failed assertion breakpoint_ternary_reply._witness_.check_assert_breakpoint_ternary_reply_sv_123_43 at breakpoint_ternary_reply.sv:123.13-126.14\nSBY 22:59:14 [job] DONE (TIMEOUT, rc=8)",
+        "trace_paths": [
+         "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/initiator_proofs/2026-12-31_22h40m56s_a015/r0/without/breakpoint_ternary_reply_prove_c1967669/job/engine_0/trace_induct.vcd"
+        ],
+        "reached_covers": [],
+        "unreached_covers": [],
+        "timeout_source": "sby",
+        "notes": [
+         "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)",
+         "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+        ],
+        "failed_assert_lines": [
+         123
+        ],
+        "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    before_disable = 1\n    blocked_classes = 64'hffffffffffffffff\n    clk = 1\n    match_ones = 64'h0000000000000000\n    match_zeros = 64'h0000000000000000\n    reply_hit = 0\n    reply_program = 0\n    req_address = 64'h0000000000000000\n    req_control = 64'h0000000000000000\n    req_mask = 64'h0000000000000000\n    req_program = 0\n    req_ready = 1\n    req_valid = 0\n    rsp_address = 64'h0000000000000000\n    rsp_classes = 64'hffeffffffffffffe\n    rsp_hit = 0\n    rsp_program = 0\n    rsp_ready = 0\n    rsp_valid = 0\n    shadow_address = 64'h0000000000000000\n    shadow_classes = 64'hffeffffffffffffe\n    state = 0\n    watch_address = 64'h0000000000000000\n    watch_control = 64'h0010000000000001\n    watch_mask = 64'h0000000000004000\n  At failure (step 21):\n    before_disable = 1\n    blocked_classes = 64'hffffffffffffffff\n    clk = 1\n    match_ones = 64'h0000000000000000\n    match_zeros = 64'h0000000000000000\n    reply_hit = 0\n    reply_program = 0\n    req_address = 64'h0000000000000000\n    req_control = 64'h0000000000000000\n    req_mask = 64'h0000000000000000\n    req_program = 0\n    req_ready = 0\n    req_valid = 0\n    rsp_address = 64'h0000000000000000\n    rsp_classes = 64'hffffffffffffffff\n    rsp_hit = 0\n    rsp_program = 0\n    rsp_ready = 0\n    rsp_valid = 1\n    shadow_address = 64'h0000000000000000\n    shadow_classes = 64'hffffffffffffffff\n    state = 1\n    watch_address = 64'h0000000000000000\n    watch_control = 64'h0010000000000001\n    watch_mask = 64'h0000000000004000",
+        "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/initiator_proofs/2026-12-31_22h40m56s_a015/r0/without/breakpoint_ternary_reply_prove_c1967669/job/logfile.txt"
+       }
+      ]
+     }
+    },
+    "grade_wall_s": 308.17,
+    "freeze_check": {
+     "result": "moves",
+     "moved": 1588,
+     "still": 0,
+     "last_move": 1999,
+     "quiet": {
+      "bursts": [
+       1,
+       2,
+       4
+      ],
+      "stuck": false
+     },
+     "channels": [
+      {
+       "name": "req",
+       "valid": "req_valid",
+       "ready": "req_ready",
+       "side": "in"
+      },
+      {
+       "name": "rsp",
+       "valid": "rsp_valid",
+       "ready": "rsp_ready",
+       "side": "out"
+      }
+     ]
+    },
+    "design": "{\"sanity_covers\": [\"before_disable && (state == RESPONSE) && !reply_program && reply_hit\", \"before_disable && (state == RESPONSE) && !reply_program && !reply_hit\"], \"cti_explanation\": \"In IDLE both assertions hold vacuously, but all three compiled comparator fields violate R; holding req_valid and rsp_ready low preserves this state indefinitely. Accepting a probe with address 1 and classes 2 produces a spurious hit and breaks the first assertion, while accepting address 0 and classes 1 instead produces a spurious miss and breaks the second.\", \"cti_state\": [{\"signal\": \"state\", \"value\": \"IDLE\"}, {\"signal\": \"before_disable\", \"value\": \"1'b1\"}, {\"signal\": \"watch_address\", \"value\": \"64'h0000000000000000\"}, {\"signal\": \"watch_mask\", \"value\": \"64'h0000000000000000\"}, {\"signal\": \"watch_control\", \"value\": \"64'h0000000000000001\"}, {\"signal\": \"match_ones\", \"value\": \"64'h0000000000000001\"}, {\"signal\": \"match_zeros\", \"value\": \"64'hfffffffffffffffe\"}, {\"signal\": \"blocked_classes\", \"value\": \"64'hfffffffffffffffd\"}, {\"signal\": \"shadow_address\", \"value\": \"64'h0000000000000000\"}, {\"signal\": \"shadow_classes\", \"value\": \"64'h0000000000000001\"}, {\"signal\": \"reply_program\", \"value\": \"1'b0\"}, {\"signal\": \"reply_hit\", \"value\": \"1'b0\"}], \"antecedents\": [\"before_disable && (state == RESPONSE) && !reply_program && reply_hit\", \"before_disable && (state == RESPONSE) && !reply_program && !reply_hit\"], \"invariants\": [\"match_ones == (watch_address & ~watch_mask)\", \"match_zeros == (~watch_address & ~watch_mask)\", \"blocked_classes == ~watch_control\"], \"top_module\": \"breakpoint_ternary_reply\", \"clock\": \"clk\", \"verilog\": \"module breakpoint_ternary_reply #(\\n    parameter integer WORD_W = 64\\n) (\\n    input  wire                  clk,\\n    input  wire                  req_valid,\\n    output wire                  req_ready,\\n    input  wire                  req_program,\\n    input  wire [WORD_W-1:0]     req_address,\\n    input  wire [WORD_W-1:0]     req_mask,\\n    input  wire [WORD_W-1:0]     req_control,\\n    output wire                  rsp_valid,\\n    input  wire                  rsp_ready,\\n    output wire                  rsp_program,\\n    output wire                  rsp_hit,\\n    output wire [WORD_W-1:0]     rsp_address,\\n    output wire [WORD_W-1:0]     rsp_classes\\n);\\n    localparam [WORD_W-1:0] WORD_ZERO = {WORD_W{1'b0}};\\n    localparam [WORD_W-1:0] WORD_ALL  = {WORD_W{1'b1}};\\n    localparam [WORD_W-1:0] CLASS_ZERO = {{(WORD_W-1){1'b0}}, 1'b1};\\n\\n    typedef enum logic [0:0] {\\n        IDLE     = 1'b0,\\n        RESPONSE = 1'b1\\n    } state_t;\\n    state_t state;\\n\\n    reg [WORD_W-1:0] watch_address;\\n    reg [WORD_W-1:0] watch_mask;\\n    reg [WORD_W-1:0] watch_control;\\n    reg [WORD_W-1:0] match_ones;\\n    reg [WORD_W-1:0] match_zeros;\\n    reg [WORD_W-1:0] blocked_classes;\\n\\n    reg [WORD_W-1:0] shadow_address;\\n    reg [WORD_W-1:0] shadow_classes;\\n    reg reply_program;\\n    reg reply_hit;\\n    reg before_disable;\\n\\n    initial begin\\n        state           = IDLE;\\n        watch_address   = WORD_ZERO;\\n        watch_mask      = WORD_ZERO;\\n        watch_control   = CLASS_ZERO;\\n        match_ones      = WORD_ZERO;\\n        match_zeros     = WORD_ALL;\\n        blocked_classes = ~CLASS_ZERO;\\n        shadow_address  = WORD_ZERO;\\n        shadow_classes  = WORD_ZERO;\\n        reply_program   = 1'b0;\\n        reply_hit       = 1'b0;\\n        before_disable  = 1'b1;\\n    end\\n\\n    // One programmed breakpoint and one outstanding response.\\n    // Mask bits set to one are address wildcards.\\n    // A programming request supplies the allowed access-class bitmap.\\n    // A probe supplies its access-class bitmap in req_control; any overlap\\n    // with the allowed bitmap qualifies. req_mask is unused for probes.\\n    // Every accepted command, including a programming write, gets a response.\\n    assign req_ready   = (state == IDLE);\\n    assign rsp_valid   = (state == RESPONSE);\\n    assign rsp_program = reply_program;\\n    assign rsp_hit     = reply_hit;\\n    assign rsp_address = shadow_address;\\n    assign rsp_classes = shadow_classes;\\n\\n    always @(posedge clk) begin\\n        case (state)\\n            IDLE: begin\\n                if (req_valid && req_ready) begin\\n                    shadow_address <= req_address;\\n                    shadow_classes <= req_control;\\n                    reply_program  <= req_program;\\n                    state          <= RESPONSE;\\n\\n                    if (req_program) begin\\n                        watch_address   <= req_address;\\n                        watch_mask      <= req_mask;\\n                        watch_control   <= req_control;\\n                        match_ones      <= req_address & ~req_mask;\\n                        match_zeros     <= ~req_address & ~req_mask;\\n                        blocked_classes <= ~req_control;\\n                        reply_hit       <= 1'b0;\\n\\n                        // The checking window ends permanently at the first\\n                        // accepted programming write that disables all classes.\\n                        if (req_control == WORD_ZERO)\\n                            before_disable <= 1'b0;\\n                    end else begin\\n                        reply_hit <=\\n                            ((req_address & match_ones) == match_ones) &&\\n                            ((req_address & match_zeros) == WORD_ZERO) &&\\n                            ((req_control & ~blocked_classes) != WORD_ZERO);\\n                    end\\n                end\\n            end\\n\\n            RESPONSE: begin\\n                // No command can overwrite a response under back-pressure.\\n                if (rsp_valid && rsp_ready)\\n                    state <= IDLE;\\n            end\\n        endcase\\n    end\\n\\n    // Precedence: a reported hit must be justified by the earlier accepted\\n    // probe address and classes recorded in the shadow registers.\\n    always @(*) begin\\n        if (before_disable && (state == RESPONSE) &&\\n            !reply_program && reply_hit)\\n            assert (\\n                (((shadow_address ^ watch_address) & ~watch_mask) == WORD_ZERO) &&\\n                ((shadow_classes & watch_control) != WORD_ZERO)\\n            );\\n    end\\n\\n    // A reported miss must likewise follow an earlier nonqualifying probe.\\n    always @(*) begin\\n        if (before_disable && (state == RESPONSE) &&\\n            !reply_program && !reply_hit)\\n            assert (\\n                (((shadow_address ^ watch_address) & ~watch_mask) != WORD_ZERO) ||\\n                ((shadow_classes & watch_control) == WORD_ZERO)\\n            );\\n    end\\nendmodule\\n\"}",
+    "call": {
+     "usage": {
+      "input": 4285,
+      "output": 12631
+     },
+     "stop": "ok",
+     "seconds": 245.79,
+     "batch_id": null,
+     "custom_id": null
+    },
+    "proof_dir": "initiator_proofs/2026-12-31_22h40m56s_a015/r0"
+   }
+  ],
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 5.956644939999933,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/initiator_proofs/2026-12-31_22h40m56s_a015/r0/with/breakpoint_ternary_reply_prove_ef498b97/job",
+      "log_excerpt": "SBY 22:54:06 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 5..\nSBY 22:54:06 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 5..\nSBY 22:54:06 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 6..\nSBY 22:54:06 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 6..\nSBY 22:54:07 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY 22:54:07 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY 22:54:07 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 8..\nSBY 22:54:07 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 8..\nSBY 22:54:08 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 9..\nSBY 22:54:08 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 9..\nSBY 22:54:08 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 10..\nSBY 22:54:08 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 10..\nSBY 22:54:08 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 11..\nSBY 22:54:08 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 11..\nSBY 22:54:09 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 12..\nSBY 22:54:09 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 12..\nSBY 22:54:09 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 13..\nSBY 22:54:09 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 13..\nSBY 22:54:09 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 14..\nSBY 22:54:09 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 14..\nSBY 22:54:10 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 15..\nSBY 22:54:10 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 15..\nSBY 22:54:10 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 16..\nSBY 22:54:10 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 16..\nSBY 22:54:10 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 17..\nSBY 22:54:10 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 17..\nSBY 22:54:10 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 18..\nSBY 22:54:11 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 18..\nSBY 22:54:11 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 19..\nSBY 22:54:11 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 19..\nSBY 22:54:11 [job] engine_0.basecase: ##   0:00:05  Status: passed\nSBY 22:54:11 [job] engine_0.basecase: finished (returncode=0)\nSBY 22:54:11 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 22:54:11 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:05 (5)\nSBY 22:54:11 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:04 (4)\nSBY 22:54:11 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 22:54:11 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 22:54:11 [job] summary: engine_0 did not produce any traces\nSBY 22:54:11 [job] summary: successful proof by k-induction.\nSBY 22:54:11 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/initiator_proofs/2026-12-31_22h40m56s_a015/r0/with/breakpoint_ternary_reply_prove_ef498b97/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.4659502759999441,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/initiator_proofs/2026-12-31_22h40m56s_a015/r0/with/breakpoint_ternary_reply_cover_9006652d/job",
+      "log_excerpt": "SBY 22:54:12 [job] Removing directory '/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/initiator_proofs/2026-12-31_22h40m56s_a015/r0/with/breakpoint_ternary_reply_cover_9006652d/job'.\nSBY 22:54:12 [job] Copy '/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/initiator_proofs/2026-12-31_22h40m56s_a015/r0/with/breakpoint_ternary_reply_cover_9006652d/breakpoint_ternary_reply.sv' to '/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/initiator_proofs/2026-12-31_22h40m56s_a015/r0/with/breakpoint_ternary_reply_cover_9006652d/job/src/breakpoint_ternary_reply.sv'.\nSBY 22:54:12 [job] engine_0: smtbmc yices\nSBY 22:54:12 [job] base: starting process \"cd job/src; yosys -ql ../model/design.log ../model/design.ys\"\nSBY 22:54:12 [job] base: finished (returncode=0)\nSBY 22:54:12 [job] prep: starting process \"cd job/model; yosys -ql design_prep.log design_prep.ys\"\nSBY 22:54:12 [job] prep: finished (returncode=0)\nSBY 22:54:12 [job] smt2: starting process \"cd job/model; yosys -ql design_smt2.log design_smt2.ys\"\nSBY 22:54:12 [job] smt2: finished (returncode=0)\nSBY 22:54:12 [job] engine_0: starting process \"cd job; yosys-smtbmc -s yices --presat --unroll -c --noprogress -t 20  --append 0 --dump-vcd engine_0/trace%.vcd --dump-yw engine_0/trace%.yw --dump-vlogtb engine_0/trace%_tb.v --dump-smtc engine_0/trace%.smtc model/design_smt2.smt2\"\nSBY 22:54:12 [job] engine_0: ##   0:00:00  Solver: yices\nSBY 22:54:12 [job] engine_0: ##   0:00:00  Checking cover reachability in step 0..\nSBY 22:54:12 [job] engine_0: ##   0:00:00  Checking cover reachability in step 1..\nSBY 22:54:12 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 22:54:12 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at breakpoint_ternary_reply: breakpoint_ternary_reply.sv:136.5-136.81 (_witness_.check_cover_breakpoint_ternary_reply_sv_136_65)\nSBY 22:54:12 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at breakpoint_ternary_reply: breakpoint_ternary_reply.sv:138.5-138.81 (_witness_.check_cover_breakpoint_ternary_reply_sv_138_78)\nSBY 22:54:12 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace0.vcd\nSBY 22:54:12 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace0_tb.v\nSBY 22:54:12 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace0.smtc\nSBY 22:54:12 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace0.yw\nSBY 22:54:12 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 22:54:12 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at breakpoint_ternary_reply: breakpoint_ternary_reply.sv:137.5-137.82 (_witness_.check_cover_breakpoint_ternary_reply_sv_137_71)\nSBY 22:54:12 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at breakpoint_ternary_reply: breakpoint_ternary_reply.sv:139.5-139.82 (_witness_.check_cover_breakpoint_ternary_reply_sv_139_84)\nSBY 22:54:12 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY 22:54:12 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY 22:54:12 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY 22:54:12 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY 22:54:12 [job] engine_0: ##   0:00:00  Status: passed\nSBY 22:54:12 [job] engine_0: finished (returncode=0)\nSBY 22:54:12 [job] engine_0: Status returned by engine: pass\nSBY 22:54:12 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 22:54:12 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 22:54:12 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY 22:54:12 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 22:54:12 [job] summary:   reached cover statement breakpoint_ternary_reply._witness_.check_cover_breakpoint_ternary_reply_sv_136_65 at breakpoint_ternary_reply.sv:136.5-136.81 step 2\nSBY 22:54:12 [job] summary:   reached cover statement breakpoint_ternary_reply._witness_.check_cover_breakpoint_ternary_reply_sv_138_78 at breakpoint_ternary_reply.sv:138.5-138.81 step 2\nSBY 22:54:12 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 22:54:12 [job] summary:   reached cover statement breakpoint_ternary_reply._witness_.check_cover_breakpoint_ternary_reply_sv_137_71 at breakpoint_ternary_reply.sv:137.5-137.82 step 2\nSBY 22:54:12 [job] summary:   reached cover statement breakpoint_ternary_reply._witness_.check_cover_breakpoint_ternary_reply_sv_139_84 at breakpoint_ternary_reply.sv:139.5-139.82 step 2\nSBY 22:54:12 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/initiator_proofs/2026-12-31_22h40m56s_a015/r0/with/breakpoint_ternary_reply_cover_9006652d/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/initiator_proofs/2026-12-31_22h40m56s_a015/r0/with/breakpoint_ternary_reply_cover_9006652d/job/engine_0/trace1.vcd"
+      ],
+      "reached_covers": [
+       "before_disable && (state == RESPONSE) && !reply_program && reply_hit",
+       "before_disable && (state == RESPONSE) && !reply_program && !reply_hit",
+       "before_disable && (state == RESPONSE) && !reply_program && reply_hit",
+       "before_disable && (state == RESPONSE) && !reply_program && !reply_hit"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    before_disable = 1\n    blocked_classes = 64'hfffffffffffffffe\n    clk = 1\n    match_ones = 64'h0000000000000000\n    match_zeros = 64'hffffffffffffffff\n    reply_hit = 0\n    reply_program = 0\n    req_address = 64'h0000000000000000\n    req_control = 64'h0000000000000001\n    req_mask = 64'h0000000000000000\n    req_program = 0\n    req_ready = 1\n    req_valid = 1\n    rsp_address = 64'h0000000000000000\n    rsp_classes = 64'h0000000000000000\n    rsp_hit = 0\n    rsp_program = 0\n    rsp_ready = 0\n    rsp_valid = 0\n    shadow_address = 64'h0000000000000000\n    shadow_classes = 64'h0000000000000000\n    state = 0\n  At cover reached (step 3):\n    before_disable = 1\n    blocked_classes = 64'hfffffffffffffffe\n    clk = 1\n    match_ones = 64'h0000000000000000\n    match_zeros = 64'hffffffffffffffff\n    reply_hit = 1\n    reply_program = 0\n    req_address = 64'h0000000000000000\n    req_control = 64'h0000000000000000\n    req_mask = 64'h0000000000000000\n    req_program = 0\n    req_ready = 0\n    req_valid = 0\n    rsp_address = 64'h0000000000000000\n    rsp_classes = 64'h0000000000000001\n    rsp_hit = 1\n    rsp_program = 0\n    rsp_ready = 0\n    rsp_valid = 1\n    shadow_address = 64'h0000000000000000\n    shadow_classes = 64'h0000000000000001\n    state = 1",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/initiator_proofs/2026-12-31_22h40m56s_a015/r0/with/breakpoint_ternary_reply_cover_9006652d/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 1,
+    "reason": "prove run hit sby timeout (300s)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 301.5025060070001,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/initiator_proofs/2026-12-31_22h40m56s_a015/r0/without/breakpoint_ternary_reply_prove_c1967669/job",
+      "log_excerpt": "SBY 22:54:13 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY 22:54:13 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY 22:54:13 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY 22:54:13 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY 22:54:13 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY 22:54:13 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 22:54:13 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 22:54:13 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 22:54:13 [job] engine_0.induction: ##   0:00:00  Assert failed in breakpoint_ternary_reply: breakpoint_ternary_reply.sv:123.13-126.14 (_witness_.check_assert_breakpoint_ternary_reply_sv_123_43)\nSBY 22:54:13 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 22:54:13 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 22:54:13 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 22:54:13 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 22:54:13 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 5..\nSBY 22:54:13 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 5..\nSBY 22:54:13 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY 22:54:13 [job] engine_0.induction: finished (returncode=1)\nSBY 22:54:13 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 22:54:14 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 6..\nSBY 22:54:14 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 6..\nSBY 22:54:17 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 7..\nSBY 22:54:17 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 7..\nSBY 22:54:24 [job] engine_0.basecase: ##   0:00:11  Checking assumptions in step 8..\nSBY 22:54:24 [job] engine_0.basecase: ##   0:00:11  Checking assertions in step 8..\nSBY 22:54:44 [job] engine_0.basecase: ##   0:00:31  Checking assumptions in step 9..\nSBY 22:54:44 [job] engine_0.basecase: ##   0:00:31  Checking assertions in step 9..\nSBY 22:55:30 [job] engine_0.basecase: ##   0:01:17  Checking assumptions in step 10..\nSBY 22:55:30 [job] engine_0.basecase: ##   0:01:17  Checking assertions in step 10..\nSBY 22:56:30 [job] engine_0.basecase: ##   0:02:17  waiting for solver (1 minute)\nSBY 22:57:10 [job] engine_0.basecase: ##   0:02:57  Checking assumptions in step 11..\nSBY 22:57:10 [job] engine_0.basecase: ##   0:02:57  Checking assertions in step 11..\nSBY 22:58:10 [job] engine_0.basecase: ##   0:03:57  waiting for solver (1 minute)\nSBY 22:59:14 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY 22:59:14 [job] engine_0.basecase: terminating process\nSBY 22:59:14 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY 22:59:14 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 22:59:14 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 22:59:14 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 22:59:14 [job] summary:   failed assertion breakpoint_ternary_reply._witness_.check_assert_breakpoint_ternary_reply_sv_123_43 at breakpoint_ternary_reply.sv:123.13-126.14\nSBY 22:59:14 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/initiator_proofs/2026-12-31_22h40m56s_a015/r0/without/breakpoint_ternary_reply_prove_c1967669/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": "sby",
+      "notes": [
+       "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       123
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    before_disable = 1\n    blocked_classes = 64'hffffffffffffffff\n    clk = 1\n    match_ones = 64'h0000000000000000\n    match_zeros = 64'h0000000000000000\n    reply_hit = 0\n    reply_program = 0\n    req_address = 64'h0000000000000000\n    req_control = 64'h0000000000000000\n    req_mask = 64'h0000000000000000\n    req_program = 0\n    req_ready = 1\n    req_valid = 0\n    rsp_address = 64'h0000000000000000\n    rsp_classes = 64'hffeffffffffffffe\n    rsp_hit = 0\n    rsp_program = 0\n    rsp_ready = 0\n    rsp_valid = 0\n    shadow_address = 64'h0000000000000000\n    shadow_classes = 64'hffeffffffffffffe\n    state = 0\n    watch_address = 64'h0000000000000000\n    watch_control = 64'h0010000000000001\n    watch_mask = 64'h0000000000004000\n  At failure (step 21):\n    before_disable = 1\n    blocked_classes = 64'hffffffffffffffff\n    clk = 1\n    match_ones = 64'h0000000000000000\n    match_zeros = 64'h0000000000000000\n    reply_hit = 0\n    reply_program = 0\n    req_address = 64'h0000000000000000\n    req_control = 64'h0000000000000000\n    req_mask = 64'h0000000000000000\n    req_program = 0\n    req_ready = 0\n    req_valid = 0\n    rsp_address = 64'h0000000000000000\n    rsp_classes = 64'hffffffffffffffff\n    rsp_hit = 0\n    rsp_program = 0\n    rsp_ready = 0\n    rsp_valid = 1\n    shadow_address = 64'h0000000000000000\n    shadow_classes = 64'hffffffffffffffff\n    state = 1\n    watch_address = 64'h0000000000000000\n    watch_control = 64'h0010000000000001\n    watch_mask = 64'h0000000000004000",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/initiator_proofs/2026-12-31_22h40m56s_a015/r0/without/breakpoint_ternary_reply_prove_c1967669/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "grade_wall_s": 308.17,
+  "repair_attempts": 0,
+  "freeze_check": {
+   "result": "moves",
+   "moved": 1588,
+   "still": 0,
+   "last_move": 1999,
+   "quiet": {
+    "bursts": [
+     1,
+     2,
+     4
+    ],
+    "stuck": false
+   },
+   "channels": [
+    {
+     "name": "req",
+     "valid": "req_valid",
+     "ready": "req_ready",
+     "side": "in"
+    },
+    {
+     "name": "rsp",
+     "valid": "rsp_valid",
+     "ready": "rsp_ready",
+     "side": "out"
+    }
+   ]
+  },
+  "raw_json": "{\"sanity_covers\": [\"before_disable && (state == RESPONSE) && !reply_program && reply_hit\", \"before_disable && (state == RESPONSE) && !reply_program && !reply_hit\"], \"cti_explanation\": \"In IDLE both assertions hold vacuously, but all three compiled comparator fields violate R; holding req_valid and rsp_ready low preserves this state indefinitely. Accepting a probe with address 1 and classes 2 produces a spurious hit and breaks the first assertion, while accepting address 0 and classes 1 instead produces a spurious miss and breaks the second.\", \"cti_state\": [{\"signal\": \"state\", \"value\": \"IDLE\"}, {\"signal\": \"before_disable\", \"value\": \"1'b1\"}, {\"signal\": \"watch_address\", \"value\": \"64'h0000000000000000\"}, {\"signal\": \"watch_mask\", \"value\": \"64'h0000000000000000\"}, {\"signal\": \"watch_control\", \"value\": \"64'h0000000000000001\"}, {\"signal\": \"match_ones\", \"value\": \"64'h0000000000000001\"}, {\"signal\": \"match_zeros\", \"value\": \"64'hfffffffffffffffe\"}, {\"signal\": \"blocked_classes\", \"value\": \"64'hfffffffffffffffd\"}, {\"signal\": \"shadow_address\", \"value\": \"64'h0000000000000000\"}, {\"signal\": \"shadow_classes\", \"value\": \"64'h0000000000000001\"}, {\"signal\": \"reply_program\", \"value\": \"1'b0\"}, {\"signal\": \"reply_hit\", \"value\": \"1'b0\"}], \"antecedents\": [\"before_disable && (state == RESPONSE) && !reply_program && reply_hit\", \"before_disable && (state == RESPONSE) && !reply_program && !reply_hit\"], \"invariants\": [\"match_ones == (watch_address & ~watch_mask)\", \"match_zeros == (~watch_address & ~watch_mask)\", \"blocked_classes == ~watch_control\"], \"top_module\": \"breakpoint_ternary_reply\", \"clock\": \"clk\", \"verilog\": \"module breakpoint_ternary_reply #(\\n    parameter integer WORD_W = 64\\n) (\\n    input  wire                  clk,\\n    input  wire                  req_valid,\\n    output wire                  req_ready,\\n    input  wire                  req_program,\\n    input  wire [WORD_W-1:0]     req_address,\\n    input  wire [WORD_W-1:0]     req_mask,\\n    input  wire [WORD_W-1:0]     req_control,\\n    output wire                  rsp_valid,\\n    input  wire                  rsp_ready,\\n    output wire                  rsp_program,\\n    output wire                  rsp_hit,\\n    output wire [WORD_W-1:0]     rsp_address,\\n    output wire [WORD_W-1:0]     rsp_classes\\n);\\n    localparam [WORD_W-1:0] WORD_ZERO = {WORD_W{1'b0}};\\n    localparam [WORD_W-1:0] WORD_ALL  = {WORD_W{1'b1}};\\n    localparam [WORD_W-1:0] CLASS_ZERO = {{(WORD_W-1){1'b0}}, 1'b1};\\n\\n    typedef enum logic [0:0] {\\n        IDLE     = 1'b0,\\n        RESPONSE = 1'b1\\n    } state_t;\\n    state_t state;\\n\\n    reg [WORD_W-1:0] watch_address;\\n    reg [WORD_W-1:0] watch_mask;\\n    reg [WORD_W-1:0] watch_control;\\n    reg [WORD_W-1:0] match_ones;\\n    reg [WORD_W-1:0] match_zeros;\\n    reg [WORD_W-1:0] blocked_classes;\\n\\n    reg [WORD_W-1:0] shadow_address;\\n    reg [WORD_W-1:0] shadow_classes;\\n    reg reply_program;\\n    reg reply_hit;\\n    reg before_disable;\\n\\n    initial begin\\n        state           = IDLE;\\n        watch_address   = WORD_ZERO;\\n        watch_mask      = WORD_ZERO;\\n        watch_control   = CLASS_ZERO;\\n        match_ones      = WORD_ZERO;\\n        match_zeros     = WORD_ALL;\\n        blocked_classes = ~CLASS_ZERO;\\n        shadow_address  = WORD_ZERO;\\n        shadow_classes  = WORD_ZERO;\\n        reply_program   = 1'b0;\\n        reply_hit       = 1'b0;\\n        before_disable  = 1'b1;\\n    end\\n\\n    // One programmed breakpoint and one outstanding response.\\n    // Mask bits set to one are address wildcards.\\n    // A programming request supplies the allowed access-class bitmap.\\n    // A probe supplies its access-class bitmap in req_control; any overlap\\n    // with the allowed bitmap qualifies. req_mask is unused for probes.\\n    // Every accepted command, including a programming write, gets a response.\\n    assign req_ready   = (state == IDLE);\\n    assign rsp_valid   = (state == RESPONSE);\\n    assign rsp_program = reply_program;\\n    assign rsp_hit     = reply_hit;\\n    assign rsp_address = shadow_address;\\n    assign rsp_classes = shadow_classes;\\n\\n    always @(posedge clk) begin\\n        case (state)\\n            IDLE: begin\\n                if (req_valid && req_ready) begin\\n                    shadow_address <= req_address;\\n                    shadow_classes <= req_control;\\n                    reply_program  <= req_program;\\n                    state          <= RESPONSE;\\n\\n                    if (req_program) begin\\n                        watch_address   <= req_address;\\n                        watch_mask      <= req_mask;\\n                        watch_control   <= req_control;\\n                        match_ones      <= req_address & ~req_mask;\\n                        match_zeros     <= ~req_address & ~req_mask;\\n                        blocked_classes <= ~req_control;\\n                        reply_hit       <= 1'b0;\\n\\n                        // The checking window ends permanently at the first\\n                        // accepted programming write that disables all classes.\\n                        if (req_control == WORD_ZERO)\\n                            before_disable <= 1'b0;\\n                    end else begin\\n                        reply_hit <=\\n                            ((req_address & match_ones) == match_ones) &&\\n                            ((req_address & match_zeros) == WORD_ZERO) &&\\n                            ((req_control & ~blocked_classes) != WORD_ZERO);\\n                    end\\n                end\\n            end\\n\\n            RESPONSE: begin\\n                // No command can overwrite a response under back-pressure.\\n                if (rsp_valid && rsp_ready)\\n                    state <= IDLE;\\n            end\\n        endcase\\n    end\\n\\n    // Precedence: a reported hit must be justified by the earlier accepted\\n    // probe address and classes recorded in the shadow registers.\\n    always @(*) begin\\n        if (before_disable && (state == RESPONSE) &&\\n            !reply_program && reply_hit)\\n            assert (\\n                (((shadow_address ^ watch_address) & ~watch_mask) == WORD_ZERO) &&\\n                ((shadow_classes & watch_control) != WORD_ZERO)\\n            );\\n    end\\n\\n    // A reported miss must likewise follow an earlier nonqualifying probe.\\n    always @(*) begin\\n        if (before_disable && (state == RESPONSE) &&\\n            !reply_program && !reply_hit)\\n            assert (\\n                (((shadow_address ^ watch_address) & ~watch_mask) != WORD_ZERO) ||\\n                ((shadow_classes & watch_control) == WORD_ZERO)\\n            );\\n    end\\nendmodule\\n\"}"
+ },
+ "label": {
+  "key": "2027-01-01_run2_d0_013",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 2401,
+   "output": 147
+  },
+  "stop": "ok",
+  "reason": "good",
+  "concern": "Response back-pressure safely blocks new requests; lines 87\u201390 permanently stop checking after all classes are disabled, but do not stop the hardware from operating.",
+  "stored_data_facts": true,
+  "parent_key": null
+ },
+ "kinds": [
+  "Breakpoint comparator unit: Compares instruction or data addresses against programmed watch values, keeping address, mask, and control registers."
+ ],
+ "parents": [],
+ "closest": {
+  "id": "before_1931_p0_129",
+  "verilog": "module scl_stretch_handler #(\n    parameter integer DATA_WIDTH = 8,\n    parameter [DATA_WIDTH-1:0] MAX_STRETCH = 8'd8\n) (\n    input  wire clk,\n    input  wire sample_valid,\n    output wire sample_ready,\n    input  wire sample_scl_high,\n    input  wire [DATA_WIDTH-1:0] sample_limit,\n    output wire report_valid,\n    input  wire report_ready,\n    output wire [DATA_WIDTH-1:0] report_duration,\n    output wire scl_release,\n    output wire hold_high_phase\n);\n    localparam [DATA_WIDTH-1:0] ZERO = {DATA_WIDTH{1'b0}};\n    localparam [DATA_WIDTH-1:0] ONE = {{(DATA_WIDTH-1){1'b0}}, 1'b1};\n\n    typedef enum logic [1:0] {\n        IDLE    = 2'b00,\n        STRETCH = 2'b01,\n        REPORT  = 2'b10\n    } state_t;\n\n    state_t state;\n    reg stretching_active;\n    reg [DATA_WIDTH-1:0] stretch_duration;\n    reg [DATA_WIDTH-1:0] stretch_limit;\n\n    wire [DATA_WIDTH-1:0] accepted_limit;\n    assign accepted_limit = (sample_limit > MAX_STRETCH)\n                          ? MAX_STRETCH : sample_limit;\n    assign sample_ready = (state == IDLE) || (state == STRETCH);\n    assign report_valid = (state == REPORT);\n    assign report_duration = stretch_duration;\n    assign scl_release = (state == STRETCH) || (state == REPORT);\n    assign hold_high_phase = stretching_active;\n\n    initial begin\n        state = IDLE;\n        stretching_active = 1'b0;\n        stretch_duration = ZERO;\n        stretch_limit = MAX_STRETCH;\n    end\n\n    // The first accepted sample starts a high phase and supplies its limit.\n    // Further accepted samples are duration ticks while waiting for SCL.\n    // With sample_valid and report_ready low, every register holds.\n    always @(posedge clk) begin\n        case (state)\n            IDLE: begin\n                if (sample_valid && sample_ready) begin\n                    stretch_duration <= ZERO;\n                    stretch_limit <= accepted_limit;\n                    if (sample_scl_high) begin\n                        state <= REPORT;\n                        stretching_active <= 1'b0;\n                    end else begin\n                        state <= STRETCH;\n                        stretching_active <= 1'b1;\n                    end\n                end\n            end\n\n            STRETCH: begin\n                if (sample_valid && sample_ready) begin\n                    if (sample_scl_high) begin\n                        state <= REPORT;\n                        stretching_active <= 1'b0;\n                    end else if (stretch_duration < stretch_limit) begin\n                        stretch_duration <= stretch_duration + ONE;\n                        if ((stretch_duration + ONE) == stretch_limit) begin\n                            state <= REPORT;\n                            stretching_active <= 1'b0;\n                        end\n                    end else begin\n                        // The configured allowance is already exhausted.\n                        state <= REPORT;\n                        stretching_active <= 1'b0;\n                    end\n                end\n            end\n\n            REPORT: begin\n                // Keep valid and duration steady under back-pressure.\n                if (report_valid && report_ready)\n                    state <= IDLE;\n            end\n\n            default: begin\n                // Unused encodings hold; the supplied relation excludes them.\n            end\n        endcase\n    end\n\n    // Every newly available duration report is globally bounded.\n    always @(posedge clk)\n        if ($rose(report_valid))\n            assert (stretch_duration <= MAX_STRETCH);\nendmodule"
+ },
+ "closest_logic": [
+  {
+   "id": "2026-12-31_run1_d0_016",
+   "verilog": "module regional_congestion_monitor #(\n    parameter integer PORTS = 24,\n    parameter integer WORD_W = 16\n) (\n    input  wire                         clk,\n    input  wire                         in_valid,\n    output wire                         in_ready,\n    input  wire [WORD_W-1:0]            local_occupancy,\n    input  wire [PORTS*WORD_W-1:0]      neighbor_congestion,\n    output wire                         out_valid,\n    input  wire                         out_ready,\n    output wire [PORTS*WORD_W-1:0]      out_metric,\n    output wire [PORTS*WORD_W-1:0]      out_headroom\n);\n    localparam logic [WORD_W-1:0] HALF_CAPACITY =\n        {1'b1, {(WORD_W-1){1'b0}}};\n\n    typedef enum logic [0:0] {\n        IDLE   = 1'b0,\n        REPORT = 1'b1\n    } state_t;\n\n    state_t state;\n    logic [PORTS*WORD_W-1:0] filtered;\n    logic [PORTS*WORD_W-1:0] headroom;\n    logic pv;\n\n    wire [PORTS*WORD_W-1:0] next_filtered;\n    wire [PORTS*WORD_W-1:0] next_headroom;\n    wire proposal_congested;\n    wire proposal_spacious;\n\n    initial begin\n        state    = IDLE;\n        filtered = {PORTS*WORD_W{1'b0}};\n        headroom = {PORTS*WORD_W{1'b1}};\n        pv       = 1'b0;\n    end\n\n    assign in_ready     = (state == IDLE);\n    assign out_valid    = (state == REPORT);\n    assign out_metric   = filtered;\n    assign out_headroom = headroom;\n\n    genvar p;\n    generate\n        for (p = 0; p < PORTS; p = p + 1) begin : direction_filter\n            wire [WORD_W:0] regional_sum;\n            wire [WORD_W-1:0] regional_load;\n            wire [WORD_W-1:0] regional_free;\n            wire [WORD_W:0] load_filter_sum;\n            wire [WORD_W:0] free_filter_sum;\n\n            // Aggregate this region's occupancy with its directional neighbor.\n            assign regional_sum =\n                {1'b0, local_occupancy} +\n                {1'b0, neighbor_congestion[p*WORD_W +: WORD_W]};\n            assign regional_load = regional_sum[WORD_W:1];\n            assign regional_free = ~regional_load;\n\n            // Congestion rounds down; available capacity rounds up.\n            assign load_filter_sum =\n                {1'b0, filtered[p*WORD_W +: WORD_W]} +\n                {1'b0, regional_load};\n            assign free_filter_sum =\n                {1'b0, headroom[p*WORD_W +: WORD_W]} +\n                {1'b0, regional_free} +\n                {{WORD_W{1'b0}}, 1'b1};\n\n            assign next_filtered[p*WORD_W +: WORD_W] =\n                load_filter_sum[WORD_W:1];\n            assign next_headroom[p*WORD_W +: WORD_W] =\n                free_filter_sum[WORD_W:1];\n        end\n    endgenerate\n\n    assign proposal_congested =\n        next_filtered[WORD_W-1:0] >= HALF_CAPACITY;\n    assign proposal_spacious =\n        next_headroom[WORD_W-1:0] >= HALF_CAPACITY;\n\n    always @(posedge clk) begin\n        // No state changes when both interface-driving inputs are low.\n        // Any accepted input necessarily establishes valid history.\n        if (in_valid || out_ready)\n            pv <= 1'b1;\n\n        case (state)\n            IDLE: begin\n                if (in_valid && in_ready) begin\n                    filtered <= next_filtered;\n                    headroom <= next_headroom;\n                    state <= REPORT;\n                end\n            end\n            REPORT: begin\n                if (out_valid && out_ready)\n                    state <= IDLE;\n            end\n        endcase\n    end\n\n    // An accepted port-zero report must not have proposed both classifications.\n    always @(posedge clk) begin\n        if (pv && $past(in_valid && in_ready))\n            assert (!($past(proposal_congested) &&\n                      $past(proposal_spacious)));\n    end\nendmodule",
+   "top_module": "regional_congestion_monitor"
+  }
+ ]
+}

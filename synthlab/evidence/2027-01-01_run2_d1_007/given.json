@@ -1,0 +1,534 @@
+{
+ "row": {
+  "id": "2027-01-01_run2_d1_007",
+  "generation": 1,
+  "parent": "2027-01-01_run2_d0_017",
+  "parent2": null,
+  "source_extension_id": "2026-12-31_23h53m59s_t015",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "added": "Add a four-entry response-queue submodule containing reciprocal and completion-ticket arrays, read/write pointers, an occupancy count, and a cumulative retired-response counter. Its input readiness gates clearing the existing pending register; its output drives resp_valid and resp_reciprocal.",
+  "content_hash": "2d079f35ff5eb0b3969eff0b9bd23158c95ed712014095aa89cb1802f07a6601",
+  "top_module": "cache_weight_reciprocal",
+  "clock": "clk",
+  "antecedents": [
+   "phase == 32'd0"
+  ],
+  "sanity_covers": [
+   "active && (phase == 32'd0) && (iteration == 32'd1)",
+   "pending && (completed_requests == 32'd1) && (resp_reciprocal != 32'd0)"
+  ],
+  "verilog": "module reciprocal_response_queue #(\n    parameter DEPTH = 4,\n    parameter PTR_W = $clog2(DEPTH),\n    parameter COUNT_W = $clog2(DEPTH + 1)\n) (\n    input wire clk, rst_n, ce,\n    input wire in_valid,\n    output wire in_ready,\n    input wire [31:0] in_data, in_ticket,\n    output wire out_valid,\n    input wire out_ready,\n    output wire [31:0] out_data, out_ticket,\n    output reg [COUNT_W-1:0] count,\n    output reg [PTR_W-1:0] rd_ptr, wr_ptr,\n    output reg [31:0] retired,\n    output reg [DEPTH*32-1:0] tickets\n);\n    reg [31:0] data [0:DEPTH-1];\n    reg [31:0] ticket [0:DEPTH-1];\n    wire push, pop;\n    integer i, j;\n    assign in_ready = rst_n && ce && (count < DEPTH);\n    assign out_valid = ce && (count != 0);\n    assign out_data = data[rd_ptr];\n    assign out_ticket = ticket[rd_ptr];\n    assign push = in_valid && in_ready;\n    assign pop = out_valid && out_ready;\n    always @(*) begin\n        for (j = 0; j < DEPTH; j = j + 1)\n            tickets[32*j +: 32] = ticket[j];\n    end\n    initial begin\n        count = {COUNT_W{1'b0}};\n        rd_ptr = {PTR_W{1'b0}};\n        wr_ptr = {PTR_W{1'b0}};\n        retired = 32'd0;\n        for (i = 0; i < DEPTH; i = i + 1) begin\n            data[i] = 32'd0;\n            ticket[i] = 32'd0;\n        end\n    end\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            count <= {COUNT_W{1'b0}};\n            rd_ptr <= {PTR_W{1'b0}};\n            wr_ptr <= {PTR_W{1'b0}};\n            retired <= 32'd0;\n            for (i = 0; i < DEPTH; i = i + 1) begin\n                data[i] <= 32'd0;\n                ticket[i] <= 32'd0;\n            end\n        end else if (ce) begin\n            case ({push, pop})\n                2'b10: count <= count + 1'b1;\n                2'b01: count <= count - 1'b1;\n                default: count <= count;\n            endcase\n            if (push) begin\n                data[wr_ptr] <= in_data;\n                ticket[wr_ptr] <= in_ticket;\n                wr_ptr <= (wr_ptr == DEPTH - 1) ?\n                          {PTR_W{1'b0}} : wr_ptr + 1'b1;\n            end\n            if (pop) begin\n                rd_ptr <= (rd_ptr == DEPTH - 1) ?\n                          {PTR_W{1'b0}} : rd_ptr + 1'b1;\n                retired <= retired + 32'd1;\n            end\n        end\n    end\nendmodule\n\nmodule cache_weight_reciprocal #(\n    parameter [31:0] ITERATIONS = 32'd4,\n    parameter RESPONSE_DEPTH = 4\n) (\n    input  wire        clk,\n    input  wire        rst_n,\n    input  wire        ce,\n    input  wire        req_valid,\n    output wire        req_ready,\n    input  wire [31:0] req_x,\n    input  wire [31:0] req_seed,\n    output wire        resp_valid,\n    input  wire        resp_ready,\n    output reg  [31:0] resp_reciprocal,\n    output reg  [31:0] completed_requests,\n    output wire [31:0] monitor_ops,\n    output wire [31:0] monitor_multiplies,\n    output wire [31:0] response_ticket,\n    output wire [31:0] retired_requests,\n    output wire [$clog2(RESPONSE_DEPTH+1)-1:0] buffered_responses\n);\n    // Reciprocal refinement for cache-service weighting.\n    // ITERATIONS must be at least one. Requests supply a Q2.30 operand\n    // and an initial Q2.30 reciprocal estimate. Each iteration computes\n    // y_next = y * (2 - x*y), truncating each product back to 32 bits.\n    // Arithmetic is defined for every input encoding; no accuracy claim\n    // is made for operands or seeds outside the useful numerical range.\n    reg active;\n    reg pending;\n    reg [31:0] phase;\n    reg [31:0] iteration;\n    reg [31:0] x_reg;\n    reg [31:0] estimate;\n    reg [31:0] xy_scaled;\n    reg [31:0] correction;\n\n    // Cumulative hardware-work telemetry, modulo 2^32.\n    reg [31:0] mul_steps;\n    reg [31:0] corr_steps;\n    reg [31:0] update_steps;\n    reg [31:0] finish_reciprocal;\n    wire fifo_ready;\n    wire [31:0] queued_reciprocal;\n    wire [$clog2(RESPONSE_DEPTH)-1:0] fifo_rd, fifo_wr;\n    wire [RESPONSE_DEPTH*32-1:0] fifo_tickets;\n\n    reciprocal_response_queue #(.DEPTH(RESPONSE_DEPTH)) response_queue (\n        .clk(clk), .rst_n(rst_n), .ce(ce),\n        .in_valid(pending), .in_ready(fifo_ready),\n        .in_data(finish_reciprocal), .in_ticket(completed_requests),\n        .out_valid(resp_valid), .out_ready(resp_ready),\n        .out_data(queued_reciprocal), .out_ticket(response_ticket),\n        .count(buffered_responses), .rd_ptr(fifo_rd), .wr_ptr(fifo_wr),\n        .retired(retired_requests), .tickets(fifo_tickets)\n    );\n    always @(*) begin\n        resp_reciprocal = queued_reciprocal;\n    end\n\n    // Only combinational products are double-width; all stored words\n    // and counters are 32 bits.\n    wire [63:0] xy_full;\n    wire [63:0] refine_full;\n    assign xy_full = x_reg * estimate;\n    assign refine_full = estimate * correction;\n\n    assign req_ready = rst_n && ce && !active && !pending;\n    // Qualifying valid with ce prevents a transfer while state is frozen.\n    // It is independent of the receiver's readiness.\n    assign monitor_ops = mul_steps + corr_steps + update_steps;\n    assign monitor_multiplies = mul_steps + update_steps;\n\n    initial begin\n        active = 1'b0;\n        pending = 1'b0;\n        phase = 32'd0;\n        iteration = 32'd0;\n        x_reg = 32'd0;\n        estimate = 32'd0;\n        xy_scaled = 32'd0;\n        correction = 32'd0;\n        finish_reciprocal = 32'd0;\n        completed_requests = 32'd0;\n        mul_steps = 32'd0;\n        corr_steps = 32'd0;\n        update_steps = 32'd0;\n    end\n\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            active <= 1'b0;\n            pending <= 1'b0;\n            phase <= 32'd0;\n            iteration <= 32'd0;\n            x_reg <= 32'd0;\n            estimate <= 32'd0;\n            xy_scaled <= 32'd0;\n            correction <= 32'd0;\n            finish_reciprocal <= 32'd0;\n            completed_requests <= 32'd0;\n            mul_steps <= 32'd0;\n            corr_steps <= 32'd0;\n            update_steps <= 32'd0;\n        end else if (ce) begin\n            if (pending && fifo_ready)\n                pending <= 1'b0;\n\n            if (!active) begin\n                if (req_valid && req_ready) begin\n                    x_reg <= req_x;\n                    estimate <= req_seed;\n                    iteration <= 32'd0;\n                    phase <= 32'd0;\n                    active <= 1'b1;\n                end\n            end else begin\n                case (phase)\n                    32'd0: begin\n                        xy_scaled <= xy_full[61:30];\n                        mul_steps <= mul_steps + 32'd1;\n                        phase <= 32'd1;\n                    end\n                    32'd1: begin\n                        correction <= 32'h80000000 - xy_scaled;\n                        corr_steps <= corr_steps + 32'd1;\n                        phase <= 32'd2;\n                    end\n                    32'd2: begin\n                        estimate <= refine_full[61:30];\n                        update_steps <= update_steps + 32'd1;\n                        phase <= 32'd0;\n                        if (iteration == ITERATIONS - 32'd1) begin\n                            iteration <= 32'd0;\n                            completed_requests <= completed_requests + 32'd1;\n                            finish_reciprocal <= refine_full[61:30];\n                            pending <= 1'b1;\n                            active <= 1'b0;\n                        end else begin\n                            iteration <= iteration + 32'd1;\n                        end\n                    end\n                    default: begin\n                        // Unreachable from initialization or reset.\n                    end\n                endcase\n            end\n        end\n    end\n\n    always @(posedge clk) begin\n        if (resp_valid) begin\n            assert (response_ticket == retired_requests + 32'd1);\n        end\n    end\n\n    // Between refinement iterations, each completed iteration accounts\n    // for three micro-operations, of which two are multiplications.\n    // Both equalities use 32-bit modular arithmetic.\n    always @(posedge clk) begin\n        if (phase == 32'd0) begin\n            assert (monitor_ops ==\n                    32'd3 * ((ITERATIONS * completed_requests) + iteration));\n            assert (monitor_multiplies ==\n                    32'd2 * ((ITERATIONS * completed_requests) + iteration));\n        end\n    end\nendmodule",
+  "property": [
+   "response_ticket == retired_requests + 32'd1",
+   "monitor_ops ==\n                    32'd3 * ((ITERATIONS * completed_requests) + iteration)",
+   "monitor_multiplies ==\n                    32'd2 * ((ITERATIONS * completed_requests) + iteration)"
+  ],
+  "invariants": [
+   "mul_steps == corr_steps + ((phase == 32'd1) ? 32'd1 : 32'd0)",
+   "corr_steps == update_steps + ((phase == 32'd2) ? 32'd1 : 32'd0)",
+   "update_steps == (ITERATIONS * completed_requests) + iteration",
+   "phase <= 32'd2",
+   "iteration < ITERATIONS",
+   "active || ((phase == 32'd0) && (iteration == 32'd0))",
+   "!pending || !active",
+   "buffered_responses <= 3'd4",
+   "fifo_wr == (({1'b0, fifo_rd} + buffered_responses) & 3'd3)",
+   "completed_requests == retired_requests + {29'd0, buffered_responses} + (pending ? 32'd1 : 32'd0)",
+   "!(((0 - {30'd0, fifo_rd}) & 32'd3) < {29'd0, buffered_responses}) || (fifo_tickets[32*0 +: 32] == retired_requests + ((0 - {30'd0, fifo_rd}) & 32'd3) + 32'd1)",
+   "!(((1 - {30'd0, fifo_rd}) & 32'd3) < {29'd0, buffered_responses}) || (fifo_tickets[32*1 +: 32] == retired_requests + ((1 - {30'd0, fifo_rd}) & 32'd3) + 32'd1)",
+   "!(((2 - {30'd0, fifo_rd}) & 32'd3) < {29'd0, buffered_responses}) || (fifo_tickets[32*2 +: 32] == retired_requests + ((2 - {30'd0, fifo_rd}) & 32'd3) + 32'd1)",
+   "!(((3 - {30'd0, fifo_rd}) & 32'd3) < {29'd0, buffered_responses}) || (fifo_tickets[32*3 +: 32] == retired_requests + ((3 - {30'd0, fifo_rd}) & 32'd3) + 32'd1)"
+  ],
+  "metrics": {
+   "state_bits": 620,
+   "coi_ratio": 0.176,
+   "pdr_wall_s": 121.33301248800035,
+   "engine_alone": "timed_out",
+   "without_main_s": 4.860820381999474,
+   "clause_count": 14,
+   "invariant_templates": [
+    "id == id + ( ( id == N ) ? N : N )",
+    "id == id + ( ( id == N ) ? N : N )",
+    "id == ( id * id ) + id",
+    "id <= N",
+    "id < id",
+    "id || ( ( id == N ) && ( id == N ) )",
+    "! id || ! id",
+    "id <= N",
+    "id == ( ( id + id ) & N )",
+    "id == id + id + ( id ? N : N )",
+    "! ( ( ( N - id ) & N ) < id ) || ( id [ N * N + : N ] == id + ( ( N - id ) & N ) + N )",
+    "! ( ( ( N - id ) & N ) < id ) || ( id [ N * N + : N ] == id + ( ( N - id ) & N ) + N )",
+    "! ( ( ( N - id ) & N ) < id ) || ( id [ N * N + : N ] == id + ( ( N - id ) & N ) + N )",
+    "! ( ( ( N - id ) & N ) < id ) || ( id [ N * N + : N ] == id + ( ( N - id ) & N ) + N )"
+   ]
+  },
+  "invariants_compact": [
+   "mul_steps == corr_steps + ((phase == 32'd1) ? 32'd1 : 32'd0)",
+   "corr_steps == update_steps + ((phase == 32'd2) ? 32'd1 : 32'd0)",
+   "update_steps == (ITERATIONS * completed_requests) + iteration",
+   "phase <= 32'd2",
+   "iteration < ITERATIONS",
+   "active || ((phase == 32'd0) && (iteration == 32'd0))",
+   "!pending || !active",
+   "buffered_responses <= 3'd4",
+   "fifo_wr == (({1'b0, fifo_rd} + buffered_responses) & 3'd3)",
+   "completed_requests == retired_requests + {29'd0, buffered_responses} + (pending ? 32'd1 : 32'd0)",
+   "forall k in 0..3: !(((k - {30'd0, fifo_rd}) & 32'd3) < {29'd0, buffered_responses}) || (fifo_tickets[32*k +: 32] == retired_requests + ((k - {30'd0, fifo_rd}) & 32'd3) + 32'd1)"
+  ]
+ },
+ "record": {
+  "extension_id": "2026-12-31_23h53m59s_t015",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "k": 1,
+  "parent_id": "2027-01-01_run2_d0_017",
+  "parent2_id": null,
+  "batch_task": 15,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "025f51e72942",
+  "usage": {
+   "input": 6909,
+   "output": 8324
+  },
+  "new_state": "Add a four-entry response-queue submodule containing reciprocal and completion-ticket arrays, read/write pointers, an occupancy count, and a cumulative retired-response counter. Its input readiness gates clearing the existing pending register; its output drives resp_valid and resp_reciprocal. A finish_reciprocal register replaces the original sequential response holding register. The unit reads completed_requests when accepting a pending completion. The new top-level assertion checks that every valid response carries ticket retired_requests + 1, verifying ordered retirement despite output backpressure.",
+  "coupling": "The completed-request count equals retired responses plus queued responses plus the pending completion, and each occupied queue slot carries its position's consecutive completion ticket.",
+  "induction_gap": "At the default parameters, take active=0, pending=0, phase=0, iteration=0, completed_requests=1, and mul_steps=corr_steps=update_steps=4. Set buffered_responses=1, fifo_rd=0, fifo_wr=1, retired_requests=0, and fifo_tickets[31:0]=7. All parent invariants hold, as do the new count and pointer relations, but the occupied head has the wrong ticket. With ce=0 this state remains unchanged indefinitely and both assertion blocks pass. Raising ce makes resp_valid true, so the new assertion fails at the next sampling edge because 7 != 1.",
+  "why_parent_insufficient": "All six parent clauses constrain refinement phases and cumulative work, but none constrains response occupancy, retirement counts, pointers, or stored completion tickets. They therefore permit a queue containing an incorrectly numbered response while every original arithmetic equality remains true.",
+  "patch": "+ module reciprocal_response_queue #(\n+     parameter DEPTH = 4,\n+     parameter PTR_W = $clog2(DEPTH),\n+     parameter COUNT_W = $clog2(DEPTH + 1)\n+ ) (\n+     input wire clk, rst_n, ce,\n+     input wire in_valid,\n+     output wire in_ready,\n+     input wire [31:0] in_data, in_ticket,\n+     output wire out_valid,\n+     input wire out_ready,\n+     output wire [31:0] out_data, out_ticket,\n+     output reg [COUNT_W-1:0] count,\n+     output reg [PTR_W-1:0] rd_ptr, wr_ptr,\n+     output reg [31:0] retired,\n+     output reg [DEPTH*32-1:0] tickets\n+ );\n+     reg [31:0] data [0:DEPTH-1];\n+     reg [31:0] ticket [0:DEPTH-1];\n+     wire push, pop;\n+     integer i, j;\n+     assign in_ready = rst_n && ce && (count < DEPTH);\n+     assign out_valid = ce && (count != 0);\n+     assign out_data = data[rd_ptr];\n+     assign out_ticket = ticket[rd_ptr];\n+     assign push = in_valid && in_ready;\n+     assign pop = out_valid && out_ready;\n+     always @(*) begin\n+         for (j = 0; j < DEPTH; j = j + 1)\n+             tickets[32*j +: 32] = ticket[j];\n+     end\n+     initial begin\n+         count = {COUNT_W{1'b0}};\n+         rd_ptr = {PTR_W{1'b0}};\n+         wr_ptr = {PTR_W{1'b0}};\n+         retired = 32'd0;\n+         for (i = 0; i < DEPTH; i = i + 1) begin\n+             data[i] = 32'd0;\n+             ticket[i] = 32'd0;\n+         end\n+     end\n+     always @(posedge clk or negedge rst_n) begin\n+         if (!rst_n) begin\n+             count <= {COUNT_W{1'b0}};\n+             rd_ptr <= {PTR_W{1'b0}};\n+             wr_ptr <= {PTR_W{1'b0}};\n+             retired <= 32'd0;\n+             for (i = 0; i < DEPTH; i = i + 1) begin\n+                 data[i] <= 32'd0;\n+                 ticket[i] <= 32'd0;\n+             end\n+         end else if (ce) begin\n+             case ({push, pop})\n+                 2'b10: count <= count + 1'b1;\n+                 2'b01: count <= count - 1'b1;\n+                 default: count <= count;\n+             endcase\n+             if (push) begin\n+                 data[wr_ptr] <= in_data;\n+                 ticket[wr_ptr] <= in_ticket;\n+                 wr_ptr <= (wr_ptr == DEPTH - 1) ?\n+                           {PTR_W{1'b0}} : wr_ptr + 1'b1;\n+             end\n+             if (pop) begin\n+                 rd_ptr <= (rd_ptr == DEPTH - 1) ?\n+                           {PTR_W{1'b0}} : rd_ptr + 1'b1;\n+                 retired <= retired + 32'd1;\n+             end\n+         end\n+     end\n+ endmodule\n+\n@@ module cache_weight_reciprocal #( @@\n-     parameter [31:0] ITERATIONS = 32'd4\n+     parameter [31:0] ITERATIONS = 32'd4,\n+     parameter RESPONSE_DEPTH = 4\n@@     output wire [31:0] monitor_ops, @@\n-     output wire [31:0] monitor_multiplies\n+     output wire [31:0] monitor_multiplies,\n+     output wire [31:0] response_ticket,\n+     output wire [31:0] retired_requests,\n+     output wire [$clog2(RESPONSE_DEPTH+1)-1:0] buffered_responses\n@@     reg [31:0] update_steps; @@\n+     reg [31:0] finish_reciprocal;\n+     wire fifo_ready;\n+     wire [31:0] queued_reciprocal;\n+     wire [$clog2(RESPONSE_DEPTH)-1:0] fifo_rd, fifo_wr;\n+     wire [RESPONSE_DEPTH*32-1:0] fifo_tickets;\n+\n+     reciprocal_response_queue #(.DEPTH(RESPONSE_DEPTH)) response_queue (\n+         .clk(clk), .rst_n(rst_n), .ce(ce),\n+         .in_valid(pending), .in_ready(fifo_ready),\n+         .in_data(finish_reciprocal), .in_ticket(completed_requests),\n+         .out_valid(resp_valid), .out_ready(resp_ready),\n+         .out_data(queued_reciprocal), .out_ticket(response_ticket),\n+         .count(buffered_responses), .rd_ptr(fifo_rd), .wr_ptr(fifo_wr),\n+         .retired(retired_requests), .tickets(fifo_tickets)\n+     );\n+     always @(*) begin\n+         resp_reciprocal = queued_reciprocal;\n+     end\n@@     assign req_ready = rst_n && ce && !active && !pending; @@\n-     assign resp_valid = ce && pending;\n@@     initial begin @@\n-         resp_reciprocal = 32'd0;\n+         finish_reciprocal = 32'd0;\n@@     always @(posedge clk or negedge rst_n) begin @@\n-             resp_reciprocal <= 32'd0;\n+             finish_reciprocal <= 32'd0;\n@@         end else if (ce) begin @@\n-             if (pending && resp_ready)\n+             if (pending && fifo_ready)\n@@                             completed_requests <= completed_requests + 32'd1; @@\n-                             resp_reciprocal <= refine_full[61:30];\n+                             finish_reciprocal <= refine_full[61:30];\n@@                 endcase @@\n@@             end @@\n@@         end @@\n@@     end @@\n+\n+     always @(posedge clk) begin\n+         if (resp_valid) begin\n+             assert (response_ticket == retired_requests + 32'd1);\n+         end\n+     end\n",
+  "dispositions": [
+   {
+    "reason": "The refinement micro-operation schedule is unchanged.",
+    "status": "kept",
+    "clause": "mul_steps == corr_steps + ((phase == 32'd1) ? 32'd1 : 32'd0)",
+    "replaced_by": []
+   },
+   {
+    "reason": "The refinement micro-operation schedule is unchanged.",
+    "status": "kept",
+    "clause": "corr_steps == update_steps + ((phase == 32'd2) ? 32'd1 : 32'd0)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Completion accounting still occurs at the final refinement update.",
+    "status": "kept",
+    "clause": "update_steps == (ITERATIONS * completed_requests) + iteration",
+    "replaced_by": []
+   },
+   {
+    "reason": "No refinement phase was added.",
+    "status": "kept",
+    "clause": "phase <= 32'd2",
+    "replaced_by": []
+   },
+   {
+    "reason": "Iteration advancement is unchanged.",
+    "status": "kept",
+    "clause": "iteration < ITERATIONS",
+    "replaced_by": []
+   },
+   {
+    "reason": "The queue changes response retirement, not the engine's idle state.",
+    "status": "kept",
+    "clause": "active || ((phase == 32'd0) && (iteration == 32'd0))",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "resp_valid && resp_ready",
+    "held": "{29'd0, buffered_responses} + {31'd0, active} + {31'd0, pending}",
+    "inputs": [
+     {
+      "offer": "ce && req_valid",
+      "ready": "req_ready"
+     }
+    ],
+    "flush": "",
+    "name": "requests through refinement and buffered response retirement"
+   }
+  ],
+  "invariants": [
+   "mul_steps == corr_steps + ((phase == 32'd1) ? 32'd1 : 32'd0)",
+   "corr_steps == update_steps + ((phase == 32'd2) ? 32'd1 : 32'd0)",
+   "update_steps == (ITERATIONS * completed_requests) + iteration",
+   "phase <= 32'd2",
+   "iteration < ITERATIONS",
+   "active || ((phase == 32'd0) && (iteration == 32'd0))",
+   "!pending || !active",
+   "buffered_responses <= 3'd4",
+   "fifo_wr == (({1'b0, fifo_rd} + buffered_responses) & 3'd3)",
+   "completed_requests == retired_requests + {29'd0, buffered_responses} + (pending ? 32'd1 : 32'd0)",
+   "!(((0 - {30'd0, fifo_rd}) & 32'd3) < {29'd0, buffered_responses}) || (fifo_tickets[32*0 +: 32] == retired_requests + ((0 - {30'd0, fifo_rd}) & 32'd3) + 32'd1)",
+   "!(((1 - {30'd0, fifo_rd}) & 32'd3) < {29'd0, buffered_responses}) || (fifo_tickets[32*1 +: 32] == retired_requests + ((1 - {30'd0, fifo_rd}) & 32'd3) + 32'd1)",
+   "!(((2 - {30'd0, fifo_rd}) & 32'd3) < {29'd0, buffered_responses}) || (fifo_tickets[32*2 +: 32] == retired_requests + ((2 - {30'd0, fifo_rd}) & 32'd3) + 32'd1)",
+   "!(((3 - {30'd0, fifo_rd}) & 32'd3) < {29'd0, buffered_responses}) || (fifo_tickets[32*3 +: 32] == retired_requests + ((3 - {30'd0, fifo_rd}) & 32'd3) + 32'd1)"
+  ],
+  "invariants_compact": [
+   "mul_steps == corr_steps + ((phase == 32'd1) ? 32'd1 : 32'd0)",
+   "corr_steps == update_steps + ((phase == 32'd2) ? 32'd1 : 32'd0)",
+   "update_steps == (ITERATIONS * completed_requests) + iteration",
+   "phase <= 32'd2",
+   "iteration < ITERATIONS",
+   "active || ((phase == 32'd0) && (iteration == 32'd0))",
+   "!pending || !active",
+   "buffered_responses <= 3'd4",
+   "fifo_wr == (({1'b0, fifo_rd} + buffered_responses) & 3'd3)",
+   "completed_requests == retired_requests + {29'd0, buffered_responses} + (pending ? 32'd1 : 32'd0)",
+   "forall k in 0..3: !(((k - {30'd0, fifo_rd}) & 32'd3) < {29'd0, buffered_responses}) || (fifo_tickets[32*k +: 32] == retired_requests + ((k - {30'd0, fifo_rd}) & 32'd3) + 32'd1)"
+  ],
+  "child_verilog": "module reciprocal_response_queue #(\n    parameter DEPTH = 4,\n    parameter PTR_W = $clog2(DEPTH),\n    parameter COUNT_W = $clog2(DEPTH + 1)\n) (\n    input wire clk, rst_n, ce,\n    input wire in_valid,\n    output wire in_ready,\n    input wire [31:0] in_data, in_ticket,\n    output wire out_valid,\n    input wire out_ready,\n    output wire [31:0] out_data, out_ticket,\n    output reg [COUNT_W-1:0] count,\n    output reg [PTR_W-1:0] rd_ptr, wr_ptr,\n    output reg [31:0] retired,\n    output reg [DEPTH*32-1:0] tickets\n);\n    reg [31:0] data [0:DEPTH-1];\n    reg [31:0] ticket [0:DEPTH-1];\n    wire push, pop;\n    integer i, j;\n    assign in_ready = rst_n && ce && (count < DEPTH);\n    assign out_valid = ce && (count != 0);\n    assign out_data = data[rd_ptr];\n    assign out_ticket = ticket[rd_ptr];\n    assign push = in_valid && in_ready;\n    assign pop = out_valid && out_ready;\n    always @(*) begin\n        for (j = 0; j < DEPTH; j = j + 1)\n            tickets[32*j +: 32] = ticket[j];\n    end\n    initial begin\n        count = {COUNT_W{1'b0}};\n        rd_ptr = {PTR_W{1'b0}};\n        wr_ptr = {PTR_W{1'b0}};\n        retired = 32'd0;\n        for (i = 0; i < DEPTH; i = i + 1) begin\n            data[i] = 32'd0;\n            ticket[i] = 32'd0;\n        end\n    end\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            count <= {COUNT_W{1'b0}};\n            rd_ptr <= {PTR_W{1'b0}};\n            wr_ptr <= {PTR_W{1'b0}};\n            retired <= 32'd0;\n            for (i = 0; i < DEPTH; i = i + 1) begin\n                data[i] <= 32'd0;\n                ticket[i] <= 32'd0;\n            end\n        end else if (ce) begin\n            case ({push, pop})\n                2'b10: count <= count + 1'b1;\n                2'b01: count <= count - 1'b1;\n                default: count <= count;\n            endcase\n            if (push) begin\n                data[wr_ptr] <= in_data;\n                ticket[wr_ptr] <= in_ticket;\n                wr_ptr <= (wr_ptr == DEPTH - 1) ?\n                          {PTR_W{1'b0}} : wr_ptr + 1'b1;\n            end\n            if (pop) begin\n                rd_ptr <= (rd_ptr == DEPTH - 1) ?\n                          {PTR_W{1'b0}} : rd_ptr + 1'b1;\n                retired <= retired + 32'd1;\n            end\n        end\n    end\nendmodule\n\nmodule cache_weight_reciprocal #(\n    parameter [31:0] ITERATIONS = 32'd4,\n    parameter RESPONSE_DEPTH = 4\n) (\n    input  wire        clk,\n    input  wire        rst_n,\n    input  wire        ce,\n    input  wire        req_valid,\n    output wire        req_ready,\n    input  wire [31:0] req_x,\n    input  wire [31:0] req_seed,\n    output wire        resp_valid,\n    input  wire        resp_ready,\n    output reg  [31:0] resp_reciprocal,\n    output reg  [31:0] completed_requests,\n    output wire [31:0] monitor_ops,\n    output wire [31:0] monitor_multiplies,\n    output wire [31:0] response_ticket,\n    output wire [31:0] retired_requests,\n    output wire [$clog2(RESPONSE_DEPTH+1)-1:0] buffered_responses\n);\n    // Reciprocal refinement for cache-service weighting.\n    // ITERATIONS must be at least one. Requests supply a Q2.30 operand\n    // and an initial Q2.30 reciprocal estimate. Each iteration computes\n    // y_next = y * (2 - x*y), truncating each product back to 32 bits.\n    // Arithmetic is defined for every input encoding; no accuracy claim\n    // is made for operands or seeds outside the useful numerical range.\n    reg active;\n    reg pending;\n    reg [31:0] phase;\n    reg [31:0] iteration;\n    reg [31:0] x_reg;\n    reg [31:0] estimate;\n    reg [31:0] xy_scaled;\n    reg [31:0] correction;\n\n    // Cumulative hardware-work telemetry, modulo 2^32.\n    reg [31:0] mul_steps;\n    reg [31:0] corr_steps;\n    reg [31:0] update_steps;\n    reg [31:0] finish_reciprocal;\n    wire fifo_ready;\n    wire [31:0] queued_reciprocal;\n    wire [$clog2(RESPONSE_DEPTH)-1:0] fifo_rd, fifo_wr;\n    wire [RESPONSE_DEPTH*32-1:0] fifo_tickets;\n\n    reciprocal_response_queue #(.DEPTH(RESPONSE_DEPTH)) response_queue (\n        .clk(clk), .rst_n(rst_n), .ce(ce),\n        .in_valid(pending), .in_ready(fifo_ready),\n        .in_data(finish_reciprocal), .in_ticket(completed_requests),\n        .out_valid(resp_valid), .out_ready(resp_ready),\n        .out_data(queued_reciprocal), .out_ticket(response_ticket),\n        .count(buffered_responses), .rd_ptr(fifo_rd), .wr_ptr(fifo_wr),\n        .retired(retired_requests), .tickets(fifo_tickets)\n    );\n    always @(*) begin\n        resp_reciprocal = queued_reciprocal;\n    end\n\n    // Only combinational products are double-width; all stored words\n    // and counters are 32 bits.\n    wire [63:0] xy_full;\n    wire [63:0] refine_full;\n    assign xy_full = x_reg * estimate;\n    assign refine_full = estimate * correction;\n\n    assign req_ready = rst_n && ce && !active && !pending;\n    // Qualifying valid with ce prevents a transfer while state is frozen.\n    // It is independent of the receiver's readiness.\n    assign monitor_ops = mul_steps + corr_steps + update_steps;\n    assign monitor_multiplies = mul_steps + update_steps;\n\n    initial begin\n        active = 1'b0;\n        pending = 1'b0;\n        phase = 32'd0;\n        iteration = 32'd0;\n        x_reg = 32'd0;\n        estimate = 32'd0;\n        xy_scaled = 32'd0;\n        correction = 32'd0;\n        finish_reciprocal = 32'd0;\n        completed_requests = 32'd0;\n        mul_steps = 32'd0;\n        corr_steps = 32'd0;\n        update_steps = 32'd0;\n    end\n\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            active <= 1'b0;\n            pending <= 1'b0;\n            phase <= 32'd0;\n            iteration <= 32'd0;\n            x_reg <= 32'd0;\n            estimate <= 32'd0;\n            xy_scaled <= 32'd0;\n            correction <= 32'd0;\n            finish_reciprocal <= 32'd0;\n            completed_requests <= 32'd0;\n            mul_steps <= 32'd0;\n            corr_steps <= 32'd0;\n            update_steps <= 32'd0;\n        end else if (ce) begin\n            if (pending && fifo_ready)\n                pending <= 1'b0;\n\n            if (!active) begin\n                if (req_valid && req_ready) begin\n                    x_reg <= req_x;\n                    estimate <= req_seed;\n                    iteration <= 32'd0;\n                    phase <= 32'd0;\n                    active <= 1'b1;\n                end\n            end else begin\n                case (phase)\n                    32'd0: begin\n                        xy_scaled <= xy_full[61:30];\n                        mul_steps <= mul_steps + 32'd1;\n                        phase <= 32'd1;\n                    end\n                    32'd1: begin\n                        correction <= 32'h80000000 - xy_scaled;\n                        corr_steps <= corr_steps + 32'd1;\n                        phase <= 32'd2;\n                    end\n                    32'd2: begin\n                        estimate <= refine_full[61:30];\n                        update_steps <= update_steps + 32'd1;\n                        phase <= 32'd0;\n                        if (iteration == ITERATIONS - 32'd1) begin\n                            iteration <= 32'd0;\n                            completed_requests <= completed_requests + 32'd1;\n                            finish_reciprocal <= refine_full[61:30];\n                            pending <= 1'b1;\n                            active <= 1'b0;\n                        end else begin\n                            iteration <= iteration + 32'd1;\n                        end\n                    end\n                    default: begin\n                        // Unreachable from initialization or reset.\n                    end\n                endcase\n            end\n        end\n    end\n\n    always @(posedge clk) begin\n        if (resp_valid) begin\n            assert (response_ticket == retired_requests + 32'd1);\n        end\n    end\n\n    // Between refinement iterations, each completed iteration accounts\n    // for three micro-operations, of which two are multiplications.\n    // Both equalities use 32-bit modular arithmetic.\n    always @(posedge clk) begin\n        if (phase == 32'd0) begin\n            assert (monitor_ops ==\n                    32'd3 * ((ITERATIONS * completed_requests) + iteration));\n            assert (monitor_multiplies ==\n                    32'd2 * ((ITERATIONS * completed_requests) + iteration));\n        end\n    end\nendmodule",
+  "new_inputs": [],
+  "own_property": "response_ticket == retired_requests + 32'd1",
+  "p2_new_ids": [
+   "response_ticket",
+   "retired_requests"
+  ],
+  "parent_state_bits": 325,
+  "child_state_bits": 620,
+  "state_grew": true,
+  "new_identifiers": [
+   "COUNT_W",
+   "DEPTH",
+   "PTR_W",
+   "RESPONSE_DEPTH",
+   "buffered_responses",
+   "clog2",
+   "count",
+   "data",
+   "fifo_rd",
+   "fifo_ready",
+   "fifo_tickets",
+   "fifo_wr",
+   "finish_reciprocal",
+   "for",
+   "i",
+   "in_data",
+   "in_ready",
+   "in_ticket",
+   "in_valid",
+   "j",
+   "out_data",
+   "out_ready",
+   "out_ticket",
+   "out_valid",
+   "pop",
+   "push",
+   "queued_reciprocal",
+   "rd_ptr",
+   "reciprocal_response_queue",
+   "response_queue",
+   "response_ticket",
+   "retired",
+   "retired_requests",
+   "ticket",
+   "tickets",
+   "wr_ptr"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2026-12-31_23h53m59s_t015_d0_017_6e32e4",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 1.3,
+   "reset": "(!rst_n)",
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/grow/proofs/2026-12-31_23h53m59s_t015_d0_017_6e32e4/nothing_lost/nothing_lost_bmc_a1ecb20e/job"
+  },
+  "freeze_check": {
+   "result": "moves",
+   "moved": 96,
+   "still": 15,
+   "last_move": 1984,
+   "quiet": {
+    "bursts": [
+     1,
+     2,
+     4
+    ],
+    "stuck": false
+   },
+   "channels": [
+    {
+     "name": "req",
+     "valid": "req_valid",
+     "ready": "req_ready",
+     "side": "in"
+    },
+    {
+     "name": "resp",
+     "valid": "resp_valid",
+     "ready": "resp_ready",
+     "side": "out"
+    }
+   ]
+  },
+  "p2_unaided_tier": "NOT_INDUCTIVE",
+  "p2_unaided_result": {
+   "tier": 4,
+   "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+   "runs": [
+    {
+     "mode": "prove",
+     "rc": 4,
+     "depth": 20,
+     "engine": "smtbmc yices",
+     "duration_s": 0.891861111000253,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/grow/proofs/2026-12-31_23h53m59s_t015_d0_017_6e32e4/p2_alone/cache_weight_reciprocal_prove_34e74bd0/job",
+     "log_excerpt": "SBY  0:02:46 [job] engine_0.induction: ##   0:00:00  Trying induction in step 12..\nSBY  0:02:46 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 16..\nSBY  0:02:46 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 16..\nSBY  0:02:46 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 17..\nSBY  0:02:46 [job] engine_0.induction: ##   0:00:00  Trying induction in step 11..\nSBY  0:02:46 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 17..\nSBY  0:02:46 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 18..\nSBY  0:02:46 [job] engine_0.induction: ##   0:00:00  Trying induction in step 10..\nSBY  0:02:46 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 18..\nSBY  0:02:46 [job] engine_0.induction: ##   0:00:00  Trying induction in step 9..\nSBY  0:02:46 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 19..\nSBY  0:02:46 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 19..\nSBY  0:02:46 [job] engine_0.induction: ##   0:00:00  Trying induction in step 8..\nSBY  0:02:46 [job] engine_0.basecase: ##   0:00:00  Status: passed\nSBY  0:02:46 [job] engine_0.induction: ##   0:00:00  Trying induction in step 7..\nSBY  0:02:46 [job] engine_0.basecase: finished (returncode=0)\nSBY  0:02:46 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  0:02:46 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY  0:02:46 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY  0:02:46 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY  0:02:46 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY  0:02:46 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY  0:02:46 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY  0:02:46 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY  0:02:46 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY  0:02:46 [job] engine_0.induction: ##   0:00:00  Assert failed in cache_weight_reciprocal: cache_weight_reciprocal.sv:224.13-224.65 (_witness_.check_assert_cache_weight_reciprocal_sv_224_28)\nSBY  0:02:46 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  0:02:47 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  0:02:47 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  0:02:47 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  0:02:47 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY  0:02:47 [job] engine_0.induction: finished (returncode=1)\nSBY  0:02:47 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  0:02:47 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  0:02:47 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  0:02:47 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  0:02:47 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  0:02:47 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  0:02:47 [job] summary:   failed assertion cache_weight_reciprocal._witness_.check_assert_cache_weight_reciprocal_sv_224_28 at cache_weight_reciprocal.sv:224.13-224.65\nSBY  0:02:47 [job] DONE (UNKNOWN, rc=4)",
+     "trace_paths": [
+      "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/grow/proofs/2026-12-31_23h53m59s_t015_d0_017_6e32e4/p2_alone/cache_weight_reciprocal_prove_34e74bd0/job/engine_0/trace_induct.vcd"
+     ],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": null,
+     "notes": [
+      "vacuity_check: not_applicable (no antecedent)"
+     ],
+     "failed_assert_lines": [
+      224
+     ],
+     "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    active = 0\n    buffered_responses = 3'h4\n    ce = 0\n    clk = 1\n    completed_requests = 32'h00000000\n    corr_steps = 32'h00000000\n    correction = 32'h00000000\n    estimate = 32'h00000000\n    fifo_rd = 2'h0\n    fifo_ready = 0\n    fifo_tickets = 128'h00000000000000000000000000000000\n    fifo_wr = 2'h0\n    finish_reciprocal = 32'h00000000\n    iteration = 32'h00000000\n    monitor_multiplies = 32'h00000000\n    monitor_ops = 32'h00000000\n    mul_steps = 32'h00000000\n    pending = 0\n    phase = 32'h00000000\n    queued_reciprocal = 32'h00000000\n    refine_full = 62'h0000000000000000\n    req_ready = 0\n    req_seed = 32'h00000000\n    req_valid = 0\n    req_x = 32'h00000000\n    resp_ready = 0\n    resp_reciprocal = 32'h00000000\n    resp_valid = 0\n    ce = 0\n    clk = 1\n    count = 3'h4\n    data<0> = 32'h00000000\n    data<1> = 32'h00000000\n    data<2> = 32'h00000000\n    data<3> = 32'h00000000\n    in_data = 32'h00000000\n    in_ready = 0\n    in_ticket = 32'h00000000\n    in_valid = 0\n    j = 32'h00000004\n    out_data = 32'h00000000\n    out_ready = 0\n    out_ticket = 32'h00000000\n    out_valid = 0\n    pop = 0\n    push = 0\n    rd_ptr = 2'h0\n    retired = 32'h00000000\n    rst_n = 1\n    ticket<0> = 32'h00000000\n    ticket<1> = 32'h00000000\n    ticket<2> = 32'h00000000\n    ticket<3> = 32'h00000000\n    tickets = 128'h00000000000000000000000000000000\n    wr_ptr = 2'h0\n    response_ticket = 32'h00000000\n    retired_requests = 32'h00000000\n    rst_n = 1\n    update_steps = 32'h00000000\n    x_reg = 32'h00000000\n    xy_full = 62'h0000000000000000\n    xy_scaled = 32'h00000000\n  At failure (step 21):\n    active = 0\n    buffered_responses = 3'h0\n    ce = 0\n    clk = 1\n    completed_requests = 32'h00000000\n    corr_steps = 32'h00000000\n    correction = 32'h00000000\n    estimate = 32'h00000000\n    fifo_rd = 2'h0\n    fifo_ready = 0\n    fifo_tickets = 128'h00000000000000000000000000000000\n    fifo_wr = 2'h0\n    finish_reciprocal = 32'h00000000\n    iteration = 32'h00000000\n    monitor_multiplies = 32'h00000000\n    monitor_ops = 32'h00000000\n    mul_steps = 32'h00000000\n    pending = 0\n    phase = 32'h00000000\n    queued_reciprocal = 32'h00000000\n    refine_full = 62'h0000000000000000\n    req_ready = 0\n    req_seed = 32'h00000000\n    req_valid = 0\n    req_x = 32'h00000000\n    resp_ready = 0\n    resp_reciprocal = 32'h00000000\n    resp_valid = 0\n    ce = 0\n    clk = 1\n    count = 3'h0\n    data<0> = 32'h00000000\n    data<1> = 32'h00000000\n    data<2> = 32'h00000000\n    data<3> = 32'h00000000\n    in_data = 32'h00000000\n    in_ready = 0\n    in_ticket = 32'h00000000\n    in_valid = 0\n    j = 32'h00000004\n    out_data = 32'h00000000\n    out_ready = 0\n    out_ticket = 32'h00000000\n    out_valid = 0\n    pop = 0\n    push = 0\n    rd_ptr = 2'h0\n    retired = 32'h00000000\n    rst_n = 0\n    ticket<0> = 32'h00000000\n    ticket<1> = 32'h00000000\n    ticket<2> = 32'h00000000\n    ticket<3> = 32'h00000000\n    tickets = 128'h00000000000000000000000000000000\n    wr_ptr = 2'h0\n    response_ticket = 32'h00000000\n    retired_requests = 32'h00000000\n    rst_n = 0\n    update_steps = 32'h00000000\n    x_reg = 32'h00000000\n    xy_full = 62'h0000000000000000\n    xy_scaled = 32'h00000000",
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/grow/proofs/2026-12-31_23h53m59s_t015_d0_017_6e32e4/p2_alone/cache_weight_reciprocal_prove_34e74bd0/job/logfile.txt"
+    },
+    {
+     "mode": "prove",
+     "rc": 8,
+     "depth": 20,
+     "engine": "abc pdr",
+     "duration_s": 121.50549778000004,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/grow/proofs/2026-12-31_23h53m59s_t015_d0_017_6e32e4/p2_alone/cache_weight_reciprocal_pdr2nd_prove_c191fc49/job",
+     "log_excerpt": "SBY  0:04:41 [job] engine_0: 305 : ... 23 22 19 21 13 7 8 9 8 3 15 27 69 66 84 108 169 281 ~1086        8    92     58.56 sec  T/O =  0  PRV =  0\nSBY  0:04:41 [job] engine_0: 305 : ... 23 22 19 21 13 7 8 9 8 3 15 27 69 71 97 124 177 284 ~1086       17    92     58.65 sec  T/O =  0  PRV =  0\nSBY  0:04:41 [job] engine_0: 305 : ... 23 22 19 21 13 7 8 9 8 3 15 27 69 73 100 128 197 308 ~1086      19    92     58.73 sec  T/O =  0  PRV =  0\nSBY  0:04:41 [job] engine_0: 305 : ... 23 22 19 21 13 7 8 9 8 3 15 28 70 73 102 133 216 326 ~1086      18    92     58.78 sec  T/O =  0  PRV =  0\nSBY  0:04:41 [job] engine_0: 305 : ... 23 22 19 21 13 7 8 9 8 3 15 28 70 74 102 144 236 348 ~1086      12    92     58.83 sec  T/O =  0  PRV =  0\nSBY  0:04:41 [job] engine_0: 305 : ... 23 22 19 21 13 7 8 9 8 3 15 28 70 74 102 149 264 373 ~1086      14    92     58.89 sec  T/O =  0  PRV =  0\nSBY  0:04:41 [job] engine_0: 305 : ... 23 22 19 21 13 7 8 9 8 3 15 28 70 74 104 155 283 400 ~1086      13    92     58.97 sec  T/O =  0  PRV =  0\nSBY  0:04:41 [job] engine_0: 305 : ... 23 22 19 21 13 7 8 9 8 3 15 28 70 74 104 155 283 404 ~1086       0    92     58.98 sec  T/O =  0  PRV =  0\nSBY  0:04:42 [job] engine_0: 306 : ... 23 22 19 21 13 7 8 9 8 3 15 27 70 51 54 63 85 163 422 ~1092     18    92     59.57 sec  T/O =  0  PRV =  0\nSBY  0:04:42 [job] engine_0: 306 : ... 23 22 19 21 13 7 8 9 8 3 15 27 71 52 59 65 94 177 434 ~1092     19    92     59.70 sec  T/O =  0  PRV =  0\nSBY  0:04:42 [job] engine_0: 306 : ... 22 19 21 13 7 8 9 8 3 15 27 72 60 69 74 101 183 442 ~1092       18    92     59.86 sec  T/O =  0  PRV =  0\nSBY  0:04:42 [job] engine_0: 306 : ... 22 19 21 13 7 8 9 8 3 15 27 72 61 73 82 122 201 443 ~1092       28    92     59.98 sec  T/O =  0  PRV =  0\nSBY  0:04:42 [job] engine_0: 306 : ... 22 19 21 13 7 8 9 8 3 15 27 72 61 73 83 123 223 483 ~1092       23    92     60.05 sec  T/O =  0  PRV =  0\nSBY  0:04:42 [job] engine_0: 306 : ... 22 19 21 13 7 8 9 8 3 15 27 72 63 75 85 124 243 507 ~1092       14    92     60.12 sec  T/O =  0  PRV =  0\nSBY  0:04:42 [job] engine_0: 306 : ... 22 19 21 13 7 8 9 8 3 15 27 72 63 75 85 124 244 511 ~1092        3    92     60.13 sec  T/O =  0  PRV =  0\nSBY  0:04:43 [job] engine_0: 307 : ... 22 19 21 13 7 8 9 8 3 15 27 61 37 40 43 41 86 148 535 ~1119      9    92     60.74 sec  T/O =  0  PRV =  0\nSBY  0:04:43 [job] engine_0: 307 : ... 22 19 21 13 7 8 9 8 3 15 27 61 37 40 43 41 92 173 563 ~1119      8    92     60.80 sec  T/O =  0  PRV =  0\nSBY  0:04:43 [job] engine_0: 307 : ... 22 19 21 13 7 8 9 8 3 15 27 61 37 40 43 41 92 175 571 ~1119      5    92     60.81 sec  T/O =  0  PRV =  0\nSBY  0:04:44 [job] engine_0: 308 : ... 19 21 13 7 8 9 8 3 15 27 61 35 33 30 23 24 34 43 581 ~1102       0    92     61.37 sec  T/O =  0  PRV =  0\nSBY  0:04:44 [job] engine_0: 309 : ... 21 13 7 8 9 8 3 15 27 61 37 33 30 23 24 28 45 66 527 ~1102      16    92     61.77 sec  T/O =  0  PRV =  0\nSBY  0:04:44 [job] engine_0: 309 : ... 21 13 7 8 9 8 3 15 27 61 37 33 30 23 24 28 45 68 532 ~1102       4    92     61.77 sec  T/O =  0  PRV =  0\nSBY  0:04:45 [job] engine_0: 310 : ... 13 7 8 9 8 3 15 27 59 35 33 31 21 22 26 21 50 56 544 ~1102      15    92     62.34 sec  T/O =  0  PRV =  0\nSBY  0:04:45 [job] engine_0: 310 : ... 13 7 8 9 8 3 15 27 59 35 33 31 21 22 26 21 50 62 555 ~1102       5    92     62.35 sec  T/O =  0  PRV =  0\nSBY  0:04:45 [job] engine_0: 311 : ... 13 7 8 9 8 3 15 27 59 34 32 25 21 22 26 7 11 9 12 609 ~1102      0    92     62.79 sec  T/O =  0  PRV =  0\nSBY  0:04:45 [job] engine_0: 312 : ... 7 8 9 8 3 15 27 59 34 32 25 21 22 26 7 10 9 12 13 596 ~1102      0    92     63.04 sec  T/O =  0  PRV =  0\nSBY  0:04:46 [job] engine_0: 313 : ... 9 8 3 15 27 59 34 32 25 21 22 26 7 10 9 16 13 66 538 ~1102      16    92     63.40 sec  T/O =  0  PRV =  0\nSBY  0:04:46 [job] engine_0: 314 : ... 9 8 3 15 27 46 33 31 24 14 15 16 5 5 8 2 4 23 46 516 ~1102       0    92     63.88 sec  T/O =  0  PRV =  0\nSBY  0:04:46 [job] engine_0: 315 : ... 8 3 15 27 46 33 31 24 14 15 16 5 5 8 2 4 23 46 96 449 ~1102      5    92     64.23 sec  T/O =  0  PRV =  0\nSBY  0:04:47 [job] engine_0: 316 : ... 15 27 46 33 31 24 14 15 16 5 5 8 2 4 23 46 43 46 497 ~1102      24    92     64.71 sec  T/O =  0  PRV =  0\nSBY  0:04:47 [job] engine_0: 316 : ... 15 27 46 33 31 24 14 15 16 5 5 8 2 4 23 46 59 60 530 ~1102      17    92     64.78 sec  T/O =  0  PRV =  0\nSBY  0:04:47 [job] engine_0: 316 : ... 15 27 46 33 31 24 14 15 16 5 5 8 2 4 23 46 59 60 537 ~1102       2    92     64.79 sec  T/O =  0  PRV =  0\nSBY  0:04:48 [job] engine_0: 317 : ... 27 46 33 31 24 14 15 16 5 5 8 2 4 23 46 26 19 33 548 ~1102       2    92     65.36 sec  T/O =  0  PRV =  0\nSBY  0:04:48 [job] engine_0: 318 : ... 46 33 31 24 14 15 16 5 5 8 2 4 23 46 27 19 30 65 533 ~1102       6    92     65.93 sec  T/O =  0  PRV =  0\nSBY  0:04:48 [job] Reached TIMEOUT (120 seconds). Terminating all subprocesses.\nSBY  0:04:48 [job] engine_0: terminating process\nSBY  0:04:48 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:02:01 (121)\nSBY  0:04:48 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  0:04:48 [job] summary: engine_0 (abc pdr) did not return a status\nSBY  0:04:48 [job] summary: engine_0 did not produce any traces\nSBY  0:04:48 [job] DONE (TIMEOUT, rc=8)",
+     "trace_paths": [],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": null,
+     "notes": [
+      "pdr_second_opinion: inconclusive (rc=8) - NOT_INDUCTIVE retained; safe error direction is yield, not contamination"
+     ],
+     "failed_assert_lines": [],
+     "trace_text": null,
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/grow/proofs/2026-12-31_23h53m59s_t015_d0_017_6e32e4/p2_alone/cache_weight_reciprocal_pdr2nd_prove_c191fc49/job/logfile.txt"
+    }
+   ]
+  },
+  "grade_wall_s": 261.66,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 9.49869696099995,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/grow/proofs/2026-12-31_23h53m59s_t015_d0_017_6e32e4/with/cache_weight_reciprocal_prove_6e5843c0/job",
+      "log_excerpt": "SBY  0:04:49 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY  0:04:49 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY  0:04:49 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY  0:04:49 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY  0:04:49 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY  0:04:49 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 9..\nSBY  0:04:49 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 10..\nSBY  0:04:49 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 10..\nSBY  0:04:49 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 11..\nSBY  0:04:49 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 11..\nSBY  0:04:49 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 12..\nSBY  0:04:49 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 12..\nSBY  0:04:49 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 13..\nSBY  0:04:49 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 13..\nSBY  0:04:49 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 14..\nSBY  0:04:49 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 14..\nSBY  0:04:49 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 15..\nSBY  0:04:49 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 15..\nSBY  0:04:49 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 16..\nSBY  0:04:49 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 16..\nSBY  0:04:49 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 17..\nSBY  0:04:49 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 17..\nSBY  0:04:50 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 18..\nSBY  0:04:50 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 18..\nSBY  0:04:50 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 19..\nSBY  0:04:50 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 19..\nSBY  0:04:51 [job] engine_0.basecase: ##   0:00:01  Status: passed\nSBY  0:04:51 [job] engine_0.basecase: finished (returncode=0)\nSBY  0:04:51 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  0:04:58 [job] engine_0.induction: ##   0:00:08  Temporal induction successful.\nSBY  0:04:58 [job] engine_0.induction: ##   0:00:08  Status: passed\nSBY  0:04:58 [job] engine_0.induction: finished (returncode=0)\nSBY  0:04:58 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY  0:04:58 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:09 (9)\nSBY  0:04:58 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:07 (7)\nSBY  0:04:58 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  0:04:58 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY  0:04:58 [job] summary: engine_0 did not produce any traces\nSBY  0:04:58 [job] summary: successful proof by k-induction.\nSBY  0:04:58 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/grow/proofs/2026-12-31_23h53m59s_t015_d0_017_6e32e4/with/cache_weight_reciprocal_prove_6e5843c0/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 2,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 1.7442671290000362,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/grow/proofs/2026-12-31_23h53m59s_t015_d0_017_6e32e4/with/cache_weight_reciprocal_cover_4ff5aec9/job",
+      "log_excerpt": "SBY  0:04:59 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace0.yw\nSBY  0:04:59 [job] engine_0: ##   0:00:00  Checking cover reachability in step 1..\nSBY  0:04:59 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY  0:04:59 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY  0:04:59 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY  0:04:59 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY  0:04:59 [job] engine_0: ##   0:00:00  Reached cover statement in step 5 at cache_weight_reciprocal: cache_weight_reciprocal.sv:259.5-259.63 (_witness_.check_cover_cache_weight_reciprocal_sv_259_129)\nSBY  0:04:59 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY  0:04:59 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY  0:04:59 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY  0:04:59 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY  0:04:59 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY  0:04:59 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY  0:04:59 [job] engine_0: ##   0:00:00  Checking cover reachability in step 7..\nSBY  0:04:59 [job] engine_0: ##   0:00:00  Checking cover reachability in step 8..\nSBY  0:04:59 [job] engine_0: ##   0:00:00  Checking cover reachability in step 9..\nSBY  0:04:59 [job] engine_0: ##   0:00:00  Checking cover reachability in step 10..\nSBY  0:04:59 [job] engine_0: ##   0:00:00  Checking cover reachability in step 11..\nSBY  0:04:59 [job] engine_0: ##   0:00:00  Checking cover reachability in step 12..\nSBY  0:04:59 [job] engine_0: ##   0:00:00  Checking cover reachability in step 13..\nSBY  0:04:59 [job] engine_0: ##   0:00:00  Checking cover reachability in step 14..\nSBY  0:04:59 [job] engine_0: ##   0:00:00  Checking cover reachability in step 15..\nSBY  0:04:59 [job] engine_0: ##   0:00:00  Checking cover reachability in step 16..\nSBY  0:04:59 [job] engine_0: ##   0:00:00  Checking cover reachability in step 17..\nSBY  0:04:59 [job] engine_0: ##   0:00:00  Checking cover reachability in step 18..\nSBY  0:04:59 [job] engine_0: ##   0:00:00  Checking cover reachability in step 19..\nSBY  0:05:00 [job] engine_0: ##   0:00:01  Unreached cover statement at cache_weight_reciprocal: cache_weight_reciprocal.sv:260.5-260.83 (_witness_.check_cover_cache_weight_reciprocal_sv_260_134)\nSBY  0:05:00 [job] engine_0: ##   0:00:01  Status: failed\nSBY  0:05:00 [job] engine_0: finished (returncode=1)\nSBY  0:05:00 [job] engine_0: Status returned by engine: FAIL\nSBY  0:05:00 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY  0:05:00 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY  0:05:00 [job] summary: engine_0 (smtbmc yices) returned FAIL\nSBY  0:05:00 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY  0:05:00 [job] summary:   reached cover statement cache_weight_reciprocal._witness_.check_cover_cache_weight_reciprocal_sv_258_127 at cache_weight_reciprocal.sv:258.5-258.27 step 1\nSBY  0:05:00 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY  0:05:00 [job] summary:   reached cover statement cache_weight_reciprocal._witness_.check_cover_cache_weight_reciprocal_sv_259_129 at cache_weight_reciprocal.sv:259.5-259.63 step 5\nSBY  0:05:00 [job] summary: unreached cover statements:\nSBY  0:05:00 [job] summary:   cache_weight_reciprocal._witness_.check_cover_cache_weight_reciprocal_sv_260_134 at cache_weight_reciprocal.sv:260.5-260.83\nSBY  0:05:00 [job] DONE (FAIL, rc=2)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/grow/proofs/2026-12-31_23h53m59s_t015_d0_017_6e32e4/with/cache_weight_reciprocal_cover_4ff5aec9/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/grow/proofs/2026-12-31_23h53m59s_t015_d0_017_6e32e4/with/cache_weight_reciprocal_cover_4ff5aec9/job/engine_0/trace1.vcd"
+      ],
+      "reached_covers": [
+       "phase == 32'd0",
+       "active && (phase == 32'd0) && (iteration == 32'd1)"
+      ],
+      "unreached_covers": [
+       "pending && (completed_requests == 32'd1) && (resp_reciprocal != 32'd0)"
+      ],
+      "timeout_source": null,
+      "notes": [
+       "sanity_cover_unreached: instrument suspect \u2014 distrust the vacuity verdict for this design"
+      ],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    active = 0\n    buffered_responses = 3'h0\n    ce = 0\n    clk = 1\n    completed_requests = 32'h00000000\n    corr_steps = 32'h00000000\n    correction = 32'h00000000\n    estimate = 32'h00000000\n    fifo_rd = 2'h0\n    fifo_ready = 0\n    fifo_tickets = 128'h00000000000000000000000000000000\n    fifo_wr = 2'h0\n    finish_reciprocal = 32'h00000000\n    iteration = 32'h00000000\n    monitor_multiplies = 32'h00000000\n    monitor_ops = 32'h00000000\n    mul_steps = 32'h00000000\n    pending = 0\n    phase = 32'h00000000\n    queued_reciprocal = 32'h00000000\n    refine_full = 62'h0000000000000000\n    req_ready = 0\n    req_seed = 32'h00000000\n    req_valid = 0\n    req_x = 32'h00000000\n    resp_ready = 0\n    resp_reciprocal = 32'h00000000\n    resp_valid = 0\n    ce = 0\n    clk = 1\n    count = 3'h0\n    data<0> = 32'h00000000\n    data<1> = 32'h00000000\n    data<2> = 32'h00000000\n    data<3> = 32'h00000000\n    in_data = 32'h00000000\n    in_ready = 0\n    in_ticket = 32'h00000000\n    in_valid = 0\n    j = 32'h00000004\n    out_data = 32'h00000000\n    out_ready = 0\n    out_ticket = 32'h00000000\n    out_valid = 0\n    pop = 0\n    push = 0\n    rd_ptr = 2'h0\n    retired = 32'h00000000\n    rst_n = 0\n    ticket<0> = 32'h00000000\n    ticket<1> = 32'h00000000\n    ticket<2> = 32'h00000000\n    ticket<3> = 32'h00000000\n    tickets = 128'h00000000000000000000000000000000\n    wr_ptr = 2'h0\n    response_ticket = 32'h00000000\n    retired_requests = 32'h00000000\n    rst_n = 0\n    update_steps = 32'h00000000\n    x_reg = 32'h00000000\n    xy_full = 62'h0000000000000000\n    xy_scaled = 32'h00000000\n  At cover reached (step 2):\n    active = 0\n    buffered_responses = 3'h0\n    ce = 0\n    clk = 1\n    completed_requests = 32'h00000000\n    corr_steps = 32'h00000000\n    correction = 32'h00000000\n    estimate = 32'h00000000\n    fifo_rd = 2'h0\n    fifo_ready = 0\n    fifo_tickets = 128'h00000000000000000000000000000000\n    fifo_wr = 2'h0\n    finish_reciprocal = 32'h00000000\n    iteration = 32'h00000000\n    monitor_multiplies = 32'h00000000\n    monitor_ops = 32'h00000000\n    mul_steps = 32'h00000000\n    pending = 0\n    phase = 32'h00000000\n    queued_reciprocal = 32'h00000000\n    refine_full = 62'h0000000000000000\n    req_ready = 0\n    req_seed = 32'h00000000\n    req_valid = 0\n    req_x = 32'h00000000\n    resp_ready = 0\n    resp_reciprocal = 32'h00000000\n    resp_valid = 0\n    ce = 0\n    clk = 1\n    count = 3'h0\n    data<0> = 32'h00000000\n    data<1> = 32'h00000000\n    data<2> = 32'h00000000\n    data<3> = 32'h00000000\n    in_data = 32'h00000000\n    in_ready = 0\n    in_ticket = 32'h00000000\n    in_valid = 0\n    j = 32'h00000004\n    out_data = 32'h00000000\n    out_ready = 0\n    out_ticket = 32'h00000000\n    out_valid = 0\n    pop = 0\n    push = 0\n    rd_ptr = 2'h0\n    retired = 32'h00000000\n    rst_n = 0\n    ticket<0> = 32'h00000000\n    ticket<1> = 32'h00000000\n    ticket<2> = 32'h00000000\n    ticket<3> = 32'h00000000\n    tickets = 128'h00000000000000000000000000000000\n    wr_ptr = 2'h0\n    response_ticket = 32'h00000000\n    retired_requests = 32'h00000000\n    rst_n = 0\n    update_steps = 32'h00000000\n    x_reg = 32'h00000000\n    xy_full = 62'h0000000000000000\n    xy_scaled = 32'h00000000",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/grow/proofs/2026-12-31_23h53m59s_t015_d0_017_6e32e4/with/cache_weight_reciprocal_cover_4ff5aec9/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 2,
+      "depth": 24,
+      "engine": "smtbmc yices",
+      "duration_s": 2.7442350780002016,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/grow/proofs/2026-12-31_23h53m59s_t015_d0_017_6e32e4/with/cache_weight_reciprocal_deep_cover_3c0013a8/job",
+      "log_excerpt": "SBY  0:05:00 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY  0:05:00 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY  0:05:00 [job] engine_0: ##   0:00:00  Reached cover statement in step 5 at cache_weight_reciprocal: cache_weight_reciprocal.sv:259.5-259.63 (_witness_.check_cover_cache_weight_reciprocal_sv_259_129)\nSBY  0:05:00 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY  0:05:00 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY  0:05:00 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY  0:05:00 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY  0:05:00 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY  0:05:00 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY  0:05:01 [job] engine_0: ##   0:00:00  Checking cover reachability in step 7..\nSBY  0:05:01 [job] engine_0: ##   0:00:00  Checking cover reachability in step 8..\nSBY  0:05:01 [job] engine_0: ##   0:00:00  Checking cover reachability in step 9..\nSBY  0:05:01 [job] engine_0: ##   0:00:00  Checking cover reachability in step 10..\nSBY  0:05:01 [job] engine_0: ##   0:00:00  Checking cover reachability in step 11..\nSBY  0:05:01 [job] engine_0: ##   0:00:00  Checking cover reachability in step 12..\nSBY  0:05:01 [job] engine_0: ##   0:00:00  Checking cover reachability in step 13..\nSBY  0:05:01 [job] engine_0: ##   0:00:00  Checking cover reachability in step 14..\nSBY  0:05:01 [job] engine_0: ##   0:00:00  Checking cover reachability in step 15..\nSBY  0:05:01 [job] engine_0: ##   0:00:00  Checking cover reachability in step 16..\nSBY  0:05:01 [job] engine_0: ##   0:00:00  Checking cover reachability in step 17..\nSBY  0:05:01 [job] engine_0: ##   0:00:00  Checking cover reachability in step 18..\nSBY  0:05:02 [job] engine_0: ##   0:00:01  Checking cover reachability in step 19..\nSBY  0:05:02 [job] engine_0: ##   0:00:01  Checking cover reachability in step 20..\nSBY  0:05:02 [job] engine_0: ##   0:00:01  Checking cover reachability in step 21..\nSBY  0:05:02 [job] engine_0: ##   0:00:01  Checking cover reachability in step 22..\nSBY  0:05:02 [job] engine_0: ##   0:00:01  Checking cover reachability in step 23..\nSBY  0:05:02 [job] engine_0: ##   0:00:02  Unreached cover statement at cache_weight_reciprocal: cache_weight_reciprocal.sv:260.5-260.83 (_witness_.check_cover_cache_weight_reciprocal_sv_260_134)\nSBY  0:05:02 [job] engine_0: ##   0:00:02  Status: failed\nSBY  0:05:02 [job] engine_0: finished (returncode=1)\nSBY  0:05:02 [job] engine_0: Status returned by engine: FAIL\nSBY  0:05:02 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:02 (2)\nSBY  0:05:02 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY  0:05:02 [job] summary: engine_0 (smtbmc yices) returned FAIL\nSBY  0:05:02 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY  0:05:02 [job] summary:   reached cover statement cache_weight_reciprocal._witness_.check_cover_cache_weight_reciprocal_sv_258_127 at cache_weight_reciprocal.sv:258.5-258.27 step 1\nSBY  0:05:02 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY  0:05:02 [job] summary:   reached cover statement cache_weight_reciprocal._witness_.check_cover_cache_weight_reciprocal_sv_259_129 at cache_weight_reciprocal.sv:259.5-259.63 step 5\nSBY  0:05:02 [job] summary: unreached cover statements:\nSBY  0:05:02 [job] summary:   cache_weight_reciprocal._witness_.check_cover_cache_weight_reciprocal_sv_260_134 at cache_weight_reciprocal.sv:260.5-260.83\nSBY  0:05:02 [job] DONE (FAIL, rc=2)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/grow/proofs/2026-12-31_23h53m59s_t015_d0_017_6e32e4/with/cache_weight_reciprocal_deep_cover_3c0013a8/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/grow/proofs/2026-12-31_23h53m59s_t015_d0_017_6e32e4/with/cache_weight_reciprocal_deep_cover_3c0013a8/job/engine_0/trace1.vcd"
+      ],
+      "reached_covers": [
+       "phase == 32'd0",
+       "active && (phase == 32'd0) && (iteration == 32'd1)"
+      ],
+      "unreached_covers": [
+       "pending && (completed_requests == 32'd1) && (resp_reciprocal != 32'd0)"
+      ],
+      "timeout_source": null,
+      "notes": [
+       "deep_cover: looked to depth 24; reached 0 condition(s) unreached at depth 20"
+      ],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    active = 0\n    buffered_responses = 3'h0\n    ce = 0\n    clk = 1\n    completed_requests = 32'h00000000\n    corr_steps = 32'h00000000\n    correction = 32'h00000000\n    estimate = 32'h00000000\n    fifo_rd = 2'h0\n    fifo_ready = 0\n    fifo_tickets = 128'h00000000000000000000000000000000\n    fifo_wr = 2'h0\n    finish_reciprocal = 32'h00000000\n    iteration = 32'h00000000\n    monitor_multiplies = 32'h00000000\n    monitor_ops = 32'h00000000\n    mul_steps = 32'h00000000\n    pending = 0\n    phase = 32'h00000000\n    queued_reciprocal = 32'h00000000\n    refine_full = 62'h0000000000000000\n    req_ready = 0\n    req_seed = 32'h00000000\n    req_valid = 0\n    req_x = 32'h00000000\n    resp_ready = 0\n    resp_reciprocal = 32'h00000000\n    resp_valid = 0\n    ce = 0\n    clk = 1\n    count = 3'h0\n    data<0> = 32'h00000000\n    data<1> = 32'h00000000\n    data<2> = 32'h00000000\n    data<3> = 32'h00000000\n    in_data = 32'h00000000\n    in_ready = 0\n    in_ticket = 32'h00000000\n    in_valid = 0\n    j = 32'h00000004\n    out_data = 32'h00000000\n    out_ready = 0\n    out_ticket = 32'h00000000\n    out_valid = 0\n    pop = 0\n    push = 0\n    rd_ptr = 2'h0\n    retired = 32'h00000000\n    rst_n = 0\n    ticket<0> = 32'h00000000\n    ticket<1> = 32'h00000000\n    ticket<2> = 32'h00000000\n    ticket<3> = 32'h00000000\n    tickets = 128'h00000000000000000000000000000000\n    wr_ptr = 2'h0\n    response_ticket = 32'h00000000\n    retired_requests = 32'h00000000\n    rst_n = 0\n    update_steps = 32'h00000000\n    x_reg = 32'h00000000\n    xy_full = 62'h0000000000000000\n    xy_scaled = 32'h00000000\n  At cover reached (step 2):\n    active = 0\n    buffered_responses = 3'h0\n    ce = 0\n    clk = 1\n    completed_requests = 32'h00000000\n    corr_steps = 32'h00000000\n    correction = 32'h00000000\n    estimate = 32'h00000000\n    fifo_rd = 2'h0\n    fifo_ready = 0\n    fifo_tickets = 128'h00000000000000000000000000000000\n    fifo_wr = 2'h0\n    finish_reciprocal = 32'h00000000\n    iteration = 32'h00000000\n    monitor_multiplies = 32'h00000000\n    monitor_ops = 32'h00000000\n    mul_steps = 32'h00000000\n    pending = 0\n    phase = 32'h00000000\n    queued_reciprocal = 32'h00000000\n    refine_full = 62'h0000000000000000\n    req_ready = 0\n    req_seed = 32'h00000000\n    req_valid = 0\n    req_x = 32'h00000000\n    resp_ready = 0\n    resp_reciprocal = 32'h00000000\n    resp_valid = 0\n    ce = 0\n    clk = 1\n    count = 3'h0\n    data<0> = 32'h00000000\n    data<1> = 32'h00000000\n    data<2> = 32'h00000000\n    data<3> = 32'h00000000\n    in_data = 32'h00000000\n    in_ready = 0\n    in_ticket = 32'h00000000\n    in_valid = 0\n    j = 32'h00000004\n    out_data = 32'h00000000\n    out_ready = 0\n    out_ticket = 32'h00000000\n    out_valid = 0\n    pop = 0\n    push = 0\n    rd_ptr = 2'h0\n    retired = 32'h00000000\n    rst_n = 0\n    ticket<0> = 32'h00000000\n    ticket<1> = 32'h00000000\n    ticket<2> = 32'h00000000\n    ticket<3> = 32'h00000000\n    tickets = 128'h00000000000000000000000000000000\n    wr_ptr = 2'h0\n    response_ticket = 32'h00000000\n    retired_requests = 32'h00000000\n    rst_n = 0\n    update_steps = 32'h00000000\n    x_reg = 32'h00000000\n    xy_full = 62'h0000000000000000\n    xy_scaled = 32'h00000000",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/grow/proofs/2026-12-31_23h53m59s_t015_d0_017_6e32e4/with/cache_weight_reciprocal_deep_cover_3c0013a8/job/logfile.txt"
+     },
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "abc pdr",
+      "duration_s": 121.1668592269998,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/grow/proofs/2026-12-31_23h53m59s_t015_d0_017_6e32e4/with/cache_weight_reciprocal_sanity_prove_d6f18dd8/job",
+      "log_excerpt": "SBY  0:06:04 [job] engine_0: 22 : ... 1 1 1 1 1 1 2 129 129 129 129 129 101 162 209 136 155 ~100      10    95     24.43 sec  T/O =  0  PRV =  0\nSBY  0:06:05 [job] engine_0: 22 : ... 1 1 1 1 1 1 2 129 129 129 129 129 101 162 209 136 163 ~100      10    95     26.00 sec  T/O =  0  PRV =  0\nSBY  0:06:05 [job] engine_0: Timing out on output 0 in frame 22 (retrying in next anytime pass).\nSBY  0:06:05 [job] engine_0: 22 : ... 1 1 1 1 1 1 2 129 129 129 129 129 101 162 209 136 163 ~100       0    95     26.00 sec  T/O =  1  PRV =  0\nSBY  0:06:09 [job] engine_0: 23 : ... 1 1 1 1 1 1 2 129 129 129 129 129 99 160 208 135 37 36 ~190      0    95     29.57 sec  T/O =  1  PRV =  0\nSBY  0:06:09 [job] engine_0: All outputs solved or timed out in frame 23.\nSBY  0:06:09 [job] engine_0: Starting new anytime pass, reusing clauses.\nSBY  0:06:09 [job] engine_0: Frame Clauses                                                     Max Queue Flops Time\nSBY  0:06:09 [job] engine_0: 1 : 0 1333 ~190                                                          0     0      0.12 sec  T/O =  0  PRV =  0\nSBY  0:06:09 [job] engine_0: 2 : 0 1 1332 ~190                                                        0     0      0.12 sec  T/O =  0  PRV =  0\nSBY  0:06:09 [job] engine_0: 3 : 0 1 1 1331 ~190                                                      0     0      0.12 sec  T/O =  0  PRV =  0\nSBY  0:06:09 [job] engine_0: 4 : 0 1 1 1 1330 ~190                                                    0     0      0.13 sec  T/O =  0  PRV =  0\nSBY  0:06:09 [job] engine_0: 5 : 0 1 1 1 1 1329 ~190                                                  0     0      0.13 sec  T/O =  0  PRV =  0\nSBY  0:06:09 [job] engine_0: 6 : 0 1 1 1 1 1 1328 ~190                                                0     0      0.13 sec  T/O =  0  PRV =  0\nSBY  0:06:09 [job] engine_0: 7 : 0 1 1 1 1 1 1 1327 ~190                                              0     0      0.13 sec  T/O =  0  PRV =  0\nSBY  0:06:09 [job] engine_0: 8 : 0 1 1 1 1 1 1 1 1326 ~190                                            0     0      0.14 sec  T/O =  0  PRV =  0\nSBY  0:06:09 [job] engine_0: 9 : 0 1 1 1 1 1 1 1 1 1325 ~190                                          0     0      0.14 sec  T/O =  0  PRV =  0\nSBY  0:06:09 [job] engine_0: 10 : 0 1 1 1 1 1 1 1 1 1 1324 ~190                                        0     0      0.14 sec  T/O =  0  PRV =  0\nSBY  0:06:09 [job] engine_0: 11 : 0 1 1 1 1 1 1 1 1 1 1 1323 ~190                                      0     0      0.15 sec  T/O =  0  PRV =  0\nSBY  0:06:09 [job] engine_0: 12 : 0 1 1 1 1 1 1 1 1 1 1 1 1322 ~190                                    0     0      0.15 sec  T/O =  0  PRV =  0\nSBY  0:06:09 [job] engine_0: 13 : 0 1 1 1 1 1 1 1 1 1 1 1 2 1320 ~190                                  0     0      0.15 sec  T/O =  0  PRV =  0\nSBY  0:06:09 [job] engine_0: 14 : 0 1 1 1 1 1 1 1 1 1 1 1 2 129 1191 ~190                              0     0      0.16 sec  T/O =  0  PRV =  0\nSBY  0:06:09 [job] engine_0: 15 : 0 1 1 1 1 1 1 1 1 1 1 1 2 129 129 1062 ~190                          0     0      0.17 sec  T/O =  0  PRV =  0\nSBY  0:06:09 [job] engine_0: 16 : 0 1 1 1 1 1 1 1 1 1 1 1 2 129 129 129 933 ~190                       0     0      0.20 sec  T/O =  0  PRV =  0\nSBY  0:06:09 [job] engine_0: 17 : 0 1 1 1 1 1 1 1 1 1 1 1 2 129 129 129 129 804 ~190                   0     0      0.25 sec  T/O =  0  PRV =  0\nSBY  0:06:09 [job] engine_0: 18 : 0 1 1 1 1 1 1 1 1 1 1 1 2 129 129 129 129 129 675 ~190               0     0      0.29 sec  T/O =  0  PRV =  0\nSBY  0:06:09 [job] engine_0: 19 : 0 1 1 1 1 1 1 1 1 1 1 1 2 129 129 129 129 129 99 576 ~190            0     0      0.35 sec  T/O =  0  PRV =  0\nSBY  0:06:09 [job] engine_0: 20 : ... 1 1 1 1 1 1 1 1 1 1 1 2 129 129 129 129 129 99 160 416 ~190      0     0      0.42 sec  T/O =  0  PRV =  0\nSBY  0:06:09 [job] engine_0: 21 : ... 1 1 1 1 1 1 1 1 1 2 129 129 129 129 129 99 160 208 208 ~190      0     0      0.52 sec  T/O =  0  PRV =  0\nSBY  0:06:32 [job] engine_0: 22 : ... 1 1 1 1 1 1 1 2 129 129 131 129 129 99 162 210 135 106 ~190     14    83     22.91 sec  T/O =  0  PRV =  0\nSBY  0:07:01 [job] engine_0: 22 : ... 1 1 1 1 1 1 1 2 129 129 131 129 129 99 162 210 135 147 ~190     10    87     51.77 sec  T/O =  0  PRV =  0\nSBY  0:07:01 [job] engine_0: Timing out on output 0 in frame 22 (retrying in next anytime pass).\nSBY  0:07:01 [job] engine_0: 22 : ... 1 1 1 1 1 1 1 2 129 129 131 129 129 99 162 210 135 147 ~190      0    87     51.77 sec  T/O =  1  PRV =  0\nSBY  0:07:04 [job] Reached TIMEOUT (120 seconds). Terminating all subprocesses.\nSBY  0:07:04 [job] engine_0: terminating process\nSBY  0:07:04 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:02:01 (121)\nSBY  0:07:04 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY  0:07:04 [job] summary: engine_0 (abc pdr) did not return a status\nSBY  0:07:04 [job] summary: engine_0 did not produce any traces\nSBY  0:07:04 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "sanity_reachability: undecided (rc=8) for cover 'pending && (completed_requests == 32'd1) && (resp_reciprocal != 32'd0)' - warning retained"
+      ],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/grow/proofs/2026-12-31_23h53m59s_t015_d0_017_6e32e4/with/cache_weight_reciprocal_sanity_prove_d6f18dd8/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 4,
+    "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 4,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 4.860820381999474,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/grow/proofs/2026-12-31_23h53m59s_t015_d0_017_6e32e4/without/cache_weight_reciprocal_prove_398603a0/job",
+      "log_excerpt": "SBY  0:07:05 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 13..\nSBY  0:07:05 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 13..\nSBY  0:07:05 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY  0:07:05 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY  0:07:05 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY  0:07:05 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 14..\nSBY  0:07:05 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 14..\nSBY  0:07:05 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY  0:07:05 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY  0:07:05 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 15..\nSBY  0:07:05 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 15..\nSBY  0:07:05 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY  0:07:05 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY  0:07:05 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY  0:07:05 [job] engine_0.induction: ##   0:00:00  Assert failed in cache_weight_reciprocal: cache_weight_reciprocal.sv:235.13-236.77 (_witness_.check_assert_cache_weight_reciprocal_sv_235_38)\nSBY  0:07:05 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  0:07:05 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  0:07:05 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  0:07:05 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  0:07:05 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY  0:07:05 [job] engine_0.induction: finished (returncode=1)\nSBY  0:07:05 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  0:07:05 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 16..\nSBY  0:07:05 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 16..\nSBY  0:07:06 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 17..\nSBY  0:07:06 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 17..\nSBY  0:07:06 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 18..\nSBY  0:07:06 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 18..\nSBY  0:07:07 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 19..\nSBY  0:07:07 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 19..\nSBY  0:07:08 [job] engine_0.basecase: ##   0:00:04  Status: passed\nSBY  0:07:09 [job] engine_0.basecase: finished (returncode=0)\nSBY  0:07:09 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  0:07:09 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:04 (4)\nSBY  0:07:09 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:03 (3)\nSBY  0:07:09 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  0:07:09 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  0:07:09 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  0:07:09 [job] summary:   failed assertion cache_weight_reciprocal._witness_.check_assert_cache_weight_reciprocal_sv_235_38 at cache_weight_reciprocal.sv:235.13-236.77\nSBY  0:07:09 [job] DONE (UNKNOWN, rc=4)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/grow/proofs/2026-12-31_23h53m59s_t015_d0_017_6e32e4/without/cache_weight_reciprocal_prove_398603a0/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "vacuity_check: not_applicable (no antecedent)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       235
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    active = 0\n    buffered_responses = 3'h0\n    ce = 1\n    clk = 1\n    completed_requests = 32'h00000000\n    corr_steps = 32'h80000000\n    correction = 32'h00000000\n    estimate = 32'h00000000\n    fifo_rd = 2'h0\n    fifo_ready = 1\n    fifo_tickets = 128'h00000000000000000000000000000000\n    fifo_wr = 2'h0\n    finish_reciprocal = 32'h00000000\n    iteration = 32'h40000000\n    monitor_multiplies = 32'h80000000\n    monitor_ops = 32'h00000000\n    mul_steps = 32'h00000000\n    pending = 0\n    phase = 32'h80000000\n    queued_reciprocal = 32'h00000000\n    refine_full = 62'h0000000000000000\n    req_ready = 1\n    req_seed = 32'h00000000\n    req_valid = 0\n    req_x = 32'h00000000\n    resp_ready = 0\n    resp_reciprocal = 32'h00000000\n    resp_valid = 0\n    ce = 1\n    clk = 1\n    count = 3'h0\n    data<0> = 32'h00000000\n    data<1> = 32'h00000000\n    data<2> = 32'h00000000\n    data<3> = 32'h00000000\n    in_data = 32'h00000000\n    in_ready = 1\n    in_ticket = 32'h00000000\n    in_valid = 0\n    j = 32'h00000004\n    out_data = 32'h00000000\n    out_ready = 0\n    out_ticket = 32'h00000000\n    out_valid = 0\n    pop = 0\n    push = 0\n    rd_ptr = 2'h0\n    retired = 32'h00000000\n    rst_n = 1\n    ticket<0> = 32'h00000000\n    ticket<1> = 32'h00000000\n    ticket<2> = 32'h00000000\n    ticket<3> = 32'h00000000\n    tickets = 128'h00000000000000000000000000000000\n    wr_ptr = 2'h0\n    response_ticket = 32'h00000000\n    retired_requests = 32'h00000000\n    rst_n = 1\n    update_steps = 32'h80000000\n    x_reg = 32'h00000000\n    xy_full = 62'h0000000000000000\n    xy_scaled = 32'h00000000\n  At failure (step 21):\n    active = 0\n    buffered_responses = 3'h0\n    ce = 0\n    clk = 1\n    completed_requests = 32'h00000000\n    corr_steps = 32'h00000000\n    correction = 32'h00000000\n    estimate = 32'h00000000\n    fifo_rd = 2'h0\n    fifo_ready = 0\n    fifo_tickets = 128'h00000000000000000000000000000000\n    fifo_wr = 2'h0\n    finish_reciprocal = 32'h00000000\n    iteration = 32'h00000000\n    monitor_multiplies = 32'h00000000\n    monitor_ops = 32'h00000000\n    mul_steps = 32'h00000000\n    pending = 0\n    phase = 32'h00000000\n    queued_reciprocal = 32'h00000000\n    refine_full = 62'h0000000000000000\n    req_ready = 0\n    req_seed = 32'h00000000\n    req_valid = 0\n    req_x = 32'h00000000\n    resp_ready = 0\n    resp_reciprocal = 32'h00000000\n    resp_valid = 0\n    ce = 0\n    clk = 1\n    count = 3'h0\n    data<0> = 32'h00000000\n    data<1> = 32'h00000000\n    data<2> = 32'h00000000\n    data<3> = 32'h00000000\n    in_data = 32'h00000000\n    in_ready = 0\n    in_ticket = 32'h00000000\n    in_valid = 0\n    j = 32'h00000004\n    out_data = 32'h00000000\n    out_ready = 0\n    out_ticket = 32'h00000000\n    out_valid = 0\n    pop = 0\n    push = 0\n    rd_ptr = 2'h0\n    retired = 32'h00000000\n    rst_n = 0\n    ticket<0> = 32'h00000000\n    ticket<1> = 32'h00000000\n    ticket<2> = 32'h00000000\n    ticket<3> = 32'h00000000\n    tickets = 128'h00000000000000000000000000000000\n    wr_ptr = 2'h0\n    response_ticket = 32'h00000000\n    retired_requests = 32'h00000000\n    rst_n = 0\n    update_steps = 32'h00000000\n    x_reg = 32'h00000000\n    xy_full = 62'h0000000000000000\n    xy_scaled = 32'h00000000",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/grow/proofs/2026-12-31_23h53m59s_t015_d0_017_6e32e4/without/cache_weight_reciprocal_prove_398603a0/job/logfile.txt"
+     },
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "abc pdr",
+      "duration_s": 121.33301248800035,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/grow/proofs/2026-12-31_23h53m59s_t015_d0_017_6e32e4/without/cache_weight_reciprocal_pdr2nd_prove_099414e8/job",
+      "log_excerpt": "SBY  0:08:38 [job] engine_0: 95 : ... 2 2 3 1 2 12 11 7 8 5 5 6 3 4 1 1 1 15 35 46 61 61 605 ~526     14    70     35.66 sec  T/O =  0  PRV =  0\nSBY  0:08:38 [job] engine_0: 95 : ... 2 2 3 1 2 12 11 7 8 5 5 6 3 4 1 1 1 15 36 54 79 78 621 ~526     17    70     35.70 sec  T/O =  0  PRV =  0\nSBY  0:08:38 [job] engine_0: 95 : ... 2 2 3 1 2 12 11 7 8 5 5 6 3 4 1 1 1 15 36 57 91 92 643 ~526     20    71     35.73 sec  T/O =  0  PRV =  0\nSBY  0:08:38 [job] engine_0: 95 : ... 2 2 3 1 2 12 11 7 8 5 5 6 3 4 1 1 1 15 38 61 97 97 653 ~526     17    71     35.75 sec  T/O =  0  PRV =  0\nSBY  0:08:41 [job] engine_0: 96 : ... 3 1 2 12 11 7 8 5 5 6 3 4 1 1 1 15 34 33 36 46 67 658 ~527      18    71     38.25 sec  T/O =  0  PRV =  0\nSBY  0:08:41 [job] engine_0: 96 : ... 3 1 2 12 11 7 8 5 5 6 3 4 1 1 1 15 34 33 37 52 79 678 ~527      11    71     38.28 sec  T/O =  0  PRV =  0\nSBY  0:08:43 [job] engine_0: 97 : ... 1 2 12 11 7 8 5 5 6 3 4 1 1 1 15 33 29 14 21 25 31 730 ~527      5    71     40.77 sec  T/O =  0  PRV =  0\nSBY  0:08:45 [job] engine_0: 98 : ... 12 11 7 8 5 5 6 3 4 1 1 1 15 33 28 16 19 24 31 43 732 ~527      12    71     42.97 sec  T/O =  0  PRV =  0\nSBY  0:08:45 [job] engine_0: 98 : ... 12 11 7 8 5 5 6 3 4 1 1 1 15 33 28 16 19 24 31 43 733 ~527       0    71     42.97 sec  T/O =  0  PRV =  0\nSBY  0:08:48 [job] engine_0: 99 : ... 11 7 8 5 5 6 3 4 1 1 1 15 33 28 13 18 17 10 14 21 727 ~527       0    71     45.33 sec  T/O =  0  PRV =  0\nSBY  0:08:48 [job] engine_0: 100 : ... 7 8 5 5 6 3 4 1 1 1 15 33 28 15 19 17 12 17 25 48 692 ~527      16    71     45.39 sec  T/O =  0  PRV =  0\nSBY  0:08:50 [job] engine_0: 101 : ... 7 8 5 5 6 3 4 1 1 1 15 33 23 11 17 15 7 9 16 31 66 657 ~527      0    71     47.61 sec  T/O =  0  PRV =  0\nSBY  0:08:50 [job] engine_0: 102 : ... 5 5 6 3 4 1 1 1 15 33 23 11 17 15 7 9 15 33 68 92 610 ~527      14    71     47.67 sec  T/O =  0  PRV =  0\nSBY  0:08:50 [job] engine_0: 102 : ... 5 5 6 3 4 1 1 1 15 33 24 12 17 15 8 9 16 34 69 109 629 ~527     14    71     47.70 sec  T/O =  0  PRV =  0\nSBY  0:08:50 [job] engine_0: 102 : ... 5 5 6 3 4 1 1 1 15 33 24 12 17 15 8 9 16 34 69 117 646 ~527      5    71     47.71 sec  T/O =  0  PRV =  0\nSBY  0:08:53 [job] engine_0: 103 : ... 8 5 5 6 3 4 1 1 1 15 33 24 11 17 15 6 9 14 2 4 5 3 760 ~527      0    71     50.16 sec  T/O =  0  PRV =  0\nSBY  0:08:53 [job] engine_0: 104 : ... 5 6 3 4 1 1 1 15 33 24 11 17 15 6 9 14 2 4 5 3 35 724 ~527       0    71     50.19 sec  T/O =  0  PRV =  0\nSBY  0:08:53 [job] engine_0: 105 : ... 6 3 4 1 1 1 15 33 24 11 17 15 6 9 14 2 4 5 3 35 55 668 ~527      0    71     50.23 sec  T/O =  0  PRV =  0\nSBY  0:08:53 [job] engine_0: 106 : ... 4 1 1 1 15 33 24 11 17 15 6 9 14 2 4 5 4 35 56 105 609 ~527     16    71     50.29 sec  T/O =  0  PRV =  0\nSBY  0:08:53 [job] engine_0: 106 : ... 4 1 1 1 15 33 26 12 17 15 6 9 14 2 4 5 5 36 56 119 628 ~527     18    71     50.32 sec  T/O =  0  PRV =  0\nSBY  0:08:53 [job] engine_0: 106 : ... 1 1 1 15 33 26 12 18 16 7 10 15 3 5 6 6 37 58 135 654 ~527      18    71     50.35 sec  T/O =  0  PRV =  0\nSBY  0:08:55 [job] engine_0: 107 : ... 1 1 1 15 33 23 11 17 15 6 9 14 2 4 5 4 7 24 39 51 706 ~527       5    71     52.64 sec  T/O =  0  PRV =  0\nSBY  0:08:57 [job] engine_0: 108 : ... 1 1 15 33 23 11 17 15 6 9 14 2 4 5 4 7 24 28 11 7 733 ~527       5    71     54.89 sec  T/O =  0  PRV =  0\nSBY  0:09:00 [job] engine_0: 109 : ... 1 15 33 23 11 17 15 6 9 14 2 4 5 4 7 24 28 9 10 10 742 ~527      9    71     57.30 sec  T/O =  0  PRV =  0\nSBY  0:09:02 [job] engine_0: 110 : ... 15 33 23 11 17 15 6 9 14 2 4 5 4 7 24 28 6 4 2 10 736 ~527       0    71     59.44 sec  T/O =  0  PRV =  0\nSBY  0:09:02 [job] engine_0: 111 : ... 33 23 11 17 15 6 9 14 2 4 5 4 7 24 28 6 4 2 10 42 685 ~527       0    71     59.47 sec  T/O =  0  PRV =  0\nSBY  0:09:02 [job] engine_0: 112 : ... 23 11 17 15 6 9 14 2 4 5 4 7 24 29 10 4 2 10 42 81 650 ~527     12    71     59.54 sec  T/O =  0  PRV =  0\nSBY  0:09:02 [job] engine_0: 112 : ... 11 17 15 6 9 14 2 4 5 4 7 24 30 19 13 5 10 43 87 657 ~527       22    71     59.56 sec  T/O =  0  PRV =  0\nSBY  0:09:04 [job] engine_0: 113 : ... 23 11 17 15 6 9 14 2 4 5 4 7 24 25 8 7 1 1 6 36 50 700 ~527      2    71     61.76 sec  T/O =  0  PRV =  0\nSBY  0:09:06 [job] engine_0: 114 : ... 11 17 15 6 9 14 2 4 5 4 7 24 25 7 7 1 1 6 36 55 98 631 ~527      5    71     63.97 sec  T/O =  0  PRV =  0\nSBY  0:09:09 [job] engine_0: 115 : ... 17 15 6 9 14 2 4 5 4 7 24 25 7 7 1 1 6 36 33 72 80 630 ~527     17    71     66.31 sec  T/O =  0  PRV =  0\nSBY  0:09:09 [job] engine_0: 115 : ... 15 6 9 14 2 4 5 4 7 24 25 7 7 1 1 6 36 33 79 107 656 ~527       10    71     66.35 sec  T/O =  0  PRV =  0\nSBY  0:09:09 [job] engine_0: 115 : ... 15 6 9 14 2 4 5 4 7 24 25 7 7 1 1 6 36 35 83 121 674 ~527       11    71     66.37 sec  T/O =  0  PRV =  0\nSBY  0:09:10 [job] Reached TIMEOUT (120 seconds). Terminating all subprocesses.\nSBY  0:09:10 [job] engine_0: terminating process\nSBY  0:09:10 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:02:01 (121)\nSBY  0:09:10 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  0:09:10 [job] summary: engine_0 (abc pdr) did not return a status\nSBY  0:09:10 [job] summary: engine_0 did not produce any traces\nSBY  0:09:10 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "pdr_second_opinion: inconclusive (rc=8) - NOT_INDUCTIVE retained; safe error direction is yield, not contamination"
+      ],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/grow/proofs/2026-12-31_23h53m59s_t015_d0_017_6e32e4/without/cache_weight_reciprocal_pdr2nd_prove_099414e8/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "new_shapes": [
+   "! ( ( ( N - id ) & N ) < id ) || ( id [ N * N + : N ] == id + ( ( N - id ) & N ) + N )",
+   "! id || ! id",
+   "id == ( ( id + id ) & N )",
+   "id == id + id + ( id ? N : N )"
+  ],
+  "grew_by": 0.908,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2027-01-01_run2_d1_007",
+  "label": "weak",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 6412,
+   "output": 358
+  },
+  "stop": "ok",
+  "parent_key": "2027-01-01_run2_d0_017",
+  "parent_label": "good",
+  "reason": "The step adds another buffer on the existing response path rather than a distinct processing function.",
+  "concern": "Full-queue handling is sound: pending data stays intact until accepted, and simultaneous pushes and pops preserve occupancy and ticket order.",
+  "stored_data_facts": true,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "Newton-Raphson reciprocal unit: Iteratively refines an initial seed estimate of 1/x, storing the current estimate and an iteration counter."
+ ],
+ "parents": [
+  {
+   "id": "2027-01-01_run2_d0_017",
+   "invariants": [
+    "mul_steps == corr_steps + ((phase == 32'd1) ? 32'd1 : 32'd0)",
+    "corr_steps == update_steps + ((phase == 32'd2) ? 32'd1 : 32'd0)",
+    "update_steps == (ITERATIONS * completed_requests) + iteration",
+    "phase <= 32'd2",
+    "iteration < ITERATIONS",
+    "active || ((phase == 32'd0) && (iteration == 32'd0))"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2027-01-01_run2_d0_017",
+  "verilog": "module cache_weight_reciprocal #(\n    parameter [31:0] ITERATIONS = 32'd4\n) (\n    input  wire        clk,\n    input  wire        rst_n,\n    input  wire        ce,\n    input  wire        req_valid,\n    output wire        req_ready,\n    input  wire [31:0] req_x,\n    input  wire [31:0] req_seed,\n    output wire        resp_valid,\n    input  wire        resp_ready,\n    output reg  [31:0] resp_reciprocal,\n    output reg  [31:0] completed_requests,\n    output wire [31:0] monitor_ops,\n    output wire [31:0] monitor_multiplies\n);\n    // Reciprocal refinement for cache-service weighting.\n    // ITERATIONS must be at least one. Requests supply a Q2.30 operand\n    // and an initial Q2.30 reciprocal estimate. Each iteration computes\n    // y_next = y * (2 - x*y), truncating each product back to 32 bits.\n    // Arithmetic is defined for every input encoding; no accuracy claim\n    // is made for operands or seeds outside the useful numerical range.\n    reg active;\n    reg pending;\n    reg [31:0] phase;\n    reg [31:0] iteration;\n    reg [31:0] x_reg;\n    reg [31:0] estimate;\n    reg [31:0] xy_scaled;\n    reg [31:0] correction;\n\n    // Cumulative hardware-work telemetry, modulo 2^32.\n    reg [31:0] mul_steps;\n    reg [31:0] corr_steps;\n    reg [31:0] update_steps;\n\n    // Only combinational products are double-width; all stored words\n    // and counters are 32 bits.\n    wire [63:0] xy_full;\n    wire [63:0] refine_full;\n    assign xy_full = x_reg * estimate;\n    assign refine_full = estimate * correction;\n\n    assign req_ready = rst_n && ce && !active && !pending;\n    // Qualifying valid with ce prevents a transfer while state is frozen.\n    // It is independent of the receiver's readiness.\n    assign resp_valid = ce && pending;\n    assign monitor_ops = mul_steps + corr_steps + update_steps;\n    assign monitor_multiplies = mul_steps + update_steps;\n\n    initial begin\n        active = 1'b0;\n        pending = 1'b0;\n        phase = 32'd0;\n        iteration = 32'd0;\n        x_reg = 32'd0;\n        estimate = 32'd0;\n        xy_scaled = 32'd0;\n        correction = 32'd0;\n        resp_reciprocal = 32'd0;\n        completed_requests = 32'd0;\n        mul_steps = 32'd0;\n        corr_steps = 32'd0;\n        update_steps = 32'd0;\n    end\n\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            active <= 1'b0;\n            pending <= 1'b0;\n            phase <= 32'd0;\n            iteration <= 32'd0;\n            x_reg <= 32'd0;\n            estimate <= 32'd0;\n            xy_scaled <= 32'd0;\n            correction <= 32'd0;\n            resp_reciprocal <= 32'd0;\n            completed_requests <= 32'd0;\n            mul_steps <= 32'd0;\n            corr_steps <= 32'd0;\n            update_steps <= 32'd0;\n        end else if (ce) begin\n            if (pending && resp_ready)\n                pending <= 1'b0;\n\n            if (!active) begin\n                if (req_valid && req_ready) begin\n                    x_reg <= req_x;\n                    estimate <= req_seed;\n                    iteration <= 32'd0;\n                    phase <= 32'd0;\n                    active <= 1'b1;\n                end\n            end else begin\n                case (phase)\n                    32'd0: begin\n                        xy_scaled <= xy_full[61:30];\n                        mul_steps <= mul_steps + 32'd1;\n                        phase <= 32'd1;\n                    end\n                    32'd1: begin\n                        correction <= 32'h80000000 - xy_scaled;\n                        corr_steps <= corr_steps + 32'd1;\n                        phase <= 32'd2;\n                    end\n                    32'd2: begin\n                        estimate <= refine_full[61:30];\n                        update_steps <= update_steps + 32'd1;\n                        phase <= 32'd0;\n                        if (iteration == ITERATIONS - 32'd1) begin\n                            iteration <= 32'd0;\n                            completed_requests <= completed_requests + 32'd1;\n                            resp_reciprocal <= refine_full[61:30];\n                            pending <= 1'b1;\n                            active <= 1'b0;\n                        end else begin\n                            iteration <= iteration + 32'd1;\n                        end\n                    end\n                    default: begin\n                        // Unreachable from initialization or reset.\n                    end\n                endcase\n            end\n        end\n    end\n\n    // Between refinement iterations, each completed iteration accounts\n    // for three micro-operations, of which two are multiplications.\n    // Both equalities use 32-bit modular arithmetic.\n    always @(posedge clk) begin\n        if (phase == 32'd0) begin\n            assert (monitor_ops ==\n                    32'd3 * ((ITERATIONS * completed_requests) + iteration));\n            assert (monitor_multiplies ==\n                    32'd2 * ((ITERATIONS * completed_requests) + iteration));\n        end\n    end\nendmodule"
+ },
+ "closest_logic": [
+  {
+   "id": "2027-01-01_run2_d0_017",
+   "verilog": "module cache_weight_reciprocal #(\n    parameter [31:0] ITERATIONS = 32'd4\n) (\n    input  wire        clk,\n    input  wire        rst_n,\n    input  wire        ce,\n    input  wire        req_valid,\n    output wire        req_ready,\n    input  wire [31:0] req_x,\n    input  wire [31:0] req_seed,\n    output wire        resp_valid,\n    input  wire        resp_ready,\n    output reg  [31:0] resp_reciprocal,\n    output reg  [31:0] completed_requests,\n    output wire [31:0] monitor_ops,\n    output wire [31:0] monitor_multiplies\n);\n    // Reciprocal refinement for cache-service weighting.\n    // ITERATIONS must be at least one. Requests supply a Q2.30 operand\n    // and an initial Q2.30 reciprocal estimate. Each iteration computes\n    // y_next = y * (2 - x*y), truncating each product back to 32 bits.\n    // Arithmetic is defined for every input encoding; no accuracy claim\n    // is made for operands or seeds outside the useful numerical range.\n    reg active;\n    reg pending;\n    reg [31:0] phase;\n    reg [31:0] iteration;\n    reg [31:0] x_reg;\n    reg [31:0] estimate;\n    reg [31:0] xy_scaled;\n    reg [31:0] correction;\n\n    // Cumulative hardware-work telemetry, modulo 2^32.\n    reg [31:0] mul_steps;\n    reg [31:0] corr_steps;\n    reg [31:0] update_steps;\n\n    // Only combinational products are double-width; all stored words\n    // and counters are 32 bits.\n    wire [63:0] xy_full;\n    wire [63:0] refine_full;\n    assign xy_full = x_reg * estimate;\n    assign refine_full = estimate * correction;\n\n    assign req_ready = rst_n && ce && !active && !pending;\n    // Qualifying valid with ce prevents a transfer while state is frozen.\n    // It is independent of the receiver's readiness.\n    assign resp_valid = ce && pending;\n    assign monitor_ops = mul_steps + corr_steps + update_steps;\n    assign monitor_multiplies = mul_steps + update_steps;\n\n    initial begin\n        active = 1'b0;\n        pending = 1'b0;\n        phase = 32'd0;\n        iteration = 32'd0;\n        x_reg = 32'd0;\n        estimate = 32'd0;\n        xy_scaled = 32'd0;\n        correction = 32'd0;\n        resp_reciprocal = 32'd0;\n        completed_requests = 32'd0;\n        mul_steps = 32'd0;\n        corr_steps = 32'd0;\n        update_steps = 32'd0;\n    end\n\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            active <= 1'b0;\n            pending <= 1'b0;\n            phase <= 32'd0;\n            iteration <= 32'd0;\n            x_reg <= 32'd0;\n            estimate <= 32'd0;\n            xy_scaled <= 32'd0;\n            correction <= 32'd0;\n            resp_reciprocal <= 32'd0;\n            completed_requests <= 32'd0;\n            mul_steps <= 32'd0;\n            corr_steps <= 32'd0;\n            update_steps <= 32'd0;\n        end else if (ce) begin\n            if (pending && resp_ready)\n                pending <= 1'b0;\n\n            if (!active) begin\n                if (req_valid && req_ready) begin\n                    x_reg <= req_x;\n                    estimate <= req_seed;\n                    iteration <= 32'd0;\n                    phase <= 32'd0;\n                    active <= 1'b1;\n                end\n            end else begin\n                case (phase)\n                    32'd0: begin\n                        xy_scaled <= xy_full[61:30];\n                        mul_steps <= mul_steps + 32'd1;\n                        phase <= 32'd1;\n                    end\n                    32'd1: begin\n                        correction <= 32'h80000000 - xy_scaled;\n                        corr_steps <= corr_steps + 32'd1;\n                        phase <= 32'd2;\n                    end\n                    32'd2: begin\n                        estimate <= refine_full[61:30];\n                        update_steps <= update_steps + 32'd1;\n                        phase <= 32'd0;\n                        if (iteration == ITERATIONS - 32'd1) begin\n                            iteration <= 32'd0;\n                            completed_requests <= completed_requests + 32'd1;\n                            resp_reciprocal <= refine_full[61:30];\n                            pending <= 1'b1;\n                            active <= 1'b0;\n                        end else begin\n                            iteration <= iteration + 32'd1;\n                        end\n                    end\n                    default: begin\n                        // Unreachable from initialization or reset.\n                    end\n                endcase\n            end\n        end\n    end\n\n    // Between refinement iterations, each completed iteration accounts\n    // for three micro-operations, of which two are multiplications.\n    // Both equalities use 32-bit modular arithmetic.\n    always @(posedge clk) begin\n        if (phase == 32'd0) begin\n            assert (monitor_ops ==\n                    32'd3 * ((ITERATIONS * completed_requests) + iteration));\n            assert (monitor_multiplies ==\n                    32'd2 * ((ITERATIONS * completed_requests) + iteration));\n        end\n    end\nendmodule",
+   "top_module": "cache_weight_reciprocal"
+  }
+ ]
+}

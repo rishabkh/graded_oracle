@@ -1,0 +1,390 @@
+{
+ "row": {
+  "id": "2027-01-01_run2_d1_000",
+  "generation": 1,
+  "parent": "2027-01-01_run2_d0_003",
+  "parent2": null,
+  "source_extension_id": "2026-12-31_23h36m45s_t003",
+  "ext_type": "structural",
+  "move": "STORAGE",
+  "added": "Add a five-entry request FIFO containing 8-bit roots, virtual pages, and acceptance tickets, with read/write pointers carrying wrap bits. request_count assigns tickets on input acceptance.",
+  "content_hash": "383d12aa8a746f73d2de0e9601379d4b7112fa10326e619adf7e0ec3e84a293e",
+  "top_module": "host_page_walker",
+  "clock": "clk",
+  "antecedents": [
+   "(walk_state == ST_ARM) || (walk_state == ST_DONE)"
+  ],
+  "sanity_covers": [
+   "(walk_state == ST_ARM) && (arm_count == 8'd1) && (start_count == 8'd0)",
+   "(walk_state == ST_DONE) && (level == LEVELS) && (arm_count == 8'd1) && (start_count == 8'd1) && (finish_count == 8'd0)"
+  ],
+  "verilog": "module host_page_walker #(\n    parameter [7:0] LEVELS = 8'd4,\nparameter integer PT_ENTRIES = 16,\nparameter integer REQUEST_DEPTH = 5\n) (\n    input  wire       clk,\n    input  wire       i_ce,\n\n    input  wire       req_valid,\n    output wire       req_ready,\n    input  wire [7:0] req_root,\n    input  wire [7:0] req_vpage,\n\n    input  wire       cfg_valid,\n    output wire       cfg_ready,\n    input  wire [7:0] cfg_addr,\n    input  wire [7:0] cfg_data,\n    output wire       cfg_done,\n\n    output wire       finish_valid,\noutput wire [7:0] finish_page,\noutput wire [7:0] finish_ticket,\noutput wire [$clog2(REQUEST_DEPTH+3)-1:0] pending_requests\n);\n    // Supported parameters: 1 <= LEVELS <= 255; PT_ENTRIES is a\n    // power of two between 2 and 16. All architectural words are 8 bits.\n    localparam integer PT_AW = $clog2(PT_ENTRIES);\nlocalparam integer REQ_AW = $clog2(REQUEST_DEPTH);\nlocalparam integer REQ_CW = $clog2(REQUEST_DEPTH+1);\n    localparam [7:0] ST_IDLE = 8'd0;\n    localparam [7:0] ST_ARM  = 8'd1;\n    localparam [7:0] ST_WALK = 8'd2;\n    localparam [7:0] ST_DONE = 8'd3;\n\n    reg [7:0] page_table [0:PT_ENTRIES-1];\n    reg [7:0] walk_state;\n    reg [7:0] level;\n    reg [7:0] descriptor;\n    reg [7:0] read_addr;\n    reg [7:0] vpn_shift;\n\n    // Modulo-256 event tickets for the single outstanding walk.\n    reg [7:0] arm_count;\n    reg [7:0] start_count;\n    reg [7:0] finish_count;\nreg [7:0] req_root_fifo [0:REQUEST_DEPTH-1];\nreg [7:0] req_vpage_fifo [0:REQUEST_DEPTH-1];\nreg [7:0] req_ticket_fifo [0:REQUEST_DEPTH-1];\nreg [REQ_AW:0] req_rptr;\nreg [REQ_AW:0] req_wptr;\nreg [7:0] request_count;\nreg head_valid;\nreg [7:0] head_root;\nreg [7:0] head_vpage;\nreg [7:0] head_ticket;\nreg launch_valid;\nreg [7:0] launch_addr;\nreg [7:0] launch_vpage;\nreg [7:0] launch_ticket;\n\n    integer entry;\n    initial begin\n        walk_state  = ST_IDLE;\n        level       = 8'd0;\n        descriptor  = 8'd0;\n        read_addr   = 8'd0;\n        vpn_shift   = 8'd0;\n        arm_count   = 8'd0;\n        start_count = 8'd0;\n        finish_count = 8'd0;\nreq_rptr = 0;\nreq_wptr = 0;\nrequest_count = 8'd0;\nhead_valid = 1'b0;\nhead_root = 8'd0;\nhead_vpage = 8'd0;\nhead_ticket = 8'd0;\nlaunch_valid = 1'b0;\nlaunch_addr = 8'd0;\nlaunch_vpage = 8'd0;\nlaunch_ticket = 8'd0;\n        for (entry = 0; entry < PT_ENTRIES; entry = entry + 1)\n            page_table[entry] = 8'hA0 ^ entry[7:0];\nfor (entry = 0; entry < REQUEST_DEPTH; entry = entry + 1) begin\n    req_root_fifo[entry] = 8'd0;\n    req_vpage_fifo[entry] = 8'd0;\n    req_ticket_fifo[entry] = 8'd0;\nend\n    end\n\nwire fifo_empty = (req_wptr == req_rptr);\nwire fifo_full = (req_wptr[REQ_AW] != req_rptr[REQ_AW]) &&\n                 (req_wptr[REQ_AW-1:0] == req_rptr[REQ_AW-1:0]);\nwire [REQ_CW-1:0] fifo_used =\n    (req_wptr[REQ_AW] == req_rptr[REQ_AW]) ?\n    (req_wptr[REQ_AW-1:0] - req_rptr[REQ_AW-1:0]) :\n    (REQUEST_DEPTH - req_rptr[REQ_AW-1:0] + req_wptr[REQ_AW-1:0]);\nwire req_enqueue = req_valid && req_ready;\nwire req_dispatch = i_ce && (walk_state == ST_IDLE) && launch_valid;\nwire req_decode = i_ce && head_valid &&\n                  (!launch_valid || req_dispatch);\nwire req_fetch = i_ce && !fifo_empty &&\n                 (!head_valid || req_decode);\nassign pending_requests = fifo_used + head_valid + launch_valid;\nassign req_ready = i_ce && !fifo_full;\n    assign cfg_ready = i_ce;\n    assign cfg_done  = cfg_valid && cfg_ready;\n\n    // The completion sink is always accepting: this strobe reports\n    // exactly the enabled edge that retires the completed translation.\n    assign finish_valid = i_ce && (walk_state == ST_DONE);\n    assign finish_page  = descriptor;\nassign finish_ticket = arm_count;\n\n    // Internal, always-accepting page-table read port. A read is issued\n    // and its descriptor captured on each enabled ARM/WALK edge.\n    wire read_issue = i_ce &&\n                      ((walk_state == ST_ARM) ||\n                       (walk_state == ST_WALK));\n    wire [7:0] read_descriptor = page_table[read_addr[PT_AW-1:0]];\n\nalways @(posedge clk) begin\n    if (i_ce) begin\n        if (req_enqueue) begin\n            req_root_fifo[req_wptr[REQ_AW-1:0]] <= req_root;\n            req_vpage_fifo[req_wptr[REQ_AW-1:0]] <= req_vpage;\n            req_ticket_fifo[req_wptr[REQ_AW-1:0]] <= request_count + 8'd1;\n            request_count <= request_count + 8'd1;\n            if (req_wptr[REQ_AW-1:0] == (REQUEST_DEPTH - 1))\n                req_wptr <= {~req_wptr[REQ_AW], {REQ_AW{1'b0}}};\n            else\n                req_wptr <= req_wptr + 1'b1;\n        end\n        if (req_fetch) begin\n            head_root <= req_root_fifo[req_rptr[REQ_AW-1:0]];\n            head_vpage <= req_vpage_fifo[req_rptr[REQ_AW-1:0]];\n            head_ticket <= req_ticket_fifo[req_rptr[REQ_AW-1:0]];\n            head_valid <= 1'b1;\n            if (req_rptr[REQ_AW-1:0] == (REQUEST_DEPTH - 1))\n                req_rptr <= {~req_rptr[REQ_AW], {REQ_AW{1'b0}}};\n            else\n                req_rptr <= req_rptr + 1'b1;\n        end else if (req_decode) begin\n            head_valid <= 1'b0;\n        end\n        if (req_decode) begin\n            launch_addr <= head_root + {6'd0, head_vpage[7:6]};\n            launch_vpage <= head_vpage;\n            launch_ticket <= head_ticket;\n            launch_valid <= 1'b1;\n        end else if (req_dispatch) begin\n            launch_valid <= 1'b0;\n        end\n    end\nend\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            // Configuration has its own handshake and commits immediately.\n            // A simultaneous read of this entry sees its previous value.\n            if (cfg_valid && cfg_ready)\n                page_table[cfg_addr[PT_AW-1:0]] <= cfg_data;\n\n            if (read_issue) begin\n                descriptor <= read_descriptor;\n                level <= level + 8'd1;\n                // Each descriptor supplies the next table base; consume\n                // the next two-bit virtual-page index at each level.\n                read_addr <= read_descriptor + {6'd0, vpn_shift[5:4]};\n                vpn_shift <= {vpn_shift[5:0], vpn_shift[7:6]};\n            end\n\n            case (walk_state)\n                ST_IDLE: begin\nif (req_dispatch) begin\n                        // ARM: accept one host translation context.\narm_count <= launch_ticket;\nread_addr <= launch_addr;\nvpn_shift <= launch_vpage;\n                        level <= 8'd0;\n                        walk_state <= ST_ARM;\n                    end\n                end\n\n                ST_ARM: begin\n                    // START: issue the first descriptor read.\n                    start_count <= start_count + 8'd1;\n                    if (LEVELS == 8'd1)\n                        walk_state <= ST_DONE;\n                    else\n                        walk_state <= ST_WALK;\n                end\n\n                ST_WALK: begin\n                    if (level == (LEVELS - 8'd1))\n                        walk_state <= ST_DONE;\n                end\n\n                ST_DONE: begin\n                    // FINISH: report the final descriptor exactly once.\n                    finish_count <= finish_count + 8'd1;\n                    level <= 8'd0;\n                    walk_state <= ST_IDLE;\n                end\n\n                default: begin\n                    // Invalid encodings hold; structural facts exclude them.\n                end\n            endcase\n        end\n    end\n\n    // Global chain precedence for the current translation:\n    // START requires an unmatched ARM; FINISH requires its START,\n    // and that START must belong to the accepted ARM.\n    always @(posedge clk)\n        if ((walk_state == ST_ARM) || (walk_state == ST_DONE))\n            assert (((walk_state != ST_ARM) ||\n                     (arm_count == (start_count + 8'd1))) &&\n                    ((walk_state != ST_DONE) ||\n                     ((start_count == (finish_count + 8'd1)) &&\n                      (arm_count == start_count))));\nendmodule\n",
+  "property": [
+   "((walk_state != ST_ARM) ||\n                     (arm_count == (start_count + 8'd1))) &&\n                    ((walk_state != ST_DONE) ||\n                     ((start_count == (finish_count + 8'd1)) &&\n                      (arm_count == start_count)))"
+  ],
+  "invariants": [
+   "arm_count == (finish_count + ((walk_state != ST_IDLE) ? 8'd1 : 8'd0))",
+   "start_count == (finish_count + ((level != 8'd0) ? 8'd1 : 8'd0))",
+   "(((walk_state == ST_IDLE) || (walk_state == ST_ARM)) && (level == 8'd0)) || ((walk_state == ST_WALK) && (level >= 8'd1) && (level < LEVELS)) || ((walk_state == ST_DONE) && (level == LEVELS))",
+   "req_rptr[REQ_AW-1:0] < REQUEST_DEPTH",
+   "req_wptr[REQ_AW-1:0] < REQUEST_DEPTH",
+   "(req_wptr[REQ_AW] == req_rptr[REQ_AW]) ? (req_wptr[REQ_AW-1:0] >= req_rptr[REQ_AW-1:0]) : (req_wptr[REQ_AW-1:0] <= req_rptr[REQ_AW-1:0])",
+   "request_count == (arm_count + pending_requests)",
+   "!launch_valid || (launch_ticket == (arm_count + 8'd1))",
+   "!head_valid || (head_ticket == (arm_count + launch_valid + 8'd1))",
+   "(((0 >= req_rptr[REQ_AW-1:0]) ? (0 - req_rptr[REQ_AW-1:0]) : (0 + REQUEST_DEPTH - req_rptr[REQ_AW-1:0])) >= fifo_used) || (req_ticket_fifo[0] == ((arm_count + launch_valid + head_valid + 8'd1 + ((0 >= req_rptr[REQ_AW-1:0]) ? (0 - req_rptr[REQ_AW-1:0]) : (0 + REQUEST_DEPTH - req_rptr[REQ_AW-1:0]))) & 8'hff))",
+   "(((1 >= req_rptr[REQ_AW-1:0]) ? (1 - req_rptr[REQ_AW-1:0]) : (1 + REQUEST_DEPTH - req_rptr[REQ_AW-1:0])) >= fifo_used) || (req_ticket_fifo[1] == ((arm_count + launch_valid + head_valid + 8'd1 + ((1 >= req_rptr[REQ_AW-1:0]) ? (1 - req_rptr[REQ_AW-1:0]) : (1 + REQUEST_DEPTH - req_rptr[REQ_AW-1:0]))) & 8'hff))",
+   "(((2 >= req_rptr[REQ_AW-1:0]) ? (2 - req_rptr[REQ_AW-1:0]) : (2 + REQUEST_DEPTH - req_rptr[REQ_AW-1:0])) >= fifo_used) || (req_ticket_fifo[2] == ((arm_count + launch_valid + head_valid + 8'd1 + ((2 >= req_rptr[REQ_AW-1:0]) ? (2 - req_rptr[REQ_AW-1:0]) : (2 + REQUEST_DEPTH - req_rptr[REQ_AW-1:0]))) & 8'hff))",
+   "(((3 >= req_rptr[REQ_AW-1:0]) ? (3 - req_rptr[REQ_AW-1:0]) : (3 + REQUEST_DEPTH - req_rptr[REQ_AW-1:0])) >= fifo_used) || (req_ticket_fifo[3] == ((arm_count + launch_valid + head_valid + 8'd1 + ((3 >= req_rptr[REQ_AW-1:0]) ? (3 - req_rptr[REQ_AW-1:0]) : (3 + REQUEST_DEPTH - req_rptr[REQ_AW-1:0]))) & 8'hff))",
+   "(((4 >= req_rptr[REQ_AW-1:0]) ? (4 - req_rptr[REQ_AW-1:0]) : (4 + REQUEST_DEPTH - req_rptr[REQ_AW-1:0])) >= fifo_used) || (req_ticket_fifo[4] == ((arm_count + launch_valid + head_valid + 8'd1 + ((4 >= req_rptr[REQ_AW-1:0]) ? (4 - req_rptr[REQ_AW-1:0]) : (4 + REQUEST_DEPTH - req_rptr[REQ_AW-1:0]))) & 8'hff))"
+  ],
+  "metrics": {
+   "state_bits": 341,
+   "coi_ratio": 0.202,
+   "pdr_wall_s": 121.15607872300006,
+   "engine_alone": "timed_out",
+   "without_main_s": 24.634559529999933,
+   "clause_count": 14,
+   "invariant_templates": [
+    "id == ( id + ( ( id != id ) ? N : N ) )",
+    "id == ( id + ( ( id != N ) ? N : N ) )",
+    "( ( ( id == id ) || ( id == id ) ) && ( id == N ) ) || ( ( id == id ) && ( id >= N ) && ( id < id ) ) || ( ( id == id ) && ( id == id ) )",
+    "id [ id - N : N ] < id",
+    "id [ id - N : N ] < id",
+    "( id [ id ] == id [ id ] ) ? ( id [ id - N : N ] >= id [ id - N : N ] ) : ( id [ id - N : N ] <= id [ id - N : N ] )",
+    "id == ( id + id )",
+    "! id || ( id == ( id + N ) )",
+    "! id || ( id == ( id + id + N ) )",
+    "( ( ( N >= id [ id - N : N ] ) ? ( N - id [ id - N : N ] ) : ( N + id - id [ id - N : N ] ) ) >= id ) || ( id [ N ] == ( ( id + id + id + N + ( ( N >= id [ id - N : N ] ) ? ( N - id [ id - N : N ] ) : ( N + id - id [ id - N : N ] ) ) ) & N ) )",
+    "( ( ( N >= id [ id - N : N ] ) ? ( N - id [ id - N : N ] ) : ( N + id - id [ id - N : N ] ) ) >= id ) || ( id [ N ] == ( ( id + id + id + N + ( ( N >= id [ id - N : N ] ) ? ( N - id [ id - N : N ] ) : ( N + id - id [ id - N : N ] ) ) ) & N ) )",
+    "( ( ( N >= id [ id - N : N ] ) ? ( N - id [ id - N : N ] ) : ( N + id - id [ id - N : N ] ) ) >= id ) || ( id [ N ] == ( ( id + id + id + N + ( ( N >= id [ id - N : N ] ) ? ( N - id [ id - N : N ] ) : ( N + id - id [ id - N : N ] ) ) ) & N ) )",
+    "( ( ( N >= id [ id - N : N ] ) ? ( N - id [ id - N : N ] ) : ( N + id - id [ id - N : N ] ) ) >= id ) || ( id [ N ] == ( ( id + id + id + N + ( ( N >= id [ id - N : N ] ) ? ( N - id [ id - N : N ] ) : ( N + id - id [ id - N : N ] ) ) ) & N ) )",
+    "( ( ( N >= id [ id - N : N ] ) ? ( N - id [ id - N : N ] ) : ( N + id - id [ id - N : N ] ) ) >= id ) || ( id [ N ] == ( ( id + id + id + N + ( ( N >= id [ id - N : N ] ) ? ( N - id [ id - N : N ] ) : ( N + id - id [ id - N : N ] ) ) ) & N ) )"
+   ]
+  },
+  "invariants_compact": [
+   "arm_count == (finish_count + ((walk_state != ST_IDLE) ? 8'd1 : 8'd0))",
+   "start_count == (finish_count + ((level != 8'd0) ? 8'd1 : 8'd0))",
+   "(((walk_state == ST_IDLE) || (walk_state == ST_ARM)) && (level == 8'd0)) || ((walk_state == ST_WALK) && (level >= 8'd1) && (level < LEVELS)) || ((walk_state == ST_DONE) && (level == LEVELS))",
+   "req_rptr[REQ_AW-1:0] < REQUEST_DEPTH",
+   "req_wptr[REQ_AW-1:0] < REQUEST_DEPTH",
+   "(req_wptr[REQ_AW] == req_rptr[REQ_AW]) ? (req_wptr[REQ_AW-1:0] >= req_rptr[REQ_AW-1:0]) : (req_wptr[REQ_AW-1:0] <= req_rptr[REQ_AW-1:0])",
+   "request_count == (arm_count + pending_requests)",
+   "!launch_valid || (launch_ticket == (arm_count + 8'd1))",
+   "!head_valid || (head_ticket == (arm_count + launch_valid + 8'd1))",
+   "forall k in 0..4: (((k >= req_rptr[REQ_AW-1:0]) ? (k - req_rptr[REQ_AW-1:0]) : (k + REQUEST_DEPTH - req_rptr[REQ_AW-1:0])) >= fifo_used) || (req_ticket_fifo[k] == ((arm_count + launch_valid + head_valid + 8'd1 + ((k >= req_rptr[REQ_AW-1:0]) ? (k - req_rptr[REQ_AW-1:0]) : (k + REQUEST_DEPTH - req_rptr[REQ_AW-1:0]))) & 8'hff))"
+  ]
+ },
+ "record": {
+  "extension_id": "2026-12-31_23h36m45s_t003",
+  "ext_type": "structural",
+  "move": "STORAGE",
+  "k": 1,
+  "parent_id": "2027-01-01_run2_d0_003",
+  "parent2_id": null,
+  "batch_task": 3,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "025f51e72942",
+  "usage": {
+   "input": 6859,
+   "output": 10232
+  },
+  "new_state": "Add a five-entry request FIFO containing 8-bit roots, virtual pages, and acceptance tickets, with read/write pointers carrying wrap bits. request_count assigns tickets on input acceptance. A registered FIFO-read buffer holds head_root, head_vpage, head_ticket, and head_valid; an address-generation stage holds launch_addr, launch_vpage, launch_ticket, and launch_valid. The stages read walk_state to dispatch only while idle. Dispatch writes existing read_addr and vpn_shift from the prepared context and writes existing arm_count from launch_ticket. pending_requests exposes all waiting requests, while finish_ticket exposes the executing/completing ticket. Every new register uses the module's existing initial-value and posedge-clock style.",
+  "coupling": "Accepted request tickets must equal the launched ticket count plus all requests waiting in the FIFO and its two preparation stages, with stored tickets ordered consecutively after the currently launched request.",
+  "induction_gap": "Take walk_state=ST_IDLE, level=0, arm_count=start_count=finish_count=0, req_rptr=req_wptr=0, request_count=1, head_valid=0, launch_valid=1, launch_ticket=7, and launch_addr=launch_vpage=0. The FIFO is empty and pending_requests=1. All parent invariants hold. With i_ce=0, this state can persist indefinitely, including for twenty induction steps. On one enabled edge, req_dispatch loads arm_count=7 and enters ST_ARM while start_count remains zero; the unchanged assertion then fails. This state is unreachable because the valid launch ticket must instead be arm_count+1.",
+  "why_parent_insufficient": "All three parent clauses hold in the stated idle state: arm_count and start_count equal finish_count, and level is zero. None constrains the prepared launch ticket. The original arm-count relation is therefore no longer inductive by itself: dispatch loads arm_count from storage rather than incrementing it locally. The added ticket-order and conservation facts connect that stored value back to the existing counters.",
+  "patch": "@@ parameter [7:0] LEVELS = 8'd4, @@\n- parameter integer PT_ENTRIES = 16\n+ parameter integer PT_ENTRIES = 16,\n+ parameter integer REQUEST_DEPTH = 5\n@@ output wire       finish_valid, @@\n- output wire [7:0] finish_page\n+ output wire [7:0] finish_page,\n+ output wire [7:0] finish_ticket,\n+ output wire [$clog2(REQUEST_DEPTH+3)-1:0] pending_requests\n@@ localparam integer PT_AW = $clog2(PT_ENTRIES); @@\n+ localparam integer REQ_AW = $clog2(REQUEST_DEPTH);\n+ localparam integer REQ_CW = $clog2(REQUEST_DEPTH+1);\n@@ reg [7:0] finish_count; @@\n+ reg [7:0] req_root_fifo [0:REQUEST_DEPTH-1];\n+ reg [7:0] req_vpage_fifo [0:REQUEST_DEPTH-1];\n+ reg [7:0] req_ticket_fifo [0:REQUEST_DEPTH-1];\n+ reg [REQ_AW:0] req_rptr;\n+ reg [REQ_AW:0] req_wptr;\n+ reg [7:0] request_count;\n+ reg head_valid;\n+ reg [7:0] head_root;\n+ reg [7:0] head_vpage;\n+ reg [7:0] head_ticket;\n+ reg launch_valid;\n+ reg [7:0] launch_addr;\n+ reg [7:0] launch_vpage;\n+ reg [7:0] launch_ticket;\n@@ finish_count = 8'd0; @@\n+ req_rptr = 0;\n+ req_wptr = 0;\n+ request_count = 8'd0;\n+ head_valid = 1'b0;\n+ head_root = 8'd0;\n+ head_vpage = 8'd0;\n+ head_ticket = 8'd0;\n+ launch_valid = 1'b0;\n+ launch_addr = 8'd0;\n+ launch_vpage = 8'd0;\n+ launch_ticket = 8'd0;\n@@ page_table[entry] = 8'hA0 ^ entry[7:0]; @@\n+ for (entry = 0; entry < REQUEST_DEPTH; entry = entry + 1) begin\n+     req_root_fifo[entry] = 8'd0;\n+     req_vpage_fifo[entry] = 8'd0;\n+     req_ticket_fifo[entry] = 8'd0;\n+ end\n= end\n- assign req_ready = i_ce && (walk_state == ST_IDLE);\n+ wire fifo_empty = (req_wptr == req_rptr);\n+ wire fifo_full = (req_wptr[REQ_AW] != req_rptr[REQ_AW]) &&\n+                  (req_wptr[REQ_AW-1:0] == req_rptr[REQ_AW-1:0]);\n+ wire [REQ_CW-1:0] fifo_used =\n+     (req_wptr[REQ_AW] == req_rptr[REQ_AW]) ?\n+     (req_wptr[REQ_AW-1:0] - req_rptr[REQ_AW-1:0]) :\n+     (REQUEST_DEPTH - req_rptr[REQ_AW-1:0] + req_wptr[REQ_AW-1:0]);\n+ wire req_enqueue = req_valid && req_ready;\n+ wire req_dispatch = i_ce && (walk_state == ST_IDLE) && launch_valid;\n+ wire req_decode = i_ce && head_valid &&\n+                   (!launch_valid || req_dispatch);\n+ wire req_fetch = i_ce && !fifo_empty &&\n+                  (!head_valid || req_decode);\n+ assign pending_requests = fifo_used + head_valid + launch_valid;\n+ assign req_ready = i_ce && !fifo_full;\n@@ assign finish_page  = descriptor; @@\n+ assign finish_ticket = arm_count;\n@@ wire [7:0] read_descriptor = page_table[read_addr[PT_AW-1:0]]; @@\n+\n+ always @(posedge clk) begin\n+     if (i_ce) begin\n+         if (req_enqueue) begin\n+             req_root_fifo[req_wptr[REQ_AW-1:0]] <= req_root;\n+             req_vpage_fifo[req_wptr[REQ_AW-1:0]] <= req_vpage;\n+             req_ticket_fifo[req_wptr[REQ_AW-1:0]] <= request_count + 8'd1;\n+             request_count <= request_count + 8'd1;\n+             if (req_wptr[REQ_AW-1:0] == (REQUEST_DEPTH - 1))\n+                 req_wptr <= {~req_wptr[REQ_AW], {REQ_AW{1'b0}}};\n+             else\n+                 req_wptr <= req_wptr + 1'b1;\n+         end\n+         if (req_fetch) begin\n+             head_root <= req_root_fifo[req_rptr[REQ_AW-1:0]];\n+             head_vpage <= req_vpage_fifo[req_rptr[REQ_AW-1:0]];\n+             head_ticket <= req_ticket_fifo[req_rptr[REQ_AW-1:0]];\n+             head_valid <= 1'b1;\n+             if (req_rptr[REQ_AW-1:0] == (REQUEST_DEPTH - 1))\n+                 req_rptr <= {~req_rptr[REQ_AW], {REQ_AW{1'b0}}};\n+             else\n+                 req_rptr <= req_rptr + 1'b1;\n+         end else if (req_decode) begin\n+             head_valid <= 1'b0;\n+         end\n+         if (req_decode) begin\n+             launch_addr <= head_root + {6'd0, head_vpage[7:6]};\n+             launch_vpage <= head_vpage;\n+             launch_ticket <= head_ticket;\n+             launch_valid <= 1'b1;\n+         end else if (req_dispatch) begin\n+             launch_valid <= 1'b0;\n+         end\n+     end\n+ end\n@@ ST_IDLE: begin @@\n- if (req_valid && req_ready) begin\n+ if (req_dispatch) begin\n= // ARM: accept one host translation context.\n- arm_count <= arm_count + 8'd1;\n- read_addr <= req_root + {6'd0, req_vpage[7:6]};\n- vpn_shift <= req_vpage;\n+ arm_count <= launch_ticket;\n+ read_addr <= launch_addr;\n+ vpn_shift <= launch_vpage;",
+  "dispositions": [
+   {
+    "reason": "arm_count still counts launched walks; queued requests do not change it until dispatch.",
+    "status": "kept",
+    "clause": "arm_count == (finish_count + ((walk_state != ST_IDLE) ? 8'd1 : 8'd0))",
+    "replaced_by": []
+   },
+   {
+    "reason": "Descriptor reads and START/FINISH accounting retain their original behavior.",
+    "status": "kept",
+    "clause": "start_count == (finish_count + ((level != 8'd0) ? 8'd1 : 8'd0))",
+    "replaced_by": []
+   },
+   {
+    "reason": "Request preparation changes dispatch timing but not the walk-state and level relationship.",
+    "status": "kept",
+    "clause": "(((walk_state == ST_IDLE) || (walk_state == ST_ARM)) && (level == 8'd0)) || ((walk_state == ST_WALK) && (level >= 8'd1) && (level < LEVELS)) || ((walk_state == ST_DONE) && (level == LEVELS))",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "req_dispatch",
+    "held": "pending_requests",
+    "inputs": [
+     {
+      "offer": "i_ce && req_valid",
+      "ready": "req_ready"
+     }
+    ],
+    "flush": "",
+    "name": "queued translation requests"
+   }
+  ],
+  "invariants": [
+   "arm_count == (finish_count + ((walk_state != ST_IDLE) ? 8'd1 : 8'd0))",
+   "start_count == (finish_count + ((level != 8'd0) ? 8'd1 : 8'd0))",
+   "(((walk_state == ST_IDLE) || (walk_state == ST_ARM)) && (level == 8'd0)) || ((walk_state == ST_WALK) && (level >= 8'd1) && (level < LEVELS)) || ((walk_state == ST_DONE) && (level == LEVELS))",
+   "req_rptr[REQ_AW-1:0] < REQUEST_DEPTH",
+   "req_wptr[REQ_AW-1:0] < REQUEST_DEPTH",
+   "(req_wptr[REQ_AW] == req_rptr[REQ_AW]) ? (req_wptr[REQ_AW-1:0] >= req_rptr[REQ_AW-1:0]) : (req_wptr[REQ_AW-1:0] <= req_rptr[REQ_AW-1:0])",
+   "request_count == (arm_count + pending_requests)",
+   "!launch_valid || (launch_ticket == (arm_count + 8'd1))",
+   "!head_valid || (head_ticket == (arm_count + launch_valid + 8'd1))",
+   "(((0 >= req_rptr[REQ_AW-1:0]) ? (0 - req_rptr[REQ_AW-1:0]) : (0 + REQUEST_DEPTH - req_rptr[REQ_AW-1:0])) >= fifo_used) || (req_ticket_fifo[0] == ((arm_count + launch_valid + head_valid + 8'd1 + ((0 >= req_rptr[REQ_AW-1:0]) ? (0 - req_rptr[REQ_AW-1:0]) : (0 + REQUEST_DEPTH - req_rptr[REQ_AW-1:0]))) & 8'hff))",
+   "(((1 >= req_rptr[REQ_AW-1:0]) ? (1 - req_rptr[REQ_AW-1:0]) : (1 + REQUEST_DEPTH - req_rptr[REQ_AW-1:0])) >= fifo_used) || (req_ticket_fifo[1] == ((arm_count + launch_valid + head_valid + 8'd1 + ((1 >= req_rptr[REQ_AW-1:0]) ? (1 - req_rptr[REQ_AW-1:0]) : (1 + REQUEST_DEPTH - req_rptr[REQ_AW-1:0]))) & 8'hff))",
+   "(((2 >= req_rptr[REQ_AW-1:0]) ? (2 - req_rptr[REQ_AW-1:0]) : (2 + REQUEST_DEPTH - req_rptr[REQ_AW-1:0])) >= fifo_used) || (req_ticket_fifo[2] == ((arm_count + launch_valid + head_valid + 8'd1 + ((2 >= req_rptr[REQ_AW-1:0]) ? (2 - req_rptr[REQ_AW-1:0]) : (2 + REQUEST_DEPTH - req_rptr[REQ_AW-1:0]))) & 8'hff))",
+   "(((3 >= req_rptr[REQ_AW-1:0]) ? (3 - req_rptr[REQ_AW-1:0]) : (3 + REQUEST_DEPTH - req_rptr[REQ_AW-1:0])) >= fifo_used) || (req_ticket_fifo[3] == ((arm_count + launch_valid + head_valid + 8'd1 + ((3 >= req_rptr[REQ_AW-1:0]) ? (3 - req_rptr[REQ_AW-1:0]) : (3 + REQUEST_DEPTH - req_rptr[REQ_AW-1:0]))) & 8'hff))",
+   "(((4 >= req_rptr[REQ_AW-1:0]) ? (4 - req_rptr[REQ_AW-1:0]) : (4 + REQUEST_DEPTH - req_rptr[REQ_AW-1:0])) >= fifo_used) || (req_ticket_fifo[4] == ((arm_count + launch_valid + head_valid + 8'd1 + ((4 >= req_rptr[REQ_AW-1:0]) ? (4 - req_rptr[REQ_AW-1:0]) : (4 + REQUEST_DEPTH - req_rptr[REQ_AW-1:0]))) & 8'hff))"
+  ],
+  "invariants_compact": [
+   "arm_count == (finish_count + ((walk_state != ST_IDLE) ? 8'd1 : 8'd0))",
+   "start_count == (finish_count + ((level != 8'd0) ? 8'd1 : 8'd0))",
+   "(((walk_state == ST_IDLE) || (walk_state == ST_ARM)) && (level == 8'd0)) || ((walk_state == ST_WALK) && (level >= 8'd1) && (level < LEVELS)) || ((walk_state == ST_DONE) && (level == LEVELS))",
+   "req_rptr[REQ_AW-1:0] < REQUEST_DEPTH",
+   "req_wptr[REQ_AW-1:0] < REQUEST_DEPTH",
+   "(req_wptr[REQ_AW] == req_rptr[REQ_AW]) ? (req_wptr[REQ_AW-1:0] >= req_rptr[REQ_AW-1:0]) : (req_wptr[REQ_AW-1:0] <= req_rptr[REQ_AW-1:0])",
+   "request_count == (arm_count + pending_requests)",
+   "!launch_valid || (launch_ticket == (arm_count + 8'd1))",
+   "!head_valid || (head_ticket == (arm_count + launch_valid + 8'd1))",
+   "forall k in 0..4: (((k >= req_rptr[REQ_AW-1:0]) ? (k - req_rptr[REQ_AW-1:0]) : (k + REQUEST_DEPTH - req_rptr[REQ_AW-1:0])) >= fifo_used) || (req_ticket_fifo[k] == ((arm_count + launch_valid + head_valid + 8'd1 + ((k >= req_rptr[REQ_AW-1:0]) ? (k - req_rptr[REQ_AW-1:0]) : (k + REQUEST_DEPTH - req_rptr[REQ_AW-1:0]))) & 8'hff))"
+  ],
+  "child_verilog": "module host_page_walker #(\n    parameter [7:0] LEVELS = 8'd4,\nparameter integer PT_ENTRIES = 16,\nparameter integer REQUEST_DEPTH = 5\n) (\n    input  wire       clk,\n    input  wire       i_ce,\n\n    input  wire       req_valid,\n    output wire       req_ready,\n    input  wire [7:0] req_root,\n    input  wire [7:0] req_vpage,\n\n    input  wire       cfg_valid,\n    output wire       cfg_ready,\n    input  wire [7:0] cfg_addr,\n    input  wire [7:0] cfg_data,\n    output wire       cfg_done,\n\n    output wire       finish_valid,\noutput wire [7:0] finish_page,\noutput wire [7:0] finish_ticket,\noutput wire [$clog2(REQUEST_DEPTH+3)-1:0] pending_requests\n);\n    // Supported parameters: 1 <= LEVELS <= 255; PT_ENTRIES is a\n    // power of two between 2 and 16. All architectural words are 8 bits.\n    localparam integer PT_AW = $clog2(PT_ENTRIES);\nlocalparam integer REQ_AW = $clog2(REQUEST_DEPTH);\nlocalparam integer REQ_CW = $clog2(REQUEST_DEPTH+1);\n    localparam [7:0] ST_IDLE = 8'd0;\n    localparam [7:0] ST_ARM  = 8'd1;\n    localparam [7:0] ST_WALK = 8'd2;\n    localparam [7:0] ST_DONE = 8'd3;\n\n    reg [7:0] page_table [0:PT_ENTRIES-1];\n    reg [7:0] walk_state;\n    reg [7:0] level;\n    reg [7:0] descriptor;\n    reg [7:0] read_addr;\n    reg [7:0] vpn_shift;\n\n    // Modulo-256 event tickets for the single outstanding walk.\n    reg [7:0] arm_count;\n    reg [7:0] start_count;\n    reg [7:0] finish_count;\nreg [7:0] req_root_fifo [0:REQUEST_DEPTH-1];\nreg [7:0] req_vpage_fifo [0:REQUEST_DEPTH-1];\nreg [7:0] req_ticket_fifo [0:REQUEST_DEPTH-1];\nreg [REQ_AW:0] req_rptr;\nreg [REQ_AW:0] req_wptr;\nreg [7:0] request_count;\nreg head_valid;\nreg [7:0] head_root;\nreg [7:0] head_vpage;\nreg [7:0] head_ticket;\nreg launch_valid;\nreg [7:0] launch_addr;\nreg [7:0] launch_vpage;\nreg [7:0] launch_ticket;\n\n    integer entry;\n    initial begin\n        walk_state  = ST_IDLE;\n        level       = 8'd0;\n        descriptor  = 8'd0;\n        read_addr   = 8'd0;\n        vpn_shift   = 8'd0;\n        arm_count   = 8'd0;\n        start_count = 8'd0;\n        finish_count = 8'd0;\nreq_rptr = 0;\nreq_wptr = 0;\nrequest_count = 8'd0;\nhead_valid = 1'b0;\nhead_root = 8'd0;\nhead_vpage = 8'd0;\nhead_ticket = 8'd0;\nlaunch_valid = 1'b0;\nlaunch_addr = 8'd0;\nlaunch_vpage = 8'd0;\nlaunch_ticket = 8'd0;\n        for (entry = 0; entry < PT_ENTRIES; entry = entry + 1)\n            page_table[entry] = 8'hA0 ^ entry[7:0];\nfor (entry = 0; entry < REQUEST_DEPTH; entry = entry + 1) begin\n    req_root_fifo[entry] = 8'd0;\n    req_vpage_fifo[entry] = 8'd0;\n    req_ticket_fifo[entry] = 8'd0;\nend\n    end\n\nwire fifo_empty = (req_wptr == req_rptr);\nwire fifo_full = (req_wptr[REQ_AW] != req_rptr[REQ_AW]) &&\n                 (req_wptr[REQ_AW-1:0] == req_rptr[REQ_AW-1:0]);\nwire [REQ_CW-1:0] fifo_used =\n    (req_wptr[REQ_AW] == req_rptr[REQ_AW]) ?\n    (req_wptr[REQ_AW-1:0] - req_rptr[REQ_AW-1:0]) :\n    (REQUEST_DEPTH - req_rptr[REQ_AW-1:0] + req_wptr[REQ_AW-1:0]);\nwire req_enqueue = req_valid && req_ready;\nwire req_dispatch = i_ce && (walk_state == ST_IDLE) && launch_valid;\nwire req_decode = i_ce && head_valid &&\n                  (!launch_valid || req_dispatch);\nwire req_fetch = i_ce && !fifo_empty &&\n                 (!head_valid || req_decode);\nassign pending_requests = fifo_used + head_valid + launch_valid;\nassign req_ready = i_ce && !fifo_full;\n    assign cfg_ready = i_ce;\n    assign cfg_done  = cfg_valid && cfg_ready;\n\n    // The completion sink is always accepting: this strobe reports\n    // exactly the enabled edge that retires the completed translation.\n    assign finish_valid = i_ce && (walk_state == ST_DONE);\n    assign finish_page  = descriptor;\nassign finish_ticket = arm_count;\n\n    // Internal, always-accepting page-table read port. A read is issued\n    // and its descriptor captured on each enabled ARM/WALK edge.\n    wire read_issue = i_ce &&\n                      ((walk_state == ST_ARM) ||\n                       (walk_state == ST_WALK));\n    wire [7:0] read_descriptor = page_table[read_addr[PT_AW-1:0]];\n\nalways @(posedge clk) begin\n    if (i_ce) begin\n        if (req_enqueue) begin\n            req_root_fifo[req_wptr[REQ_AW-1:0]] <= req_root;\n            req_vpage_fifo[req_wptr[REQ_AW-1:0]] <= req_vpage;\n            req_ticket_fifo[req_wptr[REQ_AW-1:0]] <= request_count + 8'd1;\n            request_count <= request_count + 8'd1;\n            if (req_wptr[REQ_AW-1:0] == (REQUEST_DEPTH - 1))\n                req_wptr <= {~req_wptr[REQ_AW], {REQ_AW{1'b0}}};\n            else\n                req_wptr <= req_wptr + 1'b1;\n        end\n        if (req_fetch) begin\n            head_root <= req_root_fifo[req_rptr[REQ_AW-1:0]];\n            head_vpage <= req_vpage_fifo[req_rptr[REQ_AW-1:0]];\n            head_ticket <= req_ticket_fifo[req_rptr[REQ_AW-1:0]];\n            head_valid <= 1'b1;\n            if (req_rptr[REQ_AW-1:0] == (REQUEST_DEPTH - 1))\n                req_rptr <= {~req_rptr[REQ_AW], {REQ_AW{1'b0}}};\n            else\n                req_rptr <= req_rptr + 1'b1;\n        end else if (req_decode) begin\n            head_valid <= 1'b0;\n        end\n        if (req_decode) begin\n            launch_addr <= head_root + {6'd0, head_vpage[7:6]};\n            launch_vpage <= head_vpage;\n            launch_ticket <= head_ticket;\n            launch_valid <= 1'b1;\n        end else if (req_dispatch) begin\n            launch_valid <= 1'b0;\n        end\n    end\nend\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            // Configuration has its own handshake and commits immediately.\n            // A simultaneous read of this entry sees its previous value.\n            if (cfg_valid && cfg_ready)\n                page_table[cfg_addr[PT_AW-1:0]] <= cfg_data;\n\n            if (read_issue) begin\n                descriptor <= read_descriptor;\n                level <= level + 8'd1;\n                // Each descriptor supplies the next table base; consume\n                // the next two-bit virtual-page index at each level.\n                read_addr <= read_descriptor + {6'd0, vpn_shift[5:4]};\n                vpn_shift <= {vpn_shift[5:0], vpn_shift[7:6]};\n            end\n\n            case (walk_state)\n                ST_IDLE: begin\nif (req_dispatch) begin\n                        // ARM: accept one host translation context.\narm_count <= launch_ticket;\nread_addr <= launch_addr;\nvpn_shift <= launch_vpage;\n                        level <= 8'd0;\n                        walk_state <= ST_ARM;\n                    end\n                end\n\n                ST_ARM: begin\n                    // START: issue the first descriptor read.\n                    start_count <= start_count + 8'd1;\n                    if (LEVELS == 8'd1)\n                        walk_state <= ST_DONE;\n                    else\n                        walk_state <= ST_WALK;\n                end\n\n                ST_WALK: begin\n                    if (level == (LEVELS - 8'd1))\n                        walk_state <= ST_DONE;\n                end\n\n                ST_DONE: begin\n                    // FINISH: report the final descriptor exactly once.\n                    finish_count <= finish_count + 8'd1;\n                    level <= 8'd0;\n                    walk_state <= ST_IDLE;\n                end\n\n                default: begin\n                    // Invalid encodings hold; structural facts exclude them.\n                end\n            endcase\n        end\n    end\n\n    // Global chain precedence for the current translation:\n    // START requires an unmatched ARM; FINISH requires its START,\n    // and that START must belong to the accepted ARM.\n    always @(posedge clk)\n        if ((walk_state == ST_ARM) || (walk_state == ST_DONE))\n            assert (((walk_state != ST_ARM) ||\n                     (arm_count == (start_count + 8'd1))) &&\n                    ((walk_state != ST_DONE) ||\n                     ((start_count == (finish_count + 8'd1)) &&\n                      (arm_count == start_count))));\nendmodule\n",
+  "new_inputs": [],
+  "parent_state_bits": 183,
+  "child_state_bits": 341,
+  "state_grew": true,
+  "new_identifiers": [
+   "REQUEST_DEPTH",
+   "REQ_AW",
+   "REQ_CW",
+   "fifo_empty",
+   "fifo_full",
+   "fifo_used",
+   "finish_ticket",
+   "head_root",
+   "head_ticket",
+   "head_valid",
+   "head_vpage",
+   "launch_addr",
+   "launch_ticket",
+   "launch_valid",
+   "launch_vpage",
+   "pending_requests",
+   "req_decode",
+   "req_dispatch",
+   "req_enqueue",
+   "req_fetch",
+   "req_root_fifo",
+   "req_rptr",
+   "req_ticket_fifo",
+   "req_vpage_fifo",
+   "req_wptr",
+   "request_count"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2026-12-31_23h36m45s_t003_d0_003_c9ce1b",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 25.8,
+   "reset": null,
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/grow/proofs/2026-12-31_23h36m45s_t003_d0_003_c9ce1b/nothing_lost/nothing_lost_bmc_4e5e808c/job"
+  },
+  "freeze_check": {
+   "result": "moves",
+   "moved": 722,
+   "still": 0,
+   "last_move": 1999,
+   "channels": [
+    {
+     "name": "cfg",
+     "valid": "cfg_valid",
+     "ready": "cfg_ready",
+     "side": "in"
+    },
+    {
+     "name": "req",
+     "valid": "req_valid",
+     "ready": "req_ready",
+     "side": "in"
+    }
+   ]
+  },
+  "grade_wall_s": 156.76,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 10.418351449000056,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/grow/proofs/2026-12-31_23h36m45s_t003_d0_003_c9ce1b/with/host_page_walker_prove_8ddde7fe/job",
+      "log_excerpt": "SBY 23:40:16 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY 23:40:16 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY 23:40:16 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY 23:40:16 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY 23:40:16 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY 23:40:16 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 9..\nSBY 23:40:16 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 10..\nSBY 23:40:16 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 10..\nSBY 23:40:17 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 11..\nSBY 23:40:17 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 11..\nSBY 23:40:17 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 12..\nSBY 23:40:17 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 12..\nSBY 23:40:17 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 13..\nSBY 23:40:17 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 13..\nSBY 23:40:18 [job] engine_0.induction: ##   0:00:02  Temporal induction successful.\nSBY 23:40:18 [job] engine_0.induction: ##   0:00:02  Status: passed\nSBY 23:40:18 [job] engine_0.induction: finished (returncode=0)\nSBY 23:40:18 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY 23:40:18 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 14..\nSBY 23:40:18 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 14..\nSBY 23:40:19 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 15..\nSBY 23:40:19 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 15..\nSBY 23:40:21 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 16..\nSBY 23:40:21 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 16..\nSBY 23:40:21 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 17..\nSBY 23:40:21 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 17..\nSBY 23:40:22 [job] engine_0.basecase: ##   0:00:06  Checking assumptions in step 18..\nSBY 23:40:22 [job] engine_0.basecase: ##   0:00:06  Checking assertions in step 18..\nSBY 23:40:24 [job] engine_0.basecase: ##   0:00:08  Checking assumptions in step 19..\nSBY 23:40:24 [job] engine_0.basecase: ##   0:00:08  Checking assertions in step 19..\nSBY 23:40:26 [job] engine_0.basecase: ##   0:00:10  Status: passed\nSBY 23:40:26 [job] engine_0.basecase: finished (returncode=0)\nSBY 23:40:26 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 23:40:26 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:10 (10)\nSBY 23:40:26 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:12 (12)\nSBY 23:40:26 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 23:40:26 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 23:40:26 [job] summary: engine_0 did not produce any traces\nSBY 23:40:26 [job] summary: successful proof by k-induction.\nSBY 23:40:26 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/grow/proofs/2026-12-31_23h36m45s_t003_d0_003_c9ce1b/with/host_page_walker_prove_8ddde7fe/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.4400807369997892,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/grow/proofs/2026-12-31_23h36m45s_t003_d0_003_c9ce1b/with/host_page_walker_cover_b9685cb5/job",
+      "log_excerpt": "SBY 23:40:26 [job] prep: starting process \"cd job/model; yosys -ql design_prep.log design_prep.ys\"\nSBY 23:40:26 [job] prep: finished (returncode=0)\nSBY 23:40:26 [job] smt2: starting process \"cd job/model; yosys -ql design_smt2.log design_smt2.ys\"\nSBY 23:40:26 [job] smt2: finished (returncode=0)\nSBY 23:40:26 [job] engine_0: starting process \"cd job; yosys-smtbmc -s yices --presat --unroll -c --noprogress -t 20  --append 0 --dump-vcd engine_0/trace%.vcd --dump-yw engine_0/trace%.yw --dump-vlogtb engine_0/trace%_tb.v --dump-smtc engine_0/trace%.smtc model/design_smt2.smt2\"\nSBY 23:40:26 [job] engine_0: ##   0:00:00  Solver: yices\nSBY 23:40:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 0..\nSBY 23:40:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 1..\nSBY 23:40:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 23:40:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY 23:40:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY 23:40:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY 23:40:26 [job] engine_0: ##   0:00:00  Reached cover statement in step 5 at host_page_walker: host_page_walker.sv:242.5-242.62 (_witness_.check_cover_host_page_walker_sv_242_285)\nSBY 23:40:26 [job] engine_0: ##   0:00:00  Reached cover statement in step 5 at host_page_walker: host_page_walker.sv:243.5-243.83 (_witness_.check_cover_host_page_walker_sv_243_289)\nSBY 23:40:26 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace0.vcd\nSBY 23:40:26 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace0_tb.v\nSBY 23:40:26 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace0.smtc\nSBY 23:40:26 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace0.yw\nSBY 23:40:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY 23:40:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY 23:40:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 7..\nSBY 23:40:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 8..\nSBY 23:40:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 9..\nSBY 23:40:26 [job] engine_0: ##   0:00:00  Reached cover statement in step 9 at host_page_walker: host_page_walker.sv:244.5-244.131 (_witness_.check_cover_host_page_walker_sv_244_295)\nSBY 23:40:26 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY 23:40:26 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY 23:40:26 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY 23:40:26 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY 23:40:26 [job] engine_0: ##   0:00:00  Status: passed\nSBY 23:40:26 [job] engine_0: finished (returncode=0)\nSBY 23:40:26 [job] engine_0: Status returned by engine: pass\nSBY 23:40:26 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 23:40:26 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 23:40:26 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY 23:40:26 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 23:40:26 [job] summary:   reached cover statement host_page_walker._witness_.check_cover_host_page_walker_sv_242_285 at host_page_walker.sv:242.5-242.62 step 5\nSBY 23:40:26 [job] summary:   reached cover statement host_page_walker._witness_.check_cover_host_page_walker_sv_243_289 at host_page_walker.sv:243.5-243.83 step 5\nSBY 23:40:26 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 23:40:26 [job] summary:   reached cover statement host_page_walker._witness_.check_cover_host_page_walker_sv_244_295 at host_page_walker.sv:244.5-244.131 step 9\nSBY 23:40:26 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/grow/proofs/2026-12-31_23h36m45s_t003_d0_003_c9ce1b/with/host_page_walker_cover_b9685cb5/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/grow/proofs/2026-12-31_23h36m45s_t003_d0_003_c9ce1b/with/host_page_walker_cover_b9685cb5/job/engine_0/trace1.vcd"
+      ],
+      "reached_covers": [
+       "(walk_state == ST_ARM) || (walk_state == ST_DONE)",
+       "(walk_state == ST_ARM) && (arm_count == 8'd1) && (start_count == 8'd0)",
+       "(walk_state == ST_DONE) && (level == LEVELS) && (arm_count == 8'd1) && (start_count == 8'd1) && (finish_count == 8'd0)"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    arm_count = 8'h00\n    cfg_addr = 8'h00\n    cfg_data = 8'h00\n    cfg_done = 0\n    cfg_ready = 1\n    cfg_valid = 0\n    clk = 1\n    descriptor = 8'h00\n    entry = 32'h00000005\n    fifo_empty = 1\n    fifo_full = 0\n    fifo_used = 3'h0\n    finish_count = 8'h00\n    finish_page = 8'h00\n    finish_ticket = 8'h00\n    finish_valid = 0\n    head_root = 8'h00\n    head_ticket = 8'h00\n    head_valid = 0\n    head_vpage = 8'h00\n    i_ce = 1\n    launch_addr = 8'h00\n    launch_ticket = 8'h00\n    launch_valid = 0\n    launch_vpage = 8'h00\n    level = 8'h00\n    page_table<0> = 8'ha0\n    pending_requests = 3'h0\n    read_addr = 8'h00\n    read_descriptor = 8'ha0\n    read_issue = 0\n    req_decode = 0\n    req_dispatch = 0\n    req_enqueue = 1\n    req_fetch = 0\n    req_ready = 1\n    req_root = 8'h00\n    req_root_fifo<0> = 8'h00\n    req_root_fifo<1> = 8'h00\n    req_rptr = 4'h0\n    req_ticket_fifo<0> = 8'h00\n    req_ticket_fifo<1> = 8'h00\n    req_ticket_fifo<2> = 8'h00\n    req_ticket_fifo<3> = 8'h00\n    req_ticket_fifo<4> = 8'h00\n    req_valid = 1\n    req_vpage = 8'h00\n    req_vpage_fifo<0> = 8'h00\n    req_vpage_fifo<1> = 8'h00\n    req_wptr = 4'h0\n    request_count = 8'h00\n    start_count = 8'h00\n    vpn_shift = 8'h00\n    walk_state = 8'h00\n  At cover reached (step 6):\n    arm_count = 8'h01\n    cfg_addr = 8'h00\n    cfg_data = 8'h00\n    cfg_done = 0\n    cfg_ready = 0\n    cfg_valid = 0\n    clk = 1\n    descriptor = 8'h00\n    entry = 32'h00000005\n    fifo_empty = 1\n    fifo_full = 0\n    fifo_used = 3'h0\n    finish_count = 8'h00\n    finish_page = 8'h00\n    finish_ticket = 8'h01\n    finish_valid = 0\n    head_root = 8'h00\n    head_ticket = 8'h01\n    head_valid = 0\n    head_vpage = 8'h00\n    i_ce = 0\n    launch_addr = 8'h00\n    launch_ticket = 8'h01\n    launch_valid = 0\n    launch_vpage = 8'h00\n    level = 8'h00\n    page_table<0> = 8'ha0\n    pending_requests = 3'h0\n    read_addr = 8'h00\n    read_descriptor = 8'ha0\n    read_issue = 0\n    req_decode = 0\n    req_dispatch = 0\n    req_enqueue = 0\n    req_fetch = 0\n    req_ready = 0\n    req_root = 8'h00\n    req_root_fifo<0> = 8'h00\n    req_root_fifo<1> = 8'h00\n    req_rptr = 4'h1\n    req_ticket_fifo<0> = 8'h01\n    req_ticket_fifo<1> = 8'h00\n    req_ticket_fifo<2> = 8'h00\n    req_ticket_fifo<3> = 8'h00\n    req_ticket_fifo<4> = 8'h00\n    req_valid = 0\n    req_vpage = 8'h00\n    req_vpage_fifo<0> = 8'h00\n    req_vpage_fifo<1> = 8'h00\n    req_wptr = 4'h1\n    request_count = 8'h01\n    start_count = 8'h00\n    vpn_shift = 8'h00\n    walk_state = 8'h01",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/grow/proofs/2026-12-31_23h36m45s_t003_d0_003_c9ce1b/with/host_page_walker_cover_b9685cb5/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 4,
+    "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 4,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 24.634559529999933,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/grow/proofs/2026-12-31_23h36m45s_t003_d0_003_c9ce1b/without/host_page_walker_prove_85c3736f/job",
+      "log_excerpt": "SBY 23:40:27 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY 23:40:27 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY 23:40:27 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY 23:40:27 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY 23:40:27 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY 23:40:27 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 13..\nSBY 23:40:27 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 13..\nSBY 23:40:27 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 23:40:27 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 23:40:27 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 23:40:27 [job] engine_0.induction: ##   0:00:00  Assert failed in host_page_walker: host_page_walker.sv:218.13-222.52 (_witness_.check_assert_host_page_walker_sv_218_132)\nSBY 23:40:27 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 23:40:27 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 23:40:27 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 23:40:27 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 23:40:27 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY 23:40:27 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 14..\nSBY 23:40:27 [job] engine_0.induction: finished (returncode=1)\nSBY 23:40:27 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 23:40:27 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 14..\nSBY 23:40:27 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 15..\nSBY 23:40:27 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 15..\nSBY 23:40:28 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 16..\nSBY 23:40:28 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 16..\nSBY 23:40:30 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 17..\nSBY 23:40:30 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 17..\nSBY 23:40:31 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 18..\nSBY 23:40:31 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 18..\nSBY 23:40:38 [job] engine_0.basecase: ##   0:00:11  Checking assumptions in step 19..\nSBY 23:40:38 [job] engine_0.basecase: ##   0:00:11  Checking assertions in step 19..\nSBY 23:40:51 [job] engine_0.basecase: ##   0:00:24  Status: passed\nSBY 23:40:51 [job] engine_0.basecase: finished (returncode=0)\nSBY 23:40:51 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 23:40:51 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:24 (24)\nSBY 23:40:51 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:24 (24)\nSBY 23:40:51 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 23:40:51 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 23:40:51 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 23:40:51 [job] summary:   failed assertion host_page_walker._witness_.check_assert_host_page_walker_sv_218_132 at host_page_walker.sv:218.13-222.52\nSBY 23:40:51 [job] DONE (UNKNOWN, rc=4)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/grow/proofs/2026-12-31_23h36m45s_t003_d0_003_c9ce1b/without/host_page_walker_prove_85c3736f/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "vacuity_check: not_applicable (no antecedent)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       218
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    arm_count = 8'h80\n    cfg_addr = 8'h00\n    cfg_data = 8'h00\n    cfg_done = 0\n    cfg_ready = 0\n    cfg_valid = 0\n    clk = 1\n    descriptor = 8'h00\n    entry = 32'h00000005\n    fifo_empty = 0\n    fifo_full = 1\n    fifo_used = 3'h5\n    finish_count = 8'h00\n    finish_page = 8'h00\n    finish_ticket = 8'h80\n    finish_valid = 0\n    head_root = 8'h00\n    head_ticket = 8'h00\n    head_valid = 0\n    head_vpage = 8'h00\n    i_ce = 0\n    launch_addr = 8'h00\n    launch_ticket = 8'h00\n    launch_valid = 0\n    launch_vpage = 8'h00\n    level = 8'h03\n    page_table<0> = 8'h00\n    pending_requests = 3'h5\n    read_addr = 8'h00\n    read_descriptor = 8'h00\n    read_issue = 0\n    req_decode = 0\n    req_dispatch = 0\n    req_enqueue = 0\n    req_fetch = 0\n    req_ready = 0\n    req_root = 8'h00\n    req_root_fifo<0> = 8'h00\n    req_root_fifo<1> = 8'h00\n    req_rptr = 4'h8\n    req_ticket_fifo<0> = 8'h00\n    req_ticket_fifo<1> = 8'h00\n    req_valid = 0\n    req_vpage = 8'h00\n    req_vpage_fifo<0> = 8'h00\n    req_vpage_fifo<1> = 8'h00\n    req_wptr = 4'h0\n    request_count = 8'h00\n    start_count = 8'h00\n    vpn_shift = 8'h00\n    walk_state = 8'h02\n  At failure (step 21):\n    arm_count = 8'h80\n    cfg_addr = 8'h00\n    cfg_data = 8'h00\n    cfg_done = 0\n    cfg_ready = 0\n    cfg_valid = 0\n    clk = 1\n    descriptor = 8'h00\n    entry = 32'h00000005\n    fifo_empty = 0\n    fifo_full = 0\n    fifo_used = 3'h4\n    finish_count = 8'h00\n    finish_page = 8'h00\n    finish_ticket = 8'h80\n    finish_valid = 0\n    head_root = 8'h00\n    head_ticket = 8'h00\n    head_valid = 1\n    head_vpage = 8'h00\n    i_ce = 0\n    launch_addr = 8'h00\n    launch_ticket = 8'h00\n    launch_valid = 0\n    launch_vpage = 8'h00\n    level = 8'h04\n    page_table<0> = 8'h00\n    pending_requests = 3'h5\n    read_addr = 8'h00\n    read_descriptor = 8'h00\n    read_issue = 0\n    req_decode = 0\n    req_dispatch = 0\n    req_enqueue = 0\n    req_fetch = 0\n    req_ready = 0\n    req_root = 8'h00\n    req_root_fifo<0> = 8'h00\n    req_root_fifo<1> = 8'h00\n    req_rptr = 4'h9\n    req_ticket_fifo<0> = 8'h00\n    req_ticket_fifo<1> = 8'h00\n    req_valid = 0\n    req_vpage = 8'h00\n    req_vpage_fifo<0> = 8'h00\n    req_vpage_fifo<1> = 8'h00\n    req_wptr = 4'h0\n    request_count = 8'h00\n    start_count = 8'h00\n    vpn_shift = 8'h00\n    walk_state = 8'h03",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/grow/proofs/2026-12-31_23h36m45s_t003_d0_003_c9ce1b/without/host_page_walker_prove_85c3736f/job/logfile.txt"
+     },
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "abc pdr",
+      "duration_s": 121.15607872300006,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/grow/proofs/2026-12-31_23h36m45s_t003_d0_003_c9ce1b/without/host_page_walker_pdr2nd_prove_15377c53/job",
+      "log_excerpt": "SBY 23:42:44 [job] engine_0: 55 : ... 79 135 130 212 519 268 193 380 399 576 936 968 963 531 ~81      27   101     40.20 sec  T/O =  0  PRV =  0\nSBY 23:42:44 [job] engine_0: 55 : ... 79 135 130 212 519 268 193 380 399 577 936 972 981 569 ~81      19   101     40.28 sec  T/O =  0  PRV =  0\nSBY 23:42:44 [job] engine_0: 55 : ... 80 137 131 212 519 268 193 380 399 579 938 980 991 572 ~81      37   103     40.39 sec  T/O =  0  PRV =  0\nSBY 23:42:44 [job] engine_0: 55 : ... 80 137 131 212 521 270 193 380 400 583 945 985 996 578 ~81      38   104     40.55 sec  T/O =  0  PRV =  0\nSBY 23:42:44 [job] engine_0: 55 : ... 80 137 131 212 521 270 193 380 402 587 950 998 1017 587 ~81     45   104     40.68 sec  T/O =  0  PRV =  0\nSBY 23:42:44 [job] engine_0: 55 : ... 137 131 212 521 270 193 380 402 587 952 1000 1028 624 ~81       35   104     40.75 sec  T/O =  0  PRV =  0\nSBY 23:42:44 [job] engine_0: 55 : ... 137 131 212 521 270 193 380 402 588 953 1003 1032 631 ~81        5   104     40.77 sec  T/O =  0  PRV =  0\nSBY 23:42:47 [job] engine_0: 56 : ... 120 110 194 479 209 124 271 246 343 586 480 650 782 988 ~83     24   105     43.66 sec  T/O =  0  PRV =  0\nSBY 23:42:47 [job] engine_0: 56 : ... 120 110 195 481 213 130 275 249 344 586 480 650 782 991 ~83     53   105     43.74 sec  T/O =  0  PRV =  0\nSBY 23:42:48 [job] engine_0: 56 : ... 120 110 195 481 213 130 278 256 353 600 486 659 791 993 ~83     38   105     43.82 sec  T/O =  0  PRV =  0\nSBY 23:42:48 [job] engine_0: 56 : ... 110 195 481 213 130 278 256 353 600 487 668 802 1021 ~83        31   105     43.93 sec  T/O =  0  PRV =  0\nSBY 23:42:48 [job] engine_0: 56 : ... 110 195 481 213 130 278 256 353 600 487 668 802 1022 ~83        45   105     44.08 sec  T/O =  0  PRV =  0\nSBY 23:42:48 [job] engine_0: 56 : ... 110 195 482 215 130 278 256 354 604 488 669 802 1026 ~83        49   105     44.17 sec  T/O =  0  PRV =  0\nSBY 23:42:48 [job] engine_0: 56 : ... 111 198 486 217 130 278 256 354 607 489 673 804 1026 ~83        49   105     44.27 sec  T/O =  0  PRV =  0\nSBY 23:42:48 [job] engine_0: 56 : ... 112 199 487 219 132 280 257 358 612 491 674 804 1026 ~83        50   105     44.37 sec  T/O =  0  PRV =  0\nSBY 23:42:48 [job] engine_0: 56 : ... 112 199 489 219 132 281 258 360 619 506 685 806 1028 ~83        40   105     44.46 sec  T/O =  0  PRV =  0\nSBY 23:42:48 [job] engine_0: 56 : ... 112 199 489 219 132 281 258 360 619 506 692 828 1064 ~83        33   106     44.65 sec  T/O =  0  PRV =  0\nSBY 23:42:48 [job] engine_0: 56 : ... 112 199 489 219 132 281 258 360 621 508 702 845 1084 ~83        12   107     44.71 sec  T/O =  0  PRV =  0\nSBY 23:42:49 [job] engine_0: 56 : ... 112 199 489 219 132 281 258 360 623 521 728 860 1089 ~83        29   107     44.80 sec  T/O =  0  PRV =  0\nSBY 23:42:49 [job] engine_0: 56 : ... 112 199 489 219 132 281 258 360 623 523 734 886 1123 ~83        31   107     44.92 sec  T/O =  0  PRV =  0\nSBY 23:42:49 [job] engine_0: 56 : ... 112 199 489 219 132 281 259 366 630 534 743 895 1139 ~83        21   107     45.01 sec  T/O =  0  PRV =  0\nSBY 23:42:49 [job] engine_0: 56 : ... 112 199 489 219 132 281 259 366 630 535 763 921 1146 ~83        27   107     45.10 sec  T/O =  0  PRV =  0\nSBY 23:42:49 [job] engine_0: 56 : ... 112 199 489 219 132 281 259 366 630 537 775 940 1176 ~83        23   107     45.30 sec  T/O =  0  PRV =  0\nSBY 23:42:49 [job] engine_0: 56 : ... 112 199 489 219 132 281 259 366 630 537 775 945 1185 ~83         7   107     45.34 sec  T/O =  0  PRV =  0\nSBY 23:42:51 [job] engine_0: 57 : ... 110 180 456 186 110 236 210 291 468 353 510 764 843 772 ~83     40   107     47.54 sec  T/O =  0  PRV =  0\nSBY 23:42:51 [job] engine_0: 57 : ... 110 180 456 186 110 236 210 291 469 355 520 788 849 772 ~83     40   107     47.64 sec  T/O =  0  PRV =  0\nSBY 23:42:51 [job] engine_0: 57 : ... 110 180 456 186 110 236 210 291 469 355 523 809 887 774 ~83     44   107     47.75 sec  T/O =  0  PRV =  0\nSBY 23:42:52 [job] engine_0: 57 : ... 110 180 456 186 110 236 210 291 469 355 523 818 905 807 ~83     45   107     47.89 sec  T/O =  0  PRV =  0\nSBY 23:42:52 [job] engine_0: 57 : ... 110 180 456 186 110 236 210 291 469 355 523 825 935 832 ~83     36   107     47.98 sec  T/O =  0  PRV =  0\nSBY 23:42:52 [job] engine_0: 57 : ... 110 180 456 186 110 236 210 291 469 356 527 832 951 866 ~83     43   107     48.07 sec  T/O =  0  PRV =  0\nSBY 23:42:52 [job] engine_0: 57 : ... 110 180 456 186 110 236 210 293 474 363 534 842 958 873 ~83     24   107     48.18 sec  T/O =  0  PRV =  0\nSBY 23:42:52 [job] engine_0: 57 : ... 110 180 456 186 110 236 210 293 474 363 536 855 987 892 ~83     28   107     48.28 sec  T/O =  0  PRV =  0\nSBY 23:42:52 [job] engine_0: 57 : ... 180 456 186 110 236 210 293 474 363 536 866 1012 918 ~83        34   107     48.35 sec  T/O =  0  PRV =  0\nSBY 23:42:52 [job] Reached TIMEOUT (120 seconds). Terminating all subprocesses.\nSBY 23:42:52 [job] engine_0: terminating process\nSBY 23:42:52 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:02:01 (121)\nSBY 23:42:52 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 23:42:52 [job] summary: engine_0 (abc pdr) did not return a status\nSBY 23:42:52 [job] summary: engine_0 did not produce any traces\nSBY 23:42:52 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "pdr_second_opinion: inconclusive (rc=8) - NOT_INDUCTIVE retained; safe error direction is yield, not contamination"
+      ],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/grow/proofs/2026-12-31_23h36m45s_t003_d0_003_c9ce1b/without/host_page_walker_pdr2nd_prove_15377c53/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "new_shapes": [
+   "! id || ( id == ( id + N ) )",
+   "! id || ( id == ( id + id + N ) )",
+   "( ( ( N >= id [ id - N : N ] ) ? ( N - id [ id - N : N ] ) : ( N + id - id [ id - N : N ] ) ) >= id ) || ( id [ N ] == ( ( id + id + id + N + ( ( N >= id [ id - N : N ] ) ? ( N - id [ id - N : N ] ) : ( N + id - id [ id - N : N ] ) ) ) & N ) )",
+   "( id [ id ] == id [ id ] ) ? ( id [ id - N : N ] >= id [ id - N : N ] ) : ( id [ id - N : N ] <= id [ id - N : N ] )",
+   "id == ( id + id )",
+   "id [ id - N : N ] < id"
+  ],
+  "grew_by": 0.884,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2027-01-01_run2_d1_000",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 6887,
+   "output": 191
+  },
+  "stop": "ok",
+  "parent_key": "2027-01-01_run2_d0_003",
+  "parent_label": "good",
+  "reason": "The request FIFO sensibly absorbs bursts while preserving request contents and order, with helper facts tying stored tickets to their queue positions.",
+  "concern": "Full-queue backpressure and simultaneous fetch, decode, and dispatch preserve requests; wrap bits correctly handle the five-entry depth.",
+  "stored_data_facts": true,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "Hardware page-table walker: Issues memory reads to traverse page-table levels, keeping level counter, current descriptor, and walk-state registers."
+ ],
+ "parents": [
+  {
+   "id": "2027-01-01_run2_d0_003",
+   "invariants": [
+    "arm_count == (finish_count + ((walk_state != ST_IDLE) ? 8'd1 : 8'd0))",
+    "start_count == (finish_count + ((level != 8'd0) ? 8'd1 : 8'd0))",
+    "(((walk_state == ST_IDLE) || (walk_state == ST_ARM)) && (level == 8'd0)) || ((walk_state == ST_WALK) && (level >= 8'd1) && (level < LEVELS)) || ((walk_state == ST_DONE) && (level == LEVELS))"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2027-01-01_run2_d0_003",
+  "verilog": "module host_page_walker #(\n    parameter [7:0] LEVELS = 8'd4,\n    parameter integer PT_ENTRIES = 16\n) (\n    input  wire       clk,\n    input  wire       i_ce,\n\n    input  wire       req_valid,\n    output wire       req_ready,\n    input  wire [7:0] req_root,\n    input  wire [7:0] req_vpage,\n\n    input  wire       cfg_valid,\n    output wire       cfg_ready,\n    input  wire [7:0] cfg_addr,\n    input  wire [7:0] cfg_data,\n    output wire       cfg_done,\n\n    output wire       finish_valid,\n    output wire [7:0] finish_page\n);\n    // Supported parameters: 1 <= LEVELS <= 255; PT_ENTRIES is a\n    // power of two between 2 and 16. All architectural words are 8 bits.\n    localparam integer PT_AW = $clog2(PT_ENTRIES);\n    localparam [7:0] ST_IDLE = 8'd0;\n    localparam [7:0] ST_ARM  = 8'd1;\n    localparam [7:0] ST_WALK = 8'd2;\n    localparam [7:0] ST_DONE = 8'd3;\n\n    reg [7:0] page_table [0:PT_ENTRIES-1];\n    reg [7:0] walk_state;\n    reg [7:0] level;\n    reg [7:0] descriptor;\n    reg [7:0] read_addr;\n    reg [7:0] vpn_shift;\n\n    // Modulo-256 event tickets for the single outstanding walk.\n    reg [7:0] arm_count;\n    reg [7:0] start_count;\n    reg [7:0] finish_count;\n\n    integer entry;\n    initial begin\n        walk_state  = ST_IDLE;\n        level       = 8'd0;\n        descriptor  = 8'd0;\n        read_addr   = 8'd0;\n        vpn_shift   = 8'd0;\n        arm_count   = 8'd0;\n        start_count = 8'd0;\n        finish_count = 8'd0;\n        for (entry = 0; entry < PT_ENTRIES; entry = entry + 1)\n            page_table[entry] = 8'hA0 ^ entry[7:0];\n    end\n\n    assign req_ready = i_ce && (walk_state == ST_IDLE);\n    assign cfg_ready = i_ce;\n    assign cfg_done  = cfg_valid && cfg_ready;\n\n    // The completion sink is always accepting: this strobe reports\n    // exactly the enabled edge that retires the completed translation.\n    assign finish_valid = i_ce && (walk_state == ST_DONE);\n    assign finish_page  = descriptor;\n\n    // Internal, always-accepting page-table read port. A read is issued\n    // and its descriptor captured on each enabled ARM/WALK edge.\n    wire read_issue = i_ce &&\n                      ((walk_state == ST_ARM) ||\n                       (walk_state == ST_WALK));\n    wire [7:0] read_descriptor = page_table[read_addr[PT_AW-1:0]];\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            // Configuration has its own handshake and commits immediately.\n            // A simultaneous read of this entry sees its previous value.\n            if (cfg_valid && cfg_ready)\n                page_table[cfg_addr[PT_AW-1:0]] <= cfg_data;\n\n            if (read_issue) begin\n                descriptor <= read_descriptor;\n                level <= level + 8'd1;\n                // Each descriptor supplies the next table base; consume\n                // the next two-bit virtual-page index at each level.\n                read_addr <= read_descriptor + {6'd0, vpn_shift[5:4]};\n                vpn_shift <= {vpn_shift[5:0], vpn_shift[7:6]};\n            end\n\n            case (walk_state)\n                ST_IDLE: begin\n                    if (req_valid && req_ready) begin\n                        // ARM: accept one host translation context.\n                        arm_count <= arm_count + 8'd1;\n                        read_addr <= req_root + {6'd0, req_vpage[7:6]};\n                        vpn_shift <= req_vpage;\n                        level <= 8'd0;\n                        walk_state <= ST_ARM;\n                    end\n                end\n\n                ST_ARM: begin\n                    // START: issue the first descriptor read.\n                    start_count <= start_count + 8'd1;\n                    if (LEVELS == 8'd1)\n                        walk_state <= ST_DONE;\n                    else\n                        walk_state <= ST_WALK;\n                end\n\n                ST_WALK: begin\n                    if (level == (LEVELS - 8'd1))\n                        walk_state <= ST_DONE;\n                end\n\n                ST_DONE: begin\n                    // FINISH: report the final descriptor exactly once.\n                    finish_count <= finish_count + 8'd1;\n                    level <= 8'd0;\n                    walk_state <= ST_IDLE;\n                end\n\n                default: begin\n                    // Invalid encodings hold; structural facts exclude them.\n                end\n            endcase\n        end\n    end\n\n    // Global chain precedence for the current translation:\n    // START requires an unmatched ARM; FINISH requires its START,\n    // and that START must belong to the accepted ARM.\n    always @(posedge clk)\n        if ((walk_state == ST_ARM) || (walk_state == ST_DONE))\n            assert (((walk_state != ST_ARM) ||\n                     (arm_count == (start_count + 8'd1))) &&\n                    ((walk_state != ST_DONE) ||\n                     ((start_count == (finish_count + 8'd1)) &&\n                      (arm_count == start_count))));\nendmodule\n"
+ },
+ "closest_logic": [
+  {
+   "id": "2027-01-01_run2_d0_003",
+   "verilog": "module host_page_walker #(\n    parameter [7:0] LEVELS = 8'd4,\n    parameter integer PT_ENTRIES = 16\n) (\n    input  wire       clk,\n    input  wire       i_ce,\n\n    input  wire       req_valid,\n    output wire       req_ready,\n    input  wire [7:0] req_root,\n    input  wire [7:0] req_vpage,\n\n    input  wire       cfg_valid,\n    output wire       cfg_ready,\n    input  wire [7:0] cfg_addr,\n    input  wire [7:0] cfg_data,\n    output wire       cfg_done,\n\n    output wire       finish_valid,\n    output wire [7:0] finish_page\n);\n    // Supported parameters: 1 <= LEVELS <= 255; PT_ENTRIES is a\n    // power of two between 2 and 16. All architectural words are 8 bits.\n    localparam integer PT_AW = $clog2(PT_ENTRIES);\n    localparam [7:0] ST_IDLE = 8'd0;\n    localparam [7:0] ST_ARM  = 8'd1;\n    localparam [7:0] ST_WALK = 8'd2;\n    localparam [7:0] ST_DONE = 8'd3;\n\n    reg [7:0] page_table [0:PT_ENTRIES-1];\n    reg [7:0] walk_state;\n    reg [7:0] level;\n    reg [7:0] descriptor;\n    reg [7:0] read_addr;\n    reg [7:0] vpn_shift;\n\n    // Modulo-256 event tickets for the single outstanding walk.\n    reg [7:0] arm_count;\n    reg [7:0] start_count;\n    reg [7:0] finish_count;\n\n    integer entry;\n    initial begin\n        walk_state  = ST_IDLE;\n        level       = 8'd0;\n        descriptor  = 8'd0;\n        read_addr   = 8'd0;\n        vpn_shift   = 8'd0;\n        arm_count   = 8'd0;\n        start_count = 8'd0;\n        finish_count = 8'd0;\n        for (entry = 0; entry < PT_ENTRIES; entry = entry + 1)\n            page_table[entry] = 8'hA0 ^ entry[7:0];\n    end\n\n    assign req_ready = i_ce && (walk_state == ST_IDLE);\n    assign cfg_ready = i_ce;\n    assign cfg_done  = cfg_valid && cfg_ready;\n\n    // The completion sink is always accepting: this strobe reports\n    // exactly the enabled edge that retires the completed translation.\n    assign finish_valid = i_ce && (walk_state == ST_DONE);\n    assign finish_page  = descriptor;\n\n    // Internal, always-accepting page-table read port. A read is issued\n    // and its descriptor captured on each enabled ARM/WALK edge.\n    wire read_issue = i_ce &&\n                      ((walk_state == ST_ARM) ||\n                       (walk_state == ST_WALK));\n    wire [7:0] read_descriptor = page_table[read_addr[PT_AW-1:0]];\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            // Configuration has its own handshake and commits immediately.\n            // A simultaneous read of this entry sees its previous value.\n            if (cfg_valid && cfg_ready)\n                page_table[cfg_addr[PT_AW-1:0]] <= cfg_data;\n\n            if (read_issue) begin\n                descriptor <= read_descriptor;\n                level <= level + 8'd1;\n                // Each descriptor supplies the next table base; consume\n                // the next two-bit virtual-page index at each level.\n                read_addr <= read_descriptor + {6'd0, vpn_shift[5:4]};\n                vpn_shift <= {vpn_shift[5:0], vpn_shift[7:6]};\n            end\n\n            case (walk_state)\n                ST_IDLE: begin\n                    if (req_valid && req_ready) begin\n                        // ARM: accept one host translation context.\n                        arm_count <= arm_count + 8'd1;\n                        read_addr <= req_root + {6'd0, req_vpage[7:6]};\n                        vpn_shift <= req_vpage;\n                        level <= 8'd0;\n                        walk_state <= ST_ARM;\n                    end\n                end\n\n                ST_ARM: begin\n                    // START: issue the first descriptor read.\n                    start_count <= start_count + 8'd1;\n                    if (LEVELS == 8'd1)\n                        walk_state <= ST_DONE;\n                    else\n                        walk_state <= ST_WALK;\n                end\n\n                ST_WALK: begin\n                    if (level == (LEVELS - 8'd1))\n                        walk_state <= ST_DONE;\n                end\n\n                ST_DONE: begin\n                    // FINISH: report the final descriptor exactly once.\n                    finish_count <= finish_count + 8'd1;\n                    level <= 8'd0;\n                    walk_state <= ST_IDLE;\n                end\n\n                default: begin\n                    // Invalid encodings hold; structural facts exclude them.\n                end\n            endcase\n        end\n    end\n\n    // Global chain precedence for the current translation:\n    // START requires an unmatched ARM; FINISH requires its START,\n    // and that START must belong to the accepted ARM.\n    always @(posedge clk)\n        if ((walk_state == ST_ARM) || (walk_state == ST_DONE))\n            assert (((walk_state != ST_ARM) ||\n                     (arm_count == (start_count + 8'd1))) &&\n                    ((walk_state != ST_DONE) ||\n                     ((start_count == (finish_count + 8'd1)) &&\n                      (arm_count == start_count))));\nendmodule\n",
+   "top_module": "host_page_walker"
+  }
+ ]
+}

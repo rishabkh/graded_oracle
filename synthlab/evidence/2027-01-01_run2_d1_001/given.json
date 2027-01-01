@@ -1,0 +1,392 @@
+{
+ "row": {
+  "id": "2027-01-01_run2_d1_001",
+  "generation": 1,
+  "parent": "2027-01-01_run2_d0_007",
+  "parent2": null,
+  "source_extension_id": "2026-12-31_23h36m45s_t007",
+  "ext_type": "structural",
+  "move": "STORAGE",
+  "added": "Add a seven-entry power_queue with read/write pointers carrying explicit wrap bits. External acceptance writes the queue; q_pop, rather than take_in, gates the existing accumulator, prefetch, bin/frame and output updates.",
+  "content_hash": "dc9f1e8db8208b3ab6019bb67cd20e739afa63b17a8efa1c31f47cddaed0209c",
+  "top_module": "welch_power_averager",
+  "clock": "clk",
+  "antecedents": [
+   "batch_window"
+  ],
+  "sanity_covers": [
+   "batch_window && out_valid && out_zero_sum && (out_data == WORD_ZERO)",
+   "batch_window && out_valid && (frame_idx == FRAME_ONE)"
+  ],
+  "verilog": "module welch_power_averager #(\n    parameter integer DATA_W = 128,\n    parameter integer BINS = 16,\n    parameter integer FRAMES = 4,\n    parameter integer BIN_W = (BINS <= 1) ? 1 : $clog2(BINS),\nparameter integer FRAME_W = (FRAMES <= 1) ? 1 : $clog2(FRAMES),\nparameter integer QUEUE_DEPTH = 7,\nparameter integer QUEUE_AW = (QUEUE_DEPTH <= 1) ? 1 : $clog2(QUEUE_DEPTH),\nparameter integer QUEUE_CW = $clog2(QUEUE_DEPTH + 1)\n) (\n    input  wire                  clk,\n    input  wire                  in_valid,\n    output wire                  in_ready,\n    input  wire [DATA_W-1:0]     in_power,\n    output reg                   out_valid,\n    input  wire                  out_ready,\n    output reg  [DATA_W-1:0]     out_data,\n    output reg                   out_zero_sum,\n    output reg                   out_final_frame,\noutput reg                   out_last,\noutput wire [QUEUE_CW-1:0]   queued_words,\noutput wire [DATA_W-1:0]     queued_remainder\n);\n    // Input words are unsigned squared FFT-bin magnitudes, in bin order.\n    // Supported FRAMES values are powers of two, with 2 <= FRAMES <= DATA_W.\n    // Accumulation uses DATA_W-bit wrapping arithmetic.\n// An elastic input queue preserves bin order through backpressure.\n// Each queued bin produces one running sum / FRAMES result;\n// out_final_frame marks completed averages;\n    // out_last marks the final bin of that completed averaging batch.\n\n    localparam integer FRAME_SHIFT = $clog2(FRAMES);\n    localparam [DATA_W-1:0] WORD_ZERO = {DATA_W{1'b0}};\n    localparam [DATA_W-1:0] WORD_ONES = {DATA_W{1'b1}};\n    localparam [DATA_W-1:0] FRAME_MASK =\n        WORD_ONES >> (DATA_W - FRAME_SHIFT);\n    localparam [BIN_W-1:0] BIN_ZERO = {BIN_W{1'b0}};\n    localparam [BIN_W-1:0] BIN_ONE =\n        {{(BIN_W-1){1'b0}}, 1'b1};\n    localparam [BIN_W-1:0] LAST_BIN = BINS - 1;\n    localparam [FRAME_W-1:0] FRAME_ZERO = {FRAME_W{1'b0}};\n    localparam [FRAME_W-1:0] FRAME_ONE =\n        {{(FRAME_W-1){1'b0}}, 1'b1};\n    localparam [FRAME_W-1:0] LAST_FRAME = FRAMES - 1;\n\n    reg [DATA_W-1:0] acc_ram [0:BINS-1];\n    reg [BIN_W-1:0] bin_idx;\n    reg [FRAME_W-1:0] frame_idx;\n\n    // Prefetched current-bin accumulator, including its quotient/remainder\n    // view used by the normalization path.\n    reg [DATA_W-1:0] raw_prefetch;\n    reg [DATA_W-1:0] quot_prefetch;\n    reg [DATA_W-1:0] rem_prefetch;\n    reg batch_window;\n\nlocalparam [QUEUE_AW-1:0] QUEUE_LAST = QUEUE_DEPTH - 1;\nlocalparam [QUEUE_AW:0] QUEUE_CAPACITY = QUEUE_DEPTH;\nreg [DATA_W-1:0] power_queue [0:QUEUE_DEPTH-1];\nreg [QUEUE_AW:0] q_read_ptr;\nreg [QUEUE_AW:0] q_write_ptr;\nreg [DATA_W-1:0] head_ram_sum;\nreg [DATA_W-1:0] head_quotient;\nreg [DATA_W-1:0] head_remainder;\nwire [QUEUE_AW-1:0] q_read_addr = q_read_ptr[QUEUE_AW-1:0];\nwire [QUEUE_AW-1:0] q_write_addr = q_write_ptr[QUEUE_AW-1:0];\nwire q_empty = (q_read_ptr == q_write_ptr);\nwire q_full =\n    (q_read_addr == q_write_addr) &&\n    (q_read_ptr[QUEUE_AW] != q_write_ptr[QUEUE_AW]);\nwire [QUEUE_AW:0] q_read_next =\n    (q_read_addr == QUEUE_LAST) ?\n    {!q_read_ptr[QUEUE_AW], {QUEUE_AW{1'b0}}} :\n    q_read_ptr + 1'b1;\nwire [QUEUE_AW:0] q_write_next =\n    (q_write_addr == QUEUE_LAST) ?\n    {!q_write_ptr[QUEUE_AW], {QUEUE_AW{1'b0}}} :\n    q_write_ptr + 1'b1;\nwire [QUEUE_AW:0] q_distance =\n    (q_read_ptr[QUEUE_AW] == q_write_ptr[QUEUE_AW]) ?\n    ({1'b0, q_write_addr} - {1'b0, q_read_addr}) :\n    (QUEUE_CAPACITY + {1'b0, q_write_addr} - {1'b0, q_read_addr});\nassign queued_words = q_distance[QUEUE_CW-1:0];\nassign queued_remainder = head_remainder;\nwire [QUEUE_CW:0] pending_words =\n    {1'b0, queued_words} + {{QUEUE_CW{1'b0}}, out_valid};\n\n    wire take_in = in_valid && in_ready;\n    wire take_out = out_valid && out_ready;\nwire q_pop = !q_empty && (!out_valid || out_ready);\nassign in_ready = !q_full || q_pop;\nwire q_single = (q_read_next == q_write_ptr);\nwire [DATA_W-1:0] queued_input = power_queue[q_read_addr];\n\n    wire first_frame = (frame_idx == FRAME_ZERO);\n    wire [BIN_W-1:0] next_bin =\n        (bin_idx == LAST_BIN) ? BIN_ZERO : bin_idx + BIN_ONE;\nwire [FRAME_W-1:0] next_frame =\n    (bin_idx != LAST_BIN) ? frame_idx :\n    (frame_idx == LAST_FRAME) ? FRAME_ZERO : frame_idx + FRAME_ONE;\n\n    wire [DATA_W-1:0] reconstructed_sum =\n        (quot_prefetch << FRAME_SHIFT) | rem_prefetch;\n\n// The write uses the raw prefetch; head lookahead retains separate\n// RAM and split-normalizer results for the output tag and data.\n    wire [DATA_W-1:0] raw_update =\n(first_frame ? WORD_ZERO : raw_prefetch) + queued_input;\n    wire [DATA_W-1:0] ram_update =\nhead_ram_sum;\n    wire [DATA_W-1:0] split_update =\n(head_quotient << FRAME_SHIFT) | head_remainder;\n\n    // Forward the just-written value if a one-bin configuration aliases\n    // the current and next addresses.\n    wire [DATA_W-1:0] next_prefetch =\n        (next_bin == bin_idx) ? raw_update : acc_ram[next_bin];\n\n// Advance lookahead with the accumulator, forwarding a simultaneous\n// enqueue when it replaces the sole queued word.\nwire refill_head =\n    (q_empty && take_in) || (q_pop && (!q_single || take_in));\nwire [DATA_W-1:0] refill_power =\n    (q_empty || q_single) ? in_power :\n    power_queue[q_read_next[QUEUE_AW-1:0]];\nwire [DATA_W-1:0] next_base =\n    (next_frame == FRAME_ZERO) ? WORD_ZERO : next_prefetch;\nwire [DATA_W-1:0] refill_ram_sum =\n    (q_pop ? next_base :\n        (first_frame ? WORD_ZERO : acc_ram[bin_idx])) + refill_power;\nwire [DATA_W-1:0] refill_split_sum =\n    (q_pop ? next_base :\n        (first_frame ? WORD_ZERO : reconstructed_sum)) + refill_power;\n\nwire start_batch = q_pop &&\n        (bin_idx == BIN_ZERO) && (frame_idx == FRAME_ZERO);\n    wire finish_batch = take_out && out_last;\n\n    integer init_bin;\ninteger init_queue;\n    initial begin\n        bin_idx = BIN_ZERO;\n        frame_idx = FRAME_ZERO;\n        raw_prefetch = WORD_ZERO;\n        quot_prefetch = WORD_ZERO;\n        rem_prefetch = WORD_ZERO;\n        batch_window = 1'b0;\n        out_valid = 1'b0;\n        out_data = WORD_ZERO;\n        out_zero_sum = 1'b0;\n        out_final_frame = 1'b0;\n        out_last = 1'b0;\nq_read_ptr = {(QUEUE_AW+1){1'b0}};\nq_write_ptr = {(QUEUE_AW+1){1'b0}};\nhead_ram_sum = WORD_ZERO;\nhead_quotient = WORD_ZERO;\nhead_remainder = WORD_ZERO;\nfor (init_queue = 0; init_queue < QUEUE_DEPTH; init_queue = init_queue + 1)\n    power_queue[init_queue] = WORD_ZERO;\n        for (init_bin = 0; init_bin < BINS; init_bin = init_bin + 1)\n            acc_ram[init_bin] = WORD_ZERO;\n    end\n\nalways @(posedge clk) begin\n    if (take_in) begin\n        power_queue[q_write_addr] <= in_power;\n        q_write_ptr <= q_write_next;\n    end\n    if (q_pop)\n        q_read_ptr <= q_read_next;\n    if (refill_head) begin\n        head_ram_sum <= refill_ram_sum;\n        head_quotient <= refill_split_sum >> FRAME_SHIFT;\n        head_remainder <= refill_split_sum & FRAME_MASK;\n    end else if (q_pop) begin\n        head_ram_sum <= WORD_ZERO;\n        head_quotient <= WORD_ZERO;\n        head_remainder <= WORD_ZERO;\n    end\nend\n\n    always @(posedge clk) begin\n        if (take_out)\n            out_valid <= 1'b0;\n\n        // Scope: after accepting the first bin of a batch, until the\n        // receiver accepts its final result. A simultaneous new batch\n        // immediately rearms the window.\n        if (finish_batch)\n            batch_window <= 1'b0;\n        if (start_batch)\n            batch_window <= 1'b1;\n\nif (q_pop) begin\n            acc_ram[bin_idx] <= raw_update;\n            raw_prefetch <= next_prefetch;\n            quot_prefetch <= next_prefetch >> FRAME_SHIFT;\n            rem_prefetch <= next_prefetch & FRAME_MASK;\n\n            out_valid <= 1'b1;\n            out_data <= split_update >> FRAME_SHIFT;\n            out_zero_sum <= (ram_update == WORD_ZERO);\n            out_final_frame <= (frame_idx == LAST_FRAME);\n            out_last <= (bin_idx == LAST_BIN) &&\n                        (frame_idx == LAST_FRAME);\n\n            bin_idx <= next_bin;\n            if (bin_idx == LAST_BIN) begin\n                if (frame_idx == LAST_FRAME)\n                    frame_idx <= FRAME_ZERO;\n                else\n                    frame_idx <= frame_idx + FRAME_ONE;\n            end\n        end\n    end\n\n    // Absence: during an armed batch, a valid zero accumulated sum and a\n    // nonzero normalized result must never occur together.\n    assert property (!batch_window ||\n        !(out_valid && out_zero_sum && (out_data != WORD_ZERO)));\nendmodule\n",
+  "property": [
+   "!batch_window ||\n        !(out_valid && out_zero_sum && (out_data != WORD_ZERO))"
+  ],
+  "invariants": [
+   "raw_prefetch == acc_ram[bin_idx]",
+   "quot_prefetch == (raw_prefetch >> FRAME_SHIFT)",
+   "rem_prefetch == (raw_prefetch & FRAME_MASK)",
+   "bin_idx <= LAST_BIN",
+   "frame_idx <= LAST_FRAME",
+   "out_data <= (WORD_ONES >> FRAME_SHIFT)",
+   "q_read_addr <= QUEUE_LAST",
+   "q_write_addr <= QUEUE_LAST",
+   "q_distance <= QUEUE_CAPACITY",
+   "head_ram_sum == (q_empty ? WORD_ZERO : ((first_frame ? WORD_ZERO : acc_ram[bin_idx]) + power_queue[q_read_addr]))",
+   "head_quotient == ((q_empty ? WORD_ZERO : ((first_frame ? WORD_ZERO : raw_prefetch) + power_queue[q_read_addr])) >> FRAME_SHIFT)",
+   "head_remainder == ((q_empty ? WORD_ZERO : ((first_frame ? WORD_ZERO : raw_prefetch) + power_queue[q_read_addr])) & FRAME_MASK)"
+  ],
+  "metrics": {
+   "state_bits": 3474,
+   "coi_ratio": 0.24,
+   "pdr_wall_s": 121.40042591099973,
+   "engine_alone": "timed_out",
+   "without_main_s": 13.83403804999989,
+   "clause_count": 12,
+   "invariant_templates": [
+    "id == id [ id ]",
+    "id == ( id >> id )",
+    "id == ( id & id )",
+    "id <= id",
+    "id <= id",
+    "id <= ( id >> id )",
+    "id <= id",
+    "id <= id",
+    "id <= id",
+    "id == ( id ? id : ( ( id ? id : id [ id ] ) + id [ id ] ) )",
+    "id == ( ( id ? id : ( ( id ? id : id ) + id [ id ] ) ) >> id )",
+    "id == ( ( id ? id : ( ( id ? id : id ) + id [ id ] ) ) & id )"
+   ]
+  }
+ },
+ "record": {
+  "extension_id": "2026-12-31_23h36m45s_t007",
+  "ext_type": "structural",
+  "move": "STORAGE",
+  "k": 1,
+  "parent_id": "2027-01-01_run2_d0_007",
+  "parent2_id": null,
+  "batch_task": 7,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "025f51e72942",
+  "usage": {
+   "input": 6936,
+   "output": 18024
+  },
+  "new_state": "Add a seven-entry power_queue with read/write pointers carrying explicit wrap bits. External acceptance writes the queue; q_pop, rather than take_in, gates the existing accumulator, prefetch, bin/frame and output updates. A lookahead head stage holds head_ram_sum, head_quotient and head_remainder. It reads the existing acc_ram, raw_prefetch, quot_prefetch, rem_prefetch and bin/frame position to prepare the next result while the output waits. queued_words exposes occupancy, and queued_remainder exposes the head's normalization residue, zero when empty. All added state is initialized in the existing initial block and updated on posedge clk, without adding a reset.",
+  "coupling": "The FIFO head's cached RAM sum and quotient/remainder must describe the same accumulated value, using acc_ram and raw_prefetch respectively, so its zero-sum tag agrees with its normalized output.",
+  "induction_gap": "At the default parameters, set all acc_ram and power_queue entries to zero; bin_idx=0, frame_idx=1; raw_prefetch=quot_prefetch=rem_prefetch=0; q_read_ptr=0, q_write_ptr=1; head_ram_sum=0, head_quotient=1, head_remainder=0. Set batch_window=1, out_valid=1, out_data=0, out_zero_sum=0, out_final_frame=0 and out_last=0. With in_valid=0 and out_ready=0, this state remains unchanged indefinitely, including through a twenty-step induction window. It satisfies the existing property and every parent invariant but is unreachable because the queued zero power cannot produce head_quotient=1. Raising out_ready for one cycle issues that head: out_zero_sum becomes true while out_data becomes 1, and batch_window stays armed, violating the existing property.",
+  "why_parent_insufficient": "All six parent clauses hold in the stated counterexample: the old prefetch views and RAM are zero, both indexes are legal, and the old output is zero. None constrains the new head caches or the FIFO's pointer geometry. In particular, they allow head_quotient to disagree with both the stored power and the accumulator. The new value relations exclude that disagreement, while the pointer bounds and distance bound preserve those relations across wraparound and simultaneous enqueue/dequeue.",
+  "patch": "@@ parameter integer BIN_W = (BINS <= 1) ? 1 : $clog2(BINS), @@\n- parameter integer FRAME_W = (FRAMES <= 1) ? 1 : $clog2(FRAMES)\n+ parameter integer FRAME_W = (FRAMES <= 1) ? 1 : $clog2(FRAMES),\n+ parameter integer QUEUE_DEPTH = 7,\n+ parameter integer QUEUE_AW = (QUEUE_DEPTH <= 1) ? 1 : $clog2(QUEUE_DEPTH),\n+ parameter integer QUEUE_CW = $clog2(QUEUE_DEPTH + 1)\n@@ output reg                   out_final_frame, @@\n- output reg                   out_last\n+ output reg                   out_last,\n+ output wire [QUEUE_CW-1:0]   queued_words,\n+ output wire [DATA_W-1:0]     queued_remainder\n@@ // Accumulation uses DATA_W-bit wrapping arithmetic. @@\n- // Every accepted bin produces a running sum / FRAMES result immediately\n- // in the output register. out_final_frame marks completed averages;\n+ // An elastic input queue preserves bin order through backpressure.\n+ // Each queued bin produces one running sum / FRAMES result;\n+ // out_final_frame marks completed averages;\n@@ reg batch_window; @@\n+\n+ localparam [QUEUE_AW-1:0] QUEUE_LAST = QUEUE_DEPTH - 1;\n+ localparam [QUEUE_AW:0] QUEUE_CAPACITY = QUEUE_DEPTH;\n+ reg [DATA_W-1:0] power_queue [0:QUEUE_DEPTH-1];\n+ reg [QUEUE_AW:0] q_read_ptr;\n+ reg [QUEUE_AW:0] q_write_ptr;\n+ reg [DATA_W-1:0] head_ram_sum;\n+ reg [DATA_W-1:0] head_quotient;\n+ reg [DATA_W-1:0] head_remainder;\n+ wire [QUEUE_AW-1:0] q_read_addr = q_read_ptr[QUEUE_AW-1:0];\n+ wire [QUEUE_AW-1:0] q_write_addr = q_write_ptr[QUEUE_AW-1:0];\n+ wire q_empty = (q_read_ptr == q_write_ptr);\n+ wire q_full =\n+     (q_read_addr == q_write_addr) &&\n+     (q_read_ptr[QUEUE_AW] != q_write_ptr[QUEUE_AW]);\n+ wire [QUEUE_AW:0] q_read_next =\n+     (q_read_addr == QUEUE_LAST) ?\n+     {!q_read_ptr[QUEUE_AW], {QUEUE_AW{1'b0}}} :\n+     q_read_ptr + 1'b1;\n+ wire [QUEUE_AW:0] q_write_next =\n+     (q_write_addr == QUEUE_LAST) ?\n+     {!q_write_ptr[QUEUE_AW], {QUEUE_AW{1'b0}}} :\n+     q_write_ptr + 1'b1;\n+ wire [QUEUE_AW:0] q_distance =\n+     (q_read_ptr[QUEUE_AW] == q_write_ptr[QUEUE_AW]) ?\n+     ({1'b0, q_write_addr} - {1'b0, q_read_addr}) :\n+     (QUEUE_CAPACITY + {1'b0, q_write_addr} - {1'b0, q_read_addr});\n+ assign queued_words = q_distance[QUEUE_CW-1:0];\n+ assign queued_remainder = head_remainder;\n+ wire [QUEUE_CW:0] pending_words =\n+     {1'b0, queued_words} + {{QUEUE_CW{1'b0}}, out_valid};\n@@ wire take_out = out_valid && out_ready; @@\n- assign in_ready = !out_valid || out_ready;\n+ wire q_pop = !q_empty && (!out_valid || out_ready);\n+ assign in_ready = !q_full || q_pop;\n+ wire q_single = (q_read_next == q_write_ptr);\n+ wire [DATA_W-1:0] queued_input = power_queue[q_read_addr];\n@@ wire [BIN_W-1:0] next_bin = @@\n@@ (bin_idx == LAST_BIN) ? BIN_ZERO : bin_idx + BIN_ONE; @@\n+ wire [FRAME_W-1:0] next_frame =\n+     (bin_idx != LAST_BIN) ? frame_idx :\n+     (frame_idx == LAST_FRAME) ? FRAME_ZERO : frame_idx + FRAME_ONE;\n@@ (quot_prefetch << FRAME_SHIFT) | rem_prefetch; @@\n- // The RAM write path uses the raw prefetch. The normalized output uses\n- // the split prefetch. The zero-sum tag is obtained from the RAM path.\n+ // The write uses the raw prefetch; head lookahead retains separate\n+ // RAM and split-normalizer results for the output tag and data.\n= wire [DATA_W-1:0] raw_update =\n- (first_frame ? WORD_ZERO : raw_prefetch) + in_power;\n+ (first_frame ? WORD_ZERO : raw_prefetch) + queued_input;\n= wire [DATA_W-1:0] ram_update =\n- (first_frame ? WORD_ZERO : acc_ram[bin_idx]) + in_power;\n+ head_ram_sum;\n= wire [DATA_W-1:0] split_update =\n- (first_frame ? WORD_ZERO : reconstructed_sum) + in_power;\n+ (head_quotient << FRAME_SHIFT) | head_remainder;\n@@ wire [DATA_W-1:0] next_prefetch = @@\n@@ (next_bin == bin_idx) ? raw_update : acc_ram[next_bin]; @@\n+\n+ // Advance lookahead with the accumulator, forwarding a simultaneous\n+ // enqueue when it replaces the sole queued word.\n+ wire refill_head =\n+     (q_empty && take_in) || (q_pop && (!q_single || take_in));\n+ wire [DATA_W-1:0] refill_power =\n+     (q_empty || q_single) ? in_power :\n+     power_queue[q_read_next[QUEUE_AW-1:0]];\n+ wire [DATA_W-1:0] next_base =\n+     (next_frame == FRAME_ZERO) ? WORD_ZERO : next_prefetch;\n+ wire [DATA_W-1:0] refill_ram_sum =\n+     (q_pop ? next_base :\n+         (first_frame ? WORD_ZERO : acc_ram[bin_idx])) + refill_power;\n+ wire [DATA_W-1:0] refill_split_sum =\n+     (q_pop ? next_base :\n+         (first_frame ? WORD_ZERO : reconstructed_sum)) + refill_power;\n- wire start_batch = take_in &&\n+ wire start_batch = q_pop &&\n@@ integer init_bin; @@\n+ integer init_queue;\n@@ out_last = 1'b0; @@\n+ q_read_ptr = {(QUEUE_AW+1){1'b0}};\n+ q_write_ptr = {(QUEUE_AW+1){1'b0}};\n+ head_ram_sum = WORD_ZERO;\n+ head_quotient = WORD_ZERO;\n+ head_remainder = WORD_ZERO;\n+ for (init_queue = 0; init_queue < QUEUE_DEPTH; init_queue = init_queue + 1)\n+     power_queue[init_queue] = WORD_ZERO;\n@@ for (init_bin = 0; init_bin < BINS; init_bin = init_bin + 1) @@\n@@ acc_ram[init_bin] = WORD_ZERO; @@\n@@ end @@\n+\n+ always @(posedge clk) begin\n+     if (take_in) begin\n+         power_queue[q_write_addr] <= in_power;\n+         q_write_ptr <= q_write_next;\n+     end\n+     if (q_pop)\n+         q_read_ptr <= q_read_next;\n+     if (refill_head) begin\n+         head_ram_sum <= refill_ram_sum;\n+         head_quotient <= refill_split_sum >> FRAME_SHIFT;\n+         head_remainder <= refill_split_sum & FRAME_MASK;\n+     end else if (q_pop) begin\n+         head_ram_sum <= WORD_ZERO;\n+         head_quotient <= WORD_ZERO;\n+         head_remainder <= WORD_ZERO;\n+     end\n+ end\n@@ if (start_batch) @@\n@@ batch_window <= 1'b1; @@\n- if (take_in) begin\n+ if (q_pop) begin",
+  "dispositions": [
+   {
+    "reason": "The prefetch still follows the bin issued to the accumulator.",
+    "status": "kept",
+    "clause": "raw_prefetch == acc_ram[bin_idx]",
+    "replaced_by": []
+   },
+   {
+    "reason": "The split prefetch also supplies the initial queued-head normalization.",
+    "status": "kept",
+    "clause": "quot_prefetch == (raw_prefetch >> FRAME_SHIFT)",
+    "replaced_by": []
+   },
+   {
+    "reason": "The split prefetch also supplies the initial queued-head normalization.",
+    "status": "kept",
+    "clause": "rem_prefetch == (raw_prefetch & FRAME_MASK)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Bin indexing advances on FIFO issue rather than external acceptance.",
+    "status": "kept",
+    "clause": "bin_idx <= LAST_BIN",
+    "replaced_by": []
+   },
+   {
+    "reason": "Frame indexing advances on FIFO issue rather than external acceptance.",
+    "status": "kept",
+    "clause": "frame_idx <= LAST_FRAME",
+    "replaced_by": []
+   },
+   {
+    "reason": "The output remains a DATA_W-bit value shifted by FRAME_SHIFT.",
+    "status": "kept",
+    "clause": "out_data <= (WORD_ONES >> FRAME_SHIFT)",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "take_out",
+    "held": "pending_words",
+    "inputs": [
+     {
+      "offer": "in_valid",
+      "ready": "in_ready"
+     }
+    ],
+    "flush": "",
+    "name": "buffered bin powers and their running-average results"
+   }
+  ],
+  "invariants": [
+   "raw_prefetch == acc_ram[bin_idx]",
+   "quot_prefetch == (raw_prefetch >> FRAME_SHIFT)",
+   "rem_prefetch == (raw_prefetch & FRAME_MASK)",
+   "bin_idx <= LAST_BIN",
+   "frame_idx <= LAST_FRAME",
+   "out_data <= (WORD_ONES >> FRAME_SHIFT)",
+   "q_read_addr <= QUEUE_LAST",
+   "q_write_addr <= QUEUE_LAST",
+   "q_distance <= QUEUE_CAPACITY",
+   "head_ram_sum == (q_empty ? WORD_ZERO : ((first_frame ? WORD_ZERO : acc_ram[bin_idx]) + power_queue[q_read_addr]))",
+   "head_quotient == ((q_empty ? WORD_ZERO : ((first_frame ? WORD_ZERO : raw_prefetch) + power_queue[q_read_addr])) >> FRAME_SHIFT)",
+   "head_remainder == ((q_empty ? WORD_ZERO : ((first_frame ? WORD_ZERO : raw_prefetch) + power_queue[q_read_addr])) & FRAME_MASK)"
+  ],
+  "child_verilog": "module welch_power_averager #(\n    parameter integer DATA_W = 128,\n    parameter integer BINS = 16,\n    parameter integer FRAMES = 4,\n    parameter integer BIN_W = (BINS <= 1) ? 1 : $clog2(BINS),\nparameter integer FRAME_W = (FRAMES <= 1) ? 1 : $clog2(FRAMES),\nparameter integer QUEUE_DEPTH = 7,\nparameter integer QUEUE_AW = (QUEUE_DEPTH <= 1) ? 1 : $clog2(QUEUE_DEPTH),\nparameter integer QUEUE_CW = $clog2(QUEUE_DEPTH + 1)\n) (\n    input  wire                  clk,\n    input  wire                  in_valid,\n    output wire                  in_ready,\n    input  wire [DATA_W-1:0]     in_power,\n    output reg                   out_valid,\n    input  wire                  out_ready,\n    output reg  [DATA_W-1:0]     out_data,\n    output reg                   out_zero_sum,\n    output reg                   out_final_frame,\noutput reg                   out_last,\noutput wire [QUEUE_CW-1:0]   queued_words,\noutput wire [DATA_W-1:0]     queued_remainder\n);\n    // Input words are unsigned squared FFT-bin magnitudes, in bin order.\n    // Supported FRAMES values are powers of two, with 2 <= FRAMES <= DATA_W.\n    // Accumulation uses DATA_W-bit wrapping arithmetic.\n// An elastic input queue preserves bin order through backpressure.\n// Each queued bin produces one running sum / FRAMES result;\n// out_final_frame marks completed averages;\n    // out_last marks the final bin of that completed averaging batch.\n\n    localparam integer FRAME_SHIFT = $clog2(FRAMES);\n    localparam [DATA_W-1:0] WORD_ZERO = {DATA_W{1'b0}};\n    localparam [DATA_W-1:0] WORD_ONES = {DATA_W{1'b1}};\n    localparam [DATA_W-1:0] FRAME_MASK =\n        WORD_ONES >> (DATA_W - FRAME_SHIFT);\n    localparam [BIN_W-1:0] BIN_ZERO = {BIN_W{1'b0}};\n    localparam [BIN_W-1:0] BIN_ONE =\n        {{(BIN_W-1){1'b0}}, 1'b1};\n    localparam [BIN_W-1:0] LAST_BIN = BINS - 1;\n    localparam [FRAME_W-1:0] FRAME_ZERO = {FRAME_W{1'b0}};\n    localparam [FRAME_W-1:0] FRAME_ONE =\n        {{(FRAME_W-1){1'b0}}, 1'b1};\n    localparam [FRAME_W-1:0] LAST_FRAME = FRAMES - 1;\n\n    reg [DATA_W-1:0] acc_ram [0:BINS-1];\n    reg [BIN_W-1:0] bin_idx;\n    reg [FRAME_W-1:0] frame_idx;\n\n    // Prefetched current-bin accumulator, including its quotient/remainder\n    // view used by the normalization path.\n    reg [DATA_W-1:0] raw_prefetch;\n    reg [DATA_W-1:0] quot_prefetch;\n    reg [DATA_W-1:0] rem_prefetch;\n    reg batch_window;\n\nlocalparam [QUEUE_AW-1:0] QUEUE_LAST = QUEUE_DEPTH - 1;\nlocalparam [QUEUE_AW:0] QUEUE_CAPACITY = QUEUE_DEPTH;\nreg [DATA_W-1:0] power_queue [0:QUEUE_DEPTH-1];\nreg [QUEUE_AW:0] q_read_ptr;\nreg [QUEUE_AW:0] q_write_ptr;\nreg [DATA_W-1:0] head_ram_sum;\nreg [DATA_W-1:0] head_quotient;\nreg [DATA_W-1:0] head_remainder;\nwire [QUEUE_AW-1:0] q_read_addr = q_read_ptr[QUEUE_AW-1:0];\nwire [QUEUE_AW-1:0] q_write_addr = q_write_ptr[QUEUE_AW-1:0];\nwire q_empty = (q_read_ptr == q_write_ptr);\nwire q_full =\n    (q_read_addr == q_write_addr) &&\n    (q_read_ptr[QUEUE_AW] != q_write_ptr[QUEUE_AW]);\nwire [QUEUE_AW:0] q_read_next =\n    (q_read_addr == QUEUE_LAST) ?\n    {!q_read_ptr[QUEUE_AW], {QUEUE_AW{1'b0}}} :\n    q_read_ptr + 1'b1;\nwire [QUEUE_AW:0] q_write_next =\n    (q_write_addr == QUEUE_LAST) ?\n    {!q_write_ptr[QUEUE_AW], {QUEUE_AW{1'b0}}} :\n    q_write_ptr + 1'b1;\nwire [QUEUE_AW:0] q_distance =\n    (q_read_ptr[QUEUE_AW] == q_write_ptr[QUEUE_AW]) ?\n    ({1'b0, q_write_addr} - {1'b0, q_read_addr}) :\n    (QUEUE_CAPACITY + {1'b0, q_write_addr} - {1'b0, q_read_addr});\nassign queued_words = q_distance[QUEUE_CW-1:0];\nassign queued_remainder = head_remainder;\nwire [QUEUE_CW:0] pending_words =\n    {1'b0, queued_words} + {{QUEUE_CW{1'b0}}, out_valid};\n\n    wire take_in = in_valid && in_ready;\n    wire take_out = out_valid && out_ready;\nwire q_pop = !q_empty && (!out_valid || out_ready);\nassign in_ready = !q_full || q_pop;\nwire q_single = (q_read_next == q_write_ptr);\nwire [DATA_W-1:0] queued_input = power_queue[q_read_addr];\n\n    wire first_frame = (frame_idx == FRAME_ZERO);\n    wire [BIN_W-1:0] next_bin =\n        (bin_idx == LAST_BIN) ? BIN_ZERO : bin_idx + BIN_ONE;\nwire [FRAME_W-1:0] next_frame =\n    (bin_idx != LAST_BIN) ? frame_idx :\n    (frame_idx == LAST_FRAME) ? FRAME_ZERO : frame_idx + FRAME_ONE;\n\n    wire [DATA_W-1:0] reconstructed_sum =\n        (quot_prefetch << FRAME_SHIFT) | rem_prefetch;\n\n// The write uses the raw prefetch; head lookahead retains separate\n// RAM and split-normalizer results for the output tag and data.\n    wire [DATA_W-1:0] raw_update =\n(first_frame ? WORD_ZERO : raw_prefetch) + queued_input;\n    wire [DATA_W-1:0] ram_update =\nhead_ram_sum;\n    wire [DATA_W-1:0] split_update =\n(head_quotient << FRAME_SHIFT) | head_remainder;\n\n    // Forward the just-written value if a one-bin configuration aliases\n    // the current and next addresses.\n    wire [DATA_W-1:0] next_prefetch =\n        (next_bin == bin_idx) ? raw_update : acc_ram[next_bin];\n\n// Advance lookahead with the accumulator, forwarding a simultaneous\n// enqueue when it replaces the sole queued word.\nwire refill_head =\n    (q_empty && take_in) || (q_pop && (!q_single || take_in));\nwire [DATA_W-1:0] refill_power =\n    (q_empty || q_single) ? in_power :\n    power_queue[q_read_next[QUEUE_AW-1:0]];\nwire [DATA_W-1:0] next_base =\n    (next_frame == FRAME_ZERO) ? WORD_ZERO : next_prefetch;\nwire [DATA_W-1:0] refill_ram_sum =\n    (q_pop ? next_base :\n        (first_frame ? WORD_ZERO : acc_ram[bin_idx])) + refill_power;\nwire [DATA_W-1:0] refill_split_sum =\n    (q_pop ? next_base :\n        (first_frame ? WORD_ZERO : reconstructed_sum)) + refill_power;\n\nwire start_batch = q_pop &&\n        (bin_idx == BIN_ZERO) && (frame_idx == FRAME_ZERO);\n    wire finish_batch = take_out && out_last;\n\n    integer init_bin;\ninteger init_queue;\n    initial begin\n        bin_idx = BIN_ZERO;\n        frame_idx = FRAME_ZERO;\n        raw_prefetch = WORD_ZERO;\n        quot_prefetch = WORD_ZERO;\n        rem_prefetch = WORD_ZERO;\n        batch_window = 1'b0;\n        out_valid = 1'b0;\n        out_data = WORD_ZERO;\n        out_zero_sum = 1'b0;\n        out_final_frame = 1'b0;\n        out_last = 1'b0;\nq_read_ptr = {(QUEUE_AW+1){1'b0}};\nq_write_ptr = {(QUEUE_AW+1){1'b0}};\nhead_ram_sum = WORD_ZERO;\nhead_quotient = WORD_ZERO;\nhead_remainder = WORD_ZERO;\nfor (init_queue = 0; init_queue < QUEUE_DEPTH; init_queue = init_queue + 1)\n    power_queue[init_queue] = WORD_ZERO;\n        for (init_bin = 0; init_bin < BINS; init_bin = init_bin + 1)\n            acc_ram[init_bin] = WORD_ZERO;\n    end\n\nalways @(posedge clk) begin\n    if (take_in) begin\n        power_queue[q_write_addr] <= in_power;\n        q_write_ptr <= q_write_next;\n    end\n    if (q_pop)\n        q_read_ptr <= q_read_next;\n    if (refill_head) begin\n        head_ram_sum <= refill_ram_sum;\n        head_quotient <= refill_split_sum >> FRAME_SHIFT;\n        head_remainder <= refill_split_sum & FRAME_MASK;\n    end else if (q_pop) begin\n        head_ram_sum <= WORD_ZERO;\n        head_quotient <= WORD_ZERO;\n        head_remainder <= WORD_ZERO;\n    end\nend\n\n    always @(posedge clk) begin\n        if (take_out)\n            out_valid <= 1'b0;\n\n        // Scope: after accepting the first bin of a batch, until the\n        // receiver accepts its final result. A simultaneous new batch\n        // immediately rearms the window.\n        if (finish_batch)\n            batch_window <= 1'b0;\n        if (start_batch)\n            batch_window <= 1'b1;\n\nif (q_pop) begin\n            acc_ram[bin_idx] <= raw_update;\n            raw_prefetch <= next_prefetch;\n            quot_prefetch <= next_prefetch >> FRAME_SHIFT;\n            rem_prefetch <= next_prefetch & FRAME_MASK;\n\n            out_valid <= 1'b1;\n            out_data <= split_update >> FRAME_SHIFT;\n            out_zero_sum <= (ram_update == WORD_ZERO);\n            out_final_frame <= (frame_idx == LAST_FRAME);\n            out_last <= (bin_idx == LAST_BIN) &&\n                        (frame_idx == LAST_FRAME);\n\n            bin_idx <= next_bin;\n            if (bin_idx == LAST_BIN) begin\n                if (frame_idx == LAST_FRAME)\n                    frame_idx <= FRAME_ZERO;\n                else\n                    frame_idx <= frame_idx + FRAME_ONE;\n            end\n        end\n    end\n\n    // Absence: during an armed batch, a valid zero accumulated sum and a\n    // nonzero normalized result must never occur together.\n    assert property (!batch_window ||\n        !(out_valid && out_zero_sum && (out_data != WORD_ZERO)));\nendmodule\n",
+  "new_inputs": [],
+  "parent_state_bits": 2313,
+  "child_state_bits": 3474,
+  "state_grew": true,
+  "new_identifiers": [
+   "QUEUE_AW",
+   "QUEUE_CAPACITY",
+   "QUEUE_CW",
+   "QUEUE_DEPTH",
+   "QUEUE_LAST",
+   "head_quotient",
+   "head_ram_sum",
+   "head_remainder",
+   "init_queue",
+   "next_base",
+   "next_frame",
+   "pending_words",
+   "power_queue",
+   "q_distance",
+   "q_empty",
+   "q_full",
+   "q_pop",
+   "q_read_addr",
+   "q_read_next",
+   "q_read_ptr",
+   "q_single",
+   "q_write_addr",
+   "q_write_next",
+   "q_write_ptr",
+   "queued_input",
+   "queued_remainder",
+   "queued_words",
+   "refill_head",
+   "refill_power",
+   "refill_ram_sum",
+   "refill_split_sum"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2026-12-31_23h36m45s_t007_d0_007_f3faf8",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 6.3,
+   "reset": null,
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/grow/proofs/2026-12-31_23h36m45s_t007_d0_007_f3faf8/nothing_lost/nothing_lost_bmc_229b7aaa/job"
+  },
+  "freeze_check": {
+   "result": "moves",
+   "moved": 1485,
+   "still": 0,
+   "last_move": 1999,
+   "quiet": {
+    "bursts": [
+     1,
+     2,
+     4
+    ],
+    "stuck": false
+   },
+   "channels": [
+    {
+     "name": "in",
+     "valid": "in_valid",
+     "ready": "in_ready",
+     "side": "in"
+    },
+    {
+     "name": "out",
+     "valid": "out_valid",
+     "ready": "out_ready",
+     "side": "out"
+    }
+   ]
+  },
+  "grade_wall_s": 192.38,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 56.25989030300025,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/grow/proofs/2026-12-31_23h36m45s_t007_d0_007_f3faf8/with/welch_power_averager_prove_1278bda0/job",
+      "log_excerpt": "SBY 23:45:40 [job] engine_0.induction: ##   0:00:03  Temporal induction successful.\nSBY 23:45:40 [job] engine_0.induction: ##   0:00:03  Status: passed\nSBY 23:45:40 [job] engine_0.induction: finished (returncode=0)\nSBY 23:45:40 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY 23:45:40 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 7..\nSBY 23:45:40 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 7..\nSBY 23:45:42 [job] engine_0.basecase: ##   0:00:06  Checking assumptions in step 8..\nSBY 23:45:42 [job] engine_0.basecase: ##   0:00:06  Checking assertions in step 8..\nSBY 23:45:43 [job] engine_0.basecase: ##   0:00:07  Checking assumptions in step 9..\nSBY 23:45:43 [job] engine_0.basecase: ##   0:00:07  Checking assertions in step 9..\nSBY 23:45:44 [job] engine_0.basecase: ##   0:00:08  Checking assumptions in step 10..\nSBY 23:45:44 [job] engine_0.basecase: ##   0:00:08  Checking assertions in step 10..\nSBY 23:45:45 [job] engine_0.basecase: ##   0:00:09  Checking assumptions in step 11..\nSBY 23:45:46 [job] engine_0.basecase: ##   0:00:10  Checking assertions in step 11..\nSBY 23:45:49 [job] engine_0.basecase: ##   0:00:12  Checking assumptions in step 12..\nSBY 23:45:49 [job] engine_0.basecase: ##   0:00:13  Checking assertions in step 12..\nSBY 23:45:53 [job] engine_0.basecase: ##   0:00:17  Checking assumptions in step 13..\nSBY 23:45:54 [job] engine_0.basecase: ##   0:00:18  Checking assertions in step 13..\nSBY 23:45:56 [job] engine_0.basecase: ##   0:00:20  Checking assumptions in step 14..\nSBY 23:45:56 [job] engine_0.basecase: ##   0:00:20  Checking assertions in step 14..\nSBY 23:45:59 [job] engine_0.basecase: ##   0:00:23  Checking assumptions in step 15..\nSBY 23:46:00 [job] engine_0.basecase: ##   0:00:24  Checking assertions in step 15..\nSBY 23:46:03 [job] engine_0.basecase: ##   0:00:26  Checking assumptions in step 16..\nSBY 23:46:03 [job] engine_0.basecase: ##   0:00:27  Checking assertions in step 16..\nSBY 23:46:08 [job] engine_0.basecase: ##   0:00:32  Checking assumptions in step 17..\nSBY 23:46:09 [job] engine_0.basecase: ##   0:00:33  Checking assertions in step 17..\nSBY 23:46:15 [job] engine_0.basecase: ##   0:00:39  Checking assumptions in step 18..\nSBY 23:46:17 [job] engine_0.basecase: ##   0:00:41  Checking assertions in step 18..\nSBY 23:46:25 [job] engine_0.basecase: ##   0:00:49  Checking assumptions in step 19..\nSBY 23:46:26 [job] engine_0.basecase: ##   0:00:50  Checking assertions in step 19..\nSBY 23:46:31 [job] engine_0.basecase: ##   0:00:55  Status: passed\nSBY 23:46:31 [job] engine_0.basecase: finished (returncode=0)\nSBY 23:46:31 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 23:46:31 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:56 (56)\nSBY 23:46:31 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:58 (58)\nSBY 23:46:31 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 23:46:31 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 23:46:31 [job] summary: engine_0 did not produce any traces\nSBY 23:46:31 [job] summary: successful proof by k-induction.\nSBY 23:46:31 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/grow/proofs/2026-12-31_23h36m45s_t007_d0_007_f3faf8/with/welch_power_averager_prove_1278bda0/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.730322014000194,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/grow/proofs/2026-12-31_23h36m45s_t007_d0_007_f3faf8/with/welch_power_averager_cover_ccf739fa/job",
+      "log_excerpt": "SBY 23:46:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY 23:46:32 [job] engine_0: ##   0:00:00  Reached cover statement in step 3 at welch_power_averager: welch_power_averager.sv:239.5-239.81 (_witness_.check_cover_welch_power_averager_sv_239_175)\nSBY 23:46:32 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY 23:46:32 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY 23:46:32 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY 23:46:32 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY 23:46:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY 23:46:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY 23:46:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY 23:46:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY 23:46:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 7..\nSBY 23:46:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 8..\nSBY 23:46:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 9..\nSBY 23:46:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 10..\nSBY 23:46:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 11..\nSBY 23:46:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 12..\nSBY 23:46:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 13..\nSBY 23:46:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 14..\nSBY 23:46:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 15..\nSBY 23:46:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 16..\nSBY 23:46:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 17..\nSBY 23:46:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 18..\nSBY 23:46:32 [job] engine_0: ##   0:00:00  Reached cover statement in step 18 at welch_power_averager: welch_power_averager.sv:240.5-240.66 (_witness_.check_cover_welch_power_averager_sv_240_180)\nSBY 23:46:32 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY 23:46:32 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY 23:46:32 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY 23:46:32 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY 23:46:32 [job] engine_0: ##   0:00:00  Status: passed\nSBY 23:46:32 [job] engine_0: finished (returncode=0)\nSBY 23:46:32 [job] engine_0: Status returned by engine: pass\nSBY 23:46:32 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 23:46:32 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 23:46:32 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY 23:46:32 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 23:46:32 [job] summary:   reached cover statement welch_power_averager._witness_.check_cover_welch_power_averager_sv_238_174 at welch_power_averager.sv:238.5-238.25 step 3\nSBY 23:46:32 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 23:46:32 [job] summary:   reached cover statement welch_power_averager._witness_.check_cover_welch_power_averager_sv_239_175 at welch_power_averager.sv:239.5-239.81 step 3\nSBY 23:46:32 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY 23:46:32 [job] summary:   reached cover statement welch_power_averager._witness_.check_cover_welch_power_averager_sv_240_180 at welch_power_averager.sv:240.5-240.66 step 18\nSBY 23:46:32 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/grow/proofs/2026-12-31_23h36m45s_t007_d0_007_f3faf8/with/welch_power_averager_cover_ccf739fa/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/grow/proofs/2026-12-31_23h36m45s_t007_d0_007_f3faf8/with/welch_power_averager_cover_ccf739fa/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/grow/proofs/2026-12-31_23h36m45s_t007_d0_007_f3faf8/with/welch_power_averager_cover_ccf739fa/job/engine_0/trace2.vcd"
+      ],
+      "reached_covers": [
+       "batch_window",
+       "batch_window && out_valid && out_zero_sum && (out_data == WORD_ZERO)",
+       "batch_window && out_valid && (frame_idx == FRAME_ONE)"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    acc_ram<0> = 128'h00000000000000000000000000000000\n    acc_ram<1> = 128'h00000000000000000000000000000000\n    acc_ram<2> = 128'h00000000000000000000000000000000\n    batch_window = 0\n    bin_idx = 4'h0\n    clk = 1\n    finish_batch = 0\n    first_frame = 1\n    frame_idx = 2'h0\n    head_quotient = 128'h00000000000000000000000000000000\n    head_ram_sum = 128'h00000000000000000000000000000000\n    head_remainder = 128'h00000000000000000000000000000000\n    in_power = 128'h80000000000000000000000000000000\n    in_ready = 1\n    in_valid = 1\n    init_bin = 32'h00000010\n    init_queue = 32'h00000007\n    next_base = 128'h00000000000000000000000000000000\n    next_bin = 4'h1\n    next_frame = 2'h0\n    next_prefetch = 128'h00000000000000000000000000000000\n    out_data = 128'h00000000000000000000000000000000\n    out_final_frame = 0\n    out_last = 0\n    out_ready = 0\n    out_valid = 0\n    out_zero_sum = 0\n    power_queue<0> = 128'h00000000000000000000000000000000\n    power_queue<1> = 128'h00000000000000000000000000000000\n    power_queue<2> = 128'h00000000000000000000000000000000\n    q_distance = 4'h0\n    q_empty = 1\n    q_full = 0\n    q_pop = 0\n    q_read_addr = 3'h0\n    q_read_next = 4'h1\n    q_read_ptr = 4'h0\n    q_single = 0\n    q_write_addr = 3'h0\n    q_write_next = 4'h1\n    q_write_ptr = 4'h0\n    queued_input = 128'h00000000000000000000000000000000\n    queued_remainder = 128'h00000000000000000000000000000000\n    queued_words = 3'h0\n    quot_prefetch = 128'h00000000000000000000000000000000\n    ram_update = 128'h00000000000000000000000000000000\n    raw_prefetch = 128'h00000000000000000000000000000000\n    raw_update = 128'h00000000000000000000000000000000\n    reconstructed_sum = 128'h00000000000000000000000000000000\n    refill_head = 1\n    refill_power = 128'h80000000000000000000000000000000\n    refill_ram_sum = 128'h80000000000000000000000000000000\n    refill_split_sum = 128'h80000000000000000000000000000000\n    rem_prefetch = 128'h00000000000000000000000000000000\n    split_update = 128'h00000000000000000000000000000000\n    start_batch = 0\n    take_in = 1\n    take_out = 0\n  At cover reached (step 4):\n    acc_ram<0> = 128'h80000000000000000000000000000000\n    acc_ram<1> = 128'h00000000000000000000000000000000\n    acc_ram<2> = 128'h00000000000000000000000000000000\n    batch_window = 1\n    bin_idx = 4'h1\n    clk = 1\n    finish_batch = 0\n    first_frame = 1\n    frame_idx = 2'h0\n    head_quotient = 128'h00000000000000000000000000000000\n    head_ram_sum = 128'h00000000000000000000000000000000\n    head_remainder = 128'h00000000000000000000000000000000\n    in_power = 128'h00000000000000000000000000000000\n    in_ready = 1\n    in_valid = 0\n    init_bin = 32'h00000010\n    init_queue = 32'h00000007\n    next_base = 128'h00000000000000000000000000000000\n    next_bin = 4'h2\n    next_frame = 2'h0\n    next_prefetch = 128'h00000000000000000000000000000000\n    out_data = 128'h20000000000000000000000000000000\n    out_final_frame = 0\n    out_last = 0\n    out_ready = 0\n    out_valid = 1\n    out_zero_sum = 0\n    power_queue<0> = 128'h80000000000000000000000000000000\n    power_queue<1> = 128'h00000000000000000000000000000000\n    power_queue<2> = 128'h00000000000000000000000000000000\n    q_distance = 4'h0\n    q_empty = 1\n    q_full = 0\n    q_pop = 0\n    q_read_addr = 3'h1\n    q_read_next = 4'h2\n    q_read_ptr = 4'h1\n    q_single = 0\n    q_write_addr = 3'h1\n    q_write_next = 4'h2\n    q_write_ptr = 4'h1\n    queued_input = 128'h00000000000000000000000000000000\n    queued_remainder = 128'h00000000000000000000000000000000\n    queued_words = 3'h0\n    quot_prefetch = 128'h00000000000000000000000000000000\n    ram_update = 128'h00000000000000000000000000000000\n    raw_prefetch = 128'h00000000000000000000000000000000\n    raw_update = 128'h00000000000000000000000000000000\n    reconstructed_sum = 128'h00000000000000000000000000000000\n    refill_head = 0\n    refill_power = 128'h00000000000000000000000000000000\n    refill_ram_sum = 128'h00000000000000000000000000000000\n    refill_split_sum = 128'h00000000000000000000000000000000\n    rem_prefetch = 128'h00000000000000000000000000000000\n    split_update = 128'h00000000000000000000000000000000\n    start_batch = 0\n    take_in = 0\n    take_out = 0",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/grow/proofs/2026-12-31_23h36m45s_t007_d0_007_f3faf8/with/welch_power_averager_cover_ccf739fa/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 4,
+    "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 4,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 13.83403804999989,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/grow/proofs/2026-12-31_23h36m45s_t007_d0_007_f3faf8/without/welch_power_averager_prove_93215978/job",
+      "log_excerpt": "SBY 23:46:33 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY 23:46:33 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY 23:46:33 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 23:46:34 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 23:46:34 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 11..\nSBY 23:46:34 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 23:46:34 [job] engine_0.induction: ##   0:00:00  Assert failed in welch_power_averager: welch_power_averager.sv:215.8-220.65 (_witness_.check_assert_welch_power_averager_sv_215_123)\nSBY 23:46:34 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 23:46:34 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 12..\nSBY 23:46:34 [job] engine_0.induction: ##   0:00:01  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 23:46:34 [job] engine_0.induction: ##   0:00:01  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 23:46:34 [job] engine_0.induction: ##   0:00:01  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 23:46:34 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 12..\nSBY 23:46:34 [job] engine_0.induction: ##   0:00:01  Status: failed\nSBY 23:46:34 [job] engine_0.induction: finished (returncode=1)\nSBY 23:46:34 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 23:46:34 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 13..\nSBY 23:46:34 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 13..\nSBY 23:46:34 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 14..\nSBY 23:46:35 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 14..\nSBY 23:46:35 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 15..\nSBY 23:46:35 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 15..\nSBY 23:46:35 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 16..\nSBY 23:46:36 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 16..\nSBY 23:46:36 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 17..\nSBY 23:46:37 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 17..\nSBY 23:46:37 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 18..\nSBY 23:46:40 [job] engine_0.basecase: ##   0:00:06  Checking assertions in step 18..\nSBY 23:46:40 [job] engine_0.basecase: ##   0:00:07  Checking assumptions in step 19..\nSBY 23:46:44 [job] engine_0.basecase: ##   0:00:11  Checking assertions in step 19..\nSBY 23:46:46 [job] engine_0.basecase: ##   0:00:13  Status: passed\nSBY 23:46:46 [job] engine_0.basecase: finished (returncode=0)\nSBY 23:46:46 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 23:46:46 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:13 (13)\nSBY 23:46:46 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:14 (14)\nSBY 23:46:46 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 23:46:46 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 23:46:46 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 23:46:46 [job] summary:   failed assertion welch_power_averager._witness_.check_assert_welch_power_averager_sv_215_123 at welch_power_averager.sv:215.8-220.65\nSBY 23:46:46 [job] DONE (UNKNOWN, rc=4)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/grow/proofs/2026-12-31_23h36m45s_t007_d0_007_f3faf8/without/welch_power_averager_prove_93215978/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "vacuity_check: not_applicable (no antecedent)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       215
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    acc_ram<0> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    acc_ram<8> = 128'h00000000000000000000000000000000\n    acc_ram<9> = 128'h00000000000000000000000000000000\n    acc_ram<a> = 128'h00000000000000000000000000000000\n    batch_window = 1\n    bin_idx = 4'h8\n    clk = 1\n    finish_batch = 0\n    first_frame = 1\n    frame_idx = 2'h0\n    head_quotient = 128'h00000000000000000000000000000000\n    head_ram_sum = 128'h00000000000000000000000000000000\n    head_remainder = 128'h80000000000000000000000000000000\n    in_power = 128'h00000000000000000000000000000000\n    in_ready = 0\n    in_valid = 0\n    init_bin = 32'h00000010\n    init_queue = 32'h00000007\n    next_base = 128'h00000000000000000000000000000000\n    next_bin = 4'h9\n    next_frame = 2'h0\n    next_prefetch = 128'h00000000000000000000000000000000\n    out_data = 128'h00000000000000000000000000000000\n    out_final_frame = 0\n    out_last = 0\n    out_ready = 0\n    out_valid = 1\n    out_zero_sum = 1\n    power_queue<0> = 128'h00000000000000000000000000000000\n    power_queue<1> = 128'h00000000000000000000000000000000\n    power_queue<2> = 128'h00000000000000000000000000000000\n    power_queue<4> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    q_distance = 4'h7\n    q_empty = 0\n    q_full = 1\n    q_pop = 0\n    q_read_addr = 3'h0\n    q_read_next = 4'h1\n    q_read_ptr = 4'h0\n    q_single = 0\n    q_write_addr = 3'h0\n    q_write_next = 4'h9\n    q_write_ptr = 4'h8\n    queued_input = 128'h00000000000000000000000000000000\n    queued_remainder = 128'h80000000000000000000000000000000\n    queued_words = 3'h7\n    quot_prefetch = 128'h00000000000000000000000000000000\n    ram_update = 128'h00000000000000000000000000000000\n    raw_prefetch = 128'h00000000000000000000000000000000\n    raw_update = 128'h00000000000000000000000000000000\n    reconstructed_sum = 128'h00000000000000000000000000000000\n    refill_head = 0\n    refill_power = 128'h00000000000000000000000000000000\n    refill_ram_sum = 128'h00000000000000000000000000000000\n    refill_split_sum = 128'h00000000000000000000000000000000\n    rem_prefetch = 128'h00000000000000000000000000000000\n    split_update = 128'h80000000000000000000000000000000\n    start_batch = 0\n    take_in = 0\n    take_out = 0\n  At failure (step 21):\n    acc_ram<0> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    acc_ram<8> = 128'h00000000000000000000000000000000\n    acc_ram<9> = 128'h00000000000000000000000000000000\n    acc_ram<a> = 128'h00000000000000000000000000000000\n    batch_window = 1\n    bin_idx = 4'h9\n    clk = 1\n    finish_batch = 0\n    first_frame = 1\n    frame_idx = 2'h0\n    head_quotient = 128'h00000000000000000000000000000000\n    head_ram_sum = 128'h00000000000000000000000000000000\n    head_remainder = 128'h00000000000000000000000000000000\n    in_power = 128'h00000000000000000000000000000000\n    in_ready = 1\n    in_valid = 0\n    init_bin = 32'h00000010\n    init_queue = 32'h00000007\n    next_base = 128'h00000000000000000000000000000000\n    next_bin = 4'ha\n    next_frame = 2'h0\n    next_prefetch = 128'h00000000000000000000000000000000\n    out_data = 128'h20000000000000000000000000000000\n    out_final_frame = 0\n    out_last = 0\n    out_ready = 0\n    out_valid = 1\n    out_zero_sum = 1\n    power_queue<0> = 128'h00000000000000000000000000000000\n    power_queue<1> = 128'h00000000000000000000000000000000\n    power_queue<2> = 128'h00000000000000000000000000000000\n    power_queue<4> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    q_distance = 4'h6\n    q_empty = 0\n    q_full = 0\n    q_pop = 0\n    q_read_addr = 3'h1\n    q_read_next = 4'h2\n    q_read_ptr = 4'h1\n    q_single = 0\n    q_write_addr = 3'h0\n    q_write_next = 4'h9\n    q_write_ptr = 4'h8\n    queued_input = 128'h00000000000000000000000000000000\n    queued_remainder = 128'h00000000000000000000000000000000\n    queued_words = 3'h6\n    quot_prefetch = 128'h00000000000000000000000000000000\n    ram_update = 128'h00000000000000000000000000000000\n    raw_prefetch = 128'h00000000000000000000000000000000\n    raw_update = 128'h00000000000000000000000000000000\n    reconstructed_sum = 128'h00000000000000000000000000000000\n    refill_head = 0\n    refill_power = 128'h00000000000000000000000000000000\n    refill_ram_sum = 128'h00000000000000000000000000000000\n    refill_split_sum = 128'h00000000000000000000000000000000\n    rem_prefetch = 128'h00000000000000000000000000000000\n    split_update = 128'h00000000000000000000000000000000\n    start_batch = 0\n    take_in = 0\n    take_out = 0",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/grow/proofs/2026-12-31_23h36m45s_t007_d0_007_f3faf8/without/welch_power_averager_prove_93215978/job/logfile.txt"
+     },
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "abc pdr",
+      "duration_s": 121.40042591099973,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/grow/proofs/2026-12-31_23h36m45s_t007_d0_007_f3faf8/without/welch_power_averager_pdr2nd_prove_659615bd/job",
+      "log_excerpt": "SBY 23:47:43 [job] engine_0: 6 : 0 6 268 363 644 552 962 ~263                                         5   676     14.63 sec  T/O =  0  PRV =  0\nSBY 23:47:46 [job] engine_0: 7 : 0 6 268 363 505 507 961 86 ~269                                     17   723     18.32 sec  T/O =  0  PRV =  0\nSBY 23:47:47 [job] engine_0: 7 : 0 6 268 363 505 507 995 119 ~269                                    17   756     19.09 sec  T/O =  0  PRV =  0\nSBY 23:47:48 [job] engine_0: 7 : 0 6 268 363 505 507 1028 153 ~269                                   17   787     19.85 sec  T/O =  0  PRV =  0\nSBY 23:47:49 [job] engine_0: 7 : 0 6 268 363 505 507 1061 186 ~269                                   17   820     20.64 sec  T/O =  0  PRV =  0\nSBY 23:47:49 [job] engine_0: 7 : 0 6 268 363 505 507 1089 220 ~269                                   17   848     21.40 sec  T/O =  0  PRV =  0\nSBY 23:47:50 [job] engine_0: 7 : 0 6 268 363 505 507 1122 253 ~269                                    4   881     22.11 sec  T/O =  0  PRV =  0\nSBY 23:47:51 [job] engine_0: 7 : 0 6 268 363 505 507 1156 286 ~269                                    4   916     22.87 sec  T/O =  0  PRV =  0\nSBY 23:47:52 [job] engine_0: 7 : 0 6 268 363 505 507 1188 320 ~269                                    4   950     23.65 sec  T/O =  0  PRV =  0\nSBY 23:48:02 [job] engine_0: 7 : 0 6 268 363 505 507 1342 630 ~269                                    6  1062     33.72 sec  T/O =  0  PRV =  0\nSBY 23:48:02 [job] engine_0: Timing out on output 0 in frame 7 (retrying in next anytime pass).\nSBY 23:48:02 [job] engine_0: 7 : 0 6 268 363 505 507 1342 630 ~269                                    0  1062     33.72 sec  T/O =  1  PRV =  0\nSBY 23:48:05 [job] engine_0: 8 : 0 6 268 363 505 334 738 661 516 ~394                                 0  1062     37.38 sec  T/O =  1  PRV =  0\nSBY 23:48:11 [job] engine_0: All outputs solved or timed out in frame 8.\nSBY 23:48:11 [job] engine_0: Starting new anytime pass, reusing clauses.\nSBY 23:48:11 [job] engine_0: Frame Clauses                                                     Max Queue Flops Time\nSBY 23:48:11 [job] engine_0: 1 : 0 3252 ~394                                                          0     0      5.15 sec  T/O =  0  PRV =  0\nSBY 23:48:11 [job] engine_0: 2 : 0 6 3246 ~394                                                        0     0      5.20 sec  T/O =  0  PRV =  0\nSBY 23:48:11 [job] engine_0: 3 : 0 6 268 2978 ~394                                                    0     0      5.80 sec  T/O =  0  PRV =  0\nSBY 23:48:12 [job] engine_0: 4 : 0 6 268 363 2615 ~394                                                0     0      6.65 sec  T/O =  0  PRV =  0\nSBY 23:48:13 [job] engine_0: 5 : 0 6 268 363 505 2110 ~394                                            0     0      7.59 sec  T/O =  0  PRV =  0\nSBY 23:48:15 [job] engine_0: 6 : 0 6 268 363 505 326 1784 ~394                                        0     0      9.11 sec  T/O =  0  PRV =  0\nSBY 23:48:19 [job] engine_0: 7 : 0 6 268 363 505 326 687 1206 ~394                                    5   124     12.94 sec  T/O =  0  PRV =  0\nSBY 23:48:24 [job] engine_0: 8 : 0 6 268 363 505 282 700 663 473 ~395                                 9   189     17.93 sec  T/O =  0  PRV =  0\nSBY 23:48:24 [job] engine_0: 8 : 0 6 268 363 505 282 700 663 523 ~395                                 9   274     18.42 sec  T/O =  0  PRV =  0\nSBY 23:48:25 [job] engine_0: 8 : 0 6 268 363 505 282 700 663 572 ~395                                 9   356     19.25 sec  T/O =  0  PRV =  0\nSBY 23:48:26 [job] engine_0: 8 : 0 6 268 363 505 282 700 663 622 ~395                                 3   400     19.86 sec  T/O =  0  PRV =  0\nSBY 23:48:26 [job] engine_0: 8 : 0 6 268 363 505 282 700 663 672 ~395                                 3   430     20.39 sec  T/O =  0  PRV =  0\nSBY 23:48:27 [job] engine_0: 8 : 0 6 268 363 505 282 700 663 722 ~395                                 3   457     20.99 sec  T/O =  0  PRV =  0\nSBY 23:48:41 [job] engine_0: 8 : 0 6 268 363 505 282 749 862 1179 ~395                                7   794     35.41 sec  T/O =  0  PRV =  0\nSBY 23:48:46 [job] engine_0: 9 : 0 6 268 363 505 282 513 799 855 409 ~450                             4   843     40.75 sec  T/O =  0  PRV =  0\nSBY 23:48:47 [job] engine_0: 9 : 0 6 268 363 505 282 513 799 855 459 ~450                             3   889     41.25 sec  T/O =  0  PRV =  0\nSBY 23:48:48 [job] engine_0: 9 : 0 6 268 363 505 282 513 799 860 506 ~450                             4   935     41.89 sec  T/O =  0  PRV =  0\nSBY 23:48:48 [job] Reached TIMEOUT (120 seconds). Terminating all subprocesses.\nSBY 23:48:48 [job] engine_0: terminating process\nSBY 23:48:48 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:02:01 (121)\nSBY 23:48:48 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 23:48:48 [job] summary: engine_0 (abc pdr) did not return a status\nSBY 23:48:48 [job] summary: engine_0 did not produce any traces\nSBY 23:48:48 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "pdr_second_opinion: inconclusive (rc=8) - NOT_INDUCTIVE retained; safe error direction is yield, not contamination"
+      ],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/grow/proofs/2026-12-31_23h36m45s_t007_d0_007_f3faf8/without/welch_power_averager_pdr2nd_prove_659615bd/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "new_shapes": [
+   "id == ( ( id ? id : ( ( id ? id : id ) + id [ id ] ) ) & id )",
+   "id == ( ( id ? id : ( ( id ? id : id ) + id [ id ] ) ) >> id )",
+   "id == ( id ? id : ( ( id ? id : id [ id ] ) + id [ id ] ) )"
+  ],
+  "grew_by": 0.809,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2027-01-01_run2_d1_001",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 6463,
+   "output": 276
+  },
+  "stop": "ok",
+  "parent_key": "2027-01-01_run2_d0_007",
+  "parent_label": "good",
+  "reason": "The seven-entry queue provides useful burst buffering, preserves the accumulator\u2019s behavior, and has helper facts connecting its stored head word to the computed sum.",
+  "concern": "Checked full-queue simultaneous push/pop and single-word replacement: lines 90\u201391 prevent overflow, while lines 121\u2013133 forward replacement data without losing or repeating a word.",
+  "stored_data_facts": true,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "Welch spectral averager: Averages power spectra across successive FFT frames by accumulating squared bin magnitudes in per-bin memory, keeping the bin accumulation RAM, a bin index counter and a frame counter."
+ ],
+ "parents": [
+  {
+   "id": "2027-01-01_run2_d0_007",
+   "invariants": [
+    "raw_prefetch == acc_ram[bin_idx]",
+    "quot_prefetch == (raw_prefetch >> FRAME_SHIFT)",
+    "rem_prefetch == (raw_prefetch & FRAME_MASK)",
+    "bin_idx <= LAST_BIN",
+    "frame_idx <= LAST_FRAME",
+    "out_data <= (WORD_ONES >> FRAME_SHIFT)"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2027-01-01_run2_d0_007",
+  "verilog": "module welch_power_averager #(\n    parameter integer DATA_W = 128,\n    parameter integer BINS = 16,\n    parameter integer FRAMES = 4,\n    parameter integer BIN_W = (BINS <= 1) ? 1 : $clog2(BINS),\n    parameter integer FRAME_W = (FRAMES <= 1) ? 1 : $clog2(FRAMES)\n) (\n    input  wire                  clk,\n    input  wire                  in_valid,\n    output wire                  in_ready,\n    input  wire [DATA_W-1:0]     in_power,\n    output reg                   out_valid,\n    input  wire                  out_ready,\n    output reg  [DATA_W-1:0]     out_data,\n    output reg                   out_zero_sum,\n    output reg                   out_final_frame,\n    output reg                   out_last\n);\n    // Input words are unsigned squared FFT-bin magnitudes, in bin order.\n    // Supported FRAMES values are powers of two, with 2 <= FRAMES <= DATA_W.\n    // Accumulation uses DATA_W-bit wrapping arithmetic.\n    // Every accepted bin produces a running sum / FRAMES result immediately\n    // in the output register. out_final_frame marks completed averages;\n    // out_last marks the final bin of that completed averaging batch.\n\n    localparam integer FRAME_SHIFT = $clog2(FRAMES);\n    localparam [DATA_W-1:0] WORD_ZERO = {DATA_W{1'b0}};\n    localparam [DATA_W-1:0] WORD_ONES = {DATA_W{1'b1}};\n    localparam [DATA_W-1:0] FRAME_MASK =\n        WORD_ONES >> (DATA_W - FRAME_SHIFT);\n    localparam [BIN_W-1:0] BIN_ZERO = {BIN_W{1'b0}};\n    localparam [BIN_W-1:0] BIN_ONE =\n        {{(BIN_W-1){1'b0}}, 1'b1};\n    localparam [BIN_W-1:0] LAST_BIN = BINS - 1;\n    localparam [FRAME_W-1:0] FRAME_ZERO = {FRAME_W{1'b0}};\n    localparam [FRAME_W-1:0] FRAME_ONE =\n        {{(FRAME_W-1){1'b0}}, 1'b1};\n    localparam [FRAME_W-1:0] LAST_FRAME = FRAMES - 1;\n\n    reg [DATA_W-1:0] acc_ram [0:BINS-1];\n    reg [BIN_W-1:0] bin_idx;\n    reg [FRAME_W-1:0] frame_idx;\n\n    // Prefetched current-bin accumulator, including its quotient/remainder\n    // view used by the normalization path.\n    reg [DATA_W-1:0] raw_prefetch;\n    reg [DATA_W-1:0] quot_prefetch;\n    reg [DATA_W-1:0] rem_prefetch;\n    reg batch_window;\n\n    wire take_in = in_valid && in_ready;\n    wire take_out = out_valid && out_ready;\n    assign in_ready = !out_valid || out_ready;\n\n    wire first_frame = (frame_idx == FRAME_ZERO);\n    wire [BIN_W-1:0] next_bin =\n        (bin_idx == LAST_BIN) ? BIN_ZERO : bin_idx + BIN_ONE;\n\n    wire [DATA_W-1:0] reconstructed_sum =\n        (quot_prefetch << FRAME_SHIFT) | rem_prefetch;\n\n    // The RAM write path uses the raw prefetch. The normalized output uses\n    // the split prefetch. The zero-sum tag is obtained from the RAM path.\n    wire [DATA_W-1:0] raw_update =\n        (first_frame ? WORD_ZERO : raw_prefetch) + in_power;\n    wire [DATA_W-1:0] ram_update =\n        (first_frame ? WORD_ZERO : acc_ram[bin_idx]) + in_power;\n    wire [DATA_W-1:0] split_update =\n        (first_frame ? WORD_ZERO : reconstructed_sum) + in_power;\n\n    // Forward the just-written value if a one-bin configuration aliases\n    // the current and next addresses.\n    wire [DATA_W-1:0] next_prefetch =\n        (next_bin == bin_idx) ? raw_update : acc_ram[next_bin];\n\n    wire start_batch = take_in &&\n        (bin_idx == BIN_ZERO) && (frame_idx == FRAME_ZERO);\n    wire finish_batch = take_out && out_last;\n\n    integer init_bin;\n    initial begin\n        bin_idx = BIN_ZERO;\n        frame_idx = FRAME_ZERO;\n        raw_prefetch = WORD_ZERO;\n        quot_prefetch = WORD_ZERO;\n        rem_prefetch = WORD_ZERO;\n        batch_window = 1'b0;\n        out_valid = 1'b0;\n        out_data = WORD_ZERO;\n        out_zero_sum = 1'b0;\n        out_final_frame = 1'b0;\n        out_last = 1'b0;\n        for (init_bin = 0; init_bin < BINS; init_bin = init_bin + 1)\n            acc_ram[init_bin] = WORD_ZERO;\n    end\n\n    always @(posedge clk) begin\n        if (take_out)\n            out_valid <= 1'b0;\n\n        // Scope: after accepting the first bin of a batch, until the\n        // receiver accepts its final result. A simultaneous new batch\n        // immediately rearms the window.\n        if (finish_batch)\n            batch_window <= 1'b0;\n        if (start_batch)\n            batch_window <= 1'b1;\n\n        if (take_in) begin\n            acc_ram[bin_idx] <= raw_update;\n            raw_prefetch <= next_prefetch;\n            quot_prefetch <= next_prefetch >> FRAME_SHIFT;\n            rem_prefetch <= next_prefetch & FRAME_MASK;\n\n            out_valid <= 1'b1;\n            out_data <= split_update >> FRAME_SHIFT;\n            out_zero_sum <= (ram_update == WORD_ZERO);\n            out_final_frame <= (frame_idx == LAST_FRAME);\n            out_last <= (bin_idx == LAST_BIN) &&\n                        (frame_idx == LAST_FRAME);\n\n            bin_idx <= next_bin;\n            if (bin_idx == LAST_BIN) begin\n                if (frame_idx == LAST_FRAME)\n                    frame_idx <= FRAME_ZERO;\n                else\n                    frame_idx <= frame_idx + FRAME_ONE;\n            end\n        end\n    end\n\n    // Absence: during an armed batch, a valid zero accumulated sum and a\n    // nonzero normalized result must never occur together.\n    assert property (!batch_window ||\n        !(out_valid && out_zero_sum && (out_data != WORD_ZERO)));\nendmodule\n"
+ },
+ "closest_logic": [
+  {
+   "id": "2027-01-01_run2_d0_007",
+   "verilog": "module welch_power_averager #(\n    parameter integer DATA_W = 128,\n    parameter integer BINS = 16,\n    parameter integer FRAMES = 4,\n    parameter integer BIN_W = (BINS <= 1) ? 1 : $clog2(BINS),\n    parameter integer FRAME_W = (FRAMES <= 1) ? 1 : $clog2(FRAMES)\n) (\n    input  wire                  clk,\n    input  wire                  in_valid,\n    output wire                  in_ready,\n    input  wire [DATA_W-1:0]     in_power,\n    output reg                   out_valid,\n    input  wire                  out_ready,\n    output reg  [DATA_W-1:0]     out_data,\n    output reg                   out_zero_sum,\n    output reg                   out_final_frame,\n    output reg                   out_last\n);\n    // Input words are unsigned squared FFT-bin magnitudes, in bin order.\n    // Supported FRAMES values are powers of two, with 2 <= FRAMES <= DATA_W.\n    // Accumulation uses DATA_W-bit wrapping arithmetic.\n    // Every accepted bin produces a running sum / FRAMES result immediately\n    // in the output register. out_final_frame marks completed averages;\n    // out_last marks the final bin of that completed averaging batch.\n\n    localparam integer FRAME_SHIFT = $clog2(FRAMES);\n    localparam [DATA_W-1:0] WORD_ZERO = {DATA_W{1'b0}};\n    localparam [DATA_W-1:0] WORD_ONES = {DATA_W{1'b1}};\n    localparam [DATA_W-1:0] FRAME_MASK =\n        WORD_ONES >> (DATA_W - FRAME_SHIFT);\n    localparam [BIN_W-1:0] BIN_ZERO = {BIN_W{1'b0}};\n    localparam [BIN_W-1:0] BIN_ONE =\n        {{(BIN_W-1){1'b0}}, 1'b1};\n    localparam [BIN_W-1:0] LAST_BIN = BINS - 1;\n    localparam [FRAME_W-1:0] FRAME_ZERO = {FRAME_W{1'b0}};\n    localparam [FRAME_W-1:0] FRAME_ONE =\n        {{(FRAME_W-1){1'b0}}, 1'b1};\n    localparam [FRAME_W-1:0] LAST_FRAME = FRAMES - 1;\n\n    reg [DATA_W-1:0] acc_ram [0:BINS-1];\n    reg [BIN_W-1:0] bin_idx;\n    reg [FRAME_W-1:0] frame_idx;\n\n    // Prefetched current-bin accumulator, including its quotient/remainder\n    // view used by the normalization path.\n    reg [DATA_W-1:0] raw_prefetch;\n    reg [DATA_W-1:0] quot_prefetch;\n    reg [DATA_W-1:0] rem_prefetch;\n    reg batch_window;\n\n    wire take_in = in_valid && in_ready;\n    wire take_out = out_valid && out_ready;\n    assign in_ready = !out_valid || out_ready;\n\n    wire first_frame = (frame_idx == FRAME_ZERO);\n    wire [BIN_W-1:0] next_bin =\n        (bin_idx == LAST_BIN) ? BIN_ZERO : bin_idx + BIN_ONE;\n\n    wire [DATA_W-1:0] reconstructed_sum =\n        (quot_prefetch << FRAME_SHIFT) | rem_prefetch;\n\n    // The RAM write path uses the raw prefetch. The normalized output uses\n    // the split prefetch. The zero-sum tag is obtained from the RAM path.\n    wire [DATA_W-1:0] raw_update =\n        (first_frame ? WORD_ZERO : raw_prefetch) + in_power;\n    wire [DATA_W-1:0] ram_update =\n        (first_frame ? WORD_ZERO : acc_ram[bin_idx]) + in_power;\n    wire [DATA_W-1:0] split_update =\n        (first_frame ? WORD_ZERO : reconstructed_sum) + in_power;\n\n    // Forward the just-written value if a one-bin configuration aliases\n    // the current and next addresses.\n    wire [DATA_W-1:0] next_prefetch =\n        (next_bin == bin_idx) ? raw_update : acc_ram[next_bin];\n\n    wire start_batch = take_in &&\n        (bin_idx == BIN_ZERO) && (frame_idx == FRAME_ZERO);\n    wire finish_batch = take_out && out_last;\n\n    integer init_bin;\n    initial begin\n        bin_idx = BIN_ZERO;\n        frame_idx = FRAME_ZERO;\n        raw_prefetch = WORD_ZERO;\n        quot_prefetch = WORD_ZERO;\n        rem_prefetch = WORD_ZERO;\n        batch_window = 1'b0;\n        out_valid = 1'b0;\n        out_data = WORD_ZERO;\n        out_zero_sum = 1'b0;\n        out_final_frame = 1'b0;\n        out_last = 1'b0;\n        for (init_bin = 0; init_bin < BINS; init_bin = init_bin + 1)\n            acc_ram[init_bin] = WORD_ZERO;\n    end\n\n    always @(posedge clk) begin\n        if (take_out)\n            out_valid <= 1'b0;\n\n        // Scope: after accepting the first bin of a batch, until the\n        // receiver accepts its final result. A simultaneous new batch\n        // immediately rearms the window.\n        if (finish_batch)\n            batch_window <= 1'b0;\n        if (start_batch)\n            batch_window <= 1'b1;\n\n        if (take_in) begin\n            acc_ram[bin_idx] <= raw_update;\n            raw_prefetch <= next_prefetch;\n            quot_prefetch <= next_prefetch >> FRAME_SHIFT;\n            rem_prefetch <= next_prefetch & FRAME_MASK;\n\n            out_valid <= 1'b1;\n            out_data <= split_update >> FRAME_SHIFT;\n            out_zero_sum <= (ram_update == WORD_ZERO);\n            out_final_frame <= (frame_idx == LAST_FRAME);\n            out_last <= (bin_idx == LAST_BIN) &&\n                        (frame_idx == LAST_FRAME);\n\n            bin_idx <= next_bin;\n            if (bin_idx == LAST_BIN) begin\n                if (frame_idx == LAST_FRAME)\n                    frame_idx <= FRAME_ZERO;\n                else\n                    frame_idx <= frame_idx + FRAME_ONE;\n            end\n        end\n    end\n\n    // Absence: during an armed batch, a valid zero accumulated sum and a\n    // nonzero normalized result must never occur together.\n    assert property (!batch_window ||\n        !(out_valid && out_zero_sum && (out_data != WORD_ZERO)));\nendmodule\n",
+   "top_module": "welch_power_averager"
+  }
+ ]
+}

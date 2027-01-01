@@ -1,0 +1,382 @@
+{
+ "row": {
+  "id": "2027-01-01_run2_d0_027",
+  "generation": 0,
+  "parent": null,
+  "source_run_id": "2026-12-31_22h40m56s",
+  "source_attempt": 31,
+  "prompt_version": "nocap+size-params+plain-facts+no-async-reset-reads+explanation-after-design+senders-told-to-wait+items-delivered-unaided",
+  "readme_id": "AleksandarKostovic/Riscy-SoC",
+  "construct": "Memory-to-stream reader: Reads a memory buffer and emits it as a stream with start and last markers on packet boundaries, keeping read pointer, remaining-length counter and packet-size registers.",
+  "style": "give the module TWO assertions that both need the same relation R: neither is inductive alone, and R closes both",
+  "pattern": "Universality: a relation between the design's registers holds in every reachable state",
+  "scope": "after Q until R: keep a window register set by Q and cleared by R, where R may never arrive, so the property must hold from Q onwards whether or not the window ever closes. List the window register in antecedents.",
+  "top_module": "fetch_buffer_stream_reader",
+  "clock": "clk",
+  "antecedents": [
+   "window"
+  ],
+  "sanity_covers": [
+   "window && (remaining == FOUR)",
+   "window && (remaining == ONE)",
+   "window && out_valid && !out_ready",
+   "(state == IDLE) && (read_index == CAPACITY)"
+  ],
+  "verilog": "module fetch_buffer_stream_reader #(\n    parameter integer W = 16,\n    parameter integer DEPTH = 16\n) (\n    input  wire                     clk,\n    input  wire                     cmd_valid,\n    output wire                     cmd_ready,\n    input  wire [W-1:0]             cmd_base,\n    input  wire [W-1:0]             cmd_length,\n    input  wire [DEPTH*W-1:0]       cmd_buffer,\n\n    output wire                     out_valid,\n    input  wire                     out_ready,\n    output wire [W-1:0]             out_data,\n    output wire [W-1:0]             out_addr,\n    output wire [W-1:0]             out_packet_base,\n    output wire [W-1:0]             out_packet_words,\n    output wire [W-1:0]             out_packet_limit,\n    output wire                     out_start,\n    output wire                     out_last\n);\n    localparam integer INDEX_W = (DEPTH > 1) ? $clog2(DEPTH) : 1;\n    localparam logic [W-1:0] ZERO = W'(0);\n    localparam logic [W-1:0] ONE = W'(1);\n    localparam logic [W-1:0] FOUR = W'(4);\n    localparam logic [W-1:0] CAPACITY = W'(DEPTH);\n\n    typedef enum logic [0:0] {\n        IDLE   = 1'b0,\n        STREAM = 1'b1\n    } state_t;\n\n    state_t state;\n    logic window;\n    logic [W-1:0] base_addr;\n    logic [W-1:0] read_addr;\n    logic [W-1:0] read_index;\n    logic [W-1:0] packet_size;\n    logic [W-1:0] remaining;\n    logic [W-1:0] limit_addr;\n    logic [W-1:0] buffer_mem [0:DEPTH-1];\n\n    wire [W-1:0] accepted_length;\n    wire cmd_fire;\n    wire out_fire;\n\n    // A command supplies a complete buffer snapshot. Only its first\n    // accepted_length words belong to the packet; other lanes are padding.\n    // Length zero requests one word; oversized requests select the capacity.\n    assign accepted_length = (cmd_length == ZERO) ? ONE :\n                             (cmd_length > CAPACITY) ? CAPACITY : cmd_length;\n\n    assign cmd_ready = (state == IDLE);\n    assign cmd_fire = cmd_valid && cmd_ready;\n    assign out_valid = (state == STREAM);\n    assign out_fire = out_valid && out_ready;\n\n    assign out_data = out_valid ?\n                      buffer_mem[read_index[INDEX_W-1:0]] : ZERO;\n    assign out_addr = read_addr;\n    assign out_packet_base = base_addr;\n    assign out_packet_words = packet_size;\n    assign out_packet_limit = limit_addr;\n    assign out_start = out_valid && (read_index == ZERO);\n    assign out_last = out_valid && (remaining == ONE);\n\n    initial begin\n        state = IDLE;\n        window = 1'b0;\n        base_addr = ZERO;\n        read_addr = ZERO;\n        read_index = ZERO;\n        packet_size = ZERO;\n        remaining = ZERO;\n        limit_addr = ZERO;\n    end\n\n    genvar lane;\n    generate\n        for (lane = 0; lane < DEPTH; lane = lane + 1) begin : g_buffer\n            initial buffer_mem[lane] = ZERO;\n            always @(posedge clk) begin\n                if (cmd_fire)\n                    buffer_mem[lane] <= cmd_buffer[lane*W +: W];\n            end\n        end\n    endgenerate\n\n    always @(posedge clk) begin\n        case (state)\n            IDLE: begin\n                if (cmd_fire) begin\n                    base_addr <= cmd_base;\n                    read_addr <= cmd_base;\n                    read_index <= ZERO;\n                    packet_size <= accepted_length;\n                    remaining <= accepted_length;\n                    limit_addr <= cmd_base + accepted_length;\n                    state <= STREAM;\n                    // Q: accepting a packet opens the checking window.\n                    window <= 1'b1;\n                end\n            end\n            STREAM: begin\n                if (out_fire) begin\n                    read_addr <= read_addr + ONE;\n                    read_index <= read_index + ONE;\n                    remaining <= remaining - ONE;\n                    if (remaining == ONE) begin\n                        state <= IDLE;\n                        // R: accepting the final word closes the window.\n                        window <= 1'b0;\n                    end\n                end\n            end\n        endcase\n    end\n\n    // Packet-end consistency at two distinct tail positions.\n    // The unchecked positions between them permit stalled induction CTIs.\n    always @(posedge clk) begin\n        if (window) begin\n            assert ((remaining != ONE) ||\n                    ((read_addr + ONE) == limit_addr));\n            assert ((remaining != FOUR) ||\n                    ((read_addr + FOUR) == limit_addr));\n        end\n    end\nendmodule\n",
+  "property": [
+   "(remaining != ONE) ||\n                    ((read_addr + ONE) == limit_addr)",
+   "(remaining != FOUR) ||\n                    ((read_addr + FOUR) == limit_addr)"
+  ],
+  "invariants": [
+   "read_addr == (base_addr + read_index)",
+   "remaining == (packet_size - read_index)",
+   "limit_addr == (base_addr + packet_size)",
+   "packet_size <= CAPACITY",
+   "read_index <= packet_size",
+   "remaining <= CAPACITY",
+   "(state != STREAM) || (remaining != ZERO)",
+   "window == (state == STREAM)"
+  ],
+  "metrics": {
+   "state_bits": 354,
+   "coi_ratio": 0.147,
+   "pdr_wall_s": null,
+   "engine_alone": "not_tried",
+   "clause_count": 8,
+   "invariant_templates": [
+    "id == ( id + id )",
+    "id == ( id - id )",
+    "id == ( id + id )",
+    "id <= id",
+    "id <= id",
+    "id <= id",
+    "( id != id ) || ( id != id )",
+    "id == ( id == id )"
+   ]
+  },
+  "constructs_file": "kinds_after_0.txt",
+  "scale": "Make the design's counters and data words 16-bit (wider only where a count needs more); if it stores several items, give that storage 16 entries.",
+  "seed_weights": "even",
+  "model": "openai:gpt-6.1-sol",
+  "trait": "valid/ready handshake and named states: give the main input or the main output a valid/ready handshake with back-pressure: an item moves only on a cycle when valid and ready are both high; as the sender, the design holds valid and its data steady until the item moves; as the receiver, it lowers ready when it cannot take more instead of dropping data. With the incoming valid and ready held low nothing moves: that is the idle condition. Also name the states of the design's controller with typedef enum, declared inside the module with an explicit width, such as typedef enum logic [1:0] {IDLE, BUSY, DONE} state_t; give the state register an initial value, write the state names, not numbers, in the logic, the property and the invariants, and if the width allows codes no state uses, include an invariant ruling them out, as for any unreachable value.",
+  "parent2": null
+ },
+ "record": {
+  "run_id": "2026-12-31_22h40m56s",
+  "cmd": "pilot",
+  "attempt": 31,
+  "graded": true,
+  "timestamp": "2026-12-31T22:40:56.391193+00:00",
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "served_model": null,
+  "temperature": "n/a: removed from the API on this model; effort + seed rotation are the diversity knobs",
+  "prompt_version": "nocap+size-params+plain-facts+no-async-reset-reads+explanation-after-design+senders-told-to-wait+items-delivered-unaided",
+  "readme_id": "AleksandarKostovic/Riscy-SoC",
+  "construct": "Memory-to-stream reader: Reads a memory buffer and emits it as a stream with start and last markers on packet boundaries, keeping read pointer, remaining-length counter and packet-size registers.",
+  "style": "give the module TWO assertions that both need the same relation R: neither is inductive alone, and R closes both",
+  "pattern": "Universality: a relation between the design's registers holds in every reachable state",
+  "scope": "after Q until R: keep a window register set by Q and cleared by R, where R may never arrive, so the property must hold from Q onwards whether or not the window ever closes. List the window register in antecedents.",
+  "trait": "valid/ready handshake and named states: give the main input or the main output a valid/ready handshake with back-pressure: an item moves only on a cycle when valid and ready are both high; as the sender, the design holds valid and its data steady until the item moves; as the receiver, it lowers ready when it cannot take more instead of dropping data. With the incoming valid and ready held low nothing moves: that is the idle condition. Also name the states of the design's controller with typedef enum, declared inside the module with an explicit width, such as typedef enum logic [1:0] {IDLE, BUSY, DONE} state_t; give the state register an initial value, write the state names, not numbers, in the logic, the property and the invariants, and if the width allows codes no state uses, include an invariant ruling them out, as for any unreachable value.",
+  "exemplar_id": "C_kitest",
+  "seed": 1774450480,
+  "patterns_file": "patterns.txt",
+  "exemplars_file": "exemplars.json",
+  "traits_file": "design_traits.txt",
+  "scales_file": "scales_real_hardware.txt",
+  "question_sha": "680927013c94",
+  "asking": "025f51e72942",
+  "constructs_file": "kinds_after_0.txt",
+  "scale": "Make the design's counters and data words 16-bit (wider only where a count needs more); if it stores several items, give that storage 16 entries.",
+  "seed_weights": "even",
+  "repairs_allowed": 2,
+  "mode": "initiate",
+  "usage": {
+   "input": 4409,
+   "output": 7375
+  },
+  "proof_dir": "initiator_proofs/2026-12-31_22h40m56s_a031",
+  "history": [
+   {
+    "verdict": "NECESSARY",
+    "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+    "result": {
+     "verdict": "NecessityVerdict.NECESSARY",
+     "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+     "with_invariants": {
+      "tier": 6,
+      "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+      "runs": [
+       {
+        "mode": "prove",
+        "rc": 0,
+        "depth": 20,
+        "engine": "smtbmc yices",
+        "duration_s": 1.4964651580000918,
+        "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/initiator_proofs/2026-12-31_22h40m56s_a031/r0/with/fetch_buffer_stream_reader_prove_f5825f3c/job",
+        "log_excerpt": "SBY 23:11:30 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 5..\nSBY 23:11:30 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 5..\nSBY 23:11:30 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 6..\nSBY 23:11:30 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 6..\nSBY 23:11:30 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY 23:11:30 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 9..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 10..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 10..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 11..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 11..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 12..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 12..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 13..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 13..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 14..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 14..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 15..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 15..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 16..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 16..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 17..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 17..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 18..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 18..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 19..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 19..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:01  Status: passed\nSBY 23:11:31 [job] engine_0.basecase: finished (returncode=0)\nSBY 23:11:31 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 23:11:31 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 23:11:31 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 23:11:31 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 23:11:31 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 23:11:31 [job] summary: engine_0 did not produce any traces\nSBY 23:11:31 [job] summary: successful proof by k-induction.\nSBY 23:11:31 [job] DONE (PASS, rc=0)",
+        "trace_paths": [],
+        "reached_covers": [],
+        "unreached_covers": [],
+        "timeout_source": null,
+        "notes": [],
+        "failed_assert_lines": [],
+        "trace_text": null,
+        "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/initiator_proofs/2026-12-31_22h40m56s_a031/r0/with/fetch_buffer_stream_reader_prove_f5825f3c/job/logfile.txt"
+       },
+       {
+        "mode": "cover",
+        "rc": 0,
+        "depth": 20,
+        "engine": "smtbmc yices",
+        "duration_s": 0.49910635299988826,
+        "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/initiator_proofs/2026-12-31_22h40m56s_a031/r0/with/fetch_buffer_stream_reader_cover_9e5f6b98/job",
+        "log_excerpt": "SBY 23:11:32 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace3.yw\nSBY 23:11:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 23:11:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY 23:11:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY 23:11:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY 23:11:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY 23:11:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 7..\nSBY 23:11:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 8..\nSBY 23:11:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 9..\nSBY 23:11:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 10..\nSBY 23:11:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 11..\nSBY 23:11:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 12..\nSBY 23:11:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 13..\nSBY 23:11:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 14..\nSBY 23:11:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 15..\nSBY 23:11:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 16..\nSBY 23:11:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 17..\nSBY 23:11:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 18..\nSBY 23:11:32 [job] engine_0: ##   0:00:00  Reached cover statement in step 18 at fetch_buffer_stream_reader: fetch_buffer_stream_reader.sv:146.5-146.56 (_witness_.check_cover_fetch_buffer_stream_reader_sv_146_67)\nSBY 23:11:32 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace4.vcd\nSBY 23:11:32 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace4_tb.v\nSBY 23:11:32 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace4.smtc\nSBY 23:11:32 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace4.yw\nSBY 23:11:32 [job] engine_0: ##   0:00:00  Status: passed\nSBY 23:11:32 [job] engine_0: finished (returncode=0)\nSBY 23:11:32 [job] engine_0: Status returned by engine: pass\nSBY 23:11:32 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 23:11:32 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 23:11:32 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY 23:11:32 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 23:11:32 [job] summary:   reached cover statement fetch_buffer_stream_reader._witness_.check_cover_fetch_buffer_stream_reader_sv_142_56 at fetch_buffer_stream_reader.sv:142.5-142.19 step 2\nSBY 23:11:32 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 23:11:32 [job] summary:   reached cover statement fetch_buffer_stream_reader._witness_.check_cover_fetch_buffer_stream_reader_sv_143_57 at fetch_buffer_stream_reader.sv:143.5-143.42 step 2\nSBY 23:11:32 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY 23:11:32 [job] summary:   reached cover statement fetch_buffer_stream_reader._witness_.check_cover_fetch_buffer_stream_reader_sv_144_60 at fetch_buffer_stream_reader.sv:144.5-144.41 step 2\nSBY 23:11:32 [job] summary: cover trace: job/engine_0/trace3.vcd\nSBY 23:11:32 [job] summary:   reached cover statement fetch_buffer_stream_reader._witness_.check_cover_fetch_buffer_stream_reader_sv_145_63 at fetch_buffer_stream_reader.sv:145.5-145.46 step 2\nSBY 23:11:32 [job] summary: cover trace: job/engine_0/trace4.vcd\nSBY 23:11:32 [job] summary:   reached cover statement fetch_buffer_stream_reader._witness_.check_cover_fetch_buffer_stream_reader_sv_146_67 at fetch_buffer_stream_reader.sv:146.5-146.56 step 18\nSBY 23:11:32 [job] DONE (PASS, rc=0)",
+        "trace_paths": [
+         "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/initiator_proofs/2026-12-31_22h40m56s_a031/r0/with/fetch_buffer_stream_reader_cover_9e5f6b98/job/engine_0/trace0.vcd",
+         "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/initiator_proofs/2026-12-31_22h40m56s_a031/r0/with/fetch_buffer_stream_reader_cover_9e5f6b98/job/engine_0/trace1.vcd",
+         "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/initiator_proofs/2026-12-31_22h40m56s_a031/r0/with/fetch_buffer_stream_reader_cover_9e5f6b98/job/engine_0/trace2.vcd",
+         "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/initiator_proofs/2026-12-31_22h40m56s_a031/r0/with/fetch_buffer_stream_reader_cover_9e5f6b98/job/engine_0/trace3.vcd",
+         "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/initiator_proofs/2026-12-31_22h40m56s_a031/r0/with/fetch_buffer_stream_reader_cover_9e5f6b98/job/engine_0/trace4.vcd"
+        ],
+        "reached_covers": [
+         "window",
+         "window && (remaining == FOUR)",
+         "window && (remaining == ONE)",
+         "window && out_valid && !out_ready",
+         "(state == IDLE) && (read_index == CAPACITY)"
+        ],
+        "unreached_covers": [],
+        "timeout_source": null,
+        "notes": [],
+        "failed_assert_lines": [],
+        "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    accepted_length = 16'h0010\n    base_addr = 16'h0000\n    buffer_mem<0> = 16'h0000\n    buffer_mem<10> = 16'h0000\n    buffer_mem<11> = 16'h0000\n    buffer_mem<12> = 16'h0000\n    buffer_mem<13> = 16'h0000\n    buffer_mem<14> = 16'h0000\n    buffer_mem<15> = 16'h0000\n    buffer_mem<1> = 16'h0000\n    buffer_mem<2> = 16'h0000\n    buffer_mem<3> = 16'h0000\n    buffer_mem<4> = 16'h0000\n    buffer_mem<5> = 16'h0000\n    buffer_mem<6> = 16'h0000\n    buffer_mem<7> = 16'h0000\n    buffer_mem<8> = 16'h0000\n    buffer_mem<9> = 16'h0000\n    clk = 1\n    cmd_base = 16'h0000\n    cmd_buffer = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    cmd_fire = 1\n    cmd_length = 16'h8000\n    cmd_ready = 1\n    cmd_valid = 1\n    limit_addr = 16'h0000\n    out_addr = 16'h0000\n    out_data = 16'h0000\n    out_fire = 0\n    out_last = 0\n    out_packet_base = 16'h0000\n    out_packet_limit = 16'h0000\n    out_packet_words = 16'h0000\n    out_ready = 0\n    out_start = 0\n    out_valid = 0\n    packet_size = 16'h0000\n    read_addr = 16'h0000\n    read_index = 16'h0000\n    remaining = 16'h0000\n    state = 0\n    window = 0\n  At cover reached (step 3):\n    accepted_length = 16'h0001\n    base_addr = 16'h0000\n    buffer_mem<0> = 16'h0000\n    buffer_mem<10> = 16'h0000\n    buffer_mem<11> = 16'h0000\n    buffer_mem<12> = 16'h0000\n    buffer_mem<13> = 16'h0000\n    buffer_mem<14> = 16'h0000\n    buffer_mem<15> = 16'h0000\n    buffer_mem<1> = 16'h0000\n    buffer_mem<2> = 16'h0000\n    buffer_mem<3> = 16'h0000\n    buffer_mem<4> = 16'h0000\n    buffer_mem<5> = 16'h0000\n    buffer_mem<6> = 16'h0000\n    buffer_mem<7> = 16'h0000\n    buffer_mem<8> = 16'h0000\n    buffer_mem<9> = 16'h0000\n    clk = 1\n    cmd_base = 16'h0000\n    cmd_buffer = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    cmd_fire = 0\n    cmd_length = 16'h0000\n    cmd_ready = 0\n    cmd_valid = 0\n    limit_addr = 16'h0010\n    out_addr = 16'h0001\n    out_data = 16'h0000\n    out_fire = 0\n    out_last = 0\n    out_packet_base = 16'h0000\n    out_packet_limit = 16'h0010\n    out_packet_words = 16'h0010\n    out_ready = 0\n    out_start = 0\n    out_valid = 1\n    packet_size = 16'h0010\n    read_addr = 16'h0001\n    read_index = 16'h0001\n    remaining = 16'h000f\n    state = 1\n    window = 1",
+        "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/initiator_proofs/2026-12-31_22h40m56s_a031/r0/with/fetch_buffer_stream_reader_cover_9e5f6b98/job/logfile.txt"
+       }
+      ]
+     },
+     "without_invariants": {
+      "tier": 1,
+      "reason": "prove run hit sby timeout (300s)",
+      "runs": [
+       {
+        "mode": "prove",
+        "rc": 8,
+        "depth": 20,
+        "engine": "smtbmc yices",
+        "duration_s": 301.9741940150002,
+        "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/initiator_proofs/2026-12-31_22h40m56s_a031/r0/without/fetch_buffer_stream_reader_prove_5c9d3958/job",
+        "log_excerpt": "SBY 23:11:32 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY 23:11:32 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 23:11:32 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 23:11:32 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 6..\nSBY 23:11:32 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 6..\nSBY 23:11:32 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 23:11:32 [job] engine_0.induction: ##   0:00:00  Assert failed in fetch_buffer_stream_reader: fetch_buffer_stream_reader.sv:125.13-126.56 (_witness_.check_assert_fetch_buffer_stream_reader_sv_125_27)\nSBY 23:11:32 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 23:11:32 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 23:11:32 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 23:11:32 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 23:11:32 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY 23:11:32 [job] engine_0.induction: finished (returncode=1)\nSBY 23:11:32 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 23:11:33 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY 23:11:33 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY 23:11:33 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY 23:11:33 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY 23:11:34 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 9..\nSBY 23:11:34 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 9..\nSBY 23:11:37 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 10..\nSBY 23:11:37 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 10..\nSBY 23:11:43 [job] engine_0.basecase: ##   0:00:10  Checking assumptions in step 11..\nSBY 23:11:43 [job] engine_0.basecase: ##   0:00:10  Checking assertions in step 11..\nSBY 23:11:59 [job] engine_0.basecase: ##   0:00:26  Checking assumptions in step 12..\nSBY 23:11:59 [job] engine_0.basecase: ##   0:00:26  Checking assertions in step 12..\nSBY 23:12:34 [job] engine_0.basecase: ##   0:01:01  Checking assumptions in step 13..\nSBY 23:12:34 [job] engine_0.basecase: ##   0:01:01  Checking assertions in step 13..\nSBY 23:13:34 [job] engine_0.basecase: ##   0:02:01  waiting for solver (1 minute)\nSBY 23:14:06 [job] engine_0.basecase: ##   0:02:33  Checking assumptions in step 14..\nSBY 23:14:06 [job] engine_0.basecase: ##   0:02:33  Checking assertions in step 14..\nSBY 23:15:06 [job] engine_0.basecase: ##   0:03:33  waiting for solver (1 minute)\nSBY 23:16:34 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY 23:16:34 [job] engine_0.basecase: terminating process\nSBY 23:16:34 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY 23:16:34 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 23:16:34 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 23:16:34 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 23:16:34 [job] summary:   failed assertion fetch_buffer_stream_reader._witness_.check_assert_fetch_buffer_stream_reader_sv_125_27 at fetch_buffer_stream_reader.sv:125.13-126.56\nSBY 23:16:34 [job] DONE (TIMEOUT, rc=8)",
+        "trace_paths": [
+         "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/initiator_proofs/2026-12-31_22h40m56s_a031/r0/without/fetch_buffer_stream_reader_prove_5c9d3958/job/engine_0/trace_induct.vcd"
+        ],
+        "reached_covers": [],
+        "unreached_covers": [],
+        "timeout_source": "sby",
+        "notes": [
+         "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)",
+         "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+        ],
+        "failed_assert_lines": [
+         125
+        ],
+        "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    accepted_length = 16'h0010\n    base_addr = 16'h0000\n    buffer_mem<0> = 16'h0000\n    buffer_mem<10> = 16'h0000\n    buffer_mem<11> = 16'h0000\n    buffer_mem<12> = 16'h0000\n    buffer_mem<13> = 16'h0000\n    buffer_mem<14> = 16'h0000\n    buffer_mem<15> = 16'h0000\n    buffer_mem<1> = 16'h0000\n    buffer_mem<2> = 16'h0000\n    buffer_mem<3> = 16'h0000\n    buffer_mem<4> = 16'h0000\n    buffer_mem<5> = 16'h0000\n    buffer_mem<6> = 16'h0000\n    buffer_mem<7> = 16'h0000\n    buffer_mem<8> = 16'h0000\n    buffer_mem<9> = 16'h0000\n    clk = 1\n    cmd_base = 16'hf7fd\n    cmd_buffer = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    cmd_fire = 0\n    cmd_length = 16'h8000\n    cmd_ready = 0\n    cmd_valid = 1\n    limit_addr = 16'he828\n    out_addr = 16'hf7fd\n    out_data = 16'h0000\n    out_fire = 0\n    out_last = 0\n    out_packet_base = 16'h0000\n    out_packet_limit = 16'he828\n    out_packet_words = 16'h0000\n    out_ready = 0\n    out_start = 1\n    out_valid = 1\n    packet_size = 16'h0000\n    read_addr = 16'hf7fd\n    read_index = 16'h0000\n    remaining = 16'h0006\n    state = 1\n    window = 1\n  At failure (step 21):\n    accepted_length = 16'h0001\n    base_addr = 16'h0000\n    buffer_mem<0> = 16'h0000\n    buffer_mem<10> = 16'h0000\n    buffer_mem<11> = 16'h0000\n    buffer_mem<12> = 16'h0000\n    buffer_mem<13> = 16'h0000\n    buffer_mem<14> = 16'h0000\n    buffer_mem<15> = 16'h0000\n    buffer_mem<1> = 16'h0000\n    buffer_mem<2> = 16'h0000\n    buffer_mem<3> = 16'h0000\n    buffer_mem<4> = 16'h0000\n    buffer_mem<5> = 16'h0000\n    buffer_mem<6> = 16'h0000\n    buffer_mem<7> = 16'h0000\n    buffer_mem<8> = 16'h0000\n    buffer_mem<9> = 16'h0000\n    clk = 1\n    cmd_base = 16'h0000\n    cmd_buffer = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    cmd_fire = 0\n    cmd_length = 16'h0000\n    cmd_ready = 0\n    cmd_valid = 0\n    limit_addr = 16'he828\n    out_addr = 16'hf7ff\n    out_data = 16'h0000\n    out_fire = 0\n    out_last = 0\n    out_packet_base = 16'h0000\n    out_packet_limit = 16'he828\n    out_packet_words = 16'h0000\n    out_ready = 0\n    out_start = 0\n    out_valid = 1\n    packet_size = 16'h0000\n    read_addr = 16'hf7ff\n    read_index = 16'h0002\n    remaining = 16'h0004\n    state = 1\n    window = 1",
+        "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/initiator_proofs/2026-12-31_22h40m56s_a031/r0/without/fetch_buffer_stream_reader_prove_5c9d3958/job/logfile.txt"
+       }
+      ]
+     }
+    },
+    "grade_wall_s": 304.09,
+    "freeze_check": {
+     "result": "moves",
+     "moved": 1972,
+     "still": 0,
+     "last_move": 1999,
+     "quiet": {
+      "bursts": [
+       1,
+       2,
+       4
+      ],
+      "stuck": false
+     },
+     "channels": [
+      {
+       "name": "cmd",
+       "valid": "cmd_valid",
+       "ready": "cmd_ready",
+       "side": "in"
+      },
+      {
+       "name": "out",
+       "valid": "out_valid",
+       "ready": "out_ready",
+       "side": "out"
+      }
+     ]
+    },
+    "design": "{\"sanity_covers\": [\"window && (remaining == FOUR)\", \"window && (remaining == ONE)\", \"window && out_valid && !out_ready\", \"(state == IDLE) && (read_index == CAPACITY)\"], \"cti_explanation\": \"Both assertions hold vacuously in the listed state, but limit_addr violates the stored packet-end relation; with cmd_valid and out_ready low, every register remains unchanged indefinitely. Raising out_ready advances read_addr to 16'h1007 and remaining to one, breaking the last-word assertion; the four-word assertion has an analogous stalled counterexample obtained by changing remaining to five, read_index to three, and read_addr to 16'h1003.\", \"cti_state\": [{\"signal\": \"state\", \"value\": \"STREAM\"}, {\"signal\": \"window\", \"value\": \"1'b1\"}, {\"signal\": \"base_addr\", \"value\": \"16'h1000\"}, {\"signal\": \"read_addr\", \"value\": \"16'h1006\"}, {\"signal\": \"read_index\", \"value\": \"16'd6\"}, {\"signal\": \"packet_size\", \"value\": \"16'd8\"}, {\"signal\": \"remaining\", \"value\": \"16'd2\"}, {\"signal\": \"limit_addr\", \"value\": \"16'h1009\"}, {\"signal\": \"cmd_valid\", \"value\": \"1'b0\"}, {\"signal\": \"out_ready\", \"value\": \"1'b0\"}], \"antecedents\": [\"window\"], \"invariants\": [\"read_addr == (base_addr + read_index)\", \"remaining == (packet_size - read_index)\", \"limit_addr == (base_addr + packet_size)\", \"packet_size <= CAPACITY\", \"read_index <= packet_size\", \"remaining <= CAPACITY\", \"(state != STREAM) || (remaining != ZERO)\", \"window == (state == STREAM)\"], \"top_module\": \"fetch_buffer_stream_reader\", \"clock\": \"clk\", \"verilog\": \"module fetch_buffer_stream_reader #(\\n    parameter integer W = 16,\\n    parameter integer DEPTH = 16\\n) (\\n    input  wire                     clk,\\n    input  wire                     cmd_valid,\\n    output wire                     cmd_ready,\\n    input  wire [W-1:0]             cmd_base,\\n    input  wire [W-1:0]             cmd_length,\\n    input  wire [DEPTH*W-1:0]       cmd_buffer,\\n\\n    output wire                     out_valid,\\n    input  wire                     out_ready,\\n    output wire [W-1:0]             out_data,\\n    output wire [W-1:0]             out_addr,\\n    output wire [W-1:0]             out_packet_base,\\n    output wire [W-1:0]             out_packet_words,\\n    output wire [W-1:0]             out_packet_limit,\\n    output wire                     out_start,\\n    output wire                     out_last\\n);\\n    localparam integer INDEX_W = (DEPTH > 1) ? $clog2(DEPTH) : 1;\\n    localparam logic [W-1:0] ZERO = W'(0);\\n    localparam logic [W-1:0] ONE = W'(1);\\n    localparam logic [W-1:0] FOUR = W'(4);\\n    localparam logic [W-1:0] CAPACITY = W'(DEPTH);\\n\\n    typedef enum logic [0:0] {\\n        IDLE   = 1'b0,\\n        STREAM = 1'b1\\n    } state_t;\\n\\n    state_t state;\\n    logic window;\\n    logic [W-1:0] base_addr;\\n    logic [W-1:0] read_addr;\\n    logic [W-1:0] read_index;\\n    logic [W-1:0] packet_size;\\n    logic [W-1:0] remaining;\\n    logic [W-1:0] limit_addr;\\n    logic [W-1:0] buffer_mem [0:DEPTH-1];\\n\\n    wire [W-1:0] accepted_length;\\n    wire cmd_fire;\\n    wire out_fire;\\n\\n    // A command supplies a complete buffer snapshot. Only its first\\n    // accepted_length words belong to the packet; other lanes are padding.\\n    // Length zero requests one word; oversized requests select the capacity.\\n    assign accepted_length = (cmd_length == ZERO) ? ONE :\\n                             (cmd_length > CAPACITY) ? CAPACITY : cmd_length;\\n\\n    assign cmd_ready = (state == IDLE);\\n    assign cmd_fire = cmd_valid && cmd_ready;\\n    assign out_valid = (state == STREAM);\\n    assign out_fire = out_valid && out_ready;\\n\\n    assign out_data = out_valid ?\\n                      buffer_mem[read_index[INDEX_W-1:0]] : ZERO;\\n    assign out_addr = read_addr;\\n    assign out_packet_base = base_addr;\\n    assign out_packet_words = packet_size;\\n    assign out_packet_limit = limit_addr;\\n    assign out_start = out_valid && (read_index == ZERO);\\n    assign out_last = out_valid && (remaining == ONE);\\n\\n    initial begin\\n        state = IDLE;\\n        window = 1'b0;\\n        base_addr = ZERO;\\n        read_addr = ZERO;\\n        read_index = ZERO;\\n        packet_size = ZERO;\\n        remaining = ZERO;\\n        limit_addr = ZERO;\\n    end\\n\\n    genvar lane;\\n    generate\\n        for (lane = 0; lane < DEPTH; lane = lane + 1) begin : g_buffer\\n            initial buffer_mem[lane] = ZERO;\\n            always @(posedge clk) begin\\n                if (cmd_fire)\\n                    buffer_mem[lane] <= cmd_buffer[lane*W +: W];\\n            end\\n        end\\n    endgenerate\\n\\n    always @(posedge clk) begin\\n        case (state)\\n            IDLE: begin\\n                if (cmd_fire) begin\\n                    base_addr <= cmd_base;\\n                    read_addr <= cmd_base;\\n                    read_index <= ZERO;\\n                    packet_size <= accepted_length;\\n                    remaining <= accepted_length;\\n                    limit_addr <= cmd_base + accepted_length;\\n                    state <= STREAM;\\n                    // Q: accepting a packet opens the checking window.\\n                    window <= 1'b1;\\n                end\\n            end\\n            STREAM: begin\\n                if (out_fire) begin\\n                    read_addr <= read_addr + ONE;\\n                    read_index <= read_index + ONE;\\n                    remaining <= remaining - ONE;\\n                    if (remaining == ONE) begin\\n                        state <= IDLE;\\n                        // R: accepting the final word closes the window.\\n                        window <= 1'b0;\\n                    end\\n                end\\n            end\\n        endcase\\n    end\\n\\n    // Packet-end consistency at two distinct tail positions.\\n    // The unchecked positions between them permit stalled induction CTIs.\\n    always @(posedge clk) begin\\n        if (window) begin\\n            assert ((remaining != ONE) ||\\n                    ((read_addr + ONE) == limit_addr));\\n            assert ((remaining != FOUR) ||\\n                    ((read_addr + FOUR) == limit_addr));\\n        end\\n    end\\nendmodule\\n\"}",
+    "call": {
+     "usage": {
+      "input": 4409,
+      "output": 7375
+     },
+     "stop": "ok",
+     "seconds": 343.05,
+     "batch_id": null,
+     "custom_id": null
+    },
+    "proof_dir": "initiator_proofs/2026-12-31_22h40m56s_a031/r0"
+   }
+  ],
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 1.4964651580000918,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/initiator_proofs/2026-12-31_22h40m56s_a031/r0/with/fetch_buffer_stream_reader_prove_f5825f3c/job",
+      "log_excerpt": "SBY 23:11:30 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 5..\nSBY 23:11:30 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 5..\nSBY 23:11:30 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 6..\nSBY 23:11:30 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 6..\nSBY 23:11:30 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY 23:11:30 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 9..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 10..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 10..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 11..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 11..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 12..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 12..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 13..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 13..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 14..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 14..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 15..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 15..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 16..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 16..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 17..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 17..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 18..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 18..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 19..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 19..\nSBY 23:11:31 [job] engine_0.basecase: ##   0:00:01  Status: passed\nSBY 23:11:31 [job] engine_0.basecase: finished (returncode=0)\nSBY 23:11:31 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 23:11:31 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 23:11:31 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 23:11:31 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 23:11:31 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 23:11:31 [job] summary: engine_0 did not produce any traces\nSBY 23:11:31 [job] summary: successful proof by k-induction.\nSBY 23:11:31 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/initiator_proofs/2026-12-31_22h40m56s_a031/r0/with/fetch_buffer_stream_reader_prove_f5825f3c/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.49910635299988826,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/initiator_proofs/2026-12-31_22h40m56s_a031/r0/with/fetch_buffer_stream_reader_cover_9e5f6b98/job",
+      "log_excerpt": "SBY 23:11:32 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace3.yw\nSBY 23:11:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 23:11:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY 23:11:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY 23:11:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY 23:11:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY 23:11:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 7..\nSBY 23:11:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 8..\nSBY 23:11:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 9..\nSBY 23:11:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 10..\nSBY 23:11:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 11..\nSBY 23:11:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 12..\nSBY 23:11:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 13..\nSBY 23:11:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 14..\nSBY 23:11:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 15..\nSBY 23:11:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 16..\nSBY 23:11:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 17..\nSBY 23:11:32 [job] engine_0: ##   0:00:00  Checking cover reachability in step 18..\nSBY 23:11:32 [job] engine_0: ##   0:00:00  Reached cover statement in step 18 at fetch_buffer_stream_reader: fetch_buffer_stream_reader.sv:146.5-146.56 (_witness_.check_cover_fetch_buffer_stream_reader_sv_146_67)\nSBY 23:11:32 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace4.vcd\nSBY 23:11:32 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace4_tb.v\nSBY 23:11:32 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace4.smtc\nSBY 23:11:32 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace4.yw\nSBY 23:11:32 [job] engine_0: ##   0:00:00  Status: passed\nSBY 23:11:32 [job] engine_0: finished (returncode=0)\nSBY 23:11:32 [job] engine_0: Status returned by engine: pass\nSBY 23:11:32 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 23:11:32 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 23:11:32 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY 23:11:32 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 23:11:32 [job] summary:   reached cover statement fetch_buffer_stream_reader._witness_.check_cover_fetch_buffer_stream_reader_sv_142_56 at fetch_buffer_stream_reader.sv:142.5-142.19 step 2\nSBY 23:11:32 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 23:11:32 [job] summary:   reached cover statement fetch_buffer_stream_reader._witness_.check_cover_fetch_buffer_stream_reader_sv_143_57 at fetch_buffer_stream_reader.sv:143.5-143.42 step 2\nSBY 23:11:32 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY 23:11:32 [job] summary:   reached cover statement fetch_buffer_stream_reader._witness_.check_cover_fetch_buffer_stream_reader_sv_144_60 at fetch_buffer_stream_reader.sv:144.5-144.41 step 2\nSBY 23:11:32 [job] summary: cover trace: job/engine_0/trace3.vcd\nSBY 23:11:32 [job] summary:   reached cover statement fetch_buffer_stream_reader._witness_.check_cover_fetch_buffer_stream_reader_sv_145_63 at fetch_buffer_stream_reader.sv:145.5-145.46 step 2\nSBY 23:11:32 [job] summary: cover trace: job/engine_0/trace4.vcd\nSBY 23:11:32 [job] summary:   reached cover statement fetch_buffer_stream_reader._witness_.check_cover_fetch_buffer_stream_reader_sv_146_67 at fetch_buffer_stream_reader.sv:146.5-146.56 step 18\nSBY 23:11:32 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/initiator_proofs/2026-12-31_22h40m56s_a031/r0/with/fetch_buffer_stream_reader_cover_9e5f6b98/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/initiator_proofs/2026-12-31_22h40m56s_a031/r0/with/fetch_buffer_stream_reader_cover_9e5f6b98/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/initiator_proofs/2026-12-31_22h40m56s_a031/r0/with/fetch_buffer_stream_reader_cover_9e5f6b98/job/engine_0/trace2.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/initiator_proofs/2026-12-31_22h40m56s_a031/r0/with/fetch_buffer_stream_reader_cover_9e5f6b98/job/engine_0/trace3.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/initiator_proofs/2026-12-31_22h40m56s_a031/r0/with/fetch_buffer_stream_reader_cover_9e5f6b98/job/engine_0/trace4.vcd"
+      ],
+      "reached_covers": [
+       "window",
+       "window && (remaining == FOUR)",
+       "window && (remaining == ONE)",
+       "window && out_valid && !out_ready",
+       "(state == IDLE) && (read_index == CAPACITY)"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    accepted_length = 16'h0010\n    base_addr = 16'h0000\n    buffer_mem<0> = 16'h0000\n    buffer_mem<10> = 16'h0000\n    buffer_mem<11> = 16'h0000\n    buffer_mem<12> = 16'h0000\n    buffer_mem<13> = 16'h0000\n    buffer_mem<14> = 16'h0000\n    buffer_mem<15> = 16'h0000\n    buffer_mem<1> = 16'h0000\n    buffer_mem<2> = 16'h0000\n    buffer_mem<3> = 16'h0000\n    buffer_mem<4> = 16'h0000\n    buffer_mem<5> = 16'h0000\n    buffer_mem<6> = 16'h0000\n    buffer_mem<7> = 16'h0000\n    buffer_mem<8> = 16'h0000\n    buffer_mem<9> = 16'h0000\n    clk = 1\n    cmd_base = 16'h0000\n    cmd_buffer = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    cmd_fire = 1\n    cmd_length = 16'h8000\n    cmd_ready = 1\n    cmd_valid = 1\n    limit_addr = 16'h0000\n    out_addr = 16'h0000\n    out_data = 16'h0000\n    out_fire = 0\n    out_last = 0\n    out_packet_base = 16'h0000\n    out_packet_limit = 16'h0000\n    out_packet_words = 16'h0000\n    out_ready = 0\n    out_start = 0\n    out_valid = 0\n    packet_size = 16'h0000\n    read_addr = 16'h0000\n    read_index = 16'h0000\n    remaining = 16'h0000\n    state = 0\n    window = 0\n  At cover reached (step 3):\n    accepted_length = 16'h0001\n    base_addr = 16'h0000\n    buffer_mem<0> = 16'h0000\n    buffer_mem<10> = 16'h0000\n    buffer_mem<11> = 16'h0000\n    buffer_mem<12> = 16'h0000\n    buffer_mem<13> = 16'h0000\n    buffer_mem<14> = 16'h0000\n    buffer_mem<15> = 16'h0000\n    buffer_mem<1> = 16'h0000\n    buffer_mem<2> = 16'h0000\n    buffer_mem<3> = 16'h0000\n    buffer_mem<4> = 16'h0000\n    buffer_mem<5> = 16'h0000\n    buffer_mem<6> = 16'h0000\n    buffer_mem<7> = 16'h0000\n    buffer_mem<8> = 16'h0000\n    buffer_mem<9> = 16'h0000\n    clk = 1\n    cmd_base = 16'h0000\n    cmd_buffer = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    cmd_fire = 0\n    cmd_length = 16'h0000\n    cmd_ready = 0\n    cmd_valid = 0\n    limit_addr = 16'h0010\n    out_addr = 16'h0001\n    out_data = 16'h0000\n    out_fire = 0\n    out_last = 0\n    out_packet_base = 16'h0000\n    out_packet_limit = 16'h0010\n    out_packet_words = 16'h0010\n    out_ready = 0\n    out_start = 0\n    out_valid = 1\n    packet_size = 16'h0010\n    read_addr = 16'h0001\n    read_index = 16'h0001\n    remaining = 16'h000f\n    state = 1\n    window = 1",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/initiator_proofs/2026-12-31_22h40m56s_a031/r0/with/fetch_buffer_stream_reader_cover_9e5f6b98/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 1,
+    "reason": "prove run hit sby timeout (300s)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 301.9741940150002,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/initiator_proofs/2026-12-31_22h40m56s_a031/r0/without/fetch_buffer_stream_reader_prove_5c9d3958/job",
+      "log_excerpt": "SBY 23:11:32 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY 23:11:32 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 23:11:32 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 23:11:32 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 6..\nSBY 23:11:32 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 6..\nSBY 23:11:32 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 23:11:32 [job] engine_0.induction: ##   0:00:00  Assert failed in fetch_buffer_stream_reader: fetch_buffer_stream_reader.sv:125.13-126.56 (_witness_.check_assert_fetch_buffer_stream_reader_sv_125_27)\nSBY 23:11:32 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 23:11:32 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 23:11:32 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 23:11:32 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 23:11:32 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY 23:11:32 [job] engine_0.induction: finished (returncode=1)\nSBY 23:11:32 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 23:11:33 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY 23:11:33 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY 23:11:33 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY 23:11:33 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY 23:11:34 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 9..\nSBY 23:11:34 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 9..\nSBY 23:11:37 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 10..\nSBY 23:11:37 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 10..\nSBY 23:11:43 [job] engine_0.basecase: ##   0:00:10  Checking assumptions in step 11..\nSBY 23:11:43 [job] engine_0.basecase: ##   0:00:10  Checking assertions in step 11..\nSBY 23:11:59 [job] engine_0.basecase: ##   0:00:26  Checking assumptions in step 12..\nSBY 23:11:59 [job] engine_0.basecase: ##   0:00:26  Checking assertions in step 12..\nSBY 23:12:34 [job] engine_0.basecase: ##   0:01:01  Checking assumptions in step 13..\nSBY 23:12:34 [job] engine_0.basecase: ##   0:01:01  Checking assertions in step 13..\nSBY 23:13:34 [job] engine_0.basecase: ##   0:02:01  waiting for solver (1 minute)\nSBY 23:14:06 [job] engine_0.basecase: ##   0:02:33  Checking assumptions in step 14..\nSBY 23:14:06 [job] engine_0.basecase: ##   0:02:33  Checking assertions in step 14..\nSBY 23:15:06 [job] engine_0.basecase: ##   0:03:33  waiting for solver (1 minute)\nSBY 23:16:34 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY 23:16:34 [job] engine_0.basecase: terminating process\nSBY 23:16:34 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY 23:16:34 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 23:16:34 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 23:16:34 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 23:16:34 [job] summary:   failed assertion fetch_buffer_stream_reader._witness_.check_assert_fetch_buffer_stream_reader_sv_125_27 at fetch_buffer_stream_reader.sv:125.13-126.56\nSBY 23:16:34 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/initiator_proofs/2026-12-31_22h40m56s_a031/r0/without/fetch_buffer_stream_reader_prove_5c9d3958/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": "sby",
+      "notes": [
+       "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       125
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    accepted_length = 16'h0010\n    base_addr = 16'h0000\n    buffer_mem<0> = 16'h0000\n    buffer_mem<10> = 16'h0000\n    buffer_mem<11> = 16'h0000\n    buffer_mem<12> = 16'h0000\n    buffer_mem<13> = 16'h0000\n    buffer_mem<14> = 16'h0000\n    buffer_mem<15> = 16'h0000\n    buffer_mem<1> = 16'h0000\n    buffer_mem<2> = 16'h0000\n    buffer_mem<3> = 16'h0000\n    buffer_mem<4> = 16'h0000\n    buffer_mem<5> = 16'h0000\n    buffer_mem<6> = 16'h0000\n    buffer_mem<7> = 16'h0000\n    buffer_mem<8> = 16'h0000\n    buffer_mem<9> = 16'h0000\n    clk = 1\n    cmd_base = 16'hf7fd\n    cmd_buffer = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    cmd_fire = 0\n    cmd_length = 16'h8000\n    cmd_ready = 0\n    cmd_valid = 1\n    limit_addr = 16'he828\n    out_addr = 16'hf7fd\n    out_data = 16'h0000\n    out_fire = 0\n    out_last = 0\n    out_packet_base = 16'h0000\n    out_packet_limit = 16'he828\n    out_packet_words = 16'h0000\n    out_ready = 0\n    out_start = 1\n    out_valid = 1\n    packet_size = 16'h0000\n    read_addr = 16'hf7fd\n    read_index = 16'h0000\n    remaining = 16'h0006\n    state = 1\n    window = 1\n  At failure (step 21):\n    accepted_length = 16'h0001\n    base_addr = 16'h0000\n    buffer_mem<0> = 16'h0000\n    buffer_mem<10> = 16'h0000\n    buffer_mem<11> = 16'h0000\n    buffer_mem<12> = 16'h0000\n    buffer_mem<13> = 16'h0000\n    buffer_mem<14> = 16'h0000\n    buffer_mem<15> = 16'h0000\n    buffer_mem<1> = 16'h0000\n    buffer_mem<2> = 16'h0000\n    buffer_mem<3> = 16'h0000\n    buffer_mem<4> = 16'h0000\n    buffer_mem<5> = 16'h0000\n    buffer_mem<6> = 16'h0000\n    buffer_mem<7> = 16'h0000\n    buffer_mem<8> = 16'h0000\n    buffer_mem<9> = 16'h0000\n    clk = 1\n    cmd_base = 16'h0000\n    cmd_buffer = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    cmd_fire = 0\n    cmd_length = 16'h0000\n    cmd_ready = 0\n    cmd_valid = 0\n    limit_addr = 16'he828\n    out_addr = 16'hf7ff\n    out_data = 16'h0000\n    out_fire = 0\n    out_last = 0\n    out_packet_base = 16'h0000\n    out_packet_limit = 16'he828\n    out_packet_words = 16'h0000\n    out_ready = 0\n    out_start = 0\n    out_valid = 1\n    packet_size = 16'h0000\n    read_addr = 16'hf7ff\n    read_index = 16'h0002\n    remaining = 16'h0004\n    state = 1\n    window = 1",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run2/initiator_proofs/2026-12-31_22h40m56s_a031/r0/without/fetch_buffer_stream_reader_prove_5c9d3958/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "grade_wall_s": 304.09,
+  "repair_attempts": 0,
+  "freeze_check": {
+   "result": "moves",
+   "moved": 1972,
+   "still": 0,
+   "last_move": 1999,
+   "quiet": {
+    "bursts": [
+     1,
+     2,
+     4
+    ],
+    "stuck": false
+   },
+   "channels": [
+    {
+     "name": "cmd",
+     "valid": "cmd_valid",
+     "ready": "cmd_ready",
+     "side": "in"
+    },
+    {
+     "name": "out",
+     "valid": "out_valid",
+     "ready": "out_ready",
+     "side": "out"
+    }
+   ]
+  },
+  "raw_json": "{\"sanity_covers\": [\"window && (remaining == FOUR)\", \"window && (remaining == ONE)\", \"window && out_valid && !out_ready\", \"(state == IDLE) && (read_index == CAPACITY)\"], \"cti_explanation\": \"Both assertions hold vacuously in the listed state, but limit_addr violates the stored packet-end relation; with cmd_valid and out_ready low, every register remains unchanged indefinitely. Raising out_ready advances read_addr to 16'h1007 and remaining to one, breaking the last-word assertion; the four-word assertion has an analogous stalled counterexample obtained by changing remaining to five, read_index to three, and read_addr to 16'h1003.\", \"cti_state\": [{\"signal\": \"state\", \"value\": \"STREAM\"}, {\"signal\": \"window\", \"value\": \"1'b1\"}, {\"signal\": \"base_addr\", \"value\": \"16'h1000\"}, {\"signal\": \"read_addr\", \"value\": \"16'h1006\"}, {\"signal\": \"read_index\", \"value\": \"16'd6\"}, {\"signal\": \"packet_size\", \"value\": \"16'd8\"}, {\"signal\": \"remaining\", \"value\": \"16'd2\"}, {\"signal\": \"limit_addr\", \"value\": \"16'h1009\"}, {\"signal\": \"cmd_valid\", \"value\": \"1'b0\"}, {\"signal\": \"out_ready\", \"value\": \"1'b0\"}], \"antecedents\": [\"window\"], \"invariants\": [\"read_addr == (base_addr + read_index)\", \"remaining == (packet_size - read_index)\", \"limit_addr == (base_addr + packet_size)\", \"packet_size <= CAPACITY\", \"read_index <= packet_size\", \"remaining <= CAPACITY\", \"(state != STREAM) || (remaining != ZERO)\", \"window == (state == STREAM)\"], \"top_module\": \"fetch_buffer_stream_reader\", \"clock\": \"clk\", \"verilog\": \"module fetch_buffer_stream_reader #(\\n    parameter integer W = 16,\\n    parameter integer DEPTH = 16\\n) (\\n    input  wire                     clk,\\n    input  wire                     cmd_valid,\\n    output wire                     cmd_ready,\\n    input  wire [W-1:0]             cmd_base,\\n    input  wire [W-1:0]             cmd_length,\\n    input  wire [DEPTH*W-1:0]       cmd_buffer,\\n\\n    output wire                     out_valid,\\n    input  wire                     out_ready,\\n    output wire [W-1:0]             out_data,\\n    output wire [W-1:0]             out_addr,\\n    output wire [W-1:0]             out_packet_base,\\n    output wire [W-1:0]             out_packet_words,\\n    output wire [W-1:0]             out_packet_limit,\\n    output wire                     out_start,\\n    output wire                     out_last\\n);\\n    localparam integer INDEX_W = (DEPTH > 1) ? $clog2(DEPTH) : 1;\\n    localparam logic [W-1:0] ZERO = W'(0);\\n    localparam logic [W-1:0] ONE = W'(1);\\n    localparam logic [W-1:0] FOUR = W'(4);\\n    localparam logic [W-1:0] CAPACITY = W'(DEPTH);\\n\\n    typedef enum logic [0:0] {\\n        IDLE   = 1'b0,\\n        STREAM = 1'b1\\n    } state_t;\\n\\n    state_t state;\\n    logic window;\\n    logic [W-1:0] base_addr;\\n    logic [W-1:0] read_addr;\\n    logic [W-1:0] read_index;\\n    logic [W-1:0] packet_size;\\n    logic [W-1:0] remaining;\\n    logic [W-1:0] limit_addr;\\n    logic [W-1:0] buffer_mem [0:DEPTH-1];\\n\\n    wire [W-1:0] accepted_length;\\n    wire cmd_fire;\\n    wire out_fire;\\n\\n    // A command supplies a complete buffer snapshot. Only its first\\n    // accepted_length words belong to the packet; other lanes are padding.\\n    // Length zero requests one word; oversized requests select the capacity.\\n    assign accepted_length = (cmd_length == ZERO) ? ONE :\\n                             (cmd_length > CAPACITY) ? CAPACITY : cmd_length;\\n\\n    assign cmd_ready = (state == IDLE);\\n    assign cmd_fire = cmd_valid && cmd_ready;\\n    assign out_valid = (state == STREAM);\\n    assign out_fire = out_valid && out_ready;\\n\\n    assign out_data = out_valid ?\\n                      buffer_mem[read_index[INDEX_W-1:0]] : ZERO;\\n    assign out_addr = read_addr;\\n    assign out_packet_base = base_addr;\\n    assign out_packet_words = packet_size;\\n    assign out_packet_limit = limit_addr;\\n    assign out_start = out_valid && (read_index == ZERO);\\n    assign out_last = out_valid && (remaining == ONE);\\n\\n    initial begin\\n        state = IDLE;\\n        window = 1'b0;\\n        base_addr = ZERO;\\n        read_addr = ZERO;\\n        read_index = ZERO;\\n        packet_size = ZERO;\\n        remaining = ZERO;\\n        limit_addr = ZERO;\\n    end\\n\\n    genvar lane;\\n    generate\\n        for (lane = 0; lane < DEPTH; lane = lane + 1) begin : g_buffer\\n            initial buffer_mem[lane] = ZERO;\\n            always @(posedge clk) begin\\n                if (cmd_fire)\\n                    buffer_mem[lane] <= cmd_buffer[lane*W +: W];\\n            end\\n        end\\n    endgenerate\\n\\n    always @(posedge clk) begin\\n        case (state)\\n            IDLE: begin\\n                if (cmd_fire) begin\\n                    base_addr <= cmd_base;\\n                    read_addr <= cmd_base;\\n                    read_index <= ZERO;\\n                    packet_size <= accepted_length;\\n                    remaining <= accepted_length;\\n                    limit_addr <= cmd_base + accepted_length;\\n                    state <= STREAM;\\n                    // Q: accepting a packet opens the checking window.\\n                    window <= 1'b1;\\n                end\\n            end\\n            STREAM: begin\\n                if (out_fire) begin\\n                    read_addr <= read_addr + ONE;\\n                    read_index <= read_index + ONE;\\n                    remaining <= remaining - ONE;\\n                    if (remaining == ONE) begin\\n                        state <= IDLE;\\n                        // R: accepting the final word closes the window.\\n                        window <= 1'b0;\\n                    end\\n                end\\n            end\\n        endcase\\n    end\\n\\n    // Packet-end consistency at two distinct tail positions.\\n    // The unchecked positions between them permit stalled induction CTIs.\\n    always @(posedge clk) begin\\n        if (window) begin\\n            assert ((remaining != ONE) ||\\n                    ((read_addr + ONE) == limit_addr));\\n            assert ((remaining != FOUR) ||\\n                    ((read_addr + FOUR) == limit_addr));\\n        end\\n    end\\nendmodule\\n\"}"
+ },
+ "label": {
+  "key": "2027-01-01_run2_d0_027",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 2407,
+   "output": 128
+  },
+  "stop": "ok",
+  "reason": "This is a useful buffered stream reader with proper backpressure and meaningful facts relating its address, position, and remaining length.",
+  "concern": "Checked stalls and packet completion: output valid does not depend on ready, buffered data stays stable while stalled, and new commands are blocked until the current packet finishes.",
+  "stored_data_facts": false,
+  "parent_key": null
+ },
+ "kinds": [
+  "Memory-to-stream reader: Reads a memory buffer and emits it as a stream with start and last markers on packet boundaries, keeping read pointer, remaining-length counter and packet-size registers."
+ ],
+ "parents": [],
+ "closest": {
+  "id": "before_1995_p0_193",
+  "verilog": "module tdm_capture_demux #(\n    parameter integer CHANNELS = 32,\n    parameter integer DATA_WIDTH = 32,\n    parameter integer COUNT_WIDTH = 32\n) (\n    input  wire clk,\n    input  wire i_ce,\n    input  wire i_valid,\n    output wire o_ready,\n    input  wire i_frame_sync,\n    input  wire [DATA_WIDTH-1:0] i_data,\n    output wire o_frame_complete,\n    output wire [CHANNELS*DATA_WIDTH-1:0] o_channels\n);\n    localparam logic [COUNT_WIDTH-1:0] ZERO_COUNT = COUNT_WIDTH'(32'd0);\n    localparam logic [COUNT_WIDTH-1:0] ONE_COUNT = COUNT_WIDTH'(32'd1);\n    localparam logic [COUNT_WIDTH-1:0] CHANNEL_COUNT = COUNT_WIDTH'(CHANNELS);\n    localparam logic [COUNT_WIDTH-1:0] LAST_SLOT = CHANNEL_COUNT - ONE_COUNT;\n    localparam logic [CHANNELS-1:0] ALL_SEEN = {CHANNELS{1'b1}};\n    localparam logic [CHANNELS-1:0] FIRST_SEEN = {{(CHANNELS-1){1'b0}}, 1'b1};\n\n    typedef enum logic [1:0] {\n        WAIT_SYNC  = 2'b00,\n        RECEIVE    = 2'b01,\n        FRAME_DONE = 2'b10\n    } state_t;\n\n    state_t state;\n    logic [COUNT_WIDTH-1:0] slot_count;\n    logic frame_sync_flag;\n    logic [DATA_WIDTH-1:0] channel_data [0:CHANNELS-1];\n\n    // Shadow history: each bit records an accepted slot in this frame.\n    logic [CHANNELS-1:0] seen_slots;\n    logic armed;\n    logic past_valid;\n    wire accept;\n\n    initial begin\n        state = WAIT_SYNC;\n        slot_count = ZERO_COUNT;\n        frame_sync_flag = 1'b0;\n        seen_slots = {CHANNELS{1'b0}};\n        armed = 1'b0;\n        past_valid = 1'b0;\n    end\n\n    genvar channel;\n    generate\n        for (channel = 0; channel < CHANNELS; channel = channel + 1) begin : channels\n            initial channel_data[channel] = {DATA_WIDTH{1'b0}};\n            assign o_channels[channel*DATA_WIDTH +: DATA_WIDTH] = channel_data[channel];\n        end\n    endgenerate\n\n    // Between frames, refuse samples that do not identify a frame start.\n    // During a frame, every accepted sample advances one demultiplexer slot.\n    assign o_ready = i_ce &&\n                     (i_frame_sync || ((state == RECEIVE) && frame_sync_flag));\n    assign accept = i_valid && o_ready;\n    assign o_frame_complete = (state == FRAME_DONE);\n\n    always @(posedge clk) begin\n        if (accept) begin\n            past_valid <= 1'b1;\n            if (i_frame_sync) begin\n                // An accepted sync starts, or restarts, a frame at channel zero.\n                channel_data[ZERO_COUNT] <= i_data;\n                slot_count <= ONE_COUNT;\n                seen_slots <= FIRST_SEEN;\n                armed <= 1'b1;\n                if (CHANNEL_COUNT == ONE_COUNT) begin\n                    state <= FRAME_DONE;\n                    frame_sync_flag <= 1'b0;\n                end else begin\n                    state <= RECEIVE;\n                    frame_sync_flag <= 1'b1;\n                end\n            end else if (state == RECEIVE) begin\n                channel_data[slot_count] <= i_data;\n                seen_slots[slot_count] <= 1'b1;\n                slot_count <= slot_count + ONE_COUNT;\n                if (slot_count == LAST_SLOT) begin\n                    state <= FRAME_DONE;\n                    frame_sync_flag <= 1'b0;\n                end\n            end\n        end\n    end\n\n    // After the first accepted sync, a completion edge requires prior\n    // acceptance of every channel's slot in the completed frame.\n    always @(posedge clk) begin\n        if (past_valid && armed && $rose(o_frame_complete))\n            assert (seen_slots == ALL_SEEN);\n    end\nendmodule"
+ },
+ "closest_logic": [
+  {
+   "id": "2026-12-31_run3_d0_004",
+   "verilog": "module window_batch_scoreboard #(\n    parameter [63:0] WINDOW = 64'd64\n) (\n    input  wire        clk,\n    input  wire        in_valid,\n    output wire        in_ready,\n    input  wire [63:0] in_base,\n    output wire        out_valid,\n    input  wire        out_ready,\n    output wire [63:0] out_word\n);\n    // WINDOW must be positive. One accepted base command generates WINDOW\n    // consecutive transaction words, using modulo-2^64 data arithmetic.\n    // Only the base is stored; individual generated words need no array.\n    localparam [1:0] PH_IDLE    = 2'b00;\n    localparam [1:0] PH_ARMED   = 2'b01;\n    localparam [1:0] PH_STARTED = 2'b10;\n    localparam [63:0] MAX_TOTAL = 64'hffffffffffffffff\n                               - (64'hffffffffffffffff % WINDOW);\n\n    reg [1:0]  phase;\n    reg        scope_armed;\n    reg [63:0] armed_total;\n    reg [63:0] issued_total;\n    reg [63:0] retired_total;\n    reg [63:0] reserved_units;\n    reg [63:0] pending_units;\n    reg [63:0] base_word;\n\n    initial begin\n        phase          = PH_IDLE;\n        scope_armed    = 1'b0;\n        armed_total    = 64'd0;\n        issued_total   = 64'd0;\n        retired_total  = 64'd0;\n        reserved_units = 64'd0;\n        pending_units  = 64'd0;\n        base_word      = 64'd0;\n    end\n\n    assign in_ready  = (phase == PH_ARMED);\n    assign out_valid = (phase == PH_STARTED);\n    assign out_word  = base_word + (WINDOW - pending_units);\n\n    // ARM reserves transaction credits after observing an offer, but does\n    // not accept its payload. START is the subsequent input handshake.\n    // FINISH is an output handshake, retiring one generated transaction.\n    // Totals never wrap: another batch is refused at counter exhaustion.\n    always @(posedge clk) begin\n        case (phase)\n            PH_IDLE: begin\n                if (in_valid && (armed_total <= (MAX_TOTAL - WINDOW))) begin\n                    armed_total    <= armed_total + WINDOW;\n                    reserved_units <= WINDOW;\n                    phase          <= PH_ARMED;\n                    // Q is the first credit-arm event; its scope is sticky.\n                    scope_armed    <= 1'b1;\n                end\n            end\n\n            PH_ARMED: begin\n                if (in_valid && in_ready) begin\n                    base_word      <= in_base;\n                    issued_total   <= issued_total + WINDOW;\n                    pending_units  <= WINDOW;\n                    reserved_units <= 64'd0;\n                    phase          <= PH_STARTED;\n                end\n            end\n\n            PH_STARTED: begin\n                if (out_valid && out_ready) begin\n                    retired_total <= retired_total + 64'd1;\n                    pending_units <= pending_units - 64'd1;\n                    if (pending_units == 64'd1)\n                        phase <= PH_IDLE;\n                end\n            end\n\n            default: begin\n            end\n        endcase\n    end\n\n    // After Q, every observable finish offer has an earlier START, and\n    // every started transaction has an earlier ARM credit. Checking valid\n    // rather than ready also covers arbitrarily back-pressured offers.\n    always @(posedge clk)\n        assert (!scope_armed || !out_valid ||\n                ((retired_total < issued_total) &&\n                 (issued_total <= armed_total)));\nendmodule\n",
+   "top_module": "window_batch_scoreboard"
+  }
+ ]
+}
