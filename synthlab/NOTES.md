@@ -600,3 +600,65 @@ entries are in the branch `synthlab-first-three-runs`.
   was restarted at about 04:21 UTC, in the middle of the steps. `make_batch.sh` went on where
   it had stopped. Only the proofs that were running had to start again, which is part of
   why this took longer than in run2.
+
+## 2027-01-01_run4
+- Changed: first try of `ask-for-bigger-designs`: every start is asked for at the biggest
+  sizes on our list.
+- Before: the starting setup, its three batches together (176 tries): 13.6% hard, 73.3%
+  kept, variety 100%.
+- After: 64 tries (32 starts, 32 steps): 15.6% hard (10), 73.4% kept (47), variety 100%. Of
+  the starts 1 of 32 came out HARD (before: 5 of 88), of the extender's steps 9 of 32
+  (before: 19 of 88).
+- Kept: no. HARD is up by 2 points, under the 5 that are asked for. `status` leaves it
+  waiting, because the mix is not known yet and only the mix could still keep it. The designs
+  did get bigger: the median is 667 bits of state (before: 234, 246 and 360 in the three
+  batches). The starts did not get harder by it: of the 15 kept starts with 300 bits or more
+  1 is HARD, of the 12 smaller ones none.
+- Memory designs: `status` can't say the memory share of this batch, of the HARD or of the
+  kept designs: "not known yet". What is known: the HARD ones began as 7 kinds, the biggest
+  family is interconnect (30%), and at most 2 grew from one start; the kept ones began as 27
+  kinds, 28% of them storage blocks, at most 3 from one start. Asked to be about a memory: 25
+  tried, 15 kept, 5 hard. By what the design really holds: with an array 10 hard of 33 kept,
+  without one 0 of 14.
+- Why designs failed: 17 of the 64 tries were not kept, and of the 47 kept ones 37 are not
+  HARD.
+  - 20 kept designs needed fewer than 3 of their facts: 17 of the 27 kept starts (63%, as in
+    the starting setup) and 3 steps. The run opened three big ones. The size is in the stored
+    words, and the property does not touch them. d0_008 (2145 bits, a queue of 64 places)
+    says the count of words is not zero while the first place is taken, and needs 1 fact.
+    d0_024 (8260 bits, a trace of 256 places) says a count stays at 256 or less, and needs 1:
+    that it and a second count add up to 256. d0_011 (3364 bits, 96 outputs) compares two
+    copies of the chosen source, and needs 2.
+  - 13 were solved by pdr: 5 starts and 8 steps. The run opened three of the starts and read
+    the property and facts of the steps. The starts rest on a few values: in d0_013 (394
+    bits, 64-bit words) at most one request is under way, d0_006 is a sequence of 4 states,
+    and d0_005 says two grants never meet. Of the 8 steps 4, all sub-units (d1_000, d1_003,
+    d1_005, d1_008), kept the property of their parent word for word, with a queue put in
+    front of it. Of the 9 HARD steps only 1 did.
+  - The run counted that over all 10 scored batches, for the kept steps whose parent was not
+    HARD. With a new property 30 of 69 came out HARD, with only the parent's 9 of 43. It holds
+    for storage steps (15 of 26 against 3 of 15) and for sub-units (11 of 26 against 6 of
+    26). On a HARD parent it makes no such difference (19 of 32 against 11 of 16). These are
+    counts of what the extender chose to do, not a test.
+  - 3 were labeled "wrong", all starts, and the run read the reason for each. d0_010 and
+    d0_017 lose a response while the design is paused, the fault earlier runs saw too. In
+    d0_015 an alert that comes while the history is empty blocks the design for good.
+  - The last one, d0_026, ran out of time in its own proof when it was scored.
+  - Of the 17 not kept 5 are starts and 12 are steps. 10 ran out of time in their own proof
+    (all 5 starts, 5 steps), 16% of the tries (before: 15%). The other 7 are all steps: 3
+    second lanes in a row on d0_023 whose new property read no register the old ones did not,
+    2 on d0_007 with an invalid stream rule, and one each that gives up an item it should
+    hold and that had too many facts (81).
+  - By kind of step: a memory 5 hard of 11 tried, a sub-unit 2 of 13, a second lane 2 of 8.
+- Spent: $8.80, $0.14 per try, of the $11.70 it could spend. All 114 calls to GPT were
+  answered.
+- Next: the change that is next in line. Size alone does not help the starts, so no more
+  changes that only ask for size. `status` shows 2 untried changes waiting, so the run wrote
+  one: `steps-with-an-assertion-of-their-own`. It tells the extender to give the new part
+  its own assertion, about the values it holds, when the parent's property is a simple one.
+  It is aimed at the 8 steps solved by pdr. It asks for no fewer memory designs: storage
+  steps gain the most in the counts above.
+- For Rishab: this batch was made with the starting setup, because it began before
+  `common-reasons-and-quick-proofs` was put back as the best version. So it says nothing
+  about bigger sizes on top of that version.
+- For the time: making the batch took 2 hours 55 minutes and scoring 16 minutes.
