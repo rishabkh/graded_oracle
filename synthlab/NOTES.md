@@ -662,3 +662,68 @@ entries are in the branch `synthlab-first-three-runs`.
   `common-reasons-and-quick-proofs` was put back as the best version. So it says nothing
   about bigger sizes on top of that version.
 - For the time: making the batch took 2 hours 55 minutes and scoring 16 minutes.
+
+## 2027-01-01_run5
+- Changed: second try of `show-hard-designs`: 3 HARD starts take the place of the
+  initiator's worked examples, and the extender sees 2 HARD grown designs. This time on top
+  of `common-reasons-and-quick-proofs`, which is the best version since today.
+- Before: the best version, its two batches together (148 tries): 36.5% hard, 67.6% kept,
+  variety 100%.
+- After: 64 tries (32 starts, 32 steps): 37.5% hard (24), 64.1% kept (41), variety 100%. Of
+  the starts 16 of 32 came out HARD (before: 33 of 74), of the extender's steps 8 of 32
+  (before: 21 of 74).
+- Kept: no. HARD is up by 1 point, under the 5 that are asked for. The mix could not keep it
+  either: the memory share of the HARD designs went from 15% to 17%, as `status` puts it. Its
+  first batch (run3) was made on the starting setup and this one on the best version, so the
+  two do not measure the same thing. What they say together: the examples add little, with or
+  without the words about common reasons. This batch also settled `ask-for-bigger-designs`:
+  not kept.
+- Memory designs: 3 of the 24 HARD ones (12%) and 5 of the 41 kept ones (12%), far under 30
+  to 40%. The HARD ones began as 20 kinds, the biggest family is storage blocks (33%), and at
+  most 2 grew from one start; the kept ones began as 28 kinds, 32% of them storage blocks, at
+  most 3 from one start. Asked to be about a memory: 27 tried, 16 kept, 8 hard.
+- Why designs failed: 23 of the 64 tries were not kept, and of the 41 kept ones 17 are not
+  HARD.
+  - 17 tries ran out of time in their own proof, 27% of them: 4 starts and 13 steps. That is
+    the biggest reason. The run read the last facts of all 13 steps. In 11 a fact is written
+    out for each place of a queue or a trace, and the other 2 (on d0_007 and d0_015) add up
+    many stored counts in one fact. 8 of the 13 add a memory: of the 13 storage steps only 1
+    came out HARD, so this is also where memory designs are lost. The extender was told to
+    aim for 16 facts or fewer, and the 13 lists have 9 to 24.
+  - The run counted this over the three batches made with the words about quick proofs (run6
+    of 2026-12-31, run2, this one). Steps with 10 facts or fewer: 31 tried, 3 out of time, 12
+    HARD. With 11 to 15: 34 tried, 10 out of time, 10 HARD. With 16 or more: 41 tried, 20 out
+    of time, 7 HARD. These are counts of what the extender chose to do, not a test.
+  - 9 kept designs were solved by pdr: 8 starts and 1 step. The run read the property and
+    facts of all 9, and looked at the text of three. They rest on a small range of values,
+    however wide the data: d0_000 (43 bits) says that at most 8 bits are left to send, d0_006
+    that at most 32 have arrived, d0_005 (582 bits) is about counts of up to 63 steps, and
+    d0_010 (3506 bits) says hit and miss never come together. d0_012 and d0_018 are
+    countdowns of a few steps.
+  - The other 6 tries that were not kept are all steps: 3 second lanes that get stuck (2 on
+    d0_008, 1 on d0_026), and one each that could not be put into the parent's text, keeps a
+    second copy of a register, or has a fact that is a copy of a property.
+  - 4 kept designs were labeled "wrong", and the run read the reason for each. The starts
+    d0_001 and d0_011 drop a finished result when the receiver is ready during a pause, the
+    fault earlier runs saw too. In the step d1_010 a full trace queue stops the sampler of
+    its parent, and in d1_011 a result can wait forever for a receiver that answers late.
+  - 4 kept designs got no answer: d0_026 and d1_003 ran out of time in a check of their
+    facts, d2_000 in the 30-cycle run, and d0_013 in the search for a run that changes an
+    output.
+  - By kind of step: a memory 1 hard of 13 tried, a sub-unit 5 of 11, a second lane 2 of 8.
+- Spent: $10.80, $0.17 per try, of the $14.08 it could spend. All 196 calls to GPT were
+  answered.
+- Next: the change that is next in line. 3 changes were waiting, so the run wrote one:
+  `steps-with-ten-facts`. It asks the extender for 10 facts or fewer in all, and for running
+  totals kept in registers in place of a fact for each stored place. It is aimed at the 13
+  steps that ran out of time, and it asks for no fewer storages.
+- For Rishab: the machine (16 GB) ran out of memory 4 times, and each time the system stopped
+  one program of 12 to 14 GB. The last two, both in scoring, were yosys reading d0_013, a
+  start with 64 copies of 64 words of 64 bits. The third stopped the search for a run that
+  changes its output, so that design was not judged on what it is. It counts as not HARD, so
+  nothing was counted by mistake. The first two came while the starts were finishing and
+  during the steps (about 11:52 and 12:02 UTC), and the run could not tell which designs they
+  were. They may have cost a try its proof.
+- For the time: making the batch took 3 hours 45 minutes and scoring 34 minutes. The run
+  asked for news of it every minute or less, more often than the 9 minutes the script waits
+  by itself. That changed nothing in the batch.
