@@ -560,9 +560,9 @@ entries are in the branch `synthlab-first-three-runs`.
   HARD.
   - 18 kept designs needed fewer than 3 of their facts, all of them starts: 18 of the 30 kept
     starts (before: 46 of 73). That is 60% against 63%, so the examples again did little for
-    what the change is aimed at, as in run4 of 2026-12-31. The run opened three. In each the
-    property compares a register with another record of the same event, and most of what is
-    stored plays no part. d0_001 (2241 bits) keeps its count of stored words twice, and the
+    what the change is aimed at, as in run4 of 2026-12-31. The run opened three. Each keeps
+    two records of the same thing, one fact ties them together, and most of what is stored
+    plays no part. d0_001 (2241 bits) keeps its count of stored words twice, and the
     property is the upper limit on that count. In d0_018 (16754 bits, a table of 128 rules)
     the property says the key in the answer is the masked header, and no fact is about the
     table. In d0_024 (a cache) it says the tag in the answer is the address asked for. They
