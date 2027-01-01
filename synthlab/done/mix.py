@@ -18,7 +18,10 @@ drop every change.
 
 The mix can also keep a change that does not get HARD up by 5 points: when HARD
 on its two batches together is not lower than before, and the memory share of
-the HARD designs is at least 15 points closer to the range (sprint.py).
+the HARD designs is at least 15 points closer to the range (sprint.py). Its
+second batch is paid for only when that share is at least 10 points closer in
+the first (1 Jan 2027, Rishab), or about 80 in 100 changes that do nothing would
+get one.
 """
 import json
 from collections import Counter
@@ -31,6 +34,7 @@ import memory
 LOW, HIGH = 0.30, 0.40
 FURTHER = {"kept": 0.05, "hard": 0.10}
 CLOSER = 0.15                   # what keeps a change that HARD alone does not
+FIRST_CLOSER = 0.10             # and what its first batch must show for a second
 ANSWERED = 0.9                  # of the designs, for a share to be known
 SAID = {"kept": "kept", "hard": "HARD"}
 SHOWN = {"memory": "storage blocks"}    # the family, not what a proof leans on

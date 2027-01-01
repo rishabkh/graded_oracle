@@ -46,6 +46,17 @@ def test_the_question_shows_the_design_its_property_and_the_facts_needed():
     assert "Widget FIFO" not in q
 
 
+def test_a_property_that_rests_on_both_is_not_memory():
+    """Rishab, 31 Dec 2026, after the second check: "when neither clearly
+    dominates, it's other"."""
+    q = leans_on.question(design("d1"))
+    assert "stored facts clearly dominate" in q
+    assert "when neither clearly dominates, it is \"other\"" in q
+    for also in ("a deadline", "a countdown", "arithmetic on registers"):
+        assert also in q.split("Then decide")[1]
+    assert "more than half of them" in q     # with several properties
+
+
 def test_each_design_is_asked_once_and_again_only_without_an_answer(tmp_path):
     out = tmp_path / "leans_on.jsonl"
     rows = [design("d1"), design("d2")]
@@ -181,6 +192,15 @@ def test_designs_read_before_the_question_was_reworded_are_no_check(lab):
     assert not gpt.asked and not (lab / leans_on.CHECKED).exists()
 
 
+def test_designs_of_the_sprint_alone_need_no_other_file(lab):
+    read = {f"r{n:02d}": {"leans_on": "memory", "why": "x"} for n in range(9)}
+    write_read(lab, read)
+    given = json.loads((lab / leans_on.READ).read_text())
+    del given["from"]
+    (lab / leans_on.READ).write_text(json.dumps(given))
+    assert leans_on.check(lab, call=says(was_read(lab))) is True
+
+
 def test_without_a_key_the_check_stops_and_writes_nothing(lab, monkeypatch):
     """On 31 Dec 2026 it wrote 45 lines that said there was no key, and that
     the question had failed."""
@@ -193,16 +213,16 @@ def test_without_a_key_the_check_stops_and_writes_nothing(lab, monkeypatch):
     assert not (lab / leans_on.EARLIER).exists()
 
 
-def test_the_47_designs_read_one_by_one():
+def test_the_58_designs_read_one_by_one():
     got = json.loads((ROOT / leans_on.READ).read_text())
     read = got["designs"]
     ways = [d["leans_on"] for d in read.values()]
-    assert (ways.count("memory"), ways.count("other")) == (27, 20)
+    assert (ways.count("memory"), ways.count("other")) == (13, 45)
     assert all(d["why"].endswith(".") for d in read.values())
-    # 39 of the pilot, whose facts are here; 8 are on the sprint's branch
-    old = {i for i, d in read.items() if d.get("facts")}
-    rows = {r["id"]: r for r in leans_on._rows(ROOT / got["from"])}
-    assert len(old) == 39 and old <= set(rows)
-    for i in old:
-        assert set(read[i]["facts"]) <= set(rows[i]["invariants"])
-    assert all(i.startswith("2026-12-30_run") for i in set(read) - old)
+    # read with the question as it is now, or the check stops at once
+    assert got["wording"] == leans_on.wording()
+    # every HARD design of three batches on the sprint's branch
+    assert "from" not in got and not any("facts" in d for d in read.values())
+    batches = [i.rsplit("_d", 1)[0] for i in read]
+    assert {b: batches.count(b) for b in batches} == {
+        "2026-12-31_run6": 32, "2027-01-01_run1": 4, "2027-01-01_run2": 22}
