@@ -1,0 +1,421 @@
+{
+ "row": {
+  "id": "2027-01-01_run3_d1_008",
+  "generation": 1,
+  "parent": "2027-01-01_run3_d0_012",
+  "parent2": null,
+  "source_extension_id": "2027-01-01_04h23m21s_t003",
+  "ext_type": "structural",
+  "move": "STORAGE",
+  "added": "Add a seven-entry request FIFO containing WORD_W-bit request_sample and request_band arrays, plus wrapping request_rd and request_wr pointers. The head loads sample_q, fall_threshold and rise_threshold when IDLE, but retains its slot until settling completes.",
+  "content_hash": "1cf3a5f3251e373f3e073cabf2041f74f3a3e0a1d12079a0c8eb5d1c2240a67a",
+  "top_module": "activation_hysteresis_settler",
+  "clock": "clk",
+  "antecedents": [
+   "history_valid && (state == SETTLE) && $stable(state)"
+  ],
+  "sanity_covers": [
+   "(state == SETTLE) && (deadline == 2'd2) && would_toggle",
+   "(state == SETTLE) && (deadline == 2'd1) && !would_toggle",
+   "(state == IDLE) && result_valid && level_q"
+  ],
+  "verilog": "module activation_hysteresis_settler #(\n    parameter integer WORD_W = 128,\nparameter integer BAND_BITS = 4,\nparameter integer REQUEST_DEPTH = 7\n) (\n    input  wire                  clk,\n    input  wire                  i_ce,\n    input  wire                  in_valid,\n    output wire                  in_ready,\n    input  wire [WORD_W-1:0]     in_sample,\n    input  wire [WORD_W-1:0]     in_band_base,\n    output wire [WORD_W-1:0]     result_word,\n    output wire                  result_high,\n    output reg                   result_valid,\noutput reg                   deadline_expired,\noutput wire [$clog2(REQUEST_DEPTH):0] pending_requests\n);\n    // Supported parameter range: 1 <= BAND_BITS <= WORD_W.\n    localparam [WORD_W-1:0] WORD_ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] BAND_MASK =\n        {{(WORD_W-BAND_BITS){1'b0}}, {BAND_BITS{1'b1}}};\n\n    typedef enum logic [0:0] {\n        IDLE   = 1'b0,\n        SETTLE = 1'b1\n    } state_t;\n\n    state_t state;\n    reg [WORD_W-1:0] sample_q;\n    reg [WORD_W-1:0] fall_threshold;\n    reg [WORD_W-1:0] rise_threshold;\n    reg                  level_q;\n    reg [1:0]            deadline;\n    reg                  history_valid;\n\n    wire would_toggle;\n    assign would_toggle =\n        ((!level_q) && (sample_q >= rise_threshold)) ||\n        (level_q && (sample_q <= fall_threshold));\n\n    localparam integer REQUEST_PTR_W = $clog2(REQUEST_DEPTH);\n    reg [WORD_W-1:0] request_sample [0:REQUEST_DEPTH-1];\n    reg [WORD_W-1:0] request_band [0:REQUEST_DEPTH-1];\n    reg [REQUEST_PTR_W:0] request_rd;\n    reg [REQUEST_PTR_W:0] request_wr;\n    wire [REQUEST_PTR_W-1:0] request_rd_slot = request_rd[REQUEST_PTR_W-1:0];\n    wire [REQUEST_PTR_W-1:0] request_wr_slot = request_wr[REQUEST_PTR_W-1:0];\n    wire request_empty = (request_rd == request_wr);\n    wire request_full =\n        (request_rd_slot == request_wr_slot) &&\n        (request_rd[REQUEST_PTR_W] != request_wr[REQUEST_PTR_W]);\n    wire request_push = in_valid && in_ready;\n    wire request_start = i_ce && (state == IDLE) && !request_empty;\n    wire request_finish = i_ce && (state == SETTLE) && !would_toggle;\n    wire [REQUEST_PTR_W:0] request_used =\n        (request_rd[REQUEST_PTR_W] == request_wr[REQUEST_PTR_W]) ?\n        (request_wr_slot - request_rd_slot) :\n        (REQUEST_DEPTH + request_wr_slot - request_rd_slot);\n    wire head_would_toggle =\n        ((!level_q) &&\n         (request_sample[request_rd_slot] >= (request_band[request_rd_slot] | BAND_MASK))) ||\n        (level_q &&\n         (request_sample[request_rd_slot] <= request_band[request_rd_slot]));\n    integer init_request;\n\nassign in_ready    = i_ce && !request_full;\n    assign result_word = sample_q;\n    assign result_high = level_q;\n    assign pending_requests = request_used;\n\n    // Accepted requests retain their head slot through settling.\n    // The queue absorbs bursts; only a full queue backpressures input.\n    // Results remain sticky until the next queued request is dispatched.\n    initial begin\n        state            = IDLE;\n        sample_q         = WORD_ZERO;\n        fall_threshold   = WORD_ZERO;\n        rise_threshold   = BAND_MASK;\n        level_q          = 1'b0;\n        deadline         = 2'd0;\n        result_valid     = 1'b0;\n        deadline_expired = 1'b0;\n        history_valid    = 1'b0;\n        request_rd = 0;\n        request_wr = 0;\n        for (init_request = 0; init_request < REQUEST_DEPTH; init_request = init_request + 1) begin\n            request_sample[init_request] = WORD_ZERO;\n            request_band[init_request] = WORD_ZERO;\n        end\n    end\n\n    // Retiring the active head releases its slot for a later request.\n    always @(posedge clk) begin\n        if (i_ce) begin\n            if (request_push) begin\n                request_sample[request_wr_slot] <= in_sample;\n                request_band[request_wr_slot] <= in_band_base & ~BAND_MASK;\n                if (request_wr_slot == REQUEST_DEPTH - 1) begin\n                    request_wr <= {~request_wr[REQUEST_PTR_W], {REQUEST_PTR_W{1'b0}}};\n                end else begin\n                    request_wr <= request_wr + 1'b1;\n                end\n            end\n            if (request_finish) begin\n                if (request_rd_slot == REQUEST_DEPTH - 1) begin\n                    request_rd <= {~request_rd[REQUEST_PTR_W], {REQUEST_PTR_W{1'b0}}};\n                end else begin\n                    request_rd <= request_rd + 1'b1;\n                end\n            end\n        end\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            // History qualification only, not request-dependent arming.\n            history_valid <= 1'b1;\n            case (state)\n                IDLE: begin\n                    if (request_start) begin\n                        sample_q         <= request_sample[request_rd_slot];\n                        fall_threshold   <= request_band[request_rd_slot];\n                        rise_threshold   <= request_band[request_rd_slot] | BAND_MASK;\n                        deadline         <= 2'd2;\n                        deadline_expired <= 1'b0;\n                        result_valid     <= 1'b0;\n                        state            <= SETTLE;\n                    end\n                end\n\n                SETTLE: begin\n                    // Reevaluate the registered hysteresis level until\n                    // it is a fixed point for the captured activation.\n                    // Ordered thresholds permit at most one toggle,\n                    // followed by one confirmation cycle.\n                    if (would_toggle) begin\n                        level_q <= ~level_q;\n                        if (deadline != 2'd0)\n                            deadline <= deadline - 2'd1;\n                        deadline_expired <= (deadline <= 2'd1);\n                    end else begin\n                        state            <= IDLE;\n                        deadline         <= 2'd0;\n                        deadline_expired <= 1'b0;\n                        result_valid     <= 1'b1;\n                    end\n                end\n            endcase\n        end\n        // i_ce low freezes every register. A dispatched request completes\n        // within two enabled cycles; queued requests keep their order.\n    end\n\n    // While the request remains outstanding, expiration must not change.\n    // Since expiration starts clear, this forbids exhausting its budget\n    // before completion. The check applies globally after history exists.\n    always @(posedge clk) begin\n        if (history_valid && (state == SETTLE) && $stable(state))\n            assert ($stable(deadline_expired));\n    end\n\n    // A released head must already be a hysteresis fixed point.\n    always @(posedge clk) begin\n        if (history_valid && i_ce)\n            assert ((request_used <= REQUEST_DEPTH) &&\n                    (!request_finish || !head_would_toggle));\n    end\nendmodule",
+  "property": [
+   "$stable(deadline_expired)",
+   "(request_used <= REQUEST_DEPTH) &&\n                    (!request_finish || !head_would_toggle)"
+  ],
+  "invariants": [
+   "(fall_threshold & BAND_MASK) == WORD_ZERO",
+   "rise_threshold == (fall_threshold | BAND_MASK)",
+   "((state == IDLE) && (deadline == 2'd0)) || ((state == SETTLE) && ((deadline == 2'd1) || (deadline == 2'd2)))",
+   "(state != SETTLE) || (deadline != 2'd1) || !would_toggle",
+   "deadline_expired == ((state == SETTLE) && (deadline == 2'd0))",
+   "request_rd_slot < REQUEST_DEPTH",
+   "request_wr_slot < REQUEST_DEPTH",
+   "request_used <= REQUEST_DEPTH",
+   "(request_band[0] & BAND_MASK) == WORD_ZERO",
+   "(request_band[1] & BAND_MASK) == WORD_ZERO",
+   "(request_band[2] & BAND_MASK) == WORD_ZERO",
+   "(request_band[3] & BAND_MASK) == WORD_ZERO",
+   "(request_band[4] & BAND_MASK) == WORD_ZERO",
+   "(request_band[5] & BAND_MASK) == WORD_ZERO",
+   "(request_band[6] & BAND_MASK) == WORD_ZERO",
+   "(state != SETTLE) || (!request_empty && (sample_q == request_sample[request_rd_slot]) && (fall_threshold == request_band[request_rd_slot]))"
+  ],
+  "metrics": {
+   "state_bits": 2044,
+   "coi_ratio": 0.268,
+   "pdr_wall_s": null,
+   "engine_alone": "not_tried",
+   "without_main_s": 301.45706687999996,
+   "clause_count": 16,
+   "invariant_templates": [
+    "( id & id ) == id",
+    "id == ( id | id )",
+    "( ( id == id ) && ( id == N ) ) || ( ( id == id ) && ( ( id == N ) || ( id == N ) ) )",
+    "( id != id ) || ( id != N ) || ! id",
+    "id == ( ( id == id ) && ( id == N ) )",
+    "id < id",
+    "id < id",
+    "id <= id",
+    "( id [ N ] & id ) == id",
+    "( id [ N ] & id ) == id",
+    "( id [ N ] & id ) == id",
+    "( id [ N ] & id ) == id",
+    "( id [ N ] & id ) == id",
+    "( id [ N ] & id ) == id",
+    "( id [ N ] & id ) == id",
+    "( id != id ) || ( ! id && ( id == id [ id ] ) && ( id == id [ id ] ) )"
+   ]
+  },
+  "invariants_compact": [
+   "(fall_threshold & BAND_MASK) == WORD_ZERO",
+   "rise_threshold == (fall_threshold | BAND_MASK)",
+   "((state == IDLE) && (deadline == 2'd0)) || ((state == SETTLE) && ((deadline == 2'd1) || (deadline == 2'd2)))",
+   "(state != SETTLE) || (deadline != 2'd1) || !would_toggle",
+   "deadline_expired == ((state == SETTLE) && (deadline == 2'd0))",
+   "request_rd_slot < REQUEST_DEPTH",
+   "request_wr_slot < REQUEST_DEPTH",
+   "request_used <= REQUEST_DEPTH",
+   "forall k in 0..6: (request_band[k] & BAND_MASK) == WORD_ZERO",
+   "(state != SETTLE) || (!request_empty && (sample_q == request_sample[request_rd_slot]) && (fall_threshold == request_band[request_rd_slot]))"
+  ]
+ },
+ "record": {
+  "extension_id": "2027-01-01_04h23m21s_t003",
+  "ext_type": "structural",
+  "move": "STORAGE",
+  "k": 1,
+  "parent_id": "2027-01-01_run3_d0_012",
+  "parent2_id": null,
+  "batch_task": 3,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "d0d9fa1ec094",
+  "usage": {
+   "input": 10488,
+   "output": 12108
+  },
+  "new_state": "Add a seven-entry request FIFO containing WORD_W-bit request_sample and request_band arrays, plus wrapping request_rd and request_wr pointers. The head loads sample_q, fall_threshold and rise_threshold when IDLE, but retains its slot until settling completes. Pointer-derived full gates in_ready, and pending_requests exposes occupancy including the active request. Retirement reads the existing state, level_q and would_toggle. One new assertion checks capacity and requires every retiring FIFO head, evaluated from its stored values, to be a hysteresis fixed point.",
+  "coupling": "While SETTLE is active, the FIFO retains the active request at its head, whose sample and canonical band base equal sample_q and fall_threshold.",
+  "induction_gap": "At the default parameters, take history_valid=1, state=SETTLE, level_q=0, sample_q=0, fall_threshold=0, rise_threshold=15, deadline=1 and deadline_expired=0. Set request_rd=0 and request_wr=1, with request_sample[0]=15 and request_band[0]=0; initialize all other stored band bases to zero. This satisfies every parent invariant and has valid pointers and occupancy. With i_ce=0, the entire state persists indefinitely and both assertions remain satisfied. On the first enabled edge, would_toggle is false but head_would_toggle is true, so request_finish is true and the new retirement assertion fails. The state is unreachable because an active request's captured sample must equal its retained FIFO head.",
+  "why_parent_insufficient": "All five parent clauses hold in the proposed induction state: the captured thresholds are canonical, deadline is one, would_toggle is false, and expiration is clear. None relates the FIFO head's stored sample to sample_q, bounds FIFO occupancy, or constrains stored band bases. Consequently, they neither exclude retirement of a different, unsettled head nor preserve threshold alignment when an arbitrary queued band is dispatched.",
+  "patch": "@@ parameter integer WORD_W = 128, @@\n- parameter integer BAND_BITS = 4\n+ parameter integer BAND_BITS = 4,\n+ parameter integer REQUEST_DEPTH = 7\n@@ output reg                   result_valid, @@\n- output reg                   deadline_expired\n+ output reg                   deadline_expired,\n+ output wire [$clog2(REQUEST_DEPTH):0] pending_requests\n@@ (level_q && (sample_q <= fall_threshold)); @@\n+ \n+     localparam integer REQUEST_PTR_W = $clog2(REQUEST_DEPTH);\n+     reg [WORD_W-1:0] request_sample [0:REQUEST_DEPTH-1];\n+     reg [WORD_W-1:0] request_band [0:REQUEST_DEPTH-1];\n+     reg [REQUEST_PTR_W:0] request_rd;\n+     reg [REQUEST_PTR_W:0] request_wr;\n+     wire [REQUEST_PTR_W-1:0] request_rd_slot = request_rd[REQUEST_PTR_W-1:0];\n+     wire [REQUEST_PTR_W-1:0] request_wr_slot = request_wr[REQUEST_PTR_W-1:0];\n+     wire request_empty = (request_rd == request_wr);\n+     wire request_full =\n+         (request_rd_slot == request_wr_slot) &&\n+         (request_rd[REQUEST_PTR_W] != request_wr[REQUEST_PTR_W]);\n+     wire request_push = in_valid && in_ready;\n+     wire request_start = i_ce && (state == IDLE) && !request_empty;\n+     wire request_finish = i_ce && (state == SETTLE) && !would_toggle;\n+     wire [REQUEST_PTR_W:0] request_used =\n+         (request_rd[REQUEST_PTR_W] == request_wr[REQUEST_PTR_W]) ?\n+         (request_wr_slot - request_rd_slot) :\n+         (REQUEST_DEPTH + request_wr_slot - request_rd_slot);\n+     wire head_would_toggle =\n+         ((!level_q) &&\n+          (request_sample[request_rd_slot] >= (request_band[request_rd_slot] | BAND_MASK))) ||\n+         (level_q &&\n+          (request_sample[request_rd_slot] <= request_band[request_rd_slot]));\n+     integer init_request;\n- assign in_ready    = i_ce && (state == IDLE);\n+ assign in_ready    = i_ce && !request_full;\n= assign result_word = sample_q;\n= assign result_high = level_q;\n+     assign pending_requests = request_used;\n- // The input is backpressured while a sample is being settled.\n- // Results are an unbackpressured, sticky status interface: valid\n- // and its data remain available until the next accepted request.\n+     // Accepted requests retain their head slot through settling.\n+     // The queue absorbs bursts; only a full queue backpressures input.\n+     // Results remain sticky until the next queued request is dispatched.\n@@ history_valid    = 1'b0; @@\n+         request_rd = 0;\n+         request_wr = 0;\n+         for (init_request = 0; init_request < REQUEST_DEPTH; init_request = init_request + 1) begin\n+             request_sample[init_request] = WORD_ZERO;\n+             request_band[init_request] = WORD_ZERO;\n+         end\n= end\n+ \n+     // Retiring the active head releases its slot for a later request.\n+     always @(posedge clk) begin\n+         if (i_ce) begin\n+             if (request_push) begin\n+                 request_sample[request_wr_slot] <= in_sample;\n+                 request_band[request_wr_slot] <= in_band_base & ~BAND_MASK;\n+                 if (request_wr_slot == REQUEST_DEPTH - 1) begin\n+                     request_wr <= {~request_wr[REQUEST_PTR_W], {REQUEST_PTR_W{1'b0}}};\n+                 end else begin\n+                     request_wr <= request_wr + 1'b1;\n+                 end\n+             end\n+             if (request_finish) begin\n+                 if (request_rd_slot == REQUEST_DEPTH - 1) begin\n+                     request_rd <= {~request_rd[REQUEST_PTR_W], {REQUEST_PTR_W{1'b0}}};\n+                 end else begin\n+                     request_rd <= request_rd + 1'b1;\n+                 end\n+             end\n+         end\n+     end\n@@ IDLE: begin @@\n- if (in_valid && in_ready) begin\n+                     if (request_start) begin\n- sample_q         <= in_sample;\n- fall_threshold   <= in_band_base & ~BAND_MASK;\n- rise_threshold   <= in_band_base | BAND_MASK;\n+                         sample_q         <= request_sample[request_rd_slot];\n+                         fall_threshold   <= request_band[request_rd_slot];\n+                         rise_threshold   <= request_band[request_rd_slot] | BAND_MASK;\n@@ endcase @@\n= end\n- // i_ce low freezes every register. Once enabled, an accepted\n- // request completes within two enabled cycles without more input.\n+         // i_ce low freezes every register. A dispatched request completes\n+         // within two enabled cycles; queued requests keep their order.\n@@ assert ($stable(deadline_expired)); @@\n= end\n+ \n+     // A released head must already be a hysteresis fixed point.\n+     always @(posedge clk) begin\n+         if (history_valid && i_ce)\n+             assert ((request_used <= REQUEST_DEPTH) &&\n+                     (!request_finish || !head_would_toggle));\n+     end",
+  "dispositions": [
+   {
+    "reason": "FIFO band bases are canonicalized before storage, preserving threshold alignment on dispatch.",
+    "status": "kept",
+    "clause": "(fall_threshold & BAND_MASK) == WORD_ZERO",
+    "replaced_by": []
+   },
+   {
+    "reason": "Dispatch still constructs the rising threshold from the same canonical falling threshold.",
+    "status": "kept",
+    "clause": "rise_threshold == (fall_threshold | BAND_MASK)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Queueing changes request admission but not the settling deadline sequence.",
+    "status": "kept",
+    "clause": "((state == IDLE) && (deadline == 2'd0)) || ((state == SETTLE) && ((deadline == 2'd1) || (deadline == 2'd2)))",
+    "replaced_by": []
+   },
+   {
+    "reason": "A dispatched request still needs at most one toggle followed by confirmation.",
+    "status": "kept",
+    "clause": "(state != SETTLE) || (deadline != 2'd1) || !would_toggle",
+    "replaced_by": []
+   },
+   {
+    "reason": "The expiration update logic is unchanged.",
+    "status": "kept",
+    "clause": "deadline_expired == ((state == SETTLE) && (deadline == 2'd0))",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "request_finish",
+    "held": "request_used",
+    "inputs": [
+     {
+      "offer": "i_ce && in_valid",
+      "ready": "in_ready"
+     }
+    ],
+    "flush": "",
+    "name": "queued activation requests"
+   }
+  ],
+  "invariants": [
+   "(fall_threshold & BAND_MASK) == WORD_ZERO",
+   "rise_threshold == (fall_threshold | BAND_MASK)",
+   "((state == IDLE) && (deadline == 2'd0)) || ((state == SETTLE) && ((deadline == 2'd1) || (deadline == 2'd2)))",
+   "(state != SETTLE) || (deadline != 2'd1) || !would_toggle",
+   "deadline_expired == ((state == SETTLE) && (deadline == 2'd0))",
+   "request_rd_slot < REQUEST_DEPTH",
+   "request_wr_slot < REQUEST_DEPTH",
+   "request_used <= REQUEST_DEPTH",
+   "(request_band[0] & BAND_MASK) == WORD_ZERO",
+   "(request_band[1] & BAND_MASK) == WORD_ZERO",
+   "(request_band[2] & BAND_MASK) == WORD_ZERO",
+   "(request_band[3] & BAND_MASK) == WORD_ZERO",
+   "(request_band[4] & BAND_MASK) == WORD_ZERO",
+   "(request_band[5] & BAND_MASK) == WORD_ZERO",
+   "(request_band[6] & BAND_MASK) == WORD_ZERO",
+   "(state != SETTLE) || (!request_empty && (sample_q == request_sample[request_rd_slot]) && (fall_threshold == request_band[request_rd_slot]))"
+  ],
+  "invariants_compact": [
+   "(fall_threshold & BAND_MASK) == WORD_ZERO",
+   "rise_threshold == (fall_threshold | BAND_MASK)",
+   "((state == IDLE) && (deadline == 2'd0)) || ((state == SETTLE) && ((deadline == 2'd1) || (deadline == 2'd2)))",
+   "(state != SETTLE) || (deadline != 2'd1) || !would_toggle",
+   "deadline_expired == ((state == SETTLE) && (deadline == 2'd0))",
+   "request_rd_slot < REQUEST_DEPTH",
+   "request_wr_slot < REQUEST_DEPTH",
+   "request_used <= REQUEST_DEPTH",
+   "forall k in 0..6: (request_band[k] & BAND_MASK) == WORD_ZERO",
+   "(state != SETTLE) || (!request_empty && (sample_q == request_sample[request_rd_slot]) && (fall_threshold == request_band[request_rd_slot]))"
+  ],
+  "child_verilog": "module activation_hysteresis_settler #(\n    parameter integer WORD_W = 128,\nparameter integer BAND_BITS = 4,\nparameter integer REQUEST_DEPTH = 7\n) (\n    input  wire                  clk,\n    input  wire                  i_ce,\n    input  wire                  in_valid,\n    output wire                  in_ready,\n    input  wire [WORD_W-1:0]     in_sample,\n    input  wire [WORD_W-1:0]     in_band_base,\n    output wire [WORD_W-1:0]     result_word,\n    output wire                  result_high,\n    output reg                   result_valid,\noutput reg                   deadline_expired,\noutput wire [$clog2(REQUEST_DEPTH):0] pending_requests\n);\n    // Supported parameter range: 1 <= BAND_BITS <= WORD_W.\n    localparam [WORD_W-1:0] WORD_ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] BAND_MASK =\n        {{(WORD_W-BAND_BITS){1'b0}}, {BAND_BITS{1'b1}}};\n\n    typedef enum logic [0:0] {\n        IDLE   = 1'b0,\n        SETTLE = 1'b1\n    } state_t;\n\n    state_t state;\n    reg [WORD_W-1:0] sample_q;\n    reg [WORD_W-1:0] fall_threshold;\n    reg [WORD_W-1:0] rise_threshold;\n    reg                  level_q;\n    reg [1:0]            deadline;\n    reg                  history_valid;\n\n    wire would_toggle;\n    assign would_toggle =\n        ((!level_q) && (sample_q >= rise_threshold)) ||\n        (level_q && (sample_q <= fall_threshold));\n\n    localparam integer REQUEST_PTR_W = $clog2(REQUEST_DEPTH);\n    reg [WORD_W-1:0] request_sample [0:REQUEST_DEPTH-1];\n    reg [WORD_W-1:0] request_band [0:REQUEST_DEPTH-1];\n    reg [REQUEST_PTR_W:0] request_rd;\n    reg [REQUEST_PTR_W:0] request_wr;\n    wire [REQUEST_PTR_W-1:0] request_rd_slot = request_rd[REQUEST_PTR_W-1:0];\n    wire [REQUEST_PTR_W-1:0] request_wr_slot = request_wr[REQUEST_PTR_W-1:0];\n    wire request_empty = (request_rd == request_wr);\n    wire request_full =\n        (request_rd_slot == request_wr_slot) &&\n        (request_rd[REQUEST_PTR_W] != request_wr[REQUEST_PTR_W]);\n    wire request_push = in_valid && in_ready;\n    wire request_start = i_ce && (state == IDLE) && !request_empty;\n    wire request_finish = i_ce && (state == SETTLE) && !would_toggle;\n    wire [REQUEST_PTR_W:0] request_used =\n        (request_rd[REQUEST_PTR_W] == request_wr[REQUEST_PTR_W]) ?\n        (request_wr_slot - request_rd_slot) :\n        (REQUEST_DEPTH + request_wr_slot - request_rd_slot);\n    wire head_would_toggle =\n        ((!level_q) &&\n         (request_sample[request_rd_slot] >= (request_band[request_rd_slot] | BAND_MASK))) ||\n        (level_q &&\n         (request_sample[request_rd_slot] <= request_band[request_rd_slot]));\n    integer init_request;\n\nassign in_ready    = i_ce && !request_full;\n    assign result_word = sample_q;\n    assign result_high = level_q;\n    assign pending_requests = request_used;\n\n    // Accepted requests retain their head slot through settling.\n    // The queue absorbs bursts; only a full queue backpressures input.\n    // Results remain sticky until the next queued request is dispatched.\n    initial begin\n        state            = IDLE;\n        sample_q         = WORD_ZERO;\n        fall_threshold   = WORD_ZERO;\n        rise_threshold   = BAND_MASK;\n        level_q          = 1'b0;\n        deadline         = 2'd0;\n        result_valid     = 1'b0;\n        deadline_expired = 1'b0;\n        history_valid    = 1'b0;\n        request_rd = 0;\n        request_wr = 0;\n        for (init_request = 0; init_request < REQUEST_DEPTH; init_request = init_request + 1) begin\n            request_sample[init_request] = WORD_ZERO;\n            request_band[init_request] = WORD_ZERO;\n        end\n    end\n\n    // Retiring the active head releases its slot for a later request.\n    always @(posedge clk) begin\n        if (i_ce) begin\n            if (request_push) begin\n                request_sample[request_wr_slot] <= in_sample;\n                request_band[request_wr_slot] <= in_band_base & ~BAND_MASK;\n                if (request_wr_slot == REQUEST_DEPTH - 1) begin\n                    request_wr <= {~request_wr[REQUEST_PTR_W], {REQUEST_PTR_W{1'b0}}};\n                end else begin\n                    request_wr <= request_wr + 1'b1;\n                end\n            end\n            if (request_finish) begin\n                if (request_rd_slot == REQUEST_DEPTH - 1) begin\n                    request_rd <= {~request_rd[REQUEST_PTR_W], {REQUEST_PTR_W{1'b0}}};\n                end else begin\n                    request_rd <= request_rd + 1'b1;\n                end\n            end\n        end\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            // History qualification only, not request-dependent arming.\n            history_valid <= 1'b1;\n            case (state)\n                IDLE: begin\n                    if (request_start) begin\n                        sample_q         <= request_sample[request_rd_slot];\n                        fall_threshold   <= request_band[request_rd_slot];\n                        rise_threshold   <= request_band[request_rd_slot] | BAND_MASK;\n                        deadline         <= 2'd2;\n                        deadline_expired <= 1'b0;\n                        result_valid     <= 1'b0;\n                        state            <= SETTLE;\n                    end\n                end\n\n                SETTLE: begin\n                    // Reevaluate the registered hysteresis level until\n                    // it is a fixed point for the captured activation.\n                    // Ordered thresholds permit at most one toggle,\n                    // followed by one confirmation cycle.\n                    if (would_toggle) begin\n                        level_q <= ~level_q;\n                        if (deadline != 2'd0)\n                            deadline <= deadline - 2'd1;\n                        deadline_expired <= (deadline <= 2'd1);\n                    end else begin\n                        state            <= IDLE;\n                        deadline         <= 2'd0;\n                        deadline_expired <= 1'b0;\n                        result_valid     <= 1'b1;\n                    end\n                end\n            endcase\n        end\n        // i_ce low freezes every register. A dispatched request completes\n        // within two enabled cycles; queued requests keep their order.\n    end\n\n    // While the request remains outstanding, expiration must not change.\n    // Since expiration starts clear, this forbids exhausting its budget\n    // before completion. The check applies globally after history exists.\n    always @(posedge clk) begin\n        if (history_valid && (state == SETTLE) && $stable(state))\n            assert ($stable(deadline_expired));\n    end\n\n    // A released head must already be a hysteresis fixed point.\n    always @(posedge clk) begin\n        if (history_valid && i_ce)\n            assert ((request_used <= REQUEST_DEPTH) &&\n                    (!request_finish || !head_would_toggle));\n    end\nendmodule",
+  "new_inputs": [],
+  "own_property": "(request_used <= REQUEST_DEPTH) &&\n                    (!request_finish || !head_would_toggle)",
+  "p2_new_ids": [
+   "head_would_toggle",
+   "request_used"
+  ],
+  "parent_state_bits": 261,
+  "child_state_bits": 2044,
+  "state_grew": true,
+  "new_identifiers": [
+   "REQUEST_DEPTH",
+   "REQUEST_PTR_W",
+   "clog2",
+   "for",
+   "head_would_toggle",
+   "init_request",
+   "pending_requests",
+   "request_band",
+   "request_empty",
+   "request_finish",
+   "request_full",
+   "request_push",
+   "request_rd",
+   "request_rd_slot",
+   "request_sample",
+   "request_start",
+   "request_used",
+   "request_wr",
+   "request_wr_slot"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2027-01-01_04h23m21s_t003_d0_012_4ad9b2",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 9.4,
+   "reset": null,
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t003_d0_012_4ad9b2/nothing_lost/nothing_lost_bmc_fc02ef58/job"
+  },
+  "freeze_check": {
+   "result": "moves",
+   "moved": 483,
+   "still": 1,
+   "last_move": 1998,
+   "channels": [
+    {
+     "name": "in",
+     "valid": "in_valid",
+     "ready": "in_ready",
+     "side": "in"
+    }
+   ]
+  },
+  "p2_unaided_tier": "TIMEOUT",
+  "p2_unaided_result": {
+   "tier": 1,
+   "reason": "prove run hit sby timeout (300s)",
+   "runs": [
+    {
+     "mode": "prove",
+     "rc": 8,
+     "depth": 20,
+     "engine": "smtbmc yices",
+     "duration_s": 301.17866099599996,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t003_d0_012_4ad9b2/p2_alone/activation_hysteresis_settler_prove_80e13140/job",
+     "log_excerpt": "SBY  4:27:17 [job] engine_0.induction: ##   0:00:01  Trying induction in step 2..\nSBY  4:27:17 [job] engine_0.induction: ##   0:00:01  Trying induction in step 1..\nSBY  4:27:17 [job] engine_0.induction: ##   0:00:02  Trying induction in step 0..\nSBY  4:27:17 [job] engine_0.induction: ##   0:00:02  Temporal induction failed!\nSBY  4:27:17 [job] engine_0.induction: ##   0:00:02  Assert failed in activation_hysteresis_settler: activation_hysteresis_settler.sv:165.13-166.61 (_witness_.check_assert_activation_hysteresis_settler_sv_165_99)\nSBY  4:27:17 [job] engine_0.induction: ##   0:00:02  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  4:27:18 [job] engine_0.induction: ##   0:00:02  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  4:27:18 [job] engine_0.induction: ##   0:00:02  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  4:27:18 [job] engine_0.induction: ##   0:00:02  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  4:27:18 [job] engine_0.induction: ##   0:00:02  Status: failed\nSBY  4:27:18 [job] engine_0.induction: finished (returncode=1)\nSBY  4:27:18 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  4:27:19 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 7..\nSBY  4:27:19 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 7..\nSBY  4:27:24 [job] engine_0.basecase: ##   0:00:08  Checking assumptions in step 8..\nSBY  4:27:24 [job] engine_0.basecase: ##   0:00:08  Checking assertions in step 8..\nSBY  4:27:31 [job] engine_0.basecase: ##   0:00:15  Checking assumptions in step 9..\nSBY  4:27:31 [job] engine_0.basecase: ##   0:00:15  Checking assertions in step 9..\nSBY  4:27:45 [job] engine_0.basecase: ##   0:00:30  Checking assumptions in step 10..\nSBY  4:27:45 [job] engine_0.basecase: ##   0:00:30  Checking assertions in step 10..\nSBY  4:28:09 [job] engine_0.basecase: ##   0:00:53  Checking assumptions in step 11..\nSBY  4:28:09 [job] engine_0.basecase: ##   0:00:53  Checking assertions in step 11..\nSBY  4:28:45 [job] engine_0.basecase: ##   0:01:30  Checking assumptions in step 12..\nSBY  4:28:46 [job] engine_0.basecase: ##   0:01:31  Checking assertions in step 12..\nSBY  4:29:28 [job] engine_0.basecase: ##   0:02:12  Checking assumptions in step 13..\nSBY  4:29:29 [job] engine_0.basecase: ##   0:02:13  Checking assertions in step 13..\nSBY  4:30:29 [job] engine_0.basecase: ##   0:03:13  waiting for solver (1 minute)\nSBY  4:30:34 [job] engine_0.basecase: ##   0:03:18  Checking assumptions in step 14..\nSBY  4:30:35 [job] engine_0.basecase: ##   0:03:19  Checking assertions in step 14..\nSBY  4:31:35 [job] engine_0.basecase: ##   0:04:19  waiting for solver (1 minute)\nSBY  4:32:09 [job] engine_0.basecase: ##   0:04:53  Checking assumptions in step 15..\nSBY  4:32:10 [job] engine_0.basecase: ##   0:04:54  Checking assertions in step 15..\nSBY  4:32:16 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY  4:32:16 [job] engine_0.basecase: terminating process\nSBY  4:32:16 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY  4:32:16 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:02 (2)\nSBY  4:32:16 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  4:32:16 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  4:32:16 [job] summary:   failed assertion activation_hysteresis_settler._witness_.check_assert_activation_hysteresis_settler_sv_165_99 at activation_hysteresis_settler.sv:165.13-166.61\nSBY  4:32:16 [job] DONE (TIMEOUT, rc=8)",
+     "trace_paths": [
+      "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t003_d0_012_4ad9b2/p2_alone/activation_hysteresis_settler_prove_80e13140/job/engine_0/trace_induct.vcd"
+     ],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": "sby",
+     "notes": [
+      "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)"
+     ],
+     "failed_assert_lines": [
+      165
+     ],
+     "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    clk = 1\n    deadline = 2'h0\n    deadline_expired = 0\n    fall_threshold = 128'h00000000000000000000000000000000\n    head_would_toggle = 0\n    history_valid = 0\n    i_ce = 0\n    in_band_base = 128'h00000000000000000000000000000000\n    in_ready = 0\n    in_sample = 128'h00000000000000000000000000000000\n    in_valid = 0\n    init_request = 32'h00000007\n    level_q = 0\n    pending_requests = 4'hc\n    request_band<0> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    request_band<4> = 128'hfffffffffffffffffffffffffffffff0\n    request_band<5> = 128'hfffffffffffffffffffffffffffffff0\n    request_empty = 0\n    request_finish = 0\n    request_full = 0\n    request_push = 0\n    request_rd = 4'h4\n    request_rd_slot = 3'h4\n    request_sample<0> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    request_sample<4> = 128'hfffffffffffffffffffffffffffffffb\n    request_sample<5> = 128'h00000000000000000000000000000000\n    request_start = 0\n    request_used = 4'hc\n    request_wr = 4'h0\n    request_wr_slot = 3'h0\n    result_high = 0\n    result_valid = 0\n    result_word = 128'h80000000000000000000000000000000\n    rise_threshold = 128'hc0000000000000000000000000000000\n    sample_q = 128'h80000000000000000000000000000000\n    state = 0\n    would_toggle = 0\n  At failure (step 21):\n    clk = 1\n    deadline = 2'h0\n    deadline_expired = 0\n    fall_threshold = 128'hfffffffffffffffffffffffffffffff0\n    head_would_toggle = 0\n    history_valid = 1\n    i_ce = 0\n    in_band_base = 128'h00000000000000000000000000000000\n    in_ready = 0\n    in_sample = 128'h00000000000000000000000000000000\n    in_valid = 0\n    init_request = 32'h00000007\n    level_q = 0\n    pending_requests = 4'hb\n    request_band<0> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    request_band<4> = 128'hfffffffffffffffffffffffffffffff0\n    request_band<5> = 128'hfffffffffffffffffffffffffffffff0\n    request_empty = 0\n    request_finish = 0\n    request_full = 0\n    request_push = 0\n    request_rd = 4'h5\n    request_rd_slot = 3'h5\n    request_sample<0> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    request_sample<4> = 128'hfffffffffffffffffffffffffffffffb\n    request_sample<5> = 128'h00000000000000000000000000000000\n    request_start = 0\n    request_used = 4'hb\n    request_wr = 4'h0\n    request_wr_slot = 3'h0\n    result_high = 0\n    result_valid = 1\n    result_word = 128'hfffffffffffffffffffffffffffffffb\n    rise_threshold = 128'hffffffffffffffffffffffffffffffff\n    sample_q = 128'hfffffffffffffffffffffffffffffffb\n    state = 0\n    would_toggle = 0",
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t003_d0_012_4ad9b2/p2_alone/activation_hysteresis_settler_prove_80e13140/job/logfile.txt"
+    }
+   ]
+  },
+  "grade_wall_s": 443.76,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 141.59774741399997,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t003_d0_012_4ad9b2/with/activation_hysteresis_settler_prove_cf60bbd2/job",
+      "log_excerpt": "SBY  4:32:18 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 5..\nSBY  4:32:18 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 5..\nSBY  4:32:19 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 6..\nSBY  4:32:19 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 6..\nSBY  4:32:21 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 7..\nSBY  4:32:21 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 7..\nSBY  4:32:24 [job] engine_0.basecase: ##   0:00:07  Checking assumptions in step 8..\nSBY  4:32:24 [job] engine_0.basecase: ##   0:00:07  Checking assertions in step 8..\nSBY  4:32:27 [job] engine_0.basecase: ##   0:00:10  Checking assumptions in step 9..\nSBY  4:32:27 [job] engine_0.basecase: ##   0:00:10  Checking assertions in step 9..\nSBY  4:32:36 [job] engine_0.basecase: ##   0:00:19  Checking assumptions in step 10..\nSBY  4:32:36 [job] engine_0.basecase: ##   0:00:19  Checking assertions in step 10..\nSBY  4:32:39 [job] engine_0.basecase: ##   0:00:22  Checking assumptions in step 11..\nSBY  4:32:39 [job] engine_0.basecase: ##   0:00:23  Checking assertions in step 11..\nSBY  4:32:46 [job] engine_0.basecase: ##   0:00:29  Checking assumptions in step 12..\nSBY  4:32:46 [job] engine_0.basecase: ##   0:00:30  Checking assertions in step 12..\nSBY  4:32:53 [job] engine_0.basecase: ##   0:00:36  Checking assumptions in step 13..\nSBY  4:32:54 [job] engine_0.basecase: ##   0:00:37  Checking assertions in step 13..\nSBY  4:32:57 [job] engine_0.basecase: ##   0:00:40  Checking assumptions in step 14..\nSBY  4:32:58 [job] engine_0.basecase: ##   0:00:42  Checking assertions in step 14..\nSBY  4:33:08 [job] engine_0.basecase: ##   0:00:51  Checking assumptions in step 15..\nSBY  4:33:08 [job] engine_0.basecase: ##   0:00:52  Checking assertions in step 15..\nSBY  4:33:18 [job] engine_0.basecase: ##   0:01:01  Checking assumptions in step 16..\nSBY  4:33:20 [job] engine_0.basecase: ##   0:01:03  Checking assertions in step 16..\nSBY  4:33:28 [job] engine_0.basecase: ##   0:01:12  Checking assumptions in step 17..\nSBY  4:33:29 [job] engine_0.basecase: ##   0:01:13  Checking assertions in step 17..\nSBY  4:33:46 [job] engine_0.basecase: ##   0:01:29  Checking assumptions in step 18..\nSBY  4:33:46 [job] engine_0.basecase: ##   0:01:30  Checking assertions in step 18..\nSBY  4:34:26 [job] engine_0.basecase: ##   0:02:09  Checking assumptions in step 19..\nSBY  4:34:28 [job] engine_0.basecase: ##   0:02:11  Checking assertions in step 19..\nSBY  4:34:38 [job] engine_0.basecase: ##   0:02:21  Status: passed\nSBY  4:34:38 [job] engine_0.basecase: finished (returncode=0)\nSBY  4:34:38 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  4:34:38 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:02:21 (141)\nSBY  4:34:38 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:02:22 (142)\nSBY  4:34:38 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  4:34:38 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY  4:34:38 [job] summary: engine_0 did not produce any traces\nSBY  4:34:38 [job] summary: successful proof by k-induction.\nSBY  4:34:38 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t003_d0_012_4ad9b2/with/activation_hysteresis_settler_prove_cf60bbd2/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.49899276500002543,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t003_d0_012_4ad9b2/with/activation_hysteresis_settler_cover_0fae8e1f/job",
+      "log_excerpt": "SBY  4:34:38 [job] engine_0: ##   0:00:00  Reached cover statement in step 3 at activation_hysteresis_settler: activation_hysteresis_settler.sv:190.5-190.68 (_witness_.check_cover_activation_hysteresis_settler_sv_190_189)\nSBY  4:34:38 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace0.vcd\nSBY  4:34:38 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace0_tb.v\nSBY  4:34:38 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace0.smtc\nSBY  4:34:38 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace0.yw\nSBY  4:34:38 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY  4:34:38 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY  4:34:38 [job] engine_0: ##   0:00:00  Reached cover statement in step 4 at activation_hysteresis_settler: activation_hysteresis_settler.sv:189.5-189.65 (_witness_.check_cover_activation_hysteresis_settler_sv_189_184)\nSBY  4:34:38 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY  4:34:38 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY  4:34:38 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY  4:34:38 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY  4:34:38 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY  4:34:38 [job] engine_0: ##   0:00:00  Reached cover statement in step 4 at activation_hysteresis_settler: activation_hysteresis_settler.sv:191.5-191.69 (_witness_.check_cover_activation_hysteresis_settler_sv_191_194)\nSBY  4:34:38 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY  4:34:38 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY  4:34:38 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY  4:34:38 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY  4:34:38 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY  4:34:38 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY  4:34:38 [job] engine_0: ##   0:00:00  Reached cover statement in step 5 at activation_hysteresis_settler: activation_hysteresis_settler.sv:192.5-192.55 (_witness_.check_cover_activation_hysteresis_settler_sv_192_200)\nSBY  4:34:38 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace3.vcd\nSBY  4:34:38 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace3_tb.v\nSBY  4:34:38 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace3.smtc\nSBY  4:34:38 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace3.yw\nSBY  4:34:38 [job] engine_0: ##   0:00:00  Status: passed\nSBY  4:34:38 [job] engine_0: finished (returncode=0)\nSBY  4:34:38 [job] engine_0: Status returned by engine: pass\nSBY  4:34:38 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  4:34:38 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  4:34:38 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY  4:34:38 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY  4:34:38 [job] summary:   reached cover statement activation_hysteresis_settler._witness_.check_cover_activation_hysteresis_settler_sv_190_189 at activation_hysteresis_settler.sv:190.5-190.68 step 3\nSBY  4:34:38 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY  4:34:38 [job] summary:   reached cover statement activation_hysteresis_settler._witness_.check_cover_activation_hysteresis_settler_sv_189_184 at activation_hysteresis_settler.sv:189.5-189.65 step 4\nSBY  4:34:38 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY  4:34:38 [job] summary:   reached cover statement activation_hysteresis_settler._witness_.check_cover_activation_hysteresis_settler_sv_191_194 at activation_hysteresis_settler.sv:191.5-191.69 step 4\nSBY  4:34:38 [job] summary: cover trace: job/engine_0/trace3.vcd\nSBY  4:34:38 [job] summary:   reached cover statement activation_hysteresis_settler._witness_.check_cover_activation_hysteresis_settler_sv_192_200 at activation_hysteresis_settler.sv:192.5-192.55 step 5\nSBY  4:34:38 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t003_d0_012_4ad9b2/with/activation_hysteresis_settler_cover_0fae8e1f/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t003_d0_012_4ad9b2/with/activation_hysteresis_settler_cover_0fae8e1f/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t003_d0_012_4ad9b2/with/activation_hysteresis_settler_cover_0fae8e1f/job/engine_0/trace2.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t003_d0_012_4ad9b2/with/activation_hysteresis_settler_cover_0fae8e1f/job/engine_0/trace3.vcd"
+      ],
+      "reached_covers": [
+       "history_valid && (state == SETTLE) && $stable(state)",
+       "(state == SETTLE) && (deadline == 2'd2) && would_toggle",
+       "(state == SETTLE) && (deadline == 2'd1) && !would_toggle",
+       "(state == IDLE) && result_valid && level_q"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    anyinit_procdff_380 = 0\n    clk = 1\n    deadline = 2'h0\n    deadline_expired = 0\n    fall_threshold = 128'h00000000000000000000000000000000\n    history_valid = 0\n    i_ce = 1\n    in_band_base = 128'h00000000000000000000000000000000\n    in_ready = 1\n    in_sample = 128'h80000000000000000000000000000000\n    in_valid = 1\n    init_request = 32'h00000007\n    level_q = 0\n    pending_requests = 4'h0\n    request_band<0> = 128'h00000000000000000000000000000000\n    request_band<1> = 128'h00000000000000000000000000000000\n    request_band<2> = 128'h00000000000000000000000000000000\n    request_band<3> = 128'h00000000000000000000000000000000\n    request_band<4> = 128'h00000000000000000000000000000000\n    request_band<5> = 128'h00000000000000000000000000000000\n    request_band<6> = 128'h00000000000000000000000000000000\n    request_empty = 1\n    request_finish = 0\n    request_full = 0\n    request_push = 1\n    request_rd = 4'h0\n    request_rd_slot = 3'h0\n    request_sample<0> = 128'h00000000000000000000000000000000\n    request_start = 0\n    request_used = 4'h0\n    request_wr = 4'h0\n    request_wr_slot = 3'h0\n    result_high = 0\n    result_valid = 0\n    result_word = 128'h00000000000000000000000000000000\n    rise_threshold = 128'h0000000000000000000000000000000f\n    sample_q = 128'h00000000000000000000000000000000\n    state = 0\n    would_toggle = 0\n  At cover reached (step 4):\n    anyinit_procdff_380 = 1\n    clk = 1\n    deadline = 2'h2\n    deadline_expired = 0\n    fall_threshold = 128'h00000000000000000000000000000000\n    history_valid = 1\n    i_ce = 0\n    in_band_base = 128'h00000000000000000000000000000000\n    in_ready = 0\n    in_sample = 128'h00000000000000000000000000000000\n    in_valid = 0\n    init_request = 32'h00000007\n    level_q = 0\n    pending_requests = 4'h1\n    request_band<0> = 128'h00000000000000000000000000000000\n    request_band<1> = 128'h00000000000000000000000000000000\n    request_band<2> = 128'h00000000000000000000000000000000\n    request_band<3> = 128'h00000000000000000000000000000000\n    request_band<4> = 128'h00000000000000000000000000000000\n    request_band<5> = 128'h00000000000000000000000000000000\n    request_band<6> = 128'h00000000000000000000000000000000\n    request_empty = 0\n    request_finish = 0\n    request_full = 0\n    request_push = 0\n    request_rd = 4'h0\n    request_rd_slot = 3'h0\n    request_sample<0> = 128'h80000000000000000000000000000000\n    request_start = 0\n    request_used = 4'h1\n    request_wr = 4'h1\n    request_wr_slot = 3'h1\n    result_high = 0\n    result_valid = 0\n    result_word = 128'h80000000000000000000000000000000\n    rise_threshold = 128'h0000000000000000000000000000000f\n    sample_q = 128'h80000000000000000000000000000000\n    state = 1\n    would_toggle = 1",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t003_d0_012_4ad9b2/with/activation_hysteresis_settler_cover_0fae8e1f/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 1,
+    "reason": "prove run hit sby timeout (300s)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 301.45706687999996,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t003_d0_012_4ad9b2/without/activation_hysteresis_settler_prove_e8f398cf/job",
+      "log_excerpt": "SBY  4:34:39 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY  4:34:39 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY  4:34:39 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY  4:34:39 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY  4:34:39 [job] engine_0.induction: ##   0:00:00  Assert failed in activation_hysteresis_settler: activation_hysteresis_settler.sv:165.13-166.61 (_witness_.check_assert_activation_hysteresis_settler_sv_165_103)\nSBY  4:34:39 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  4:34:39 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  4:34:39 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  4:34:39 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  4:34:39 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY  4:34:39 [job] engine_0.induction: finished (returncode=1)\nSBY  4:34:39 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  4:34:40 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 6..\nSBY  4:34:40 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 6..\nSBY  4:34:42 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 7..\nSBY  4:34:42 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 7..\nSBY  4:34:45 [job] engine_0.basecase: ##   0:00:06  Checking assumptions in step 8..\nSBY  4:34:45 [job] engine_0.basecase: ##   0:00:06  Checking assertions in step 8..\nSBY  4:34:52 [job] engine_0.basecase: ##   0:00:13  Checking assumptions in step 9..\nSBY  4:34:52 [job] engine_0.basecase: ##   0:00:13  Checking assertions in step 9..\nSBY  4:35:05 [job] engine_0.basecase: ##   0:00:26  Checking assumptions in step 10..\nSBY  4:35:05 [job] engine_0.basecase: ##   0:00:26  Checking assertions in step 10..\nSBY  4:35:22 [job] engine_0.basecase: ##   0:00:43  Checking assumptions in step 11..\nSBY  4:35:22 [job] engine_0.basecase: ##   0:00:43  Checking assertions in step 11..\nSBY  4:36:02 [job] engine_0.basecase: ##   0:01:23  Checking assumptions in step 12..\nSBY  4:36:02 [job] engine_0.basecase: ##   0:01:23  Checking assertions in step 12..\nSBY  4:37:02 [job] engine_0.basecase: ##   0:02:23  waiting for solver (1 minute)\nSBY  4:37:22 [job] engine_0.basecase: ##   0:02:43  Checking assumptions in step 13..\nSBY  4:37:23 [job] engine_0.basecase: ##   0:02:44  Checking assertions in step 13..\nSBY  4:38:23 [job] engine_0.basecase: ##   0:03:44  waiting for solver (1 minute)\nSBY  4:38:50 [job] engine_0.basecase: ##   0:04:11  Checking assumptions in step 14..\nSBY  4:38:50 [job] engine_0.basecase: ##   0:04:11  Checking assertions in step 14..\nSBY  4:39:40 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY  4:39:40 [job] engine_0.basecase: terminating process\nSBY  4:39:40 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY  4:39:40 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  4:39:40 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  4:39:40 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  4:39:40 [job] summary:   failed assertion activation_hysteresis_settler._witness_.check_assert_activation_hysteresis_settler_sv_165_103 at activation_hysteresis_settler.sv:165.13-166.61\nSBY  4:39:40 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t003_d0_012_4ad9b2/without/activation_hysteresis_settler_prove_e8f398cf/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": "sby",
+      "notes": [
+       "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       165
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    anyinit_procdff_285 = 0\n    anyinit_procdff_286 = 0\n    clk = 1\n    deadline = 2'h2\n    deadline_expired = 1\n    fall_threshold = 128'h00000000000000000000000000000000\n    head_would_toggle = 0\n    history_valid = 0\n    i_ce = 0\n    in_band_base = 128'h00000000000000000000000000000000\n    in_ready = 0\n    in_sample = 128'h00000000000000000000000000000000\n    in_valid = 0\n    init_request = 32'h00000007\n    level_q = 0\n    pending_requests = 4'hd\n    request_band<0> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    request_band<2> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    request_band<3> = 128'h00000000000000000000000000000000\n    request_band<4> = 128'h00000000000000000000000000000000\n    request_empty = 0\n    request_finish = 0\n    request_full = 0\n    request_push = 0\n    request_rd = 4'h3\n    request_rd_slot = 3'h3\n    request_sample<0> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    request_sample<2> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    request_sample<3> = 128'h00000000000000000000000000000008\n    request_sample<4> = 128'h00000000000000000000000000000008\n    request_start = 0\n    request_used = 4'hd\n    request_wr = 4'h0\n    request_wr_slot = 3'h0\n    result_high = 0\n    result_valid = 0\n    result_word = 128'h80000000000000000000000000000000\n    rise_threshold = 128'hc0000000000000000000000000000000\n    sample_q = 128'h80000000000000000000000000000000\n    state = 1\n    would_toggle = 0\n  At failure (step 21):\n    anyinit_procdff_285 = 0\n    anyinit_procdff_286 = 0\n    clk = 1\n    deadline = 2'h2\n    deadline_expired = 0\n    fall_threshold = 128'h00000000000000000000000000000000\n    head_would_toggle = 0\n    history_valid = 1\n    i_ce = 0\n    in_band_base = 128'h00000000000000000000000000000000\n    in_ready = 0\n    in_sample = 128'h00000000000000000000000000000000\n    in_valid = 0\n    init_request = 32'h00000007\n    level_q = 0\n    pending_requests = 4'hc\n    request_band<0> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    request_band<2> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    request_band<3> = 128'h00000000000000000000000000000000\n    request_band<4> = 128'h00000000000000000000000000000000\n    request_empty = 0\n    request_finish = 0\n    request_full = 0\n    request_push = 0\n    request_rd = 4'h4\n    request_rd_slot = 3'h4\n    request_sample<0> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    request_sample<2> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    request_sample<3> = 128'h00000000000000000000000000000008\n    request_sample<4> = 128'h00000000000000000000000000000008\n    request_start = 0\n    request_used = 4'hc\n    request_wr = 4'h0\n    request_wr_slot = 3'h0\n    result_high = 0\n    result_valid = 0\n    result_word = 128'h00000000000000000000000000000008\n    rise_threshold = 128'h0000000000000000000000000000000f\n    sample_q = 128'h00000000000000000000000000000008\n    state = 1\n    would_toggle = 0",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t003_d0_012_4ad9b2/without/activation_hysteresis_settler_prove_e8f398cf/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "new_shapes": [
+   "( id != id ) || ( ! id && ( id == id [ id ] ) && ( id == id [ id ] ) )",
+   "( id [ N ] & id ) == id",
+   "id < id",
+   "id <= id"
+  ],
+  "grew_by": 6.831,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2027-01-01_run3_d1_008",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 4979,
+   "output": 228
+  },
+  "stop": "ok",
+  "parent_key": "2027-01-01_run3_d0_012",
+  "parent_label": "good",
+  "reason": "The FIFO usefully absorbs request bursts, with meaningful facts tying the active sample and thresholds to the retained queue entry.",
+  "concern": "Checked seven-slot pointer wrapping and simultaneous enqueue/completion: full queues block input, and the active entry remains protected until completion.",
+  "stored_data_facts": true,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "Hysteresis threshold comparator: Compares an input against separate rising and falling thresholds so the output changes only on a decisive crossing, keeping both threshold registers and a registered output-state bit."
+ ],
+ "parents": [
+  {
+   "id": "2027-01-01_run3_d0_012",
+   "invariants": [
+    "(fall_threshold & BAND_MASK) == WORD_ZERO",
+    "rise_threshold == (fall_threshold | BAND_MASK)",
+    "((state == IDLE) && (deadline == 2'd0)) || ((state == SETTLE) && ((deadline == 2'd1) || (deadline == 2'd2)))",
+    "(state != SETTLE) || (deadline != 2'd1) || !would_toggle",
+    "deadline_expired == ((state == SETTLE) && (deadline == 2'd0))"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2027-01-01_run3_d0_012",
+  "verilog": "module activation_hysteresis_settler #(\n    parameter integer WORD_W = 128,\n    parameter integer BAND_BITS = 4\n) (\n    input  wire                  clk,\n    input  wire                  i_ce,\n    input  wire                  in_valid,\n    output wire                  in_ready,\n    input  wire [WORD_W-1:0]     in_sample,\n    input  wire [WORD_W-1:0]     in_band_base,\n    output wire [WORD_W-1:0]     result_word,\n    output wire                  result_high,\n    output reg                   result_valid,\n    output reg                   deadline_expired\n);\n    // Supported parameter range: 1 <= BAND_BITS <= WORD_W.\n    localparam [WORD_W-1:0] WORD_ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] BAND_MASK =\n        {{(WORD_W-BAND_BITS){1'b0}}, {BAND_BITS{1'b1}}};\n\n    typedef enum logic [0:0] {\n        IDLE   = 1'b0,\n        SETTLE = 1'b1\n    } state_t;\n\n    state_t state;\n    reg [WORD_W-1:0] sample_q;\n    reg [WORD_W-1:0] fall_threshold;\n    reg [WORD_W-1:0] rise_threshold;\n    reg                  level_q;\n    reg [1:0]            deadline;\n    reg                  history_valid;\n\n    wire would_toggle;\n    assign would_toggle =\n        ((!level_q) && (sample_q >= rise_threshold)) ||\n        (level_q && (sample_q <= fall_threshold));\n\n    assign in_ready    = i_ce && (state == IDLE);\n    assign result_word = sample_q;\n    assign result_high = level_q;\n\n    // The input is backpressured while a sample is being settled.\n    // Results are an unbackpressured, sticky status interface: valid\n    // and its data remain available until the next accepted request.\n    initial begin\n        state            = IDLE;\n        sample_q         = WORD_ZERO;\n        fall_threshold   = WORD_ZERO;\n        rise_threshold   = BAND_MASK;\n        level_q          = 1'b0;\n        deadline         = 2'd0;\n        result_valid     = 1'b0;\n        deadline_expired = 1'b0;\n        history_valid    = 1'b0;\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            // History qualification only, not request-dependent arming.\n            history_valid <= 1'b1;\n            case (state)\n                IDLE: begin\n                    if (in_valid && in_ready) begin\n                        sample_q         <= in_sample;\n                        fall_threshold   <= in_band_base & ~BAND_MASK;\n                        rise_threshold   <= in_band_base | BAND_MASK;\n                        deadline         <= 2'd2;\n                        deadline_expired <= 1'b0;\n                        result_valid     <= 1'b0;\n                        state            <= SETTLE;\n                    end\n                end\n\n                SETTLE: begin\n                    // Reevaluate the registered hysteresis level until\n                    // it is a fixed point for the captured activation.\n                    // Ordered thresholds permit at most one toggle,\n                    // followed by one confirmation cycle.\n                    if (would_toggle) begin\n                        level_q <= ~level_q;\n                        if (deadline != 2'd0)\n                            deadline <= deadline - 2'd1;\n                        deadline_expired <= (deadline <= 2'd1);\n                    end else begin\n                        state            <= IDLE;\n                        deadline         <= 2'd0;\n                        deadline_expired <= 1'b0;\n                        result_valid     <= 1'b1;\n                    end\n                end\n            endcase\n        end\n        // i_ce low freezes every register. Once enabled, an accepted\n        // request completes within two enabled cycles without more input.\n    end\n\n    // While the request remains outstanding, expiration must not change.\n    // Since expiration starts clear, this forbids exhausting its budget\n    // before completion. The check applies globally after history exists.\n    always @(posedge clk) begin\n        if (history_valid && (state == SETTLE) && $stable(state))\n            assert ($stable(deadline_expired));\n    end\nendmodule"
+ },
+ "closest_logic": [
+  {
+   "id": "2027-01-01_run1_d1_011",
+   "verilog": "module i2c_arbitration_monitor #(\nparameter integer POSITION_WIDTH = 32,\nparameter integer DEPTH = 6\n) (\n    input  wire                      clk,\n    input  wire                      i_ce,\n    input  wire                      sample_valid,\n    output wire                      sample_ready,\n    input  wire                      sda_driven,\n    input  wire                      sda_sampled,\n\n    output wire                      observation_valid,\n    input  wire                      observation_ready,\n    output wire                      observation_driven,\n    output wire                      observation_sampled,\n    output wire [POSITION_WIDTH-1:0] observation_bit_position,\n\n    output reg                       last_driven_bit,\n    output reg                       last_sampled_bit,\n    output reg                       arbitration_lost,\n    output reg [POSITION_WIDTH-1:0]   bit_position,\noutput reg [POSITION_WIDTH-1:0]   loss_bit_position,\noutput wire [$clog2(DEPTH+1)-1:0] buffered_observations\n);\n    localparam [POSITION_WIDTH-1:0] POSITION_ONE =\n        {{(POSITION_WIDTH-1){1'b0}}, 1'b1};\n\n    reg contending;\n    reg past_valid;\nlocalparam integer INDEX_WIDTH = $clog2(DEPTH);\nreg [INDEX_WIDTH:0] read_pointer, write_pointer;\nreg [POSITION_WIDTH-1:0] position_fifo [0:DEPTH-1];\nreg driven_fifo [0:DEPTH-1], sampled_fifo [0:DEPTH-1];\nreg contending_fifo [0:DEPTH-1];\nreg issue_contending;\nwire [INDEX_WIDTH-1:0] read_index = read_pointer[INDEX_WIDTH-1:0];\nwire [INDEX_WIDTH-1:0] write_index = write_pointer[INDEX_WIDTH-1:0];\nwire queue_empty = (read_pointer == write_pointer);\nwire queue_full = (read_index == write_index) && (read_pointer[INDEX_WIDTH] != write_pointer[INDEX_WIDTH]);\nwire [INDEX_WIDTH:0] queue_count = (write_pointer[INDEX_WIDTH] == read_pointer[INDEX_WIDTH])\n    ? ({1'b0, write_index} - {1'b0, read_index})\n    : (DEPTH + {1'b0, write_index} - {1'b0, read_index});\ninteger slot;\n\n// Buffer observations independently of reporting backpressure.\n// Contention snapshots preserve sample order through retirement.\nassign observation_valid        = i_ce && !queue_empty;\nassign sample_ready             = i_ce && (!queue_full || observation_ready);\nassign observation_driven       = driven_fifo[read_index];\nassign observation_sampled      = sampled_fifo[read_index];\nassign observation_bit_position = position_fifo[read_index];\nassign buffered_observations    = queue_count;\n\n    wire take_sample = sample_valid && sample_ready;\nwire retire_sample = observation_valid && observation_ready;\n\n    initial begin\nread_pointer = {(INDEX_WIDTH+1){1'b0}};\nwrite_pointer = {(INDEX_WIDTH+1){1'b0}};\nissue_contending = 1'b1;\nfor (slot = 0; slot < DEPTH; slot = slot + 1) begin\n    position_fifo[slot] = {POSITION_WIDTH{1'b0}};\n    driven_fifo[slot] = 1'b1;\n    sampled_fifo[slot] = 1'b1;\n    contending_fifo[slot] = 1'b1;\nend\n        contending        = 1'b1;\n        past_valid        = 1'b0;\n        last_driven_bit   = 1'b1;\n        last_sampled_bit  = 1'b1;\n        arbitration_lost  = 1'b0;\n        bit_position      = {POSITION_WIDTH{1'b0}};\n        loss_bit_position = {POSITION_WIDTH{1'b0}};\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            past_valid <= 1'b1;\n            if (take_sample) begin\nposition_fifo[write_index] <= bit_position;\ndriven_fifo[write_index] <= sda_driven;\nsampled_fifo[write_index] <= sda_sampled;\ncontending_fifo[write_index] <= issue_contending;\nissue_contending <= issue_contending && !(sda_driven && !sda_sampled);\nwrite_pointer <= (write_index == DEPTH-1)\n    ? {!write_pointer[INDEX_WIDTH], {INDEX_WIDTH{1'b0}}} : write_pointer + 1'b1;\n                bit_position     <= bit_position + POSITION_ONE;\nend\nif (retire_sample) begin\n    read_pointer <= (read_index == DEPTH-1)\n        ? {!read_pointer[INDEX_WIDTH], {INDEX_WIDTH{1'b0}}} : read_pointer + 1'b1;\n    last_driven_bit <= driven_fifo[read_index];\n    last_sampled_bit <= sampled_fifo[read_index];\n\n                // Record only the first arbitration loss. Losing stops\n                // contention tracking, not acceptance or forwarding.\nif (contending_fifo[read_index] && driven_fifo[read_index] && !sampled_fifo[read_index]) begin\n                    arbitration_lost  <= 1'b1;\nloss_bit_position <= position_fifo[read_index];\n                    contending        <= 1'b0;\n                end\n            end\n        end\n    end\n\n    always @(posedge clk) begin\n        if (past_valid && $stable(arbitration_lost))\n            assert ($stable(loss_bit_position));\n    end\nendmodule\n",
+   "top_module": "i2c_arbitration_monitor"
+  },
+  {
+   "id": "2027-01-01_run3_d0_012",
+   "verilog": "module activation_hysteresis_settler #(\n    parameter integer WORD_W = 128,\n    parameter integer BAND_BITS = 4\n) (\n    input  wire                  clk,\n    input  wire                  i_ce,\n    input  wire                  in_valid,\n    output wire                  in_ready,\n    input  wire [WORD_W-1:0]     in_sample,\n    input  wire [WORD_W-1:0]     in_band_base,\n    output wire [WORD_W-1:0]     result_word,\n    output wire                  result_high,\n    output reg                   result_valid,\n    output reg                   deadline_expired\n);\n    // Supported parameter range: 1 <= BAND_BITS <= WORD_W.\n    localparam [WORD_W-1:0] WORD_ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] BAND_MASK =\n        {{(WORD_W-BAND_BITS){1'b0}}, {BAND_BITS{1'b1}}};\n\n    typedef enum logic [0:0] {\n        IDLE   = 1'b0,\n        SETTLE = 1'b1\n    } state_t;\n\n    state_t state;\n    reg [WORD_W-1:0] sample_q;\n    reg [WORD_W-1:0] fall_threshold;\n    reg [WORD_W-1:0] rise_threshold;\n    reg                  level_q;\n    reg [1:0]            deadline;\n    reg                  history_valid;\n\n    wire would_toggle;\n    assign would_toggle =\n        ((!level_q) && (sample_q >= rise_threshold)) ||\n        (level_q && (sample_q <= fall_threshold));\n\n    assign in_ready    = i_ce && (state == IDLE);\n    assign result_word = sample_q;\n    assign result_high = level_q;\n\n    // The input is backpressured while a sample is being settled.\n    // Results are an unbackpressured, sticky status interface: valid\n    // and its data remain available until the next accepted request.\n    initial begin\n        state            = IDLE;\n        sample_q         = WORD_ZERO;\n        fall_threshold   = WORD_ZERO;\n        rise_threshold   = BAND_MASK;\n        level_q          = 1'b0;\n        deadline         = 2'd0;\n        result_valid     = 1'b0;\n        deadline_expired = 1'b0;\n        history_valid    = 1'b0;\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            // History qualification only, not request-dependent arming.\n            history_valid <= 1'b1;\n            case (state)\n                IDLE: begin\n                    if (in_valid && in_ready) begin\n                        sample_q         <= in_sample;\n                        fall_threshold   <= in_band_base & ~BAND_MASK;\n                        rise_threshold   <= in_band_base | BAND_MASK;\n                        deadline         <= 2'd2;\n                        deadline_expired <= 1'b0;\n                        result_valid     <= 1'b0;\n                        state            <= SETTLE;\n                    end\n                end\n\n                SETTLE: begin\n                    // Reevaluate the registered hysteresis level until\n                    // it is a fixed point for the captured activation.\n                    // Ordered thresholds permit at most one toggle,\n                    // followed by one confirmation cycle.\n                    if (would_toggle) begin\n                        level_q <= ~level_q;\n                        if (deadline != 2'd0)\n                            deadline <= deadline - 2'd1;\n                        deadline_expired <= (deadline <= 2'd1);\n                    end else begin\n                        state            <= IDLE;\n                        deadline         <= 2'd0;\n                        deadline_expired <= 1'b0;\n                        result_valid     <= 1'b1;\n                    end\n                end\n            endcase\n        end\n        // i_ce low freezes every register. Once enabled, an accepted\n        // request completes within two enabled cycles without more input.\n    end\n\n    // While the request remains outstanding, expiration must not change.\n    // Since expiration starts clear, this forbids exhausting its budget\n    // before completion. The check applies globally after history exists.\n    always @(posedge clk) begin\n        if (history_valid && (state == SETTLE) && $stable(state))\n            assert ($stable(deadline_expired));\n    end\nendmodule",
+   "top_module": "activation_hysteresis_settler"
+  }
+ ]
+}

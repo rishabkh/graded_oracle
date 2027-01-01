@@ -1,0 +1,579 @@
+{
+ "row": {
+  "id": "2027-01-01_run3_d1_017",
+  "generation": 1,
+  "parent": "2027-01-01_run3_d0_022",
+  "parent2": null,
+  "source_extension_id": "2027-01-01_04h44m44s_t011",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "added": "A four-entry query_snapshot_queue captures match masks, FIFO heads, and search budgets when external queries are accepted. Its read/write pointers and occupancy drive query_ready and select the snapshot loaded into pending_mask, query_head, deadline, and state.",
+  "content_hash": "3499efa4b8a526afc8698aa40adba6b9e89f652b98aa67cf43b2450016d35602",
+  "top_module": "packet_search_fifo",
+  "clock": "clk",
+  "antecedents": [
+   "past_valid",
+   "window",
+   "$rose(deadline_expired)"
+  ],
+  "sanity_covers": [
+   "window && (state == SCAN) && (deadline == 16'd2) && (pending_count == 16'd2)",
+   "window && (state == DONE) && (deadline == 16'd0)",
+   "!window && (state == IDLE)"
+  ],
+  "verilog": "module query_snapshot_queue #(\n    parameter integer ENTRIES = 4,\n    parameter integer SLOTS = 16,\n    parameter integer POSITION_W = 16\n) (\n    input wire clk, ce,\n    input wire request_valid,\n    output wire request_ready,\n    input wire [SLOTS-1:0] request_mask,\n    input wire [POSITION_W-1:0] request_head,\n    input wire [POSITION_W-1:0] request_budget,\n    output wire front_valid,\n    output wire [SLOTS-1:0] front_mask,\n    output wire [POSITION_W-1:0] front_head,\n    output wire [POSITION_W-1:0] front_budget,\n    input wire retire,\n    input wire response,\n    output reg [$clog2(SLOTS+1)-1:0] issued,\n    output reg [$clog2(ENTRIES+1)-1:0] used,\n    output reg [$clog2(ENTRIES)-1:0] rd, wr,\n    output wire [ENTRIES*SLOTS-1:0] masks_flat,\n    output wire [ENTRIES*$clog2(SLOTS+1)-1:0] budgets_flat\n);\n    localparam integer PTR_W = $clog2(ENTRIES);\n    localparam integer HEAD_W = $clog2(SLOTS);\n    localparam integer BUDGET_W = $clog2(SLOTS+1);\n    reg [SLOTS-1:0] masks [0:ENTRIES-1];\n    reg [HEAD_W-1:0] heads [0:ENTRIES-1];\n    reg [BUDGET_W-1:0] budgets [0:ENTRIES-1];\n\n    assign front_valid = (used != 0);\n    wire pop = ce && retire && front_valid;\n    assign request_ready = ce && ((used < ENTRIES) || pop);\n    wire push = request_valid && request_ready;\n    assign front_mask = masks[rd];\n    assign front_head = heads[rd];\n    assign front_budget = budgets[rd];\n\n    genvar slot;\n    generate\n        for (slot = 0; slot < ENTRIES; slot = slot + 1) begin : observation\n            assign masks_flat[slot*SLOTS +: SLOTS] = masks[slot];\n            assign budgets_flat[slot*BUDGET_W +: BUDGET_W] = budgets[slot];\n        end\n    endgenerate\n\n    integer entry;\n    initial begin\n        rd = 0;\n        wr = 0;\n        used = 0;\n        issued = 0;\n        for (entry = 0; entry < ENTRIES; entry = entry + 1) begin\n            masks[entry] = {SLOTS{1'b0}};\n            heads[entry] = {HEAD_W{1'b0}};\n            budgets[entry] = {BUDGET_W{1'b0}};\n        end\n    end\n\n    always @(posedge clk) begin\n        if (ce) begin\n            if (push) begin\n                masks[wr] <= request_mask;\n                heads[wr] <= request_head[HEAD_W-1:0];\n                budgets[wr] <= request_budget[BUDGET_W-1:0];\n                wr <= (wr == ENTRIES-1) ? {PTR_W{1'b0}} : wr + 1'b1;\n            end\n            if (pop) begin\n                rd <= (rd == ENTRIES-1) ? {PTR_W{1'b0}} : rd + 1'b1;\n                issued <= {BUDGET_W{1'b0}};\n            end else if (response && front_valid)\n                issued <= issued + 1'b1;\n            case ({push, pop})\n                2'b10: used <= used + 1'b1;\n                2'b01: used <= used - 1'b1;\n                default: used <= used;\n            endcase\n        end\n    end\nendmodule\n\nmodule packet_search_fifo #(\n    parameter integer DATA_W  = 16,\n    parameter integer COUNT_W = 16,\nparameter integer DEPTH   = 16,\nparameter integer SNAPSHOT_ENTRIES = 4\n) (\n    input  wire                   clk,\n    input  wire                   ce,\n    input  wire                   scope_begin,\n    input  wire                   scope_end,\n\n    input  wire                   in_valid,\n    output wire                   in_ready,\n    input  wire [DATA_W-1:0]      in_data,\n    output wire                   out_valid,\n    input  wire                   out_ready,\n    output wire [DATA_W-1:0]      out_data,\n\n    input  wire                   query_valid,\n    output wire                   query_ready,\n    input  wire [DATA_W-1:0]      query_key,\n    output wire                   hit_valid,\n    output wire [COUNT_W-1:0]     hit_position,\noutput wire                   query_done,\noutput wire [$clog2(SNAPSHOT_ENTRIES+1)-1:0] query_backlog,\noutput wire [$clog2(DEPTH+1)-1:0] query_emitted,\noutput wire [COUNT_W-1:0]     query_budget\n);\n    localparam [COUNT_W-1:0] ZERO = {COUNT_W{1'b0}};\n    localparam [COUNT_W-1:0] ONE = {{(COUNT_W-1){1'b0}}, 1'b1};\n    localparam [COUNT_W-1:0] DEPTH_COUNT = DEPTH;\n    localparam [COUNT_W-1:0] LAST_SLOT = DEPTH_COUNT - ONE;\n    localparam [COUNT_W:0] DEPTH_EXT = {1'b0, DEPTH_COUNT};\n    localparam [DATA_W-1:0] DATA_ZERO = {DATA_W{1'b0}};\n\n    typedef enum logic [1:0] {\n        IDLE = 2'b00,\n        SCAN = 2'b01,\n        DONE = 2'b10\n    } state_t;\n    state_t state;\n\n    reg [DATA_W-1:0] words [0:DEPTH-1];\n    reg [DEPTH-1:0] slot_valid;\n    reg [COUNT_W-1:0] head;\n    reg [COUNT_W-1:0] tail;\n    reg [COUNT_W-1:0] fifo_count;\n\n    reg [DEPTH-1:0] pending_mask;\n    reg [COUNT_W-1:0] query_head;\n    reg [COUNT_W-1:0] deadline;\n    reg window;\n    reg past_valid;\n\n    localparam integer SNAP_PTR_W = $clog2(SNAPSHOT_ENTRIES);\n    localparam integer SNAP_BUDGET_W = $clog2(DEPTH+1);\n    wire [SNAP_PTR_W-1:0] snapshot_rd, snapshot_wr;\n    wire snapshot_valid;\n    wire [DEPTH-1:0] snapshot_mask;\n    wire [COUNT_W-1:0] snapshot_head;\n    wire [SNAPSHOT_ENTRIES*DEPTH-1:0] snapshot_masks_flat;\n    wire [SNAPSHOT_ENTRIES*SNAP_BUDGET_W-1:0] snapshot_budgets_flat;\n    wire [DEPTH-1:0] snapshot_masks [0:SNAPSHOT_ENTRIES-1];\n    wire [SNAP_BUDGET_W-1:0] snapshot_budgets [0:SNAPSHOT_ENTRIES-1];\n    wire [SNAP_BUDGET_W-1:0] snapshot_weight [0:SNAPSHOT_ENTRIES-1];\n\n    // All transfers use the common enable. Deasserting ce freezes every\n    // register; it also prevents either input interface accepting a request.\n    assign in_ready = ce && (fifo_count < DEPTH_COUNT);\n    assign out_valid = ce && (fifo_count != ZERO);\n    assign out_data = words[head];\n    wire enqueue = in_valid && in_ready;\n    wire dequeue = out_valid && out_ready;\n\n    wire accept_query = ce && (state == IDLE) && snapshot_valid;\n\n    // Search results are an always-accepted stream on enabled cycles.\n    // Positions are offsets from the head at query acceptance, not from\n    // the potentially changing live FIFO head. Physical slots are visited\n    // in priority order; ordinary packet dequeue remains FIFO ordered.\n    assign hit_valid = ce && (state == SCAN);\n    assign query_done = (state == DONE);\n\n    wire [DEPTH-1:0] candidate_mask;\n    wire [DEPTH-1:0] expected_valid;\n    wire [COUNT_W-1:0] valid_sum [0:DEPTH];\n    wire [COUNT_W-1:0] pending_sum [0:DEPTH];\n    wire [COUNT_W-1:0] valid_count = valid_sum[DEPTH];\n    wire [COUNT_W-1:0] pending_count = pending_sum[DEPTH];\n    assign valid_sum[0] = ZERO;\n    assign pending_sum[0] = ZERO;\n\n    wire [COUNT_W:0] tail_sum = {1'b0, head} + {1'b0, fifo_count};\n    wire [COUNT_W:0] wrapped_tail =\n        (tail_sum >= DEPTH_EXT) ? tail_sum - DEPTH_EXT : tail_sum;\n    wire [COUNT_W-1:0] expected_tail = wrapped_tail[COUNT_W-1:0];\n\n    genvar g;\n    generate\n        for (g = 0; g < DEPTH; g = g + 1) begin : slots\n            localparam [COUNT_W:0] SLOT_NUMBER = g;\n            wire [COUNT_W:0] distance_from_head =\n                (SLOT_NUMBER >= {1'b0, head})\n                ? SLOT_NUMBER - {1'b0, head}\n                : SLOT_NUMBER + DEPTH_EXT - {1'b0, head};\n\n            assign expected_valid[g] =\n                distance_from_head < {1'b0, fifo_count};\n            assign candidate_mask[g] =\n                slot_valid[g] && (words[g] == query_key);\n            assign valid_sum[g+1] = valid_sum[g] +\n                {{(COUNT_W-1){1'b0}}, slot_valid[g]};\n            assign pending_sum[g+1] = pending_sum[g] +\n                {{(COUNT_W-1){1'b0}}, pending_mask[g]};\n        end\n    endgenerate\n\n    function automatic [SNAP_BUDGET_W-1:0] snapshot_weight_of;\n        input [DEPTH-1:0] bits;\n        integer bit_number;\n        begin\n            snapshot_weight_of = {SNAP_BUDGET_W{1'b0}};\n            for (bit_number = 0; bit_number < DEPTH; bit_number = bit_number + 1)\n                snapshot_weight_of = snapshot_weight_of + bits[bit_number];\n        end\n    endfunction\n\n    genvar snapshot_index;\n    generate\n        for (snapshot_index = 0; snapshot_index < SNAPSHOT_ENTRIES;\n             snapshot_index = snapshot_index + 1) begin : snapshot_observation\n            assign snapshot_masks[snapshot_index] =\n                snapshot_masks_flat[snapshot_index*DEPTH +: DEPTH];\n            assign snapshot_budgets[snapshot_index] =\n                snapshot_budgets_flat[snapshot_index*SNAP_BUDGET_W +: SNAP_BUDGET_W];\n            assign snapshot_weight[snapshot_index] =\n                snapshot_weight_of(snapshot_masks[snapshot_index]);\n        end\n    endgenerate\n\n    query_snapshot_queue #(\n        .ENTRIES(SNAPSHOT_ENTRIES),\n        .SLOTS(DEPTH),\n        .POSITION_W(COUNT_W)\n    ) query_snapshots (\n        .clk(clk), .ce(ce),\n        .request_valid(query_valid), .request_ready(query_ready),\n        .request_mask(candidate_mask),\n        .request_head(head), .request_budget(fifo_count),\n        .front_valid(snapshot_valid), .front_mask(snapshot_mask),\n        .front_head(snapshot_head), .front_budget(query_budget),\n        .retire(query_done), .response(hit_valid),\n        .issued(query_emitted), .used(query_backlog),\n        .rd(snapshot_rd), .wr(snapshot_wr),\n        .masks_flat(snapshot_masks_flat),\n        .budgets_flat(snapshot_budgets_flat)\n    );\n\n    reg [DEPTH-1:0] selected_onehot;\n    reg [COUNT_W-1:0] selected_slot;\n    reg selected_found;\n    always @(*) begin\n        selected_onehot = {DEPTH{1'b0}};\n        selected_slot = ZERO;\n        selected_found = 1'b0;\n        for (integer j = 0; j < DEPTH; j = j + 1) begin\n            if (!selected_found && pending_mask[j]) begin\n                selected_onehot[j] = 1'b1;\n                selected_slot = j;\n                selected_found = 1'b1;\n            end\n        end\n    end\n\n    assign hit_position = (selected_slot >= query_head)\n        ? selected_slot - query_head\n        : (DEPTH_COUNT - query_head) + selected_slot;\n\n    wire [DEPTH-1:0] pending_after = pending_mask & ~selected_onehot;\n    wire deadline_expired = (deadline == ZERO);\n\n    initial begin\n        state = IDLE;\n        slot_valid = {DEPTH{1'b0}};\n        head = ZERO;\n        tail = ZERO;\n        fifo_count = ZERO;\n        pending_mask = {DEPTH{1'b0}};\n        query_head = ZERO;\n        deadline = ZERO;\n        window = 1'b0;\n        past_valid = 1'b0;\n        for (integer k = 0; k < DEPTH; k = k + 1)\n            words[k] = DATA_ZERO;\n    end\n\n    always @(posedge clk) begin\n        if (ce) begin\n            past_valid <= 1'b1;\n\n            // Repeated between-scope windows; closing wins if both occur.\n            if (scope_end)\n                window <= 1'b0;\n            else if (scope_begin)\n                window <= 1'b1;\n\n            if (enqueue) begin\n                words[tail] <= in_data;\n                slot_valid[tail] <= 1'b1;\n                tail <= (tail == LAST_SLOT) ? ZERO : tail + ONE;\n            end\n            if (dequeue) begin\n                slot_valid[head] <= 1'b0;\n                head <= (head == LAST_SLOT) ? ZERO : head + ONE;\n            end\n            case ({enqueue, dequeue})\n                2'b10: fifo_count <= fifo_count + ONE;\n                2'b01: fifo_count <= fifo_count - ONE;\n                default: fifo_count <= fifo_count;\n            endcase\n\n            // Start the oldest captured query. Its FIFO view was sampled\n            // at ingress, independently of scanner load and later traffic.\n            case (state)\n                IDLE: begin\n                    if (accept_query) begin\n                        pending_mask <= snapshot_mask;\n                        query_head <= snapshot_head;\n                        deadline <= query_budget;\n                        if (snapshot_mask == {DEPTH{1'b0}})\n                            state <= DONE;\n                        else\n                            state <= SCAN;\n                    end\n                end\n                SCAN: begin\n                    // No further query input or receiver readiness is\n                    // needed: emit one captured match per enabled cycle.\n                    pending_mask <= pending_after;\n                    deadline <= query_budget - query_emitted - ONE;\n                    if (pending_after == {DEPTH{1'b0}})\n                        state <= DONE;\n                end\n                DONE: begin\n                    state <= IDLE;\n                end\n                default: begin\n                    state <= IDLE;\n                    pending_mask <= {DEPTH{1'b0}};\n                end\n            endcase\n        end\n    end\n\n    // Bounded response inside the latched scope: when the countdown\n    // expires, the accepted query must no longer be outstanding.\n    always @(posedge clk)\n        if (past_valid && window && $rose(deadline_expired))\n            assert (state != SCAN);\nendmodule",
+  "property": [
+   "state != SCAN"
+  ],
+  "invariants": [
+   "fifo_count <= DEPTH_COUNT",
+   "head < DEPTH_COUNT",
+   "tail < DEPTH_COUNT",
+   "tail == expected_tail",
+   "slot_valid == expected_valid",
+   "valid_count == fifo_count",
+   "(state == IDLE) || (state == SCAN) || (state == DONE)",
+   "query_head < DEPTH_COUNT",
+   "deadline <= DEPTH_COUNT",
+   "(state != SCAN) || (pending_mask != {DEPTH{1'b0}})",
+   "(state == SCAN) || (pending_mask == {DEPTH{1'b0}})",
+   "(state != SCAN) || (pending_count <= deadline)",
+   "query_backlog <= SNAPSHOT_ENTRIES",
+   "snapshot_wr == ((snapshot_rd + query_backlog) % SNAPSHOT_ENTRIES)",
+   "(state == IDLE) || (query_backlog != 0)",
+   "(state != IDLE) || (query_emitted == 0)",
+   "query_emitted <= DEPTH_COUNT",
+   "snapshot_budgets[0] <= DEPTH_COUNT",
+   "snapshot_budgets[1] <= DEPTH_COUNT",
+   "snapshot_budgets[2] <= DEPTH_COUNT",
+   "snapshot_budgets[3] <= DEPTH_COUNT",
+   "snapshot_weight[0] <= snapshot_budgets[0]",
+   "snapshot_weight[1] <= snapshot_budgets[1]",
+   "snapshot_weight[2] <= snapshot_budgets[2]",
+   "snapshot_weight[3] <= snapshot_budgets[3]",
+   "(state != SCAN) || (({1'b0, deadline} + query_emitted) == {1'b0, query_budget})"
+  ],
+  "metrics": {
+   "state_bits": 469,
+   "coi_ratio": 0.103,
+   "pdr_wall_s": null,
+   "engine_alone": "not_tried",
+   "without_main_s": 901.4888121980002,
+   "clause_count": 26,
+   "invariant_templates": [
+    "id <= id",
+    "id < id",
+    "id < id",
+    "id == id",
+    "id == id",
+    "id == id",
+    "( id == id ) || ( id == id ) || ( id == id )",
+    "id < id",
+    "id <= id",
+    "( id != id ) || ( id != { id { N } } )",
+    "( id == id ) || ( id == { id { N } } )",
+    "( id != id ) || ( id <= id )",
+    "id <= id",
+    "id == ( ( id + id ) % id )",
+    "( id == id ) || ( id != N )",
+    "( id != id ) || ( id == N )",
+    "id <= id",
+    "id [ N ] <= id",
+    "id [ N ] <= id",
+    "id [ N ] <= id",
+    "id [ N ] <= id",
+    "id [ N ] <= id [ N ]",
+    "id [ N ] <= id [ N ]",
+    "id [ N ] <= id [ N ]",
+    "id [ N ] <= id [ N ]",
+    "( id != id ) || ( ( id + id ) == id )"
+   ]
+  },
+  "invariants_compact": [
+   "fifo_count <= DEPTH_COUNT",
+   "head < DEPTH_COUNT",
+   "tail < DEPTH_COUNT",
+   "tail == expected_tail",
+   "slot_valid == expected_valid",
+   "valid_count == fifo_count",
+   "(state == IDLE) || (state == SCAN) || (state == DONE)",
+   "query_head < DEPTH_COUNT",
+   "deadline <= DEPTH_COUNT",
+   "(state != SCAN) || (pending_mask != {DEPTH{1'b0}})",
+   "(state == SCAN) || (pending_mask == {DEPTH{1'b0}})",
+   "(state != SCAN) || (pending_count <= deadline)",
+   "query_backlog <= SNAPSHOT_ENTRIES",
+   "snapshot_wr == ((snapshot_rd + query_backlog) % SNAPSHOT_ENTRIES)",
+   "(state == IDLE) || (query_backlog != 0)",
+   "(state != IDLE) || (query_emitted == 0)",
+   "query_emitted <= DEPTH_COUNT",
+   "forall k in 0..3: snapshot_budgets[k] <= DEPTH_COUNT",
+   "forall k in 0..3: snapshot_weight[k] <= snapshot_budgets[k]",
+   "(state != SCAN) || (({1'b0, deadline} + query_emitted) == {1'b0, query_budget})"
+  ]
+ },
+ "record": {
+  "extension_id": "2027-01-01_04h44m44s_t011",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "k": 1,
+  "parent_id": "2027-01-01_run3_d0_022",
+  "parent2_id": null,
+  "batch_task": 11,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "d0d9fa1ec094",
+  "usage": {
+   "input": 11584,
+   "output": 12848
+  },
+  "new_state": "A four-entry query_snapshot_queue captures match masks, FIFO heads, and search budgets when external queries are accepted. Its read/write pointers and occupancy drive query_ready and select the snapshot loaded into pending_mask, query_head, deadline, and state. The oldest entry remains resident throughout scanning. A separate issued counter records emitted matches; deadline updates use the captured budget minus issued progress. query_backlog, query_emitted, and query_budget expose queue status. Snapshot memories needed by facts are exported from the subunit to top-level wires.",
+  "coupling": "While scanning the oldest queued snapshot, its captured budget must equal deadline plus the number of matches already emitted, and that snapshot must remain resident until query completion.",
+  "induction_gap": "At the default sizes, set state=SCAN, pending_mask=16'h0003, deadline=2, query_head=0, past_valid=1, and window=1. Let the live FIFO be empty with head=tail=fifo_count=0 and slot_valid=0. Set query_backlog=1, snapshot_rd=0, snapshot_wr=1, snapshot_masks[0]=16'h0003, snapshot_budgets[0]=2, the stored snapshot head to zero, and query_emitted=1; initialize the other snapshot entries to zero. This satisfies every parent invariant, the snapshot weight bounds, and queue accounting, but deadline+query_emitted does not equal query_budget. Holding ce=0 preserves this state indefinitely with deadline_expired false. One enabled transition emits one match, leaves one pending match and state=SCAN, but computes deadline=2-1-1=0. The following assertion sample observes the rising deadline_expired and fails.",
+  "why_parent_insufficient": "Every parent clause permits the described state: FIFO accounting is valid, the scanner has two pending matches and deadline two, and all state/range conditions hold. None relates deadline to the queued snapshot's budget or emitted-match count. The new deadline update therefore need not decrement the old deadline unless the additional coupling invariant holds.",
+  "patch": "+ module query_snapshot_queue #(\n+     parameter integer ENTRIES = 4,\n+     parameter integer SLOTS = 16,\n+     parameter integer POSITION_W = 16\n+ ) (\n+     input wire clk, ce,\n+     input wire request_valid,\n+     output wire request_ready,\n+     input wire [SLOTS-1:0] request_mask,\n+     input wire [POSITION_W-1:0] request_head,\n+     input wire [POSITION_W-1:0] request_budget,\n+     output wire front_valid,\n+     output wire [SLOTS-1:0] front_mask,\n+     output wire [POSITION_W-1:0] front_head,\n+     output wire [POSITION_W-1:0] front_budget,\n+     input wire retire,\n+     input wire response,\n+     output reg [$clog2(SLOTS+1)-1:0] issued,\n+     output reg [$clog2(ENTRIES+1)-1:0] used,\n+     output reg [$clog2(ENTRIES)-1:0] rd, wr,\n+     output wire [ENTRIES*SLOTS-1:0] masks_flat,\n+     output wire [ENTRIES*$clog2(SLOTS+1)-1:0] budgets_flat\n+ );\n+     localparam integer PTR_W = $clog2(ENTRIES);\n+     localparam integer HEAD_W = $clog2(SLOTS);\n+     localparam integer BUDGET_W = $clog2(SLOTS+1);\n+     reg [SLOTS-1:0] masks [0:ENTRIES-1];\n+     reg [HEAD_W-1:0] heads [0:ENTRIES-1];\n+     reg [BUDGET_W-1:0] budgets [0:ENTRIES-1];\n+\n+     assign front_valid = (used != 0);\n+     wire pop = ce && retire && front_valid;\n+     assign request_ready = ce && ((used < ENTRIES) || pop);\n+     wire push = request_valid && request_ready;\n+     assign front_mask = masks[rd];\n+     assign front_head = heads[rd];\n+     assign front_budget = budgets[rd];\n+\n+     genvar slot;\n+     generate\n+         for (slot = 0; slot < ENTRIES; slot = slot + 1) begin : observation\n+             assign masks_flat[slot*SLOTS +: SLOTS] = masks[slot];\n+             assign budgets_flat[slot*BUDGET_W +: BUDGET_W] = budgets[slot];\n+         end\n+     endgenerate\n+\n+     integer entry;\n+     initial begin\n+         rd = 0;\n+         wr = 0;\n+         used = 0;\n+         issued = 0;\n+         for (entry = 0; entry < ENTRIES; entry = entry + 1) begin\n+             masks[entry] = {SLOTS{1'b0}};\n+             heads[entry] = {HEAD_W{1'b0}};\n+             budgets[entry] = {BUDGET_W{1'b0}};\n+         end\n+     end\n+\n+     always @(posedge clk) begin\n+         if (ce) begin\n+             if (push) begin\n+                 masks[wr] <= request_mask;\n+                 heads[wr] <= request_head[HEAD_W-1:0];\n+                 budgets[wr] <= request_budget[BUDGET_W-1:0];\n+                 wr <= (wr == ENTRIES-1) ? {PTR_W{1'b0}} : wr + 1'b1;\n+             end\n+             if (pop) begin\n+                 rd <= (rd == ENTRIES-1) ? {PTR_W{1'b0}} : rd + 1'b1;\n+                 issued <= {BUDGET_W{1'b0}};\n+             end else if (response && front_valid)\n+                 issued <= issued + 1'b1;\n+             case ({push, pop})\n+                 2'b10: used <= used + 1'b1;\n+                 2'b01: used <= used - 1'b1;\n+                 default: used <= used;\n+             endcase\n+         end\n+     end\n+ endmodule\n+\n@@ parameter integer COUNT_W = 16, @@\n- parameter integer DEPTH   = 16\n+ parameter integer DEPTH   = 16,\n+ parameter integer SNAPSHOT_ENTRIES = 4\n@@ output wire [COUNT_W-1:0]     hit_position, @@\n- output wire                   query_done\n+ output wire                   query_done,\n+ output wire [$clog2(SNAPSHOT_ENTRIES+1)-1:0] query_backlog,\n+ output wire [$clog2(DEPTH+1)-1:0] query_emitted,\n+ output wire [COUNT_W-1:0]     query_budget\n@@ reg past_valid; @@\n+\n+     localparam integer SNAP_PTR_W = $clog2(SNAPSHOT_ENTRIES);\n+     localparam integer SNAP_BUDGET_W = $clog2(DEPTH+1);\n+     wire [SNAP_PTR_W-1:0] snapshot_rd, snapshot_wr;\n+     wire snapshot_valid;\n+     wire [DEPTH-1:0] snapshot_mask;\n+     wire [COUNT_W-1:0] snapshot_head;\n+     wire [SNAPSHOT_ENTRIES*DEPTH-1:0] snapshot_masks_flat;\n+     wire [SNAPSHOT_ENTRIES*SNAP_BUDGET_W-1:0] snapshot_budgets_flat;\n+     wire [DEPTH-1:0] snapshot_masks [0:SNAPSHOT_ENTRIES-1];\n+     wire [SNAP_BUDGET_W-1:0] snapshot_budgets [0:SNAPSHOT_ENTRIES-1];\n+     wire [SNAP_BUDGET_W-1:0] snapshot_weight [0:SNAPSHOT_ENTRIES-1];\n@@ wire dequeue = out_valid && out_ready; @@\n- assign query_ready = ce && (state == IDLE);\n- wire accept_query = query_valid && query_ready;\n+     wire accept_query = ce && (state == IDLE) && snapshot_valid;\n@@ endgenerate @@\n+\n+     function automatic [SNAP_BUDGET_W-1:0] snapshot_weight_of;\n+         input [DEPTH-1:0] bits;\n+         integer bit_number;\n+         begin\n+             snapshot_weight_of = {SNAP_BUDGET_W{1'b0}};\n+             for (bit_number = 0; bit_number < DEPTH; bit_number = bit_number + 1)\n+                 snapshot_weight_of = snapshot_weight_of + bits[bit_number];\n+         end\n+     endfunction\n+\n+     genvar snapshot_index;\n+     generate\n+         for (snapshot_index = 0; snapshot_index < SNAPSHOT_ENTRIES;\n+              snapshot_index = snapshot_index + 1) begin : snapshot_observation\n+             assign snapshot_masks[snapshot_index] =\n+                 snapshot_masks_flat[snapshot_index*DEPTH +: DEPTH];\n+             assign snapshot_budgets[snapshot_index] =\n+                 snapshot_budgets_flat[snapshot_index*SNAP_BUDGET_W +: SNAP_BUDGET_W];\n+             assign snapshot_weight[snapshot_index] =\n+                 snapshot_weight_of(snapshot_masks[snapshot_index]);\n+         end\n+     endgenerate\n+\n+     query_snapshot_queue #(\n+         .ENTRIES(SNAPSHOT_ENTRIES),\n+         .SLOTS(DEPTH),\n+         .POSITION_W(COUNT_W)\n+     ) query_snapshots (\n+         .clk(clk), .ce(ce),\n+         .request_valid(query_valid), .request_ready(query_ready),\n+         .request_mask(candidate_mask),\n+         .request_head(head), .request_budget(fifo_count),\n+         .front_valid(snapshot_valid), .front_mask(snapshot_mask),\n+         .front_head(snapshot_head), .front_budget(query_budget),\n+         .retire(query_done), .response(hit_valid),\n+         .issued(query_emitted), .used(query_backlog),\n+         .rd(snapshot_rd), .wr(snapshot_wr),\n+         .masks_flat(snapshot_masks_flat),\n+         .budgets_flat(snapshot_budgets_flat)\n+     );\n@@ default: fifo_count <= fifo_count; @@\n= endcase\n- // Compare every resident word in parallel at acceptance.\n- // The snapshot includes the pre-edge FIFO contents, so a\n- // simultaneous enqueue/dequeue cannot alter this query later.\n+             // Start the oldest captured query. Its FIFO view was sampled\n+             // at ingress, independently of scanner load and later traffic.\n@@ if (accept_query) begin @@\n- pending_mask <= candidate_mask;\n- query_head <= head;\n- deadline <= fifo_count;\n- if (candidate_mask == {DEPTH{1'b0}})\n+                         pending_mask <= snapshot_mask;\n+                         query_head <= snapshot_head;\n+                         deadline <= query_budget;\n+                         if (snapshot_mask == {DEPTH{1'b0}})\n@@ pending_mask <= pending_after; @@\n- deadline <= deadline - ONE;\n+                     deadline <= query_budget - query_emitted - ONE;",
+  "dispositions": [
+   {
+    "reason": "FIFO capacity is unchanged.",
+    "status": "kept",
+    "clause": "fifo_count <= DEPTH_COUNT",
+    "replaced_by": []
+   },
+   {
+    "reason": "FIFO addressing is unchanged.",
+    "status": "kept",
+    "clause": "head < DEPTH_COUNT",
+    "replaced_by": []
+   },
+   {
+    "reason": "FIFO addressing is unchanged.",
+    "status": "kept",
+    "clause": "tail < DEPTH_COUNT",
+    "replaced_by": []
+   },
+   {
+    "reason": "FIFO pointer accounting is unchanged.",
+    "status": "kept",
+    "clause": "tail == expected_tail",
+    "replaced_by": []
+   },
+   {
+    "reason": "FIFO occupancy layout is unchanged.",
+    "status": "kept",
+    "clause": "slot_valid == expected_valid",
+    "replaced_by": []
+   },
+   {
+    "reason": "Snapshot admission still uses the resident FIFO contents.",
+    "status": "kept",
+    "clause": "valid_count == fifo_count",
+    "replaced_by": []
+   },
+   {
+    "reason": "The scanner retains its existing states.",
+    "status": "kept",
+    "clause": "(state == IDLE) || (state == SCAN) || (state == DONE)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Queued snapshots retain a bounded FIFO head.",
+    "status": "kept",
+    "clause": "query_head < DEPTH_COUNT",
+    "replaced_by": []
+   },
+   {
+    "reason": "Captured budgets and remaining deadlines remain bounded by FIFO capacity.",
+    "status": "kept",
+    "clause": "deadline <= DEPTH_COUNT",
+    "replaced_by": []
+   },
+   {
+    "reason": "SCAN still requires at least one remaining match.",
+    "status": "kept",
+    "clause": "(state != SCAN) || (pending_mask != {DEPTH{1'b0}})",
+    "replaced_by": []
+   },
+   {
+    "reason": "The scanner still clears its pending mask before leaving SCAN.",
+    "status": "kept",
+    "clause": "(state == SCAN) || (pending_mask == {DEPTH{1'b0}})",
+    "replaced_by": []
+   },
+   {
+    "reason": "Snapshot weight bounds and the new progress-to-budget coupling preserve the remaining-work bound.",
+    "status": "kept",
+    "clause": "(state != SCAN) || (pending_count <= deadline)",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "ce && query_done",
+    "held": "query_backlog",
+    "inputs": [
+     {
+      "offer": "ce && query_valid",
+      "ready": "query_ready"
+     }
+    ],
+    "flush": "",
+    "name": "queued snapshot queries"
+   }
+  ],
+  "invariants": [
+   "fifo_count <= DEPTH_COUNT",
+   "head < DEPTH_COUNT",
+   "tail < DEPTH_COUNT",
+   "tail == expected_tail",
+   "slot_valid == expected_valid",
+   "valid_count == fifo_count",
+   "(state == IDLE) || (state == SCAN) || (state == DONE)",
+   "query_head < DEPTH_COUNT",
+   "deadline <= DEPTH_COUNT",
+   "(state != SCAN) || (pending_mask != {DEPTH{1'b0}})",
+   "(state == SCAN) || (pending_mask == {DEPTH{1'b0}})",
+   "(state != SCAN) || (pending_count <= deadline)",
+   "query_backlog <= SNAPSHOT_ENTRIES",
+   "snapshot_wr == ((snapshot_rd + query_backlog) % SNAPSHOT_ENTRIES)",
+   "(state == IDLE) || (query_backlog != 0)",
+   "(state != IDLE) || (query_emitted == 0)",
+   "query_emitted <= DEPTH_COUNT",
+   "snapshot_budgets[0] <= DEPTH_COUNT",
+   "snapshot_budgets[1] <= DEPTH_COUNT",
+   "snapshot_budgets[2] <= DEPTH_COUNT",
+   "snapshot_budgets[3] <= DEPTH_COUNT",
+   "snapshot_weight[0] <= snapshot_budgets[0]",
+   "snapshot_weight[1] <= snapshot_budgets[1]",
+   "snapshot_weight[2] <= snapshot_budgets[2]",
+   "snapshot_weight[3] <= snapshot_budgets[3]",
+   "(state != SCAN) || (({1'b0, deadline} + query_emitted) == {1'b0, query_budget})"
+  ],
+  "invariants_compact": [
+   "fifo_count <= DEPTH_COUNT",
+   "head < DEPTH_COUNT",
+   "tail < DEPTH_COUNT",
+   "tail == expected_tail",
+   "slot_valid == expected_valid",
+   "valid_count == fifo_count",
+   "(state == IDLE) || (state == SCAN) || (state == DONE)",
+   "query_head < DEPTH_COUNT",
+   "deadline <= DEPTH_COUNT",
+   "(state != SCAN) || (pending_mask != {DEPTH{1'b0}})",
+   "(state == SCAN) || (pending_mask == {DEPTH{1'b0}})",
+   "(state != SCAN) || (pending_count <= deadline)",
+   "query_backlog <= SNAPSHOT_ENTRIES",
+   "snapshot_wr == ((snapshot_rd + query_backlog) % SNAPSHOT_ENTRIES)",
+   "(state == IDLE) || (query_backlog != 0)",
+   "(state != IDLE) || (query_emitted == 0)",
+   "query_emitted <= DEPTH_COUNT",
+   "forall k in 0..3: snapshot_budgets[k] <= DEPTH_COUNT",
+   "forall k in 0..3: snapshot_weight[k] <= snapshot_budgets[k]",
+   "(state != SCAN) || (({1'b0, deadline} + query_emitted) == {1'b0, query_budget})"
+  ],
+  "child_verilog": "module query_snapshot_queue #(\n    parameter integer ENTRIES = 4,\n    parameter integer SLOTS = 16,\n    parameter integer POSITION_W = 16\n) (\n    input wire clk, ce,\n    input wire request_valid,\n    output wire request_ready,\n    input wire [SLOTS-1:0] request_mask,\n    input wire [POSITION_W-1:0] request_head,\n    input wire [POSITION_W-1:0] request_budget,\n    output wire front_valid,\n    output wire [SLOTS-1:0] front_mask,\n    output wire [POSITION_W-1:0] front_head,\n    output wire [POSITION_W-1:0] front_budget,\n    input wire retire,\n    input wire response,\n    output reg [$clog2(SLOTS+1)-1:0] issued,\n    output reg [$clog2(ENTRIES+1)-1:0] used,\n    output reg [$clog2(ENTRIES)-1:0] rd, wr,\n    output wire [ENTRIES*SLOTS-1:0] masks_flat,\n    output wire [ENTRIES*$clog2(SLOTS+1)-1:0] budgets_flat\n);\n    localparam integer PTR_W = $clog2(ENTRIES);\n    localparam integer HEAD_W = $clog2(SLOTS);\n    localparam integer BUDGET_W = $clog2(SLOTS+1);\n    reg [SLOTS-1:0] masks [0:ENTRIES-1];\n    reg [HEAD_W-1:0] heads [0:ENTRIES-1];\n    reg [BUDGET_W-1:0] budgets [0:ENTRIES-1];\n\n    assign front_valid = (used != 0);\n    wire pop = ce && retire && front_valid;\n    assign request_ready = ce && ((used < ENTRIES) || pop);\n    wire push = request_valid && request_ready;\n    assign front_mask = masks[rd];\n    assign front_head = heads[rd];\n    assign front_budget = budgets[rd];\n\n    genvar slot;\n    generate\n        for (slot = 0; slot < ENTRIES; slot = slot + 1) begin : observation\n            assign masks_flat[slot*SLOTS +: SLOTS] = masks[slot];\n            assign budgets_flat[slot*BUDGET_W +: BUDGET_W] = budgets[slot];\n        end\n    endgenerate\n\n    integer entry;\n    initial begin\n        rd = 0;\n        wr = 0;\n        used = 0;\n        issued = 0;\n        for (entry = 0; entry < ENTRIES; entry = entry + 1) begin\n            masks[entry] = {SLOTS{1'b0}};\n            heads[entry] = {HEAD_W{1'b0}};\n            budgets[entry] = {BUDGET_W{1'b0}};\n        end\n    end\n\n    always @(posedge clk) begin\n        if (ce) begin\n            if (push) begin\n                masks[wr] <= request_mask;\n                heads[wr] <= request_head[HEAD_W-1:0];\n                budgets[wr] <= request_budget[BUDGET_W-1:0];\n                wr <= (wr == ENTRIES-1) ? {PTR_W{1'b0}} : wr + 1'b1;\n            end\n            if (pop) begin\n                rd <= (rd == ENTRIES-1) ? {PTR_W{1'b0}} : rd + 1'b1;\n                issued <= {BUDGET_W{1'b0}};\n            end else if (response && front_valid)\n                issued <= issued + 1'b1;\n            case ({push, pop})\n                2'b10: used <= used + 1'b1;\n                2'b01: used <= used - 1'b1;\n                default: used <= used;\n            endcase\n        end\n    end\nendmodule\n\nmodule packet_search_fifo #(\n    parameter integer DATA_W  = 16,\n    parameter integer COUNT_W = 16,\nparameter integer DEPTH   = 16,\nparameter integer SNAPSHOT_ENTRIES = 4\n) (\n    input  wire                   clk,\n    input  wire                   ce,\n    input  wire                   scope_begin,\n    input  wire                   scope_end,\n\n    input  wire                   in_valid,\n    output wire                   in_ready,\n    input  wire [DATA_W-1:0]      in_data,\n    output wire                   out_valid,\n    input  wire                   out_ready,\n    output wire [DATA_W-1:0]      out_data,\n\n    input  wire                   query_valid,\n    output wire                   query_ready,\n    input  wire [DATA_W-1:0]      query_key,\n    output wire                   hit_valid,\n    output wire [COUNT_W-1:0]     hit_position,\noutput wire                   query_done,\noutput wire [$clog2(SNAPSHOT_ENTRIES+1)-1:0] query_backlog,\noutput wire [$clog2(DEPTH+1)-1:0] query_emitted,\noutput wire [COUNT_W-1:0]     query_budget\n);\n    localparam [COUNT_W-1:0] ZERO = {COUNT_W{1'b0}};\n    localparam [COUNT_W-1:0] ONE = {{(COUNT_W-1){1'b0}}, 1'b1};\n    localparam [COUNT_W-1:0] DEPTH_COUNT = DEPTH;\n    localparam [COUNT_W-1:0] LAST_SLOT = DEPTH_COUNT - ONE;\n    localparam [COUNT_W:0] DEPTH_EXT = {1'b0, DEPTH_COUNT};\n    localparam [DATA_W-1:0] DATA_ZERO = {DATA_W{1'b0}};\n\n    typedef enum logic [1:0] {\n        IDLE = 2'b00,\n        SCAN = 2'b01,\n        DONE = 2'b10\n    } state_t;\n    state_t state;\n\n    reg [DATA_W-1:0] words [0:DEPTH-1];\n    reg [DEPTH-1:0] slot_valid;\n    reg [COUNT_W-1:0] head;\n    reg [COUNT_W-1:0] tail;\n    reg [COUNT_W-1:0] fifo_count;\n\n    reg [DEPTH-1:0] pending_mask;\n    reg [COUNT_W-1:0] query_head;\n    reg [COUNT_W-1:0] deadline;\n    reg window;\n    reg past_valid;\n\n    localparam integer SNAP_PTR_W = $clog2(SNAPSHOT_ENTRIES);\n    localparam integer SNAP_BUDGET_W = $clog2(DEPTH+1);\n    wire [SNAP_PTR_W-1:0] snapshot_rd, snapshot_wr;\n    wire snapshot_valid;\n    wire [DEPTH-1:0] snapshot_mask;\n    wire [COUNT_W-1:0] snapshot_head;\n    wire [SNAPSHOT_ENTRIES*DEPTH-1:0] snapshot_masks_flat;\n    wire [SNAPSHOT_ENTRIES*SNAP_BUDGET_W-1:0] snapshot_budgets_flat;\n    wire [DEPTH-1:0] snapshot_masks [0:SNAPSHOT_ENTRIES-1];\n    wire [SNAP_BUDGET_W-1:0] snapshot_budgets [0:SNAPSHOT_ENTRIES-1];\n    wire [SNAP_BUDGET_W-1:0] snapshot_weight [0:SNAPSHOT_ENTRIES-1];\n\n    // All transfers use the common enable. Deasserting ce freezes every\n    // register; it also prevents either input interface accepting a request.\n    assign in_ready = ce && (fifo_count < DEPTH_COUNT);\n    assign out_valid = ce && (fifo_count != ZERO);\n    assign out_data = words[head];\n    wire enqueue = in_valid && in_ready;\n    wire dequeue = out_valid && out_ready;\n\n    wire accept_query = ce && (state == IDLE) && snapshot_valid;\n\n    // Search results are an always-accepted stream on enabled cycles.\n    // Positions are offsets from the head at query acceptance, not from\n    // the potentially changing live FIFO head. Physical slots are visited\n    // in priority order; ordinary packet dequeue remains FIFO ordered.\n    assign hit_valid = ce && (state == SCAN);\n    assign query_done = (state == DONE);\n\n    wire [DEPTH-1:0] candidate_mask;\n    wire [DEPTH-1:0] expected_valid;\n    wire [COUNT_W-1:0] valid_sum [0:DEPTH];\n    wire [COUNT_W-1:0] pending_sum [0:DEPTH];\n    wire [COUNT_W-1:0] valid_count = valid_sum[DEPTH];\n    wire [COUNT_W-1:0] pending_count = pending_sum[DEPTH];\n    assign valid_sum[0] = ZERO;\n    assign pending_sum[0] = ZERO;\n\n    wire [COUNT_W:0] tail_sum = {1'b0, head} + {1'b0, fifo_count};\n    wire [COUNT_W:0] wrapped_tail =\n        (tail_sum >= DEPTH_EXT) ? tail_sum - DEPTH_EXT : tail_sum;\n    wire [COUNT_W-1:0] expected_tail = wrapped_tail[COUNT_W-1:0];\n\n    genvar g;\n    generate\n        for (g = 0; g < DEPTH; g = g + 1) begin : slots\n            localparam [COUNT_W:0] SLOT_NUMBER = g;\n            wire [COUNT_W:0] distance_from_head =\n                (SLOT_NUMBER >= {1'b0, head})\n                ? SLOT_NUMBER - {1'b0, head}\n                : SLOT_NUMBER + DEPTH_EXT - {1'b0, head};\n\n            assign expected_valid[g] =\n                distance_from_head < {1'b0, fifo_count};\n            assign candidate_mask[g] =\n                slot_valid[g] && (words[g] == query_key);\n            assign valid_sum[g+1] = valid_sum[g] +\n                {{(COUNT_W-1){1'b0}}, slot_valid[g]};\n            assign pending_sum[g+1] = pending_sum[g] +\n                {{(COUNT_W-1){1'b0}}, pending_mask[g]};\n        end\n    endgenerate\n\n    function automatic [SNAP_BUDGET_W-1:0] snapshot_weight_of;\n        input [DEPTH-1:0] bits;\n        integer bit_number;\n        begin\n            snapshot_weight_of = {SNAP_BUDGET_W{1'b0}};\n            for (bit_number = 0; bit_number < DEPTH; bit_number = bit_number + 1)\n                snapshot_weight_of = snapshot_weight_of + bits[bit_number];\n        end\n    endfunction\n\n    genvar snapshot_index;\n    generate\n        for (snapshot_index = 0; snapshot_index < SNAPSHOT_ENTRIES;\n             snapshot_index = snapshot_index + 1) begin : snapshot_observation\n            assign snapshot_masks[snapshot_index] =\n                snapshot_masks_flat[snapshot_index*DEPTH +: DEPTH];\n            assign snapshot_budgets[snapshot_index] =\n                snapshot_budgets_flat[snapshot_index*SNAP_BUDGET_W +: SNAP_BUDGET_W];\n            assign snapshot_weight[snapshot_index] =\n                snapshot_weight_of(snapshot_masks[snapshot_index]);\n        end\n    endgenerate\n\n    query_snapshot_queue #(\n        .ENTRIES(SNAPSHOT_ENTRIES),\n        .SLOTS(DEPTH),\n        .POSITION_W(COUNT_W)\n    ) query_snapshots (\n        .clk(clk), .ce(ce),\n        .request_valid(query_valid), .request_ready(query_ready),\n        .request_mask(candidate_mask),\n        .request_head(head), .request_budget(fifo_count),\n        .front_valid(snapshot_valid), .front_mask(snapshot_mask),\n        .front_head(snapshot_head), .front_budget(query_budget),\n        .retire(query_done), .response(hit_valid),\n        .issued(query_emitted), .used(query_backlog),\n        .rd(snapshot_rd), .wr(snapshot_wr),\n        .masks_flat(snapshot_masks_flat),\n        .budgets_flat(snapshot_budgets_flat)\n    );\n\n    reg [DEPTH-1:0] selected_onehot;\n    reg [COUNT_W-1:0] selected_slot;\n    reg selected_found;\n    always @(*) begin\n        selected_onehot = {DEPTH{1'b0}};\n        selected_slot = ZERO;\n        selected_found = 1'b0;\n        for (integer j = 0; j < DEPTH; j = j + 1) begin\n            if (!selected_found && pending_mask[j]) begin\n                selected_onehot[j] = 1'b1;\n                selected_slot = j;\n                selected_found = 1'b1;\n            end\n        end\n    end\n\n    assign hit_position = (selected_slot >= query_head)\n        ? selected_slot - query_head\n        : (DEPTH_COUNT - query_head) + selected_slot;\n\n    wire [DEPTH-1:0] pending_after = pending_mask & ~selected_onehot;\n    wire deadline_expired = (deadline == ZERO);\n\n    initial begin\n        state = IDLE;\n        slot_valid = {DEPTH{1'b0}};\n        head = ZERO;\n        tail = ZERO;\n        fifo_count = ZERO;\n        pending_mask = {DEPTH{1'b0}};\n        query_head = ZERO;\n        deadline = ZERO;\n        window = 1'b0;\n        past_valid = 1'b0;\n        for (integer k = 0; k < DEPTH; k = k + 1)\n            words[k] = DATA_ZERO;\n    end\n\n    always @(posedge clk) begin\n        if (ce) begin\n            past_valid <= 1'b1;\n\n            // Repeated between-scope windows; closing wins if both occur.\n            if (scope_end)\n                window <= 1'b0;\n            else if (scope_begin)\n                window <= 1'b1;\n\n            if (enqueue) begin\n                words[tail] <= in_data;\n                slot_valid[tail] <= 1'b1;\n                tail <= (tail == LAST_SLOT) ? ZERO : tail + ONE;\n            end\n            if (dequeue) begin\n                slot_valid[head] <= 1'b0;\n                head <= (head == LAST_SLOT) ? ZERO : head + ONE;\n            end\n            case ({enqueue, dequeue})\n                2'b10: fifo_count <= fifo_count + ONE;\n                2'b01: fifo_count <= fifo_count - ONE;\n                default: fifo_count <= fifo_count;\n            endcase\n\n            // Start the oldest captured query. Its FIFO view was sampled\n            // at ingress, independently of scanner load and later traffic.\n            case (state)\n                IDLE: begin\n                    if (accept_query) begin\n                        pending_mask <= snapshot_mask;\n                        query_head <= snapshot_head;\n                        deadline <= query_budget;\n                        if (snapshot_mask == {DEPTH{1'b0}})\n                            state <= DONE;\n                        else\n                            state <= SCAN;\n                    end\n                end\n                SCAN: begin\n                    // No further query input or receiver readiness is\n                    // needed: emit one captured match per enabled cycle.\n                    pending_mask <= pending_after;\n                    deadline <= query_budget - query_emitted - ONE;\n                    if (pending_after == {DEPTH{1'b0}})\n                        state <= DONE;\n                end\n                DONE: begin\n                    state <= IDLE;\n                end\n                default: begin\n                    state <= IDLE;\n                    pending_mask <= {DEPTH{1'b0}};\n                end\n            endcase\n        end\n    end\n\n    // Bounded response inside the latched scope: when the countdown\n    // expires, the accepted query must no longer be outstanding.\n    always @(posedge clk)\n        if (past_valid && window && $rose(deadline_expired))\n            assert (state != SCAN);\nendmodule",
+  "new_inputs": [],
+  "parent_state_bits": 373,
+  "child_state_bits": 469,
+  "state_grew": true,
+  "new_identifiers": [
+   "BUDGET_W",
+   "ENTRIES",
+   "HEAD_W",
+   "POSITION_W",
+   "PTR_W",
+   "SLOTS",
+   "SNAPSHOT_ENTRIES",
+   "SNAP_BUDGET_W",
+   "SNAP_PTR_W",
+   "automatic",
+   "bit_number",
+   "bits",
+   "budgets",
+   "budgets_flat",
+   "clog2",
+   "entry",
+   "front_budget",
+   "front_head",
+   "front_mask",
+   "front_valid",
+   "heads",
+   "issued",
+   "masks",
+   "masks_flat",
+   "observation",
+   "pop",
+   "push",
+   "query_backlog",
+   "query_budget",
+   "query_emitted",
+   "query_snapshot_queue",
+   "query_snapshots",
+   "rd",
+   "request_budget",
+   "request_head",
+   "request_mask",
+   "request_ready",
+   "request_valid",
+   "response",
+   "retire",
+   "slot",
+   "snapshot_budgets",
+   "snapshot_budgets_flat",
+   "snapshot_head",
+   "snapshot_index",
+   "snapshot_mask",
+   "snapshot_masks",
+   "snapshot_masks_flat",
+   "snapshot_observation",
+   "snapshot_rd",
+   "snapshot_valid",
+   "snapshot_weight",
+   "snapshot_weight_of",
+   "snapshot_wr",
+   "used",
+   "wr"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2027-01-01_04h44m44s_t011_d0_022_0f6e1d",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 1.2,
+   "reset": null,
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h44m44s_t011_d0_022_0f6e1d/nothing_lost/nothing_lost_bmc_73f4b8e5/job"
+  },
+  "freeze_check": {
+   "result": "moves",
+   "moved": 873,
+   "still": 0,
+   "last_move": 1999,
+   "quiet": {
+    "bursts": [
+     1,
+     2,
+     4
+    ],
+    "stuck": false
+   },
+   "channels": [
+    {
+     "name": "in",
+     "valid": "in_valid",
+     "ready": "in_ready",
+     "side": "in"
+    },
+    {
+     "name": "out",
+     "valid": "out_valid",
+     "ready": "out_ready",
+     "side": "out"
+    },
+    {
+     "name": "query",
+     "valid": "query_valid",
+     "ready": "query_ready",
+     "side": "in"
+    }
+   ]
+  },
+  "grade_wall_s": 1260.16,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 357.6547570159996,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h44m44s_t011_d0_022_0f6e1d/recheck/with/packet_search_fifo_prove_50df7c51/job",
+      "log_excerpt": "SBY  5:04:52 [job] engine_0.basecase: ##   0:00:06  Checking assumptions in step 8..\nSBY  5:04:52 [job] engine_0.basecase: ##   0:00:06  Checking assertions in step 8..\nSBY  5:04:58 [job] engine_0.basecase: ##   0:00:12  Checking assumptions in step 9..\nSBY  5:04:58 [job] engine_0.basecase: ##   0:00:12  Checking assertions in step 9..\nSBY  5:05:05 [job] engine_0.basecase: ##   0:00:19  Checking assumptions in step 10..\nSBY  5:05:05 [job] engine_0.basecase: ##   0:00:19  Checking assertions in step 10..\nSBY  5:05:24 [job] engine_0.basecase: ##   0:00:38  Checking assumptions in step 11..\nSBY  5:05:24 [job] engine_0.basecase: ##   0:00:38  Checking assertions in step 11..\nSBY  5:05:46 [job] engine_0.induction: ##   0:01:00  waiting for solver (1 minute)\nSBY  5:05:47 [job] engine_0.basecase: ##   0:01:01  Checking assumptions in step 12..\nSBY  5:05:48 [job] engine_0.basecase: ##   0:01:01  Checking assertions in step 12..\nSBY  5:05:59 [job] engine_0.induction: ##   0:01:12  Temporal induction successful.\nSBY  5:05:59 [job] engine_0.induction: ##   0:01:12  Status: passed\nSBY  5:05:59 [job] engine_0.induction: finished (returncode=0)\nSBY  5:05:59 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY  5:06:04 [job] engine_0.basecase: ##   0:01:18  Checking assumptions in step 13..\nSBY  5:06:05 [job] engine_0.basecase: ##   0:01:18  Checking assertions in step 13..\nSBY  5:06:24 [job] engine_0.basecase: ##   0:01:38  Checking assumptions in step 14..\nSBY  5:06:24 [job] engine_0.basecase: ##   0:01:38  Checking assertions in step 14..\nSBY  5:06:43 [job] engine_0.basecase: ##   0:01:57  Checking assumptions in step 15..\nSBY  5:06:44 [job] engine_0.basecase: ##   0:01:57  Checking assertions in step 15..\nSBY  5:06:54 [job] engine_0.basecase: ##   0:02:08  Checking assumptions in step 16..\nSBY  5:06:55 [job] engine_0.basecase: ##   0:02:09  Checking assertions in step 16..\nSBY  5:07:25 [job] engine_0.basecase: ##   0:02:38  Checking assumptions in step 17..\nSBY  5:07:25 [job] engine_0.basecase: ##   0:02:39  Checking assertions in step 17..\nSBY  5:08:25 [job] engine_0.basecase: ##   0:03:39  waiting for solver (1 minute)\nSBY  5:09:19 [job] engine_0.basecase: ##   0:04:33  Checking assumptions in step 18..\nSBY  5:09:21 [job] engine_0.basecase: ##   0:04:34  Checking assertions in step 18..\nSBY  5:10:00 [job] engine_0.basecase: ##   0:05:13  Checking assumptions in step 19..\nSBY  5:10:01 [job] engine_0.basecase: ##   0:05:14  Checking assertions in step 19..\nSBY  5:10:43 [job] engine_0.basecase: ##   0:05:57  Status: passed\nSBY  5:10:43 [job] engine_0.basecase: finished (returncode=0)\nSBY  5:10:43 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  5:10:43 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:57 (357)\nSBY  5:10:43 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:07:09 (429)\nSBY  5:10:43 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  5:10:43 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY  5:10:43 [job] summary: engine_0 did not produce any traces\nSBY  5:10:43 [job] summary: successful proof by k-induction.\nSBY  5:10:43 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h44m44s_t011_d0_022_0f6e1d/recheck/with/packet_search_fifo_prove_50df7c51/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.7167448099999092,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h44m44s_t011_d0_022_0f6e1d/recheck/with/packet_search_fifo_cover_ab7ca4b7/job",
+      "log_excerpt": "SBY  5:10:44 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY  5:10:44 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY  5:10:44 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at packet_search_fifo: packet_search_fifo.sv:373.5-373.19 (_witness_.check_cover_packet_search_fifo_sv_373_227)\nSBY  5:10:44 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY  5:10:44 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY  5:10:44 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY  5:10:44 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY  5:10:44 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY  5:10:44 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY  5:10:44 [job] engine_0: ##   0:00:00  Reached cover statement in step 3 at packet_search_fifo: packet_search_fifo.sv:376.5-376.61 (_witness_.check_cover_packet_search_fifo_sv_376_240)\nSBY  5:10:44 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace3.vcd\nSBY  5:10:44 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace3_tb.v\nSBY  5:10:44 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace3.smtc\nSBY  5:10:44 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace3.yw\nSBY  5:10:44 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY  5:10:44 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY  5:10:44 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY  5:10:44 [job] engine_0: ##   0:00:00  Reached cover statement in step 5 at packet_search_fifo: packet_search_fifo.sv:375.5-375.89 (_witness_.check_cover_packet_search_fifo_sv_375_233)\nSBY  5:10:44 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace4.vcd\nSBY  5:10:44 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace4_tb.v\nSBY  5:10:44 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace4.smtc\nSBY  5:10:44 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace4.yw\nSBY  5:10:44 [job] engine_0: ##   0:00:00  Status: passed\nSBY  5:10:44 [job] engine_0: finished (returncode=0)\nSBY  5:10:44 [job] engine_0: Status returned by engine: pass\nSBY  5:10:44 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  5:10:44 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  5:10:44 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY  5:10:44 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY  5:10:44 [job] summary:   reached cover statement packet_search_fifo._witness_.check_cover_packet_search_fifo_sv_374_228 at packet_search_fifo.sv:374.5-374.36 step 1\nSBY  5:10:44 [job] summary:   reached cover statement packet_search_fifo._witness_.check_cover_packet_search_fifo_sv_377_245 at packet_search_fifo.sv:377.5-377.39 step 1\nSBY  5:10:44 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY  5:10:44 [job] summary:   reached cover statement packet_search_fifo._witness_.check_cover_packet_search_fifo_sv_372_226 at packet_search_fifo.sv:372.5-372.23 step 2\nSBY  5:10:44 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY  5:10:44 [job] summary:   reached cover statement packet_search_fifo._witness_.check_cover_packet_search_fifo_sv_373_227 at packet_search_fifo.sv:373.5-373.19 step 2\nSBY  5:10:44 [job] summary: cover trace: job/engine_0/trace3.vcd\nSBY  5:10:44 [job] summary:   reached cover statement packet_search_fifo._witness_.check_cover_packet_search_fifo_sv_376_240 at packet_search_fifo.sv:376.5-376.61 step 3\nSBY  5:10:44 [job] summary: cover trace: job/engine_0/trace4.vcd\nSBY  5:10:44 [job] summary:   reached cover statement packet_search_fifo._witness_.check_cover_packet_search_fifo_sv_375_233 at packet_search_fifo.sv:375.5-375.89 step 5\nSBY  5:10:44 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h44m44s_t011_d0_022_0f6e1d/recheck/with/packet_search_fifo_cover_ab7ca4b7/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h44m44s_t011_d0_022_0f6e1d/recheck/with/packet_search_fifo_cover_ab7ca4b7/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h44m44s_t011_d0_022_0f6e1d/recheck/with/packet_search_fifo_cover_ab7ca4b7/job/engine_0/trace2.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h44m44s_t011_d0_022_0f6e1d/recheck/with/packet_search_fifo_cover_ab7ca4b7/job/engine_0/trace3.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h44m44s_t011_d0_022_0f6e1d/recheck/with/packet_search_fifo_cover_ab7ca4b7/job/engine_0/trace4.vcd"
+      ],
+      "reached_covers": [
+       "past_valid",
+       "window",
+       "$rose(deadline_expired)",
+       "window && (state == SCAN) && (deadline == 16'd2) && (pending_count == 16'd2)",
+       "window && (state == DONE) && (deadline == 16'd0)",
+       "!window && (state == IDLE)"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    anyinit_procdff_1070 = 0\n    accept_query = 0\n    candidate_mask = 16'h0000\n    ce = 0\n    clk = 1\n    deadline = 16'h0000\n    deadline_expired = 1\n    dequeue = 0\n    enqueue = 0\n    fifo_count = 16'h0000\n    head = 16'h0000\n    hit_position = 16'h0000\n    hit_valid = 0\n    in_data = 16'h0000\n    in_ready = 0\n    in_valid = 0\n    out_data = 16'h0000\n    out_ready = 0\n    out_valid = 0\n    past_valid = 0\n    pending_after = 16'h0000\n    pending_count = 16'h0000\n    pending_mask = 16'h0000\n    pending_sum<0> = 16'h0000\n    pending_sum<10> = 11'h000\n    pending_sum<11> = 12'h000\n    pending_sum<12> = 13'h0000\n    pending_sum<13> = 14'h0000\n    pending_sum<14> = 15'h0000\n    pending_sum<15> = 16'h0000\n    pending_sum<16> = 16'h0000\n    pending_sum<1> = 2'h0\n    pending_sum<2> = 3'h0\n    pending_sum<3> = 4'h0\n    pending_sum<4> = 5'h00\n    pending_sum<5> = 6'h00\n    pending_sum<6> = 7'h00\n    pending_sum<7> = 8'h00\n    pending_sum<8> = 9'h000\n    pending_sum<9> = 10'h000\n    query_backlog = 3'h0\n    query_budget = 16'h0000\n    query_done = 0\n    query_emitted = 5'h00\n    query_head = 16'h0000\n    query_key = 16'h0000\n    query_ready = 0\n    budgets<0> = 5'h00\n    budgets<1> = 5'h00\n    budgets<2> = 5'h00\n    budgets<3> = 5'h00\n    budgets_flat = 20'h00000\n    ce = 0\n    clk = 1\n    entry = 32'h00000004\n    front_budget = 16'h0000\n    front_head = 16'h0000\n    front_mask = 16'h0000\n    front_valid = 0\n    heads<0> = 4'h0\n    issued = 5'h00\n    masks<0> = 16'h0000\n    masks<1> = 16'h0000\n    masks<2> = 16'h0000\n    masks<3> = 16'h0000\n    masks_flat = 64'h0000000000000000\n    pop = 0\n    push = 0\n    rd = 2'h0\n    request_budget = 16'h0000\n    request_head = 16'h0000\n    request_mask = 16'h0000\n    request_ready = 0\n    request_valid = 0\n    response = 0\n    retire = 0\n    used = 3'h0\n    wr = 2'h0\n    query_valid = 0\n    scope_begin = 0\n    scope_end = 0\n    selected_onehot = 16'h0000\n    selected_slot = 16'h0000\n    slot_valid = 16'h0000\n    snapshot_budgets<0> = 5'h00\n    snapshot_budgets<1> = 5'h00\n    snapshot_budgets<2> = 5'h00\n    snapshot_budgets<3> = 5'h00\n    snapshot_budgets_flat = 20'h00000\n    snapshot_head = 16'h0000\n    snapshot_mask = 16'h0000\n    snapshot_masks<0> = 16'h0000\n    snapshot_masks<1> = 16'h0000\n    snapshot_masks<2> = 16'h0000\n    snapshot_masks<3> = 16'h0000\n    snapshot_masks_flat = 64'h0000000000000000\n    snapshot_rd = 2'h0\n    snapshot_valid = 0\n    snapshot_wr = 2'h0\n    state = 2'h0\n    tail = 16'h0000\n    valid_sum<0> = 16'h0000\n    window = 0\n    words<0> = 16'h0000\n    words<1> = 16'h0000\n    words<2> = 16'h0000\n    words<3> = 16'h0000\n    words<4> = 16'h0000\n    words<5> = 16'h0000\n    words<6> = 16'h0000\n    words<7> = 16'h0000\n    words<8> = 16'h0000\n    words<9> = 16'h0000\n    words<a> = 16'h0000\n    words<b> = 16'h0000\n    words<c> = 16'h0000\n    words<d> = 16'h0000\n    words<e> = 16'h0000\n    words<f> = 16'h0000\n  At cover reached (step 2):\n    anyinit_procdff_1070 = 1\n    accept_query = 0\n    candidate_mask = 16'h0000\n    ce = 0\n    clk = 1\n    deadline = 16'h0000\n    deadline_expired = 1\n    dequeue = 0\n    enqueue = 0\n    fifo_count = 16'h0000\n    head = 16'h0000\n    hit_position = 16'h0000\n    hit_valid = 0\n    in_data = 16'h0000\n    in_ready = 0\n    in_valid = 0\n    out_data = 16'h0000\n    out_ready = 0\n    out_valid = 0\n    past_valid = 0\n    pending_after = 16'h0000\n    pending_count = 16'h0000\n    pending_mask = 16'h0000\n    pending_sum<0> = 16'h0000\n    pending_sum<10> = 11'h000\n    pending_sum<11> = 12'h000\n    pending_sum<12> = 13'h0000\n    pending_sum<13> = 14'h0000\n    pending_sum<14> = 15'h0000\n    pending_sum<15> = 16'h0000\n    pending_sum<16> = 16'h0000\n    pending_sum<1> = 2'h0\n    pending_sum<2> = 3'h0\n    pending_sum<3> = 4'h0\n    pending_sum<4> = 5'h00\n    pending_sum<5> = 6'h00\n    pending_sum<6> = 7'h00\n    pending_sum<7> = 8'h00\n    pending_sum<8> = 9'h000\n    pending_sum<9> = 10'h000\n    query_backlog = 3'h0\n    query_budget = 16'h0000\n    query_done = 0\n    query_emitted = 5'h00\n    query_head = 16'h0000\n    query_key = 16'h0000\n    query_ready = 0\n    budgets<0> = 5'h00\n    budgets<1> = 5'h00\n    budgets<2> = 5'h00\n    budgets<3> = 5'h00\n    budgets_flat = 20'h00000\n    ce = 0\n    clk = 1\n    entry = 32'h00000004\n    front_budget = 16'h0000\n    front_head = 16'h0000\n    front_mask = 16'h0000\n    front_valid = 0\n    heads<0> = 4'h0\n    issued = 5'h00\n    masks<0> = 16'h0000\n    masks<1> = 16'h0000\n    masks<2> = 16'h0000\n    masks<3> = 16'h0000\n    masks_flat = 64'h0000000000000000\n    pop = 0\n    push = 0\n    rd = 2'h0\n    request_budget = 16'h0000\n    request_head = 16'h0000\n    request_mask = 16'h0000\n    request_ready = 0\n    request_valid = 0\n    response = 0\n    retire = 0\n    used = 3'h0\n    wr = 2'h0\n    query_valid = 0\n    scope_begin = 0\n    scope_end = 0\n    selected_onehot = 16'h0000\n    selected_slot = 16'h0000\n    slot_valid = 16'h0000\n    snapshot_budgets<0> = 5'h00\n    snapshot_budgets<1> = 5'h00\n    snapshot_budgets<2> = 5'h00\n    snapshot_budgets<3> = 5'h00\n    snapshot_budgets_flat = 20'h00000\n    snapshot_head = 16'h0000\n    snapshot_mask = 16'h0000\n    snapshot_masks<0> = 16'h0000\n    snapshot_masks<1> = 16'h0000\n    snapshot_masks<2> = 16'h0000\n    snapshot_masks<3> = 16'h0000\n    snapshot_masks_flat = 64'h0000000000000000\n    snapshot_rd = 2'h0\n    snapshot_valid = 0\n    snapshot_wr = 2'h0\n    state = 2'h0\n    tail = 16'h0000\n    valid_sum<0> = 16'h0000\n    window = 0\n    words<0> = 16'h0000\n    words<1> = 16'h0000\n    words<2> = 16'h0000\n    words<3> = 16'h0000\n    words<4> = 16'h0000\n    words<5> = 16'h0000\n    words<6> = 16'h0000\n    words<7> = 16'h0000\n    words<8> = 16'h0000\n    words<9> = 16'h0000\n    words<a> = 16'h0000\n    words<b> = 16'h0000\n    words<c> = 16'h0000\n    words<d> = 16'h0000\n    words<e> = 16'h0000\n    words<f> = 16'h0000",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h44m44s_t011_d0_022_0f6e1d/recheck/with/packet_search_fifo_cover_ab7ca4b7/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 1,
+    "reason": "prove run hit sby timeout (900s)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 901.4888121980002,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h44m44s_t011_d0_022_0f6e1d/recheck/without/packet_search_fifo_prove_9b19f300/job",
+      "log_excerpt": "SBY  5:10:45 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY  5:10:45 [job] engine_0.induction: ##   0:00:00  Trying induction in step 7..\nSBY  5:10:45 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY  5:10:45 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY  5:10:45 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY  5:10:45 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY  5:10:45 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY  5:10:45 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY  5:10:45 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY  5:10:45 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY  5:10:45 [job] engine_0.induction: ##   0:00:00  Assert failed in packet_search_fifo: packet_search_fifo.sv:340.13-340.35 (_witness_.check_assert_packet_search_fifo_sv_340_149)\nSBY  5:10:45 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  5:10:45 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY  5:10:45 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 9..\nSBY  5:10:45 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  5:10:45 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  5:10:45 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  5:10:45 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY  5:10:45 [job] engine_0.induction: finished (returncode=1)\nSBY  5:10:45 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  5:10:47 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 10..\nSBY  5:10:47 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 10..\nSBY  5:10:56 [job] engine_0.basecase: ##   0:00:11  Checking assumptions in step 11..\nSBY  5:10:56 [job] engine_0.basecase: ##   0:00:11  Checking assertions in step 11..\nSBY  5:11:34 [job] engine_0.basecase: ##   0:00:50  Checking assumptions in step 12..\nSBY  5:11:35 [job] engine_0.basecase: ##   0:00:50  Checking assertions in step 12..\nSBY  5:12:35 [job] engine_0.basecase: ##   0:01:50  waiting for solver (1 minute)\nSBY  5:15:03 [job] engine_0.basecase: ##   0:04:19  Checking assumptions in step 13..\nSBY  5:15:04 [job] engine_0.basecase: ##   0:04:19  Checking assertions in step 13..\nSBY  5:16:04 [job] engine_0.basecase: ##   0:05:19  waiting for solver (1 minute)\nSBY  5:20:04 [job] engine_0.basecase: ##   0:09:19  waiting for solver (5 minutes)\nSBY  5:25:04 [job] engine_0.basecase: ##   0:14:19  waiting for solver (10 minutes)\nSBY  5:25:46 [job] Reached TIMEOUT (900 seconds). Terminating all subprocesses.\nSBY  5:25:46 [job] engine_0.basecase: terminating process\nSBY  5:25:46 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:15:01 (901)\nSBY  5:25:46 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  5:25:46 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  5:25:46 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  5:25:46 [job] summary:   failed assertion packet_search_fifo._witness_.check_assert_packet_search_fifo_sv_340_149 at packet_search_fifo.sv:340.13-340.35\nSBY  5:25:46 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h44m44s_t011_d0_022_0f6e1d/recheck/without/packet_search_fifo_prove_9b19f300/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": "sby",
+      "notes": [
+       "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       340
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    anyinit_procdff_972 = 0\n    accept_query = 0\n    candidate_mask = 16'h0000\n    ce = 0\n    clk = 1\n    deadline = 16'h8000\n    deadline_expired = 0\n    dequeue = 0\n    enqueue = 0\n    fifo_count = 16'h0000\n    head = 16'h0000\n    hit_position = 16'h000e\n    hit_valid = 0\n    in_data = 16'h0000\n    in_ready = 0\n    in_valid = 0\n    out_data = 16'h8000\n    out_ready = 0\n    out_valid = 0\n    past_valid = 0\n    pending_after = 16'h8000\n    pending_mask = 16'hc000\n    pending_sum<0> = 16'h0000\n    query_backlog = 3'h4\n    query_budget = 16'h0010\n    query_done = 0\n    query_emitted = 5'h0f\n    query_head = 16'h0000\n    query_key = 16'h0000\n    query_ready = 0\n    budgets<0> = 5'h10\n    budgets<1> = 5'h00\n    budgets<2> = 5'h18\n    budgets<3> = 5'h10\n    budgets_flat = 20'h86010\n    ce = 0\n    clk = 1\n    entry = 32'h00000004\n    front_budget = 16'h0010\n    front_head = 16'h0000\n    front_mask = 16'h0000\n    front_valid = 1\n    heads<0> = 4'h0\n    heads<1> = 4'bxxxx\n    heads<2> = 4'bxxxx\n    issued = 5'h0f\n    masks<0> = 16'h0000\n    masks<1> = 16'h0000\n    masks<2> = 16'h0000\n    masks<3> = 16'h0000\n    masks_flat = 64'h0000000000000000\n    pop = 0\n    push = 0\n    rd = 2'h0\n    request_budget = 16'h0000\n    request_head = 16'h0000\n    request_mask = 16'h0000\n    request_ready = 0\n    request_valid = 0\n    response = 0\n    retire = 0\n    used = 3'h4\n    wr = 2'h2\n    query_valid = 0\n    scope_begin = 0\n    scope_end = 0\n    selected_onehot = 16'h4000\n    selected_slot = 16'h000e\n    slot_valid = 16'h0000\n    snapshot_budgets<0> = 5'h10\n    snapshot_budgets<1> = 5'h00\n    snapshot_budgets<2> = 5'h18\n    snapshot_budgets<3> = 5'h10\n    snapshot_budgets_flat = 20'h86010\n    snapshot_head = 16'h0000\n    snapshot_mask = 16'h0000\n    snapshot_masks<0> = 16'h0000\n    snapshot_masks<1> = 16'h0000\n    snapshot_masks<2> = 16'h0000\n    snapshot_masks<3> = 16'h0000\n    snapshot_masks_flat = 64'h0000000000000000\n    snapshot_rd = 2'h0\n    snapshot_valid = 1\n    snapshot_wr = 2'h2\n    state = 2'h1\n    tail = 16'h0000\n    valid_sum<0> = 16'h0000\n    window = 1\n    words<0> = 16'h8000\n    words<1> = 16'h8000\n    words<2> = 16'h8000\n    words<3> = 16'h8000\n    words<4> = 16'h8000\n    words<5> = 16'h8000\n    words<6> = 16'h8000\n    words<7> = 16'h8000\n    words<8> = 16'h8000\n    words<9> = 16'h8000\n    words<a> = 16'h8000\n    words<b> = 16'h8000\n    words<c> = 16'h8000\n    words<d> = 16'h8000\n    words<e> = 16'h8000\n    words<f> = 16'h8000\n  At failure (step 21):\n    anyinit_procdff_972 = 1\n    accept_query = 0\n    candidate_mask = 16'h0000\n    ce = 0\n    clk = 1\n    deadline = 16'h0000\n    deadline_expired = 1\n    dequeue = 0\n    enqueue = 0\n    fifo_count = 16'h0000\n    head = 16'h0000\n    hit_position = 16'h000f\n    hit_valid = 0\n    in_data = 16'h0000\n    in_ready = 0\n    in_valid = 0\n    out_data = 16'h8000\n    out_ready = 0\n    out_valid = 0\n    past_valid = 1\n    pending_after = 16'h0000\n    pending_mask = 16'h8000\n    pending_sum<0> = 16'h0000\n    query_backlog = 3'h4\n    query_budget = 16'h0010\n    query_done = 0\n    query_emitted = 5'h10\n    query_head = 16'h0000\n    query_key = 16'h0000\n    query_ready = 0\n    budgets<0> = 5'h10\n    budgets<1> = 5'h00\n    budgets<2> = 5'h18\n    budgets<3> = 5'h10\n    budgets_flat = 20'h86010\n    ce = 0\n    clk = 1\n    entry = 32'h00000004\n    front_budget = 16'h0010\n    front_head = 16'h0000\n    front_mask = 16'h0000\n    front_valid = 1\n    heads<0> = 4'h0\n    heads<1> = 4'bxxxx\n    heads<2> = 4'bxxxx\n    issued = 5'h10\n    masks<0> = 16'h0000\n    masks<1> = 16'h0000\n    masks<2> = 16'h0000\n    masks<3> = 16'h0000\n    masks_flat = 64'h0000000000000000\n    pop = 0\n    push = 0\n    rd = 2'h0\n    request_budget = 16'h0000\n    request_head = 16'h0000\n    request_mask = 16'h0000\n    request_ready = 0\n    request_valid = 0\n    response = 0\n    retire = 0\n    used = 3'h4\n    wr = 2'h2\n    query_valid = 0\n    scope_begin = 0\n    scope_end = 0\n    selected_onehot = 16'h8000\n    selected_slot = 16'h000f\n    slot_valid = 16'h0000\n    snapshot_budgets<0> = 5'h10\n    snapshot_budgets<1> = 5'h00\n    snapshot_budgets<2> = 5'h18\n    snapshot_budgets<3> = 5'h10\n    snapshot_budgets_flat = 20'h86010\n    snapshot_head = 16'h0000\n    snapshot_mask = 16'h0000\n    snapshot_masks<0> = 16'h0000\n    snapshot_masks<1> = 16'h0000\n    snapshot_masks<2> = 16'h0000\n    snapshot_masks<3> = 16'h0000\n    snapshot_masks_flat = 64'h0000000000000000\n    snapshot_rd = 2'h0\n    snapshot_valid = 1\n    snapshot_wr = 2'h2\n    state = 2'h1\n    tail = 16'h0000\n    valid_sum<0> = 16'h0000\n    window = 1\n    words<0> = 16'h8000\n    words<1> = 16'h8000\n    words<2> = 16'h8000\n    words<3> = 16'h8000\n    words<4> = 16'h8000\n    words<5> = 16'h8000\n    words<6> = 16'h8000\n    words<7> = 16'h8000\n    words<8> = 16'h8000\n    words<9> = 16'h8000\n    words<a> = 16'h8000\n    words<b> = 16'h8000\n    words<c> = 16'h8000\n    words<d> = 16'h8000\n    words<e> = 16'h8000\n    words<f> = 16'h8000",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h44m44s_t011_d0_022_0f6e1d/recheck/without/packet_search_fifo_prove_9b19f300/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "first_result": {
+   "verdict": "NOT_PROVEN",
+   "reason": "with-invariants grade is TIMEOUT, not PROVEN",
+   "grade_wall_s": 301.5,
+   "result": {
+    "verdict": "NecessityVerdict.NOT_PROVEN",
+    "reason": "with-invariants grade is TIMEOUT, not PROVEN",
+    "with_invariants": {
+     "tier": 1,
+     "reason": "prove run hit sby timeout (300s)",
+     "runs": [
+      {
+       "mode": "prove",
+       "rc": 8,
+       "depth": 20,
+       "engine": "smtbmc yices",
+       "duration_s": 301.4947701310002,
+       "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h44m44s_t011_d0_022_0f6e1d/with/packet_search_fifo_prove_50ac73f7/job",
+       "log_excerpt": "SBY  4:59:45 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 5..\nSBY  4:59:46 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 6..\nSBY  4:59:46 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 6..\nSBY  4:59:47 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 7..\nSBY  4:59:47 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 7..\nSBY  4:59:50 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 8..\nSBY  4:59:50 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 8..\nSBY  4:59:56 [job] engine_0.basecase: ##   0:00:11  Checking assumptions in step 9..\nSBY  4:59:56 [job] engine_0.basecase: ##   0:00:11  Checking assertions in step 9..\nSBY  5:00:00 [job] engine_0.basecase: ##   0:00:15  Checking assumptions in step 10..\nSBY  5:00:00 [job] engine_0.basecase: ##   0:00:15  Checking assertions in step 10..\nSBY  5:00:14 [job] engine_0.basecase: ##   0:00:29  Checking assumptions in step 11..\nSBY  5:00:14 [job] engine_0.basecase: ##   0:00:29  Checking assertions in step 11..\nSBY  5:00:35 [job] engine_0.basecase: ##   0:00:50  Checking assumptions in step 12..\nSBY  5:00:35 [job] engine_0.basecase: ##   0:00:50  Checking assertions in step 12..\nSBY  5:00:44 [job] engine_0.induction: ##   0:01:00  waiting for solver (1 minute)\nSBY  5:00:53 [job] engine_0.induction: ##   0:01:08  Temporal induction successful.\nSBY  5:00:53 [job] engine_0.induction: ##   0:01:08  Status: passed\nSBY  5:00:53 [job] engine_0.induction: finished (returncode=0)\nSBY  5:00:53 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY  5:00:53 [job] engine_0.basecase: ##   0:01:08  Checking assumptions in step 13..\nSBY  5:00:54 [job] engine_0.basecase: ##   0:01:09  Checking assertions in step 13..\nSBY  5:01:27 [job] engine_0.basecase: ##   0:01:42  Checking assumptions in step 14..\nSBY  5:01:27 [job] engine_0.basecase: ##   0:01:42  Checking assertions in step 14..\nSBY  5:01:50 [job] engine_0.basecase: ##   0:02:05  Checking assumptions in step 15..\nSBY  5:01:51 [job] engine_0.basecase: ##   0:02:06  Checking assertions in step 15..\nSBY  5:02:05 [job] engine_0.basecase: ##   0:02:20  Checking assumptions in step 16..\nSBY  5:02:06 [job] engine_0.basecase: ##   0:02:21  Checking assertions in step 16..\nSBY  5:02:32 [job] engine_0.basecase: ##   0:02:47  Checking assumptions in step 17..\nSBY  5:02:32 [job] engine_0.basecase: ##   0:02:47  Checking assertions in step 17..\nSBY  5:03:32 [job] engine_0.basecase: ##   0:03:47  waiting for solver (1 minute)\nSBY  5:04:36 [job] engine_0.basecase: ##   0:04:52  Checking assumptions in step 18..\nSBY  5:04:38 [job] engine_0.basecase: ##   0:04:54  Checking assertions in step 18..\nSBY  5:04:45 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY  5:04:45 [job] engine_0.basecase: terminating process\nSBY  5:04:45 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY  5:04:45 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:01:08 (68)\nSBY  5:04:45 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY  5:04:45 [job] summary: engine_0 did not produce any traces\nSBY  5:04:45 [job] DONE (TIMEOUT, rc=8)",
+       "trace_paths": [],
+       "reached_covers": [],
+       "unreached_covers": [],
+       "timeout_source": "sby",
+       "notes": [],
+       "failed_assert_lines": [],
+       "trace_text": null,
+       "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h44m44s_t011_d0_022_0f6e1d/with/packet_search_fifo_prove_50ac73f7/job/logfile.txt"
+      }
+     ]
+    },
+    "without_invariants": null
+   }
+  },
+  "rechecked": true,
+  "recheck_timeout_s": 900,
+  "recheck_wall_s": 1260.16,
+  "new_shapes": [
+   "( id != id ) || ( ( id + id ) == id )",
+   "( id != id ) || ( id == N )",
+   "( id == id ) || ( id != N )",
+   "id == ( ( id + id ) % id )",
+   "id [ N ] <= id",
+   "id [ N ] <= id [ N ]"
+  ],
+  "grew_by": 0.735,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2027-01-01_run3_d1_017",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 8601,
+   "output": 249
+  },
+  "stop": "ok",
+  "parent_key": "2027-01-01_run3_d0_022",
+  "parent_label": "good",
+  "reason": "The query queue captures complete search snapshots, allowing multiple outstanding queries without changing their results as packet traffic continues.",
+  "concern": "Checked that a full queue accepts a new query only when retiring one, simultaneous push/pop preserves occupancy, and saved masks and heads remain independent of later packet changes.",
+  "stored_data_facts": true,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "Searchable FIFO: An in-order queue whose entries can also be searched in parallel by content to report the position of a matching element, keeping entry data, valid bits and head/tail pointers."
+ ],
+ "parents": [
+  {
+   "id": "2027-01-01_run3_d0_022",
+   "invariants": [
+    "fifo_count <= DEPTH_COUNT",
+    "head < DEPTH_COUNT",
+    "tail < DEPTH_COUNT",
+    "tail == expected_tail",
+    "slot_valid == expected_valid",
+    "valid_count == fifo_count",
+    "(state == IDLE) || (state == SCAN) || (state == DONE)",
+    "query_head < DEPTH_COUNT",
+    "deadline <= DEPTH_COUNT",
+    "(state != SCAN) || (pending_mask != {DEPTH{1'b0}})",
+    "(state == SCAN) || (pending_mask == {DEPTH{1'b0}})",
+    "(state != SCAN) || (pending_count <= deadline)"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2027-01-01_run3_d0_022",
+  "verilog": "module packet_search_fifo #(\n    parameter integer DATA_W  = 16,\n    parameter integer COUNT_W = 16,\n    parameter integer DEPTH   = 16\n) (\n    input  wire                   clk,\n    input  wire                   ce,\n    input  wire                   scope_begin,\n    input  wire                   scope_end,\n\n    input  wire                   in_valid,\n    output wire                   in_ready,\n    input  wire [DATA_W-1:0]      in_data,\n    output wire                   out_valid,\n    input  wire                   out_ready,\n    output wire [DATA_W-1:0]      out_data,\n\n    input  wire                   query_valid,\n    output wire                   query_ready,\n    input  wire [DATA_W-1:0]      query_key,\n    output wire                   hit_valid,\n    output wire [COUNT_W-1:0]     hit_position,\n    output wire                   query_done\n);\n    localparam [COUNT_W-1:0] ZERO = {COUNT_W{1'b0}};\n    localparam [COUNT_W-1:0] ONE = {{(COUNT_W-1){1'b0}}, 1'b1};\n    localparam [COUNT_W-1:0] DEPTH_COUNT = DEPTH;\n    localparam [COUNT_W-1:0] LAST_SLOT = DEPTH_COUNT - ONE;\n    localparam [COUNT_W:0] DEPTH_EXT = {1'b0, DEPTH_COUNT};\n    localparam [DATA_W-1:0] DATA_ZERO = {DATA_W{1'b0}};\n\n    typedef enum logic [1:0] {\n        IDLE = 2'b00,\n        SCAN = 2'b01,\n        DONE = 2'b10\n    } state_t;\n    state_t state;\n\n    reg [DATA_W-1:0] words [0:DEPTH-1];\n    reg [DEPTH-1:0] slot_valid;\n    reg [COUNT_W-1:0] head;\n    reg [COUNT_W-1:0] tail;\n    reg [COUNT_W-1:0] fifo_count;\n\n    reg [DEPTH-1:0] pending_mask;\n    reg [COUNT_W-1:0] query_head;\n    reg [COUNT_W-1:0] deadline;\n    reg window;\n    reg past_valid;\n\n    // All transfers use the common enable. Deasserting ce freezes every\n    // register; it also prevents either input interface accepting a request.\n    assign in_ready = ce && (fifo_count < DEPTH_COUNT);\n    assign out_valid = ce && (fifo_count != ZERO);\n    assign out_data = words[head];\n    wire enqueue = in_valid && in_ready;\n    wire dequeue = out_valid && out_ready;\n\n    assign query_ready = ce && (state == IDLE);\n    wire accept_query = query_valid && query_ready;\n\n    // Search results are an always-accepted stream on enabled cycles.\n    // Positions are offsets from the head at query acceptance, not from\n    // the potentially changing live FIFO head. Physical slots are visited\n    // in priority order; ordinary packet dequeue remains FIFO ordered.\n    assign hit_valid = ce && (state == SCAN);\n    assign query_done = (state == DONE);\n\n    wire [DEPTH-1:0] candidate_mask;\n    wire [DEPTH-1:0] expected_valid;\n    wire [COUNT_W-1:0] valid_sum [0:DEPTH];\n    wire [COUNT_W-1:0] pending_sum [0:DEPTH];\n    wire [COUNT_W-1:0] valid_count = valid_sum[DEPTH];\n    wire [COUNT_W-1:0] pending_count = pending_sum[DEPTH];\n    assign valid_sum[0] = ZERO;\n    assign pending_sum[0] = ZERO;\n\n    wire [COUNT_W:0] tail_sum = {1'b0, head} + {1'b0, fifo_count};\n    wire [COUNT_W:0] wrapped_tail =\n        (tail_sum >= DEPTH_EXT) ? tail_sum - DEPTH_EXT : tail_sum;\n    wire [COUNT_W-1:0] expected_tail = wrapped_tail[COUNT_W-1:0];\n\n    genvar g;\n    generate\n        for (g = 0; g < DEPTH; g = g + 1) begin : slots\n            localparam [COUNT_W:0] SLOT_NUMBER = g;\n            wire [COUNT_W:0] distance_from_head =\n                (SLOT_NUMBER >= {1'b0, head})\n                ? SLOT_NUMBER - {1'b0, head}\n                : SLOT_NUMBER + DEPTH_EXT - {1'b0, head};\n\n            assign expected_valid[g] =\n                distance_from_head < {1'b0, fifo_count};\n            assign candidate_mask[g] =\n                slot_valid[g] && (words[g] == query_key);\n            assign valid_sum[g+1] = valid_sum[g] +\n                {{(COUNT_W-1){1'b0}}, slot_valid[g]};\n            assign pending_sum[g+1] = pending_sum[g] +\n                {{(COUNT_W-1){1'b0}}, pending_mask[g]};\n        end\n    endgenerate\n\n    reg [DEPTH-1:0] selected_onehot;\n    reg [COUNT_W-1:0] selected_slot;\n    reg selected_found;\n    always @(*) begin\n        selected_onehot = {DEPTH{1'b0}};\n        selected_slot = ZERO;\n        selected_found = 1'b0;\n        for (integer j = 0; j < DEPTH; j = j + 1) begin\n            if (!selected_found && pending_mask[j]) begin\n                selected_onehot[j] = 1'b1;\n                selected_slot = j;\n                selected_found = 1'b1;\n            end\n        end\n    end\n\n    assign hit_position = (selected_slot >= query_head)\n        ? selected_slot - query_head\n        : (DEPTH_COUNT - query_head) + selected_slot;\n\n    wire [DEPTH-1:0] pending_after = pending_mask & ~selected_onehot;\n    wire deadline_expired = (deadline == ZERO);\n\n    initial begin\n        state = IDLE;\n        slot_valid = {DEPTH{1'b0}};\n        head = ZERO;\n        tail = ZERO;\n        fifo_count = ZERO;\n        pending_mask = {DEPTH{1'b0}};\n        query_head = ZERO;\n        deadline = ZERO;\n        window = 1'b0;\n        past_valid = 1'b0;\n        for (integer k = 0; k < DEPTH; k = k + 1)\n            words[k] = DATA_ZERO;\n    end\n\n    always @(posedge clk) begin\n        if (ce) begin\n            past_valid <= 1'b1;\n\n            // Repeated between-scope windows; closing wins if both occur.\n            if (scope_end)\n                window <= 1'b0;\n            else if (scope_begin)\n                window <= 1'b1;\n\n            if (enqueue) begin\n                words[tail] <= in_data;\n                slot_valid[tail] <= 1'b1;\n                tail <= (tail == LAST_SLOT) ? ZERO : tail + ONE;\n            end\n            if (dequeue) begin\n                slot_valid[head] <= 1'b0;\n                head <= (head == LAST_SLOT) ? ZERO : head + ONE;\n            end\n            case ({enqueue, dequeue})\n                2'b10: fifo_count <= fifo_count + ONE;\n                2'b01: fifo_count <= fifo_count - ONE;\n                default: fifo_count <= fifo_count;\n            endcase\n\n            // Compare every resident word in parallel at acceptance.\n            // The snapshot includes the pre-edge FIFO contents, so a\n            // simultaneous enqueue/dequeue cannot alter this query later.\n            case (state)\n                IDLE: begin\n                    if (accept_query) begin\n                        pending_mask <= candidate_mask;\n                        query_head <= head;\n                        deadline <= fifo_count;\n                        if (candidate_mask == {DEPTH{1'b0}})\n                            state <= DONE;\n                        else\n                            state <= SCAN;\n                    end\n                end\n                SCAN: begin\n                    // No further query input or receiver readiness is\n                    // needed: emit one captured match per enabled cycle.\n                    pending_mask <= pending_after;\n                    deadline <= deadline - ONE;\n                    if (pending_after == {DEPTH{1'b0}})\n                        state <= DONE;\n                end\n                DONE: begin\n                    state <= IDLE;\n                end\n                default: begin\n                    state <= IDLE;\n                    pending_mask <= {DEPTH{1'b0}};\n                end\n            endcase\n        end\n    end\n\n    // Bounded response inside the latched scope: when the countdown\n    // expires, the accepted query must no longer be outstanding.\n    always @(posedge clk)\n        if (past_valid && window && $rose(deadline_expired))\n            assert (state != SCAN);\nendmodule"
+ },
+ "closest_logic": [
+  {
+   "id": "2027-01-01_run3_d0_022",
+   "verilog": "module packet_search_fifo #(\n    parameter integer DATA_W  = 16,\n    parameter integer COUNT_W = 16,\n    parameter integer DEPTH   = 16\n) (\n    input  wire                   clk,\n    input  wire                   ce,\n    input  wire                   scope_begin,\n    input  wire                   scope_end,\n\n    input  wire                   in_valid,\n    output wire                   in_ready,\n    input  wire [DATA_W-1:0]      in_data,\n    output wire                   out_valid,\n    input  wire                   out_ready,\n    output wire [DATA_W-1:0]      out_data,\n\n    input  wire                   query_valid,\n    output wire                   query_ready,\n    input  wire [DATA_W-1:0]      query_key,\n    output wire                   hit_valid,\n    output wire [COUNT_W-1:0]     hit_position,\n    output wire                   query_done\n);\n    localparam [COUNT_W-1:0] ZERO = {COUNT_W{1'b0}};\n    localparam [COUNT_W-1:0] ONE = {{(COUNT_W-1){1'b0}}, 1'b1};\n    localparam [COUNT_W-1:0] DEPTH_COUNT = DEPTH;\n    localparam [COUNT_W-1:0] LAST_SLOT = DEPTH_COUNT - ONE;\n    localparam [COUNT_W:0] DEPTH_EXT = {1'b0, DEPTH_COUNT};\n    localparam [DATA_W-1:0] DATA_ZERO = {DATA_W{1'b0}};\n\n    typedef enum logic [1:0] {\n        IDLE = 2'b00,\n        SCAN = 2'b01,\n        DONE = 2'b10\n    } state_t;\n    state_t state;\n\n    reg [DATA_W-1:0] words [0:DEPTH-1];\n    reg [DEPTH-1:0] slot_valid;\n    reg [COUNT_W-1:0] head;\n    reg [COUNT_W-1:0] tail;\n    reg [COUNT_W-1:0] fifo_count;\n\n    reg [DEPTH-1:0] pending_mask;\n    reg [COUNT_W-1:0] query_head;\n    reg [COUNT_W-1:0] deadline;\n    reg window;\n    reg past_valid;\n\n    // All transfers use the common enable. Deasserting ce freezes every\n    // register; it also prevents either input interface accepting a request.\n    assign in_ready = ce && (fifo_count < DEPTH_COUNT);\n    assign out_valid = ce && (fifo_count != ZERO);\n    assign out_data = words[head];\n    wire enqueue = in_valid && in_ready;\n    wire dequeue = out_valid && out_ready;\n\n    assign query_ready = ce && (state == IDLE);\n    wire accept_query = query_valid && query_ready;\n\n    // Search results are an always-accepted stream on enabled cycles.\n    // Positions are offsets from the head at query acceptance, not from\n    // the potentially changing live FIFO head. Physical slots are visited\n    // in priority order; ordinary packet dequeue remains FIFO ordered.\n    assign hit_valid = ce && (state == SCAN);\n    assign query_done = (state == DONE);\n\n    wire [DEPTH-1:0] candidate_mask;\n    wire [DEPTH-1:0] expected_valid;\n    wire [COUNT_W-1:0] valid_sum [0:DEPTH];\n    wire [COUNT_W-1:0] pending_sum [0:DEPTH];\n    wire [COUNT_W-1:0] valid_count = valid_sum[DEPTH];\n    wire [COUNT_W-1:0] pending_count = pending_sum[DEPTH];\n    assign valid_sum[0] = ZERO;\n    assign pending_sum[0] = ZERO;\n\n    wire [COUNT_W:0] tail_sum = {1'b0, head} + {1'b0, fifo_count};\n    wire [COUNT_W:0] wrapped_tail =\n        (tail_sum >= DEPTH_EXT) ? tail_sum - DEPTH_EXT : tail_sum;\n    wire [COUNT_W-1:0] expected_tail = wrapped_tail[COUNT_W-1:0];\n\n    genvar g;\n    generate\n        for (g = 0; g < DEPTH; g = g + 1) begin : slots\n            localparam [COUNT_W:0] SLOT_NUMBER = g;\n            wire [COUNT_W:0] distance_from_head =\n                (SLOT_NUMBER >= {1'b0, head})\n                ? SLOT_NUMBER - {1'b0, head}\n                : SLOT_NUMBER + DEPTH_EXT - {1'b0, head};\n\n            assign expected_valid[g] =\n                distance_from_head < {1'b0, fifo_count};\n            assign candidate_mask[g] =\n                slot_valid[g] && (words[g] == query_key);\n            assign valid_sum[g+1] = valid_sum[g] +\n                {{(COUNT_W-1){1'b0}}, slot_valid[g]};\n            assign pending_sum[g+1] = pending_sum[g] +\n                {{(COUNT_W-1){1'b0}}, pending_mask[g]};\n        end\n    endgenerate\n\n    reg [DEPTH-1:0] selected_onehot;\n    reg [COUNT_W-1:0] selected_slot;\n    reg selected_found;\n    always @(*) begin\n        selected_onehot = {DEPTH{1'b0}};\n        selected_slot = ZERO;\n        selected_found = 1'b0;\n        for (integer j = 0; j < DEPTH; j = j + 1) begin\n            if (!selected_found && pending_mask[j]) begin\n                selected_onehot[j] = 1'b1;\n                selected_slot = j;\n                selected_found = 1'b1;\n            end\n        end\n    end\n\n    assign hit_position = (selected_slot >= query_head)\n        ? selected_slot - query_head\n        : (DEPTH_COUNT - query_head) + selected_slot;\n\n    wire [DEPTH-1:0] pending_after = pending_mask & ~selected_onehot;\n    wire deadline_expired = (deadline == ZERO);\n\n    initial begin\n        state = IDLE;\n        slot_valid = {DEPTH{1'b0}};\n        head = ZERO;\n        tail = ZERO;\n        fifo_count = ZERO;\n        pending_mask = {DEPTH{1'b0}};\n        query_head = ZERO;\n        deadline = ZERO;\n        window = 1'b0;\n        past_valid = 1'b0;\n        for (integer k = 0; k < DEPTH; k = k + 1)\n            words[k] = DATA_ZERO;\n    end\n\n    always @(posedge clk) begin\n        if (ce) begin\n            past_valid <= 1'b1;\n\n            // Repeated between-scope windows; closing wins if both occur.\n            if (scope_end)\n                window <= 1'b0;\n            else if (scope_begin)\n                window <= 1'b1;\n\n            if (enqueue) begin\n                words[tail] <= in_data;\n                slot_valid[tail] <= 1'b1;\n                tail <= (tail == LAST_SLOT) ? ZERO : tail + ONE;\n            end\n            if (dequeue) begin\n                slot_valid[head] <= 1'b0;\n                head <= (head == LAST_SLOT) ? ZERO : head + ONE;\n            end\n            case ({enqueue, dequeue})\n                2'b10: fifo_count <= fifo_count + ONE;\n                2'b01: fifo_count <= fifo_count - ONE;\n                default: fifo_count <= fifo_count;\n            endcase\n\n            // Compare every resident word in parallel at acceptance.\n            // The snapshot includes the pre-edge FIFO contents, so a\n            // simultaneous enqueue/dequeue cannot alter this query later.\n            case (state)\n                IDLE: begin\n                    if (accept_query) begin\n                        pending_mask <= candidate_mask;\n                        query_head <= head;\n                        deadline <= fifo_count;\n                        if (candidate_mask == {DEPTH{1'b0}})\n                            state <= DONE;\n                        else\n                            state <= SCAN;\n                    end\n                end\n                SCAN: begin\n                    // No further query input or receiver readiness is\n                    // needed: emit one captured match per enabled cycle.\n                    pending_mask <= pending_after;\n                    deadline <= deadline - ONE;\n                    if (pending_after == {DEPTH{1'b0}})\n                        state <= DONE;\n                end\n                DONE: begin\n                    state <= IDLE;\n                end\n                default: begin\n                    state <= IDLE;\n                    pending_mask <= {DEPTH{1'b0}};\n                end\n            endcase\n        end\n    end\n\n    // Bounded response inside the latched scope: when the countdown\n    // expires, the accepted query must no longer be outstanding.\n    always @(posedge clk)\n        if (past_valid && window && $rose(deadline_expired))\n            assert (state != SCAN);\nendmodule",
+   "top_module": "packet_search_fifo"
+  }
+ ]
+}

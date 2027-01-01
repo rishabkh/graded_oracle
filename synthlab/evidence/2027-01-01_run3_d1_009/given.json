@@ -1,0 +1,511 @@
+{
+ "row": {
+  "id": "2027-01-01_run3_d1_009",
+  "generation": 1,
+  "parent": "2027-01-01_run3_d0_001",
+  "parent2": null,
+  "source_extension_id": "2027-01-01_04h23m21s_t001",
+  "ext_type": "structural",
+  "move": "STORAGE",
+  "added": "Add a five-entry input posting FIFO with wrap-bit read/write pointers, payload storage, and per-entry parity. Its head feeds a registered capture/commit stage containing stage_data, stage_parity, and stage_valid.",
+  "content_hash": "b97f04746248e6c9a92ff0bcb09f47c2d1985f35b241847c01d1d58f94e72b83",
+  "top_module": "buffered_issue_fifo",
+  "clock": "clk",
+  "antecedents": [
+   "before_fence"
+  ],
+  "sanity_covers": [
+   "before_fence && (occupancy == 64'd1) && out_valid",
+   "before_fence && (occupancy == 64'd32) && (ready_count == 64'd32)"
+  ],
+  "verilog": "module buffered_issue_fifo #(\n    parameter integer DATA_W = 32'd64,\n    parameter integer COUNT_W = 32'd64,\nparameter [COUNT_W-32'd1:32'd0] DEPTH = 64'd32,\nparameter integer ISSUE_DEPTH = 5\n) (\n    input  wire                            clk,\n    input  wire                            in_valid,\n    output wire                            in_ready,\n    input  wire [DATA_W-32'd1:32'd0]         in_data,\n    output wire                            out_valid,\n    input  wire                            out_ready,\noutput wire [DATA_W-32'd1:32'd0]         out_data,\noutput wire                            issue_error\n);\n    // DEPTH is positive and representable in COUNT_W bits.\n    localparam [COUNT_W-32'd1:32'd0] ZERO = {COUNT_W{1'b0}};\n    localparam [COUNT_W-32'd1:32'd0] ONE =\n        {{(COUNT_W-32'd1){1'b0}}, 1'b1};\n\n    reg [DATA_W-32'd1:32'd0] storage [64'd0:DEPTH-64'd1];\n    reg [COUNT_W-32'd1:32'd0] write_index;\n    reg [COUNT_W-32'd1:32'd0] read_index;\n    reg [COUNT_W-32'd1:32'd0] occupancy;\n    reg [COUNT_W-32'd1:32'd0] ready_count;\n    reg before_fence;\nlocalparam integer ISSUE_PTR_W = $clog2(ISSUE_DEPTH);\nreg [DATA_W-32'd1:32'd0] issue_data [0:ISSUE_DEPTH-1];\nreg [ISSUE_DEPTH-1:0] issue_parity;\nreg [ISSUE_PTR_W:0] issue_read, issue_write;\nreg [DATA_W-32'd1:32'd0] stage_data;\nreg stage_valid, stage_parity;\ninteger issue_init;\nwire [ISSUE_PTR_W-1:0] issue_rslot =\n    issue_read[ISSUE_PTR_W-1:0];\nwire [ISSUE_PTR_W-1:0] issue_wslot =\n    issue_write[ISSUE_PTR_W-1:0];\nwire issue_empty = (issue_read == issue_write);\nwire issue_full = (issue_rslot == issue_wslot) &&\n    (issue_read[ISSUE_PTR_W] != issue_write[ISSUE_PTR_W]);\nwire [ISSUE_PTR_W:0] issue_used =\n    (issue_read[ISSUE_PTR_W] == issue_write[ISSUE_PTR_W]) ?\n    (issue_wslot - issue_rslot) :\n    (ISSUE_DEPTH + issue_wslot - issue_rslot);\nwire issue_take = !issue_empty && !stage_valid;\nassign issue_error = stage_valid &&\n    (stage_parity != (^stage_data));\n\n// Reservations cover posted words as well as the main FIFO.\n// The issue stage separates payload capture from checked commit.\nassign in_ready = (ready_count < DEPTH) && !issue_full;\n    assign out_valid = (occupancy != ZERO);\n    assign out_data = storage[read_index];\n\nwire accept = in_valid && in_ready;\nwire push = stage_valid &&\n    ((occupancy < DEPTH) || pop);\n    wire pop = out_valid && out_ready;\nwire [COUNT_W-32'd1:32'd0] next_ready_count =\n    (accept && !pop) ? ready_count + ONE :\n    (pop && !accept) ? ready_count - ONE : ready_count;\n\n    wire [COUNT_W-32'd1:32'd0] next_occupancy =\n        (push && !pop) ? occupancy + ONE :\n        (pop && !push) ? occupancy - ONE : occupancy;\n    wire [COUNT_W-32'd1:32'd0] buffered_next_occupancy;\n\n    // Stateless, non-inverting buffers: each output equals its input.\n// The buffered reservation bus also accounts for posted requests.\n    genvar bit_number;\n    generate\n        for (bit_number = 32'd0; bit_number < COUNT_W;\n             bit_number = bit_number + 32'd1) begin : g_count_buffers\n            buf count_buffer (\n                buffered_next_occupancy[bit_number],\nnext_ready_count[bit_number]\n            );\n        end\n    endgenerate\n\n    genvar entry_number;\n    generate\n        for (entry_number = 32'd0; entry_number < DEPTH;\n             entry_number = entry_number + 32'd1) begin : g_storage_init\n            initial storage[entry_number] = {DATA_W{1'b0}};\n        end\n    endgenerate\n\n    initial begin\n        write_index = ZERO;\n        read_index = ZERO;\n        occupancy = ZERO;\n        ready_count = ZERO;\n        before_fence = 1'b1;\nissue_read = 0;\nissue_write = 0;\nissue_parity = {ISSUE_DEPTH{1'b0}};\nstage_data = {DATA_W{1'b0}};\nstage_valid = 1'b0;\nstage_parity = 1'b0;\nfor (issue_init = 0; issue_init < ISSUE_DEPTH; issue_init = issue_init + 1)\n    issue_data[issue_init] = {DATA_W{1'b0}};\n    end\n\nalways @(posedge clk) begin\n    if (accept) begin\n        issue_data[issue_wslot] <= in_data;\n        issue_parity[issue_wslot] <= ^in_data;\n        if (issue_wslot == ISSUE_DEPTH - 1)\n            issue_write <=\n                {~issue_write[ISSUE_PTR_W], {ISSUE_PTR_W{1'b0}}};\n        else\n            issue_write <= issue_write + 1'b1;\n    end\n    if (issue_take) begin\n        stage_valid <= 1'b1;\n        stage_data <= issue_data[issue_rslot];\n        stage_parity <= issue_parity[issue_rslot];\n        if (issue_rslot == ISSUE_DEPTH - 1)\n            issue_read <=\n                {~issue_read[ISSUE_PTR_W], {ISSUE_PTR_W{1'b0}}};\n        else\n            issue_read <= issue_read + 1'b1;\n    end else if (push)\n        stage_valid <= 1'b0;\nend\n\n    always @(posedge clk) begin\n        // Neither endpoint register is refreshed during idle. This also\n        // makes arbitrary induction states capable of stalling forever.\nif (push || pop)\n            occupancy <= next_occupancy;\nif (accept || pop)\n            ready_count <= buffered_next_occupancy;\n\n        if (push) begin\nstorage[write_index] <= stage_data;\n            if (write_index == DEPTH - ONE)\n                write_index <= ZERO;\n            else\n                write_index <= write_index + ONE;\n        end\n\n        if (pop) begin\n            if (read_index == DEPTH - ONE)\n                read_index <= ZERO;\n            else\n                read_index <= read_index + ONE;\n\n            // A retired word with its high bit set is a fence event.\n            // Once that event occurs, the before-event scope stays closed.\n            if (out_data[DATA_W-32'd1])\n                before_fence <= 1'b0;\n        end\n    end\n\n    always @(posedge clk)\n        assert (!before_fence || (occupancy <= DEPTH));\n\nalways @(posedge clk)\n    if (push)\n        assert (!issue_error);\nendmodule\n",
+  "property": [
+   "!before_fence || (occupancy <= DEPTH)",
+   "!issue_error"
+  ],
+  "invariants": [
+   "({1'b0, ready_count} == ({1'b0, occupancy} + issue_used + stage_valid))",
+   "ready_count <= DEPTH",
+   "write_index < DEPTH",
+   "read_index < DEPTH",
+   "issue_rslot < ISSUE_DEPTH",
+   "issue_wslot < ISSUE_DEPTH",
+   "issue_used <= ISSUE_DEPTH",
+   "issue_parity[0] == (^issue_data[0])",
+   "issue_parity[1] == (^issue_data[1])",
+   "issue_parity[2] == (^issue_data[2])",
+   "issue_parity[3] == (^issue_data[3])",
+   "issue_parity[4] == (^issue_data[4])",
+   "!stage_valid || (stage_parity == (^stage_data))"
+  ],
+  "metrics": {
+   "state_bits": 2704,
+   "coi_ratio": 0.245,
+   "pdr_wall_s": 0.5754384169999867,
+   "engine_alone": "error",
+   "without_main_s": 39.810947009000074,
+   "clause_count": 13,
+   "invariant_templates": [
+    "( id == ( id + id + id ) )",
+    "id <= id",
+    "id < id",
+    "id < id",
+    "id < id",
+    "id < id",
+    "id <= id",
+    "id [ N ] == ( ^ id [ N ] )",
+    "id [ N ] == ( ^ id [ N ] )",
+    "id [ N ] == ( ^ id [ N ] )",
+    "id [ N ] == ( ^ id [ N ] )",
+    "id [ N ] == ( ^ id [ N ] )",
+    "! id || ( id == ( ^ id ) )"
+   ]
+  },
+  "invariants_compact": [
+   "({1'b0, ready_count} == ({1'b0, occupancy} + issue_used + stage_valid))",
+   "ready_count <= DEPTH",
+   "write_index < DEPTH",
+   "read_index < DEPTH",
+   "issue_rslot < ISSUE_DEPTH",
+   "issue_wslot < ISSUE_DEPTH",
+   "issue_used <= ISSUE_DEPTH",
+   "forall k in 0..4: issue_parity[k] == (^issue_data[k])",
+   "!stage_valid || (stage_parity == (^stage_data))"
+  ]
+ },
+ "record": {
+  "extension_id": "2027-01-01_04h23m21s_t001",
+  "ext_type": "structural",
+  "move": "STORAGE",
+  "k": 1,
+  "parent_id": "2027-01-01_run3_d0_001",
+  "parent2_id": null,
+  "batch_task": 1,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "d0d9fa1ec094",
+  "usage": {
+   "input": 10495,
+   "output": 13474
+  },
+  "new_state": "Add a five-entry input posting FIFO with wrap-bit read/write pointers, payload storage, and per-entry parity. Its head feeds a registered capture/commit stage containing stage_data, stage_parity, and stage_valid. Capture and commit occupy separate cycles. Stage commit drives the existing push, writes storage[write_index], and advances occupancy and write_index. External acceptance instead updates ready_count, reserving capacity across all three holding locations. Queue fullness gates in_ready. The issue_error output exposes staged parity failure; one new assertion checks integrity whenever the stage commits.",
+  "coupling": "ready_count equals main-FIFO occupancy plus queued words plus the occupied issue stage, and each queued or staged word retains its matching parity bit.",
+  "induction_gap": "At the default parameters, set occupancy = ready_count = 32, write_index = read_index = 0, before_fence = 1, issue_read = issue_write = 0, and stage_valid = 1. Set stage_data to zero and stage_parity to one; initialize all array entries and other parity bits to zero. With in_valid = 0 and out_ready = 0, accept, pop, push, and issue_take are all zero, so this unreachable state can remain unchanged for arbitrarily many induction frames. Raising out_ready makes pop and push true together, and the new integrity assertion fails at that edge. The reservation coupling and staged-parity invariant both exclude this state.",
+  "why_parent_insufficient": "All four parent clauses hold in the stated induction state. They neither account for the extra reserved stage word nor constrain staged payload integrity. Moreover, occupancy == ready_count is no longer preserved during ordinary queue acceptance or stage capture: ready_count now tracks all accepted, unretired words rather than only main-FIFO occupancy.",
+  "patch": "@@ parameter integer COUNT_W = 32'd64, @@\n- parameter [COUNT_W-32'd1:32'd0] DEPTH = 64'd32\n+ parameter [COUNT_W-32'd1:32'd0] DEPTH = 64'd32,\n+ parameter integer ISSUE_DEPTH = 5\n@@ input  wire                            out_ready, @@\n- output wire [DATA_W-32'd1:32'd0]         out_data\n+ output wire [DATA_W-32'd1:32'd0]         out_data,\n+ output wire                            issue_error\n@@ reg before_fence; @@\n+ localparam integer ISSUE_PTR_W = $clog2(ISSUE_DEPTH);\n+ reg [DATA_W-32'd1:32'd0] issue_data [0:ISSUE_DEPTH-1];\n+ reg [ISSUE_DEPTH-1:0] issue_parity;\n+ reg [ISSUE_PTR_W:0] issue_read, issue_write;\n+ reg [DATA_W-32'd1:32'd0] stage_data;\n+ reg stage_valid, stage_parity;\n+ integer issue_init;\n+ wire [ISSUE_PTR_W-1:0] issue_rslot =\n+     issue_read[ISSUE_PTR_W-1:0];\n+ wire [ISSUE_PTR_W-1:0] issue_wslot =\n+     issue_write[ISSUE_PTR_W-1:0];\n+ wire issue_empty = (issue_read == issue_write);\n+ wire issue_full = (issue_rslot == issue_wslot) &&\n+     (issue_read[ISSUE_PTR_W] != issue_write[ISSUE_PTR_W]);\n+ wire [ISSUE_PTR_W:0] issue_used =\n+     (issue_read[ISSUE_PTR_W] == issue_write[ISSUE_PTR_W]) ?\n+     (issue_wslot - issue_rslot) :\n+     (ISSUE_DEPTH + issue_wslot - issue_rslot);\n+ wire issue_take = !issue_empty && !stage_valid;\n+ assign issue_error = stage_valid &&\n+     (stage_parity != (^stage_data));\n- // Separate registered fanout sinks serve the output-valid logic and\n- // the input-ready comparator. The latter receives a re-driven bus.\n+ // Reservations cover posted words as well as the main FIFO.\n+ // The issue stage separates payload capture from checked commit.\n- assign in_ready = (ready_count < DEPTH);\n+ assign in_ready = (ready_count < DEPTH) && !issue_full;\n@@ assign out_data = storage[read_index]; @@\n- wire push = in_valid && in_ready;\n+ wire accept = in_valid && in_ready;\n+ wire push = stage_valid &&\n+     ((occupancy < DEPTH) || pop);\n= wire pop = out_valid && out_ready;\n+ wire [COUNT_W-32'd1:32'd0] next_ready_count =\n+     (accept && !pop) ? ready_count + ONE :\n+     (pop && !accept) ? ready_count - ONE : ready_count;\n@@ // Stateless, non-inverting buffers: each output equals its input. @@\n- // The direct and buffered buses feed identically enabled registers.\n+ // The buffered reservation bus also accounts for posted requests.\n@@ buffered_next_occupancy[bit_number], @@\n- next_occupancy[bit_number]\n+ next_ready_count[bit_number]\n@@ before_fence = 1'b1; @@\n+ issue_read = 0;\n+ issue_write = 0;\n+ issue_parity = {ISSUE_DEPTH{1'b0}};\n+ stage_data = {DATA_W{1'b0}};\n+ stage_valid = 1'b0;\n+ stage_parity = 1'b0;\n+ for (issue_init = 0; issue_init < ISSUE_DEPTH; issue_init = issue_init + 1)\n+     issue_data[issue_init] = {DATA_W{1'b0}};\n= end\n+\n+ always @(posedge clk) begin\n+     if (accept) begin\n+         issue_data[issue_wslot] <= in_data;\n+         issue_parity[issue_wslot] <= ^in_data;\n+         if (issue_wslot == ISSUE_DEPTH - 1)\n+             issue_write <=\n+                 {~issue_write[ISSUE_PTR_W], {ISSUE_PTR_W{1'b0}}};\n+         else\n+             issue_write <= issue_write + 1'b1;\n+     end\n+     if (issue_take) begin\n+         stage_valid <= 1'b1;\n+         stage_data <= issue_data[issue_rslot];\n+         stage_parity <= issue_parity[issue_rslot];\n+         if (issue_rslot == ISSUE_DEPTH - 1)\n+             issue_read <=\n+                 {~issue_read[ISSUE_PTR_W], {ISSUE_PTR_W{1'b0}}};\n+         else\n+             issue_read <= issue_read + 1'b1;\n+     end else if (push)\n+         stage_valid <= 1'b0;\n+ end\n@@ // makes arbitrary induction states capable of stalling forever. @@\n- if (push || pop) begin\n+ if (push || pop)\n= occupancy <= next_occupancy;\n+ if (accept || pop)\n= ready_count <= buffered_next_occupancy;\n- end\n@@ if (push) begin @@\n- storage[write_index] <= in_data;\n+ storage[write_index] <= stage_data;\n@@ assert (!before_fence || (occupancy <= DEPTH)); @@\n+\n+ always @(posedge clk)\n+     if (push)\n+         assert (!issue_error);",
+  "dispositions": [
+   {
+    "reason": "Reservations now include words waiting in the posting queue and issue stage.",
+    "status": "superseded",
+    "clause": "occupancy == ready_count",
+    "replaced_by": [
+     "({1'b0, ready_count} == ({1'b0, occupancy} + issue_used + stage_valid))"
+    ]
+   },
+   {
+    "reason": "The total reservation budget remains DEPTH.",
+    "status": "kept",
+    "clause": "ready_count <= DEPTH",
+    "replaced_by": []
+   },
+   {
+    "reason": "The main FIFO retains its existing write-pointer wrap.",
+    "status": "kept",
+    "clause": "write_index < DEPTH",
+    "replaced_by": []
+   },
+   {
+    "reason": "The main FIFO retains its existing read-pointer wrap.",
+    "status": "kept",
+    "clause": "read_index < DEPTH",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "pop",
+    "held": "ready_count",
+    "inputs": [
+     {
+      "offer": "in_valid",
+      "ready": "in_ready"
+     }
+    ],
+    "flush": "",
+    "name": "posted input words through the issue queue and main FIFO"
+   }
+  ],
+  "invariants": [
+   "({1'b0, ready_count} == ({1'b0, occupancy} + issue_used + stage_valid))",
+   "ready_count <= DEPTH",
+   "write_index < DEPTH",
+   "read_index < DEPTH",
+   "issue_rslot < ISSUE_DEPTH",
+   "issue_wslot < ISSUE_DEPTH",
+   "issue_used <= ISSUE_DEPTH",
+   "issue_parity[0] == (^issue_data[0])",
+   "issue_parity[1] == (^issue_data[1])",
+   "issue_parity[2] == (^issue_data[2])",
+   "issue_parity[3] == (^issue_data[3])",
+   "issue_parity[4] == (^issue_data[4])",
+   "!stage_valid || (stage_parity == (^stage_data))"
+  ],
+  "invariants_compact": [
+   "({1'b0, ready_count} == ({1'b0, occupancy} + issue_used + stage_valid))",
+   "ready_count <= DEPTH",
+   "write_index < DEPTH",
+   "read_index < DEPTH",
+   "issue_rslot < ISSUE_DEPTH",
+   "issue_wslot < ISSUE_DEPTH",
+   "issue_used <= ISSUE_DEPTH",
+   "forall k in 0..4: issue_parity[k] == (^issue_data[k])",
+   "!stage_valid || (stage_parity == (^stage_data))"
+  ],
+  "child_verilog": "module buffered_issue_fifo #(\n    parameter integer DATA_W = 32'd64,\n    parameter integer COUNT_W = 32'd64,\nparameter [COUNT_W-32'd1:32'd0] DEPTH = 64'd32,\nparameter integer ISSUE_DEPTH = 5\n) (\n    input  wire                            clk,\n    input  wire                            in_valid,\n    output wire                            in_ready,\n    input  wire [DATA_W-32'd1:32'd0]         in_data,\n    output wire                            out_valid,\n    input  wire                            out_ready,\noutput wire [DATA_W-32'd1:32'd0]         out_data,\noutput wire                            issue_error\n);\n    // DEPTH is positive and representable in COUNT_W bits.\n    localparam [COUNT_W-32'd1:32'd0] ZERO = {COUNT_W{1'b0}};\n    localparam [COUNT_W-32'd1:32'd0] ONE =\n        {{(COUNT_W-32'd1){1'b0}}, 1'b1};\n\n    reg [DATA_W-32'd1:32'd0] storage [64'd0:DEPTH-64'd1];\n    reg [COUNT_W-32'd1:32'd0] write_index;\n    reg [COUNT_W-32'd1:32'd0] read_index;\n    reg [COUNT_W-32'd1:32'd0] occupancy;\n    reg [COUNT_W-32'd1:32'd0] ready_count;\n    reg before_fence;\nlocalparam integer ISSUE_PTR_W = $clog2(ISSUE_DEPTH);\nreg [DATA_W-32'd1:32'd0] issue_data [0:ISSUE_DEPTH-1];\nreg [ISSUE_DEPTH-1:0] issue_parity;\nreg [ISSUE_PTR_W:0] issue_read, issue_write;\nreg [DATA_W-32'd1:32'd0] stage_data;\nreg stage_valid, stage_parity;\ninteger issue_init;\nwire [ISSUE_PTR_W-1:0] issue_rslot =\n    issue_read[ISSUE_PTR_W-1:0];\nwire [ISSUE_PTR_W-1:0] issue_wslot =\n    issue_write[ISSUE_PTR_W-1:0];\nwire issue_empty = (issue_read == issue_write);\nwire issue_full = (issue_rslot == issue_wslot) &&\n    (issue_read[ISSUE_PTR_W] != issue_write[ISSUE_PTR_W]);\nwire [ISSUE_PTR_W:0] issue_used =\n    (issue_read[ISSUE_PTR_W] == issue_write[ISSUE_PTR_W]) ?\n    (issue_wslot - issue_rslot) :\n    (ISSUE_DEPTH + issue_wslot - issue_rslot);\nwire issue_take = !issue_empty && !stage_valid;\nassign issue_error = stage_valid &&\n    (stage_parity != (^stage_data));\n\n// Reservations cover posted words as well as the main FIFO.\n// The issue stage separates payload capture from checked commit.\nassign in_ready = (ready_count < DEPTH) && !issue_full;\n    assign out_valid = (occupancy != ZERO);\n    assign out_data = storage[read_index];\n\nwire accept = in_valid && in_ready;\nwire push = stage_valid &&\n    ((occupancy < DEPTH) || pop);\n    wire pop = out_valid && out_ready;\nwire [COUNT_W-32'd1:32'd0] next_ready_count =\n    (accept && !pop) ? ready_count + ONE :\n    (pop && !accept) ? ready_count - ONE : ready_count;\n\n    wire [COUNT_W-32'd1:32'd0] next_occupancy =\n        (push && !pop) ? occupancy + ONE :\n        (pop && !push) ? occupancy - ONE : occupancy;\n    wire [COUNT_W-32'd1:32'd0] buffered_next_occupancy;\n\n    // Stateless, non-inverting buffers: each output equals its input.\n// The buffered reservation bus also accounts for posted requests.\n    genvar bit_number;\n    generate\n        for (bit_number = 32'd0; bit_number < COUNT_W;\n             bit_number = bit_number + 32'd1) begin : g_count_buffers\n            buf count_buffer (\n                buffered_next_occupancy[bit_number],\nnext_ready_count[bit_number]\n            );\n        end\n    endgenerate\n\n    genvar entry_number;\n    generate\n        for (entry_number = 32'd0; entry_number < DEPTH;\n             entry_number = entry_number + 32'd1) begin : g_storage_init\n            initial storage[entry_number] = {DATA_W{1'b0}};\n        end\n    endgenerate\n\n    initial begin\n        write_index = ZERO;\n        read_index = ZERO;\n        occupancy = ZERO;\n        ready_count = ZERO;\n        before_fence = 1'b1;\nissue_read = 0;\nissue_write = 0;\nissue_parity = {ISSUE_DEPTH{1'b0}};\nstage_data = {DATA_W{1'b0}};\nstage_valid = 1'b0;\nstage_parity = 1'b0;\nfor (issue_init = 0; issue_init < ISSUE_DEPTH; issue_init = issue_init + 1)\n    issue_data[issue_init] = {DATA_W{1'b0}};\n    end\n\nalways @(posedge clk) begin\n    if (accept) begin\n        issue_data[issue_wslot] <= in_data;\n        issue_parity[issue_wslot] <= ^in_data;\n        if (issue_wslot == ISSUE_DEPTH - 1)\n            issue_write <=\n                {~issue_write[ISSUE_PTR_W], {ISSUE_PTR_W{1'b0}}};\n        else\n            issue_write <= issue_write + 1'b1;\n    end\n    if (issue_take) begin\n        stage_valid <= 1'b1;\n        stage_data <= issue_data[issue_rslot];\n        stage_parity <= issue_parity[issue_rslot];\n        if (issue_rslot == ISSUE_DEPTH - 1)\n            issue_read <=\n                {~issue_read[ISSUE_PTR_W], {ISSUE_PTR_W{1'b0}}};\n        else\n            issue_read <= issue_read + 1'b1;\n    end else if (push)\n        stage_valid <= 1'b0;\nend\n\n    always @(posedge clk) begin\n        // Neither endpoint register is refreshed during idle. This also\n        // makes arbitrary induction states capable of stalling forever.\nif (push || pop)\n            occupancy <= next_occupancy;\nif (accept || pop)\n            ready_count <= buffered_next_occupancy;\n\n        if (push) begin\nstorage[write_index] <= stage_data;\n            if (write_index == DEPTH - ONE)\n                write_index <= ZERO;\n            else\n                write_index <= write_index + ONE;\n        end\n\n        if (pop) begin\n            if (read_index == DEPTH - ONE)\n                read_index <= ZERO;\n            else\n                read_index <= read_index + ONE;\n\n            // A retired word with its high bit set is a fence event.\n            // Once that event occurs, the before-event scope stays closed.\n            if (out_data[DATA_W-32'd1])\n                before_fence <= 1'b0;\n        end\n    end\n\n    always @(posedge clk)\n        assert (!before_fence || (occupancy <= DEPTH));\n\nalways @(posedge clk)\n    if (push)\n        assert (!issue_error);\nendmodule\n",
+  "new_inputs": [],
+  "own_property": "!issue_error",
+  "p2_new_ids": [
+   "issue_error"
+  ],
+  "parent_state_bits": 2241,
+  "child_state_bits": 2704,
+  "state_grew": true,
+  "new_identifiers": [
+   "ISSUE_DEPTH",
+   "ISSUE_PTR_W",
+   "accept",
+   "clog2",
+   "issue_data",
+   "issue_empty",
+   "issue_error",
+   "issue_full",
+   "issue_init",
+   "issue_parity",
+   "issue_read",
+   "issue_rslot",
+   "issue_take",
+   "issue_used",
+   "issue_write",
+   "issue_wslot",
+   "next_ready_count",
+   "stage_data",
+   "stage_parity",
+   "stage_valid"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2027-01-01_04h23m21s_t001_d0_001_f4b023",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 1.4,
+   "reset": null,
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t001_d0_001_f4b023/nothing_lost/nothing_lost_bmc_930a9c73/job"
+  },
+  "freeze_check": {
+   "result": "moves",
+   "moved": 1495,
+   "still": 0,
+   "last_move": 1999,
+   "quiet": {
+    "bursts": [
+     1,
+     2,
+     4
+    ],
+    "stuck": false
+   },
+   "channels": [
+    {
+     "name": "in",
+     "valid": "in_valid",
+     "ready": "in_ready",
+     "side": "in"
+    },
+    {
+     "name": "out",
+     "valid": "out_valid",
+     "ready": "out_ready",
+     "side": "out"
+    }
+   ]
+  },
+  "p2_unaided_tier": "NOT_INDUCTIVE",
+  "p2_unaided_result": {
+   "tier": 4,
+   "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+   "runs": [
+    {
+     "mode": "prove",
+     "rc": 4,
+     "depth": 20,
+     "engine": "smtbmc yices",
+     "duration_s": 45.27111500199999,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t001_d0_001_f4b023/p2_alone/buffered_issue_fifo_prove_74cec4a3/job",
+     "log_excerpt": "SBY  4:31:32 [job] engine_0.induction: ##   0:00:00  Assert failed in buffered_issue_fifo: buffered_issue_fifo.sv:162.9-162.30 (_witness_.check_assert_buffered_issue_fifo_sv_162_126)\nSBY  4:31:32 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  4:31:32 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  4:31:32 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  4:31:32 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  4:31:32 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY  4:31:32 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY  4:31:32 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 9..\nSBY  4:31:32 [job] engine_0.induction: finished (returncode=1)\nSBY  4:31:32 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  4:31:32 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 10..\nSBY  4:31:32 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 10..\nSBY  4:31:32 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 11..\nSBY  4:31:32 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 11..\nSBY  4:31:33 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 12..\nSBY  4:31:33 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 12..\nSBY  4:31:34 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 13..\nSBY  4:31:34 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 13..\nSBY  4:31:35 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 14..\nSBY  4:31:35 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 14..\nSBY  4:31:37 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 15..\nSBY  4:31:37 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 15..\nSBY  4:31:44 [job] engine_0.basecase: ##   0:00:12  Checking assumptions in step 16..\nSBY  4:31:44 [job] engine_0.basecase: ##   0:00:12  Checking assertions in step 16..\nSBY  4:31:47 [job] engine_0.basecase: ##   0:00:15  Checking assumptions in step 17..\nSBY  4:31:47 [job] engine_0.basecase: ##   0:00:15  Checking assertions in step 17..\nSBY  4:32:02 [job] engine_0.basecase: ##   0:00:30  Checking assumptions in step 18..\nSBY  4:32:03 [job] engine_0.basecase: ##   0:00:30  Checking assertions in step 18..\nSBY  4:32:09 [job] engine_0.basecase: ##   0:00:36  Checking assumptions in step 19..\nSBY  4:32:09 [job] engine_0.basecase: ##   0:00:37  Checking assertions in step 19..\nSBY  4:32:17 [job] engine_0.basecase: ##   0:00:44  Status: passed\nSBY  4:32:17 [job] engine_0.basecase: finished (returncode=0)\nSBY  4:32:17 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  4:32:17 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:45 (45)\nSBY  4:32:17 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:45 (45)\nSBY  4:32:17 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  4:32:17 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  4:32:17 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  4:32:17 [job] summary:   failed assertion buffered_issue_fifo._witness_.check_assert_buffered_issue_fifo_sv_162_126 at buffered_issue_fifo.sv:162.9-162.30\nSBY  4:32:17 [job] DONE (UNKNOWN, rc=4)",
+     "trace_paths": [
+      "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t001_d0_001_f4b023/p2_alone/buffered_issue_fifo_prove_74cec4a3/job/engine_0/trace_induct.vcd"
+     ],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": null,
+     "notes": [
+      "vacuity_check: not_applicable (no antecedent)"
+     ],
+     "failed_assert_lines": [
+      162
+     ],
+     "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    accept = 0\n    buffered_next_occupancy = 64'h0000000000000000\n    clk = 1\n    in_data = 64'h0000000000000000\n    in_ready = 0\n    in_valid = 0\n    issue_data<0> = 64'h0000000000000000\n    issue_data<1> = 64'h0000000000000000\n    issue_data<4> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    issue_empty = 0\n    issue_error = 0\n    issue_full = 1\n    issue_init = 32'h00000005\n    issue_parity = 5'h01\n    issue_read = 4'h8\n    issue_rslot = 3'h0\n    issue_take = 0\n    issue_write = 4'h0\n    issue_wslot = 3'h0\n    next_occupancy = 64'h0000000000000020\n    next_ready_count = 64'h0000000000000000\n    occupancy = 64'h0000000000000020\n    out_data = 64'h0000000000000000\n    out_ready = 0\n    out_valid = 1\n    pop = 0\n    push = 0\n    read_index = 64'h0000000000000000\n    ready_count = 64'h0000000000000000\n    stage_data = 64'h0000000000000000\n    stage_parity = 0\n    stage_valid = 1\n    storage<00> = 64'h0000000000000000\n    storage<01> = 64'h0000000000000000\n    storage<02> = 64'h0000000000000000\n    write_index = 64'h0000000000000000\n  At failure (step 21):\n    accept = 0\n    buffered_next_occupancy = 64'hfffffffffffffffe\n    clk = 1\n    in_data = 64'h0000000000000000\n    in_ready = 0\n    in_valid = 0\n    issue_data<0> = 64'h0000000000000000\n    issue_data<1> = 64'h0000000000000000\n    issue_data<4> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    issue_empty = 0\n    issue_error = 0\n    issue_full = 0\n    issue_init = 32'h00000005\n    issue_parity = 5'h01\n    issue_read = 4'h9\n    issue_rslot = 3'h1\n    issue_take = 1\n    issue_write = 4'h0\n    issue_wslot = 3'h0\n    next_occupancy = 64'h0000000000000020\n    next_ready_count = 64'hfffffffffffffffe\n    occupancy = 64'h0000000000000020\n    out_data = 64'h0000000000000000\n    out_ready = 0\n    out_valid = 1\n    pop = 0\n    push = 0\n    read_index = 64'h0000000000000002\n    ready_count = 64'hfffffffffffffffe\n    stage_data = 64'h0000000000000000\n    stage_parity = 1\n    stage_valid = 0\n    storage<00> = 64'h0000000000000000\n    storage<01> = 64'h0000000000000000\n    storage<02> = 64'h0000000000000000\n    write_index = 64'h0000000000000002",
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t001_d0_001_f4b023/p2_alone/buffered_issue_fifo_prove_74cec4a3/job/logfile.txt"
+    },
+    {
+     "mode": "prove",
+     "rc": 16,
+     "depth": 20,
+     "engine": "abc pdr",
+     "duration_s": 0.418057331,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t001_d0_001_f4b023/p2_alone/buffered_issue_fifo_pdr2nd_prove_64d5ad4f/job",
+     "log_excerpt": "SBY  4:32:17 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$5872 [33] like $anyseq.\nSBY  4:32:17 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$5872 [34] like $anyseq.\nSBY  4:32:17 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$5872 [35] like $anyseq.\nSBY  4:32:17 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$5872 [36] like $anyseq.\nSBY  4:32:17 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$5872 [37] like $anyseq.\nSBY  4:32:17 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$5872 [38] like $anyseq.\nSBY  4:32:17 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$5872 [39] like $anyseq.\nSBY  4:32:17 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$5872 [40] like $anyseq.\nSBY  4:32:17 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$5872 [41] like $anyseq.\nSBY  4:32:17 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$5872 [42] like $anyseq.\nSBY  4:32:17 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$5872 [43] like $anyseq.\nSBY  4:32:17 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$5872 [44] like $anyseq.\nSBY  4:32:17 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$5872 [45] like $anyseq.\nSBY  4:32:17 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$5872 [46] like $anyseq.\nSBY  4:32:17 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$5872 [47] like $anyseq.\nSBY  4:32:17 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$5872 [48] like $anyseq.\nSBY  4:32:17 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$5872 [49] like $anyseq.\nSBY  4:32:17 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$5872 [50] like $anyseq.\nSBY  4:32:17 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$5872 [51] like $anyseq.\nSBY  4:32:17 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$5872 [52] like $anyseq.\nSBY  4:32:17 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$5872 [53] like $anyseq.\nSBY  4:32:17 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$5872 [54] like $anyseq.\nSBY  4:32:17 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$5872 [55] like $anyseq.\nSBY  4:32:17 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$5872 [56] like $anyseq.\nSBY  4:32:17 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$5872 [57] like $anyseq.\nSBY  4:32:17 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$5872 [58] like $anyseq.\nSBY  4:32:17 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$5872 [59] like $anyseq.\nSBY  4:32:17 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$5872 [60] like $anyseq.\nSBY  4:32:17 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$5872 [61] like $anyseq.\nSBY  4:32:17 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$5872 [62] like $anyseq.\nSBY  4:32:17 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$5872 [63] like $anyseq.\nSBY  4:32:17 [job] aig: Warning: Treating a total of 192 undriven bits in buffered_issue_fifo like $anyseq.\nSBY  4:32:17 [job] aig: ERROR: Design contains 'x' or 'z' bits. Use 'setundef' to replace those constants.\nSBY  4:32:17 [job] aig: finished (returncode=1)\nSBY  4:32:17 [job] aig: task failed. ERROR.\nSBY  4:32:17 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  4:32:17 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  4:32:17 [job] summary: engine_0 (abc pdr) did not return a status\nSBY  4:32:17 [job] summary: engine_0 did not produce any traces\nSBY  4:32:17 [job] DONE (ERROR, rc=16)",
+     "trace_paths": [],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": null,
+     "notes": [
+      "pdr_second_opinion: inconclusive (rc=16) - NOT_INDUCTIVE retained; safe error direction is yield, not contamination"
+     ],
+     "failed_assert_lines": [],
+     "trace_text": null,
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t001_d0_001_f4b023/p2_alone/buffered_issue_fifo_pdr2nd_prove_64d5ad4f/job/logfile.txt"
+    }
+   ]
+  },
+  "grade_wall_s": 374.9,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 287.14592716999994,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t001_d0_001_f4b023/recheck/with/buffered_issue_fifo_prove_0235a314/job",
+      "log_excerpt": "SBY  4:37:20 [job] engine_0.induction: finished (returncode=0)\nSBY  4:37:20 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY  4:37:20 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 6..\nSBY  4:37:20 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 6..\nSBY  4:37:22 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 7..\nSBY  4:37:22 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 7..\nSBY  4:37:24 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 8..\nSBY  4:37:24 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 8..\nSBY  4:37:28 [job] engine_0.basecase: ##   0:00:09  Checking assumptions in step 9..\nSBY  4:37:28 [job] engine_0.basecase: ##   0:00:09  Checking assertions in step 9..\nSBY  4:37:31 [job] engine_0.basecase: ##   0:00:12  Checking assumptions in step 10..\nSBY  4:37:31 [job] engine_0.basecase: ##   0:00:12  Checking assertions in step 10..\nSBY  4:37:41 [job] engine_0.basecase: ##   0:00:22  Checking assumptions in step 11..\nSBY  4:37:42 [job] engine_0.basecase: ##   0:00:22  Checking assertions in step 11..\nSBY  4:37:50 [job] engine_0.basecase: ##   0:00:31  Checking assumptions in step 12..\nSBY  4:37:51 [job] engine_0.basecase: ##   0:00:32  Checking assertions in step 12..\nSBY  4:38:18 [job] engine_0.basecase: ##   0:00:58  Checking assumptions in step 13..\nSBY  4:38:18 [job] engine_0.basecase: ##   0:00:58  Checking assertions in step 13..\nSBY  4:38:36 [job] engine_0.basecase: ##   0:01:17  Checking assumptions in step 14..\nSBY  4:38:36 [job] engine_0.basecase: ##   0:01:17  Checking assertions in step 14..\nSBY  4:38:50 [job] engine_0.basecase: ##   0:01:30  Checking assumptions in step 15..\nSBY  4:38:50 [job] engine_0.basecase: ##   0:01:31  Checking assertions in step 15..\nSBY  4:39:29 [job] engine_0.basecase: ##   0:02:09  Checking assumptions in step 16..\nSBY  4:39:30 [job] engine_0.basecase: ##   0:02:11  Checking assertions in step 16..\nSBY  4:40:01 [job] engine_0.basecase: ##   0:02:41  Checking assumptions in step 17..\nSBY  4:40:01 [job] engine_0.basecase: ##   0:02:42  Checking assertions in step 17..\nSBY  4:40:23 [job] engine_0.basecase: ##   0:03:04  Checking assumptions in step 18..\nSBY  4:40:24 [job] engine_0.basecase: ##   0:03:04  Checking assertions in step 18..\nSBY  4:41:11 [job] engine_0.basecase: ##   0:03:51  Checking assumptions in step 19..\nSBY  4:41:11 [job] engine_0.basecase: ##   0:03:52  Checking assertions in step 19..\nSBY  4:42:06 [job] engine_0.basecase: ##   0:04:46  Status: passed\nSBY  4:42:06 [job] engine_0.basecase: finished (returncode=0)\nSBY  4:42:06 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  4:42:06 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:04:47 (287)\nSBY  4:42:06 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:04:47 (287)\nSBY  4:42:06 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  4:42:06 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY  4:42:06 [job] summary: engine_0 did not produce any traces\nSBY  4:42:06 [job] summary: successful proof by k-induction.\nSBY  4:42:06 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t001_d0_001_f4b023/recheck/with/buffered_issue_fifo_prove_0235a314/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 2,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.6270532510000066,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t001_d0_001_f4b023/recheck/with/buffered_issue_fifo_cover_24415c27/job",
+      "log_excerpt": "SBY  4:42:06 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace0.yw\nSBY  4:42:06 [job] engine_0: ##   0:00:00  Checking cover reachability in step 1..\nSBY  4:42:06 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY  4:42:06 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY  4:42:06 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY  4:42:06 [job] engine_0: ##   0:00:00  Reached cover statement in step 4 at buffered_issue_fifo: buffered_issue_fifo.sv:182.5-182.62 (_witness_.check_cover_buffered_issue_fifo_sv_182_176)\nSBY  4:42:06 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY  4:42:06 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY  4:42:06 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY  4:42:06 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY  4:42:06 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY  4:42:06 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY  4:42:06 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY  4:42:06 [job] engine_0: ##   0:00:00  Checking cover reachability in step 7..\nSBY  4:42:06 [job] engine_0: ##   0:00:00  Checking cover reachability in step 8..\nSBY  4:42:06 [job] engine_0: ##   0:00:00  Checking cover reachability in step 9..\nSBY  4:42:06 [job] engine_0: ##   0:00:00  Checking cover reachability in step 10..\nSBY  4:42:06 [job] engine_0: ##   0:00:00  Checking cover reachability in step 11..\nSBY  4:42:06 [job] engine_0: ##   0:00:00  Checking cover reachability in step 12..\nSBY  4:42:06 [job] engine_0: ##   0:00:00  Checking cover reachability in step 13..\nSBY  4:42:06 [job] engine_0: ##   0:00:00  Checking cover reachability in step 14..\nSBY  4:42:06 [job] engine_0: ##   0:00:00  Checking cover reachability in step 15..\nSBY  4:42:06 [job] engine_0: ##   0:00:00  Checking cover reachability in step 16..\nSBY  4:42:06 [job] engine_0: ##   0:00:00  Checking cover reachability in step 17..\nSBY  4:42:06 [job] engine_0: ##   0:00:00  Checking cover reachability in step 18..\nSBY  4:42:06 [job] engine_0: ##   0:00:00  Checking cover reachability in step 19..\nSBY  4:42:07 [job] engine_0: ##   0:00:00  Unreached cover statement at buffered_issue_fifo: buffered_issue_fifo.sv:183.5-183.77 (_witness_.check_cover_buffered_issue_fifo_sv_183_180)\nSBY  4:42:07 [job] engine_0: ##   0:00:00  Status: failed\nSBY  4:42:07 [job] engine_0: finished (returncode=1)\nSBY  4:42:07 [job] engine_0: Status returned by engine: FAIL\nSBY  4:42:07 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  4:42:07 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  4:42:07 [job] summary: engine_0 (smtbmc yices) returned FAIL\nSBY  4:42:07 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY  4:42:07 [job] summary:   reached cover statement buffered_issue_fifo._witness_.check_cover_buffered_issue_fifo_sv_181_175 at buffered_issue_fifo.sv:181.5-181.25 step 1\nSBY  4:42:07 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY  4:42:07 [job] summary:   reached cover statement buffered_issue_fifo._witness_.check_cover_buffered_issue_fifo_sv_182_176 at buffered_issue_fifo.sv:182.5-182.62 step 4\nSBY  4:42:07 [job] summary: unreached cover statements:\nSBY  4:42:07 [job] summary:   buffered_issue_fifo._witness_.check_cover_buffered_issue_fifo_sv_183_180 at buffered_issue_fifo.sv:183.5-183.77\nSBY  4:42:07 [job] DONE (FAIL, rc=2)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t001_d0_001_f4b023/recheck/with/buffered_issue_fifo_cover_24415c27/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t001_d0_001_f4b023/recheck/with/buffered_issue_fifo_cover_24415c27/job/engine_0/trace1.vcd"
+      ],
+      "reached_covers": [
+       "before_fence",
+       "before_fence && (occupancy == 64'd1) && out_valid"
+      ],
+      "unreached_covers": [
+       "before_fence && (occupancy == 64'd32) && (ready_count == 64'd32)"
+      ],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    accept = 0\n    before_fence = 1\n    buffered_next_occupancy = 64'h0000000000000000\n    clk = 1\n    in_data = 64'h0000000000000000\n    in_ready = 1\n    in_valid = 0\n    issue_data<0> = 64'h0000000000000000\n    issue_data<1> = 64'h0000000000000000\n    issue_data<2> = 64'h0000000000000000\n    issue_data<3> = 64'h0000000000000000\n    issue_data<4> = 64'h0000000000000000\n    issue_empty = 1\n    issue_error = 0\n    issue_full = 0\n    issue_init = 32'h00000005\n    issue_parity = 5'h00\n    issue_read = 4'h0\n    issue_rslot = 3'h0\n    issue_take = 0\n    issue_write = 4'h0\n    issue_wslot = 3'h0\n    next_occupancy = 64'h0000000000000000\n    next_ready_count = 64'h0000000000000000\n    occupancy = 64'h0000000000000000\n    out_data = 64'h0000000000000000\n    out_ready = 0\n    out_valid = 0\n    pop = 0\n    push = 0\n    read_index = 64'h0000000000000000\n    ready_count = 64'h0000000000000000\n    stage_data = 64'h0000000000000000\n    stage_parity = 0\n    stage_valid = 0\n    storage<00> = 64'h0000000000000000\n    write_index = 64'h0000000000000000\n  At cover reached (step 2):\n    accept = 0\n    before_fence = 1\n    buffered_next_occupancy = 64'h0000000000000000\n    clk = 1\n    in_data = 64'h0000000000000000\n    in_ready = 1\n    in_valid = 0\n    issue_data<0> = 64'h0000000000000000\n    issue_data<1> = 64'h0000000000000000\n    issue_data<2> = 64'h0000000000000000\n    issue_data<3> = 64'h0000000000000000\n    issue_data<4> = 64'h0000000000000000\n    issue_empty = 1\n    issue_error = 0\n    issue_full = 0\n    issue_init = 32'h00000005\n    issue_parity = 5'h00\n    issue_read = 4'h0\n    issue_rslot = 3'h0\n    issue_take = 0\n    issue_write = 4'h0\n    issue_wslot = 3'h0\n    next_occupancy = 64'h0000000000000000\n    next_ready_count = 64'h0000000000000000\n    occupancy = 64'h0000000000000000\n    out_data = 64'h0000000000000000\n    out_ready = 0\n    out_valid = 0\n    pop = 0\n    push = 0\n    read_index = 64'h0000000000000000\n    ready_count = 64'h0000000000000000\n    stage_data = 64'h0000000000000000\n    stage_parity = 0\n    stage_valid = 0\n    storage<00> = 64'h0000000000000000\n    write_index = 64'h0000000000000000",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t001_d0_001_f4b023/recheck/with/buffered_issue_fifo_cover_24415c27/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 84,
+      "engine": "smtbmc yices",
+      "duration_s": 46.64679597400004,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t001_d0_001_f4b023/recheck/with/buffered_issue_fifo_deep_cover_fa1d6e91/job",
+      "log_excerpt": "SBY  4:42:15 [job] engine_0: ##   0:00:07  Checking cover reachability in step 45..\nSBY  4:42:16 [job] engine_0: ##   0:00:08  Checking cover reachability in step 46..\nSBY  4:42:16 [job] engine_0: ##   0:00:09  Checking cover reachability in step 47..\nSBY  4:42:17 [job] engine_0: ##   0:00:10  Checking cover reachability in step 48..\nSBY  4:42:18 [job] engine_0: ##   0:00:11  Checking cover reachability in step 49..\nSBY  4:42:19 [job] engine_0: ##   0:00:12  Checking cover reachability in step 50..\nSBY  4:42:20 [job] engine_0: ##   0:00:13  Checking cover reachability in step 51..\nSBY  4:42:21 [job] engine_0: ##   0:00:14  Checking cover reachability in step 52..\nSBY  4:42:22 [job] engine_0: ##   0:00:15  Checking cover reachability in step 53..\nSBY  4:42:23 [job] engine_0: ##   0:00:16  Checking cover reachability in step 54..\nSBY  4:42:25 [job] engine_0: ##   0:00:17  Checking cover reachability in step 55..\nSBY  4:42:26 [job] engine_0: ##   0:00:19  Checking cover reachability in step 56..\nSBY  4:42:28 [job] engine_0: ##   0:00:21  Checking cover reachability in step 57..\nSBY  4:42:29 [job] engine_0: ##   0:00:22  Checking cover reachability in step 58..\nSBY  4:42:31 [job] engine_0: ##   0:00:24  Checking cover reachability in step 59..\nSBY  4:42:33 [job] engine_0: ##   0:00:26  Checking cover reachability in step 60..\nSBY  4:42:34 [job] engine_0: ##   0:00:27  Checking cover reachability in step 61..\nSBY  4:42:36 [job] engine_0: ##   0:00:29  Checking cover reachability in step 62..\nSBY  4:42:39 [job] engine_0: ##   0:00:31  Checking cover reachability in step 63..\nSBY  4:42:41 [job] engine_0: ##   0:00:34  Checking cover reachability in step 64..\nSBY  4:42:43 [job] engine_0: ##   0:00:36  Checking cover reachability in step 65..\nSBY  4:42:46 [job] engine_0: ##   0:00:38  Checking cover reachability in step 66..\nSBY  4:42:53 [job] engine_0: ##   0:00:46  Reached cover statement in step 66 at buffered_issue_fifo: buffered_issue_fifo.sv:183.5-183.77 (_witness_.check_cover_buffered_issue_fifo_sv_183_180)\nSBY  4:42:53 [job] engine_0: ##   0:00:46  Writing trace to VCD file: engine_0/trace2.vcd\nSBY  4:42:53 [job] engine_0: ##   0:00:46  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY  4:42:53 [job] engine_0: ##   0:00:46  Writing trace to constraints file: engine_0/trace2.smtc\nSBY  4:42:53 [job] engine_0: ##   0:00:46  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY  4:42:53 [job] engine_0: ##   0:00:46  Status: passed\nSBY  4:42:53 [job] engine_0: finished (returncode=0)\nSBY  4:42:53 [job] engine_0: Status returned by engine: pass\nSBY  4:42:53 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:46 (46)\nSBY  4:42:53 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:46 (46)\nSBY  4:42:53 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY  4:42:53 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY  4:42:53 [job] summary:   reached cover statement buffered_issue_fifo._witness_.check_cover_buffered_issue_fifo_sv_181_175 at buffered_issue_fifo.sv:181.5-181.25 step 1\nSBY  4:42:53 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY  4:42:53 [job] summary:   reached cover statement buffered_issue_fifo._witness_.check_cover_buffered_issue_fifo_sv_182_176 at buffered_issue_fifo.sv:182.5-182.62 step 4\nSBY  4:42:53 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY  4:42:53 [job] summary:   reached cover statement buffered_issue_fifo._witness_.check_cover_buffered_issue_fifo_sv_183_180 at buffered_issue_fifo.sv:183.5-183.77 step 66\nSBY  4:42:53 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t001_d0_001_f4b023/recheck/with/buffered_issue_fifo_deep_cover_fa1d6e91/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t001_d0_001_f4b023/recheck/with/buffered_issue_fifo_deep_cover_fa1d6e91/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t001_d0_001_f4b023/recheck/with/buffered_issue_fifo_deep_cover_fa1d6e91/job/engine_0/trace2.vcd"
+      ],
+      "reached_covers": [
+       "before_fence",
+       "before_fence && (occupancy == 64'd1) && out_valid",
+       "before_fence && (occupancy == 64'd32) && (ready_count == 64'd32)"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "deep_cover: looked to depth 84; reached 1 condition(s) unreached at depth 20"
+      ],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    accept = 0\n    before_fence = 1\n    buffered_next_occupancy = 64'h0000000000000000\n    clk = 1\n    in_data = 64'h0000000000000000\n    in_ready = 1\n    in_valid = 0\n    issue_data<0> = 64'h0000000000000000\n    issue_data<1> = 64'h0000000000000000\n    issue_data<2> = 64'h0000000000000000\n    issue_data<3> = 64'h0000000000000000\n    issue_data<4> = 64'h0000000000000000\n    issue_empty = 1\n    issue_error = 0\n    issue_full = 0\n    issue_init = 32'h00000005\n    issue_parity = 5'h00\n    issue_read = 4'h0\n    issue_rslot = 3'h0\n    issue_take = 0\n    issue_write = 4'h0\n    issue_wslot = 3'h0\n    next_occupancy = 64'h0000000000000000\n    next_ready_count = 64'h0000000000000000\n    occupancy = 64'h0000000000000000\n    out_data = 64'h0000000000000000\n    out_ready = 0\n    out_valid = 0\n    pop = 0\n    push = 0\n    read_index = 64'h0000000000000000\n    ready_count = 64'h0000000000000000\n    stage_data = 64'h0000000000000000\n    stage_parity = 0\n    stage_valid = 0\n    storage<00> = 64'h0000000000000000\n    write_index = 64'h0000000000000000\n  At cover reached (step 2):\n    accept = 0\n    before_fence = 1\n    buffered_next_occupancy = 64'h0000000000000000\n    clk = 1\n    in_data = 64'h0000000000000000\n    in_ready = 1\n    in_valid = 0\n    issue_data<0> = 64'h0000000000000000\n    issue_data<1> = 64'h0000000000000000\n    issue_data<2> = 64'h0000000000000000\n    issue_data<3> = 64'h0000000000000000\n    issue_data<4> = 64'h0000000000000000\n    issue_empty = 1\n    issue_error = 0\n    issue_full = 0\n    issue_init = 32'h00000005\n    issue_parity = 5'h00\n    issue_read = 4'h0\n    issue_rslot = 3'h0\n    issue_take = 0\n    issue_write = 4'h0\n    issue_wslot = 3'h0\n    next_occupancy = 64'h0000000000000000\n    next_ready_count = 64'h0000000000000000\n    occupancy = 64'h0000000000000000\n    out_data = 64'h0000000000000000\n    out_ready = 0\n    out_valid = 0\n    pop = 0\n    push = 0\n    read_index = 64'h0000000000000000\n    ready_count = 64'h0000000000000000\n    stage_data = 64'h0000000000000000\n    stage_parity = 0\n    stage_valid = 0\n    storage<00> = 64'h0000000000000000\n    write_index = 64'h0000000000000000",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t001_d0_001_f4b023/recheck/with/buffered_issue_fifo_deep_cover_fa1d6e91/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 4,
+    "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 4,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 39.810947009000074,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t001_d0_001_f4b023/recheck/without/buffered_issue_fifo_prove_0af627e4/job",
+      "log_excerpt": "SBY  4:42:54 [job] engine_0.induction: ##   0:00:00  Assert failed in buffered_issue_fifo: buffered_issue_fifo.sv:162.9-162.30 (_witness_.check_assert_buffered_issue_fifo_sv_162_130)\nSBY  4:42:54 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  4:42:54 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY  4:42:54 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 9..\nSBY  4:42:54 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  4:42:54 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  4:42:54 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  4:42:54 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY  4:42:54 [job] engine_0.induction: finished (returncode=1)\nSBY  4:42:54 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  4:42:54 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 10..\nSBY  4:42:54 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 10..\nSBY  4:42:54 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 11..\nSBY  4:42:55 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 11..\nSBY  4:42:55 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 12..\nSBY  4:42:55 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 12..\nSBY  4:42:57 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 13..\nSBY  4:42:57 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 13..\nSBY  4:42:59 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 14..\nSBY  4:43:00 [job] engine_0.basecase: ##   0:00:06  Checking assertions in step 14..\nSBY  4:43:02 [job] engine_0.basecase: ##   0:00:08  Checking assumptions in step 15..\nSBY  4:43:02 [job] engine_0.basecase: ##   0:00:08  Checking assertions in step 15..\nSBY  4:43:08 [job] engine_0.basecase: ##   0:00:14  Checking assumptions in step 16..\nSBY  4:43:08 [job] engine_0.basecase: ##   0:00:14  Checking assertions in step 16..\nSBY  4:43:11 [job] engine_0.basecase: ##   0:00:17  Checking assumptions in step 17..\nSBY  4:43:12 [job] engine_0.basecase: ##   0:00:18  Checking assertions in step 17..\nSBY  4:43:19 [job] engine_0.basecase: ##   0:00:25  Checking assumptions in step 18..\nSBY  4:43:20 [job] engine_0.basecase: ##   0:00:26  Checking assertions in step 18..\nSBY  4:43:25 [job] engine_0.basecase: ##   0:00:31  Checking assumptions in step 19..\nSBY  4:43:25 [job] engine_0.basecase: ##   0:00:31  Checking assertions in step 19..\nSBY  4:43:33 [job] engine_0.basecase: ##   0:00:39  Status: passed\nSBY  4:43:33 [job] engine_0.basecase: finished (returncode=0)\nSBY  4:43:33 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  4:43:33 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:39 (39)\nSBY  4:43:33 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:40 (40)\nSBY  4:43:33 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  4:43:33 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  4:43:33 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  4:43:33 [job] summary:   failed assertion buffered_issue_fifo._witness_.check_assert_buffered_issue_fifo_sv_162_130 at buffered_issue_fifo.sv:162.9-162.30\nSBY  4:43:33 [job] DONE (UNKNOWN, rc=4)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t001_d0_001_f4b023/recheck/without/buffered_issue_fifo_prove_0af627e4/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "vacuity_check: not_applicable (no antecedent)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       162
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    accept = 0\n    before_fence = 0\n    buffered_next_occupancy = 64'h0000000000000000\n    clk = 1\n    in_data = 64'h0000000000000000\n    in_ready = 0\n    in_valid = 0\n    issue_data<0> = 64'h0100100050010300\n    issue_data<4> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    issue_empty = 0\n    issue_error = 1\n    issue_full = 1\n    issue_init = 32'h00000005\n    issue_parity = 5'h00\n    issue_read = 4'h0\n    issue_rslot = 3'h0\n    issue_take = 0\n    issue_write = 4'h8\n    issue_wslot = 3'h0\n    next_occupancy = 64'h8000000000000000\n    next_ready_count = 64'h0000000000000000\n    occupancy = 64'h8000000000000000\n    out_data = 64'h0000000000000000\n    out_ready = 0\n    out_valid = 1\n    pop = 0\n    push = 0\n    read_index = 64'h0000000000000000\n    ready_count = 64'h0000000000000000\n    stage_data = 64'h6f203a00e983a977\n    stage_parity = 0\n    stage_valid = 1\n    storage<00> = 64'h0000000000000000\n    storage<01> = 64'h0000000000000000\n    storage<10> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    write_index = 64'h0000000000000000\n  At failure (step 21):\n    accept = 0\n    before_fence = 0\n    buffered_next_occupancy = 64'hffffffffffffffff\n    clk = 1\n    in_data = 64'h0000000000000000\n    in_ready = 0\n    in_valid = 0\n    issue_data<0> = 64'h0100100050010300\n    issue_data<4> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    issue_empty = 0\n    issue_error = 0\n    issue_full = 1\n    issue_init = 32'h00000005\n    issue_parity = 5'h00\n    issue_read = 4'h0\n    issue_rslot = 3'h0\n    issue_take = 1\n    issue_write = 4'h8\n    issue_wslot = 3'h0\n    next_occupancy = 64'h8000000000000000\n    next_ready_count = 64'hffffffffffffffff\n    occupancy = 64'h8000000000000000\n    out_data = 64'h0000000000000000\n    out_ready = 0\n    out_valid = 1\n    pop = 0\n    push = 0\n    read_index = 64'h0000000000000001\n    ready_count = 64'hffffffffffffffff\n    stage_data = 64'h6f203a00e983a977\n    stage_parity = 0\n    stage_valid = 0\n    storage<00> = 64'h6f203a00e983a977\n    storage<01> = 64'h0000000000000000\n    storage<10> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    write_index = 64'h0000000000000001",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t001_d0_001_f4b023/recheck/without/buffered_issue_fifo_prove_0af627e4/job/logfile.txt"
+     },
+     {
+      "mode": "prove",
+      "rc": 16,
+      "depth": 20,
+      "engine": "abc pdr",
+      "duration_s": 0.5754384169999867,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t001_d0_001_f4b023/recheck/without/buffered_issue_fifo_pdr2nd_prove_342daf0d/job",
+      "log_excerpt": "SBY  4:43:34 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$9304 [33] like $anyseq.\nSBY  4:43:34 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$9304 [34] like $anyseq.\nSBY  4:43:34 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$9304 [35] like $anyseq.\nSBY  4:43:34 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$9304 [36] like $anyseq.\nSBY  4:43:34 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$9304 [37] like $anyseq.\nSBY  4:43:34 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$9304 [38] like $anyseq.\nSBY  4:43:34 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$9304 [39] like $anyseq.\nSBY  4:43:34 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$9304 [40] like $anyseq.\nSBY  4:43:34 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$9304 [41] like $anyseq.\nSBY  4:43:34 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$9304 [42] like $anyseq.\nSBY  4:43:34 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$9304 [43] like $anyseq.\nSBY  4:43:34 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$9304 [44] like $anyseq.\nSBY  4:43:34 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$9304 [45] like $anyseq.\nSBY  4:43:34 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$9304 [46] like $anyseq.\nSBY  4:43:34 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$9304 [47] like $anyseq.\nSBY  4:43:34 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$9304 [48] like $anyseq.\nSBY  4:43:34 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$9304 [49] like $anyseq.\nSBY  4:43:34 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$9304 [50] like $anyseq.\nSBY  4:43:34 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$9304 [51] like $anyseq.\nSBY  4:43:34 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$9304 [52] like $anyseq.\nSBY  4:43:34 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$9304 [53] like $anyseq.\nSBY  4:43:34 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$9304 [54] like $anyseq.\nSBY  4:43:34 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$9304 [55] like $anyseq.\nSBY  4:43:34 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$9304 [56] like $anyseq.\nSBY  4:43:34 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$9304 [57] like $anyseq.\nSBY  4:43:34 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$9304 [58] like $anyseq.\nSBY  4:43:34 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$9304 [59] like $anyseq.\nSBY  4:43:34 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$9304 [60] like $anyseq.\nSBY  4:43:34 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$9304 [61] like $anyseq.\nSBY  4:43:34 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$9304 [62] like $anyseq.\nSBY  4:43:34 [job] aig: Warning: Treating undriven bit buffered_issue_fifo.$memory\\issue_data$rdmux[0][2][2]$b$9304 [63] like $anyseq.\nSBY  4:43:34 [job] aig: Warning: Treating a total of 192 undriven bits in buffered_issue_fifo like $anyseq.\nSBY  4:43:34 [job] aig: ERROR: Design contains 'x' or 'z' bits. Use 'setundef' to replace those constants.\nSBY  4:43:34 [job] aig: finished (returncode=1)\nSBY  4:43:34 [job] aig: task failed. ERROR.\nSBY  4:43:34 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  4:43:34 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  4:43:34 [job] summary: engine_0 (abc pdr) did not return a status\nSBY  4:43:34 [job] summary: engine_0 did not produce any traces\nSBY  4:43:34 [job] DONE (ERROR, rc=16)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "pdr_second_opinion: inconclusive (rc=16) - NOT_INDUCTIVE retained; safe error direction is yield, not contamination"
+      ],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t001_d0_001_f4b023/recheck/without/buffered_issue_fifo_pdr2nd_prove_342daf0d/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "first_result": {
+   "verdict": "NOT_PROVEN",
+   "reason": "with-invariants grade is TIMEOUT, not PROVEN",
+   "grade_wall_s": 301.63,
+   "result": {
+    "verdict": "NecessityVerdict.NOT_PROVEN",
+    "reason": "with-invariants grade is TIMEOUT, not PROVEN",
+    "with_invariants": {
+     "tier": 1,
+     "reason": "prove run hit sby timeout (300s)",
+     "runs": [
+      {
+       "mode": "prove",
+       "rc": 8,
+       "depth": 20,
+       "engine": "smtbmc yices",
+       "duration_s": 301.62393384999996,
+       "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t001_d0_001_f4b023/with/buffered_issue_fifo_prove_4e4da0ea/job",
+       "log_excerpt": "SBY  4:32:18 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 5..\nSBY  4:32:18 [job] engine_0.induction: ##   0:00:00  Temporal induction successful.\nSBY  4:32:18 [job] engine_0.induction: ##   0:00:00  Status: passed\nSBY  4:32:18 [job] engine_0.induction: finished (returncode=0)\nSBY  4:32:18 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY  4:32:19 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 6..\nSBY  4:32:19 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 6..\nSBY  4:32:20 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 7..\nSBY  4:32:20 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 7..\nSBY  4:32:22 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 8..\nSBY  4:32:22 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 8..\nSBY  4:32:27 [job] engine_0.basecase: ##   0:00:09  Checking assumptions in step 9..\nSBY  4:32:27 [job] engine_0.basecase: ##   0:00:09  Checking assertions in step 9..\nSBY  4:32:30 [job] engine_0.basecase: ##   0:00:12  Checking assumptions in step 10..\nSBY  4:32:30 [job] engine_0.basecase: ##   0:00:12  Checking assertions in step 10..\nSBY  4:32:39 [job] engine_0.basecase: ##   0:00:22  Checking assumptions in step 11..\nSBY  4:32:40 [job] engine_0.basecase: ##   0:00:22  Checking assertions in step 11..\nSBY  4:32:52 [job] engine_0.basecase: ##   0:00:34  Checking assumptions in step 12..\nSBY  4:32:53 [job] engine_0.basecase: ##   0:00:35  Checking assertions in step 12..\nSBY  4:33:22 [job] engine_0.basecase: ##   0:01:04  Checking assumptions in step 13..\nSBY  4:33:22 [job] engine_0.basecase: ##   0:01:04  Checking assertions in step 13..\nSBY  4:33:42 [job] engine_0.basecase: ##   0:01:24  Checking assumptions in step 14..\nSBY  4:33:42 [job] engine_0.basecase: ##   0:01:24  Checking assertions in step 14..\nSBY  4:34:00 [job] engine_0.basecase: ##   0:01:43  Checking assumptions in step 15..\nSBY  4:34:01 [job] engine_0.basecase: ##   0:01:43  Checking assertions in step 15..\nSBY  4:34:41 [job] engine_0.basecase: ##   0:02:23  Checking assumptions in step 16..\nSBY  4:34:42 [job] engine_0.basecase: ##   0:02:24  Checking assertions in step 16..\nSBY  4:35:12 [job] engine_0.basecase: ##   0:02:55  Checking assumptions in step 17..\nSBY  4:35:13 [job] engine_0.basecase: ##   0:02:55  Checking assertions in step 17..\nSBY  4:35:40 [job] engine_0.basecase: ##   0:03:22  Checking assumptions in step 18..\nSBY  4:35:40 [job] engine_0.basecase: ##   0:03:22  Checking assertions in step 18..\nSBY  4:36:29 [job] engine_0.basecase: ##   0:04:11  Checking assumptions in step 19..\nSBY  4:36:30 [job] engine_0.basecase: ##   0:04:12  Checking assertions in step 19..\nSBY  4:37:19 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY  4:37:19 [job] engine_0.basecase: terminating process\nSBY  4:37:19 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY  4:37:19 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  4:37:19 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY  4:37:19 [job] summary: engine_0 did not produce any traces\nSBY  4:37:19 [job] DONE (TIMEOUT, rc=8)",
+       "trace_paths": [],
+       "reached_covers": [],
+       "unreached_covers": [],
+       "timeout_source": "sby",
+       "notes": [],
+       "failed_assert_lines": [],
+       "trace_text": null,
+       "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t001_d0_001_f4b023/with/buffered_issue_fifo_prove_4e4da0ea/job/logfile.txt"
+      }
+     ]
+    },
+    "without_invariants": null
+   }
+  },
+  "rechecked": true,
+  "recheck_timeout_s": 900,
+  "recheck_wall_s": 374.9,
+  "new_shapes": [
+   "! id || ( id == ( ^ id ) )",
+   "( id == ( id + id + id ) )",
+   "id [ N ] == ( ^ id [ N ] )"
+  ],
+  "grew_by": 0.921,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2027-01-01_run3_d1_009",
+  "label": "weak",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 4776,
+   "output": 168
+  },
+  "stop": "ok",
+  "parent_key": "2027-01-01_run3_d0_001",
+  "parent_label": "weak",
+  "reason": "The step mainly adds another FIFO and staging register ahead of an existing FIFO, rather than a distinct hardware function.",
+  "concern": "Checked wrap-bit pointer rollover, simultaneous transfers, and reservations covering both queues and the stage; no data loss or readiness-dependent deadlock was found.",
+  "stored_data_facts": true,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "Non-inverting buffer: Passes its input to its output unchanged to restore drive strength, and keeps no state."
+ ],
+ "parents": [
+  {
+   "id": "2027-01-01_run3_d0_001",
+   "invariants": [
+    "occupancy == ready_count",
+    "ready_count <= DEPTH",
+    "write_index < DEPTH",
+    "read_index < DEPTH"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2027-01-01_run3_d0_001",
+  "verilog": "module buffered_issue_fifo #(\n    parameter integer DATA_W = 32'd64,\n    parameter integer COUNT_W = 32'd64,\n    parameter [COUNT_W-32'd1:32'd0] DEPTH = 64'd32\n) (\n    input  wire                            clk,\n    input  wire                            in_valid,\n    output wire                            in_ready,\n    input  wire [DATA_W-32'd1:32'd0]         in_data,\n    output wire                            out_valid,\n    input  wire                            out_ready,\n    output wire [DATA_W-32'd1:32'd0]         out_data\n);\n    // DEPTH is positive and representable in COUNT_W bits.\n    localparam [COUNT_W-32'd1:32'd0] ZERO = {COUNT_W{1'b0}};\n    localparam [COUNT_W-32'd1:32'd0] ONE =\n        {{(COUNT_W-32'd1){1'b0}}, 1'b1};\n\n    reg [DATA_W-32'd1:32'd0] storage [64'd0:DEPTH-64'd1];\n    reg [COUNT_W-32'd1:32'd0] write_index;\n    reg [COUNT_W-32'd1:32'd0] read_index;\n    reg [COUNT_W-32'd1:32'd0] occupancy;\n    reg [COUNT_W-32'd1:32'd0] ready_count;\n    reg before_fence;\n\n    // Separate registered fanout sinks serve the output-valid logic and\n    // the input-ready comparator. The latter receives a re-driven bus.\n    assign in_ready = (ready_count < DEPTH);\n    assign out_valid = (occupancy != ZERO);\n    assign out_data = storage[read_index];\n\n    wire push = in_valid && in_ready;\n    wire pop = out_valid && out_ready;\n\n    wire [COUNT_W-32'd1:32'd0] next_occupancy =\n        (push && !pop) ? occupancy + ONE :\n        (pop && !push) ? occupancy - ONE : occupancy;\n    wire [COUNT_W-32'd1:32'd0] buffered_next_occupancy;\n\n    // Stateless, non-inverting buffers: each output equals its input.\n    // The direct and buffered buses feed identically enabled registers.\n    genvar bit_number;\n    generate\n        for (bit_number = 32'd0; bit_number < COUNT_W;\n             bit_number = bit_number + 32'd1) begin : g_count_buffers\n            buf count_buffer (\n                buffered_next_occupancy[bit_number],\n                next_occupancy[bit_number]\n            );\n        end\n    endgenerate\n\n    genvar entry_number;\n    generate\n        for (entry_number = 32'd0; entry_number < DEPTH;\n             entry_number = entry_number + 32'd1) begin : g_storage_init\n            initial storage[entry_number] = {DATA_W{1'b0}};\n        end\n    endgenerate\n\n    initial begin\n        write_index = ZERO;\n        read_index = ZERO;\n        occupancy = ZERO;\n        ready_count = ZERO;\n        before_fence = 1'b1;\n    end\n\n    always @(posedge clk) begin\n        // Neither endpoint register is refreshed during idle. This also\n        // makes arbitrary induction states capable of stalling forever.\n        if (push || pop) begin\n            occupancy <= next_occupancy;\n            ready_count <= buffered_next_occupancy;\n        end\n\n        if (push) begin\n            storage[write_index] <= in_data;\n            if (write_index == DEPTH - ONE)\n                write_index <= ZERO;\n            else\n                write_index <= write_index + ONE;\n        end\n\n        if (pop) begin\n            if (read_index == DEPTH - ONE)\n                read_index <= ZERO;\n            else\n                read_index <= read_index + ONE;\n\n            // A retired word with its high bit set is a fence event.\n            // Once that event occurs, the before-event scope stays closed.\n            if (out_data[DATA_W-32'd1])\n                before_fence <= 1'b0;\n        end\n    end\n\n    always @(posedge clk)\n        assert (!before_fence || (occupancy <= DEPTH));\nendmodule\n"
+ },
+ "closest_logic": [
+  {
+   "id": "2027-01-01_run3_d0_001",
+   "verilog": "module buffered_issue_fifo #(\n    parameter integer DATA_W = 32'd64,\n    parameter integer COUNT_W = 32'd64,\n    parameter [COUNT_W-32'd1:32'd0] DEPTH = 64'd32\n) (\n    input  wire                            clk,\n    input  wire                            in_valid,\n    output wire                            in_ready,\n    input  wire [DATA_W-32'd1:32'd0]         in_data,\n    output wire                            out_valid,\n    input  wire                            out_ready,\n    output wire [DATA_W-32'd1:32'd0]         out_data\n);\n    // DEPTH is positive and representable in COUNT_W bits.\n    localparam [COUNT_W-32'd1:32'd0] ZERO = {COUNT_W{1'b0}};\n    localparam [COUNT_W-32'd1:32'd0] ONE =\n        {{(COUNT_W-32'd1){1'b0}}, 1'b1};\n\n    reg [DATA_W-32'd1:32'd0] storage [64'd0:DEPTH-64'd1];\n    reg [COUNT_W-32'd1:32'd0] write_index;\n    reg [COUNT_W-32'd1:32'd0] read_index;\n    reg [COUNT_W-32'd1:32'd0] occupancy;\n    reg [COUNT_W-32'd1:32'd0] ready_count;\n    reg before_fence;\n\n    // Separate registered fanout sinks serve the output-valid logic and\n    // the input-ready comparator. The latter receives a re-driven bus.\n    assign in_ready = (ready_count < DEPTH);\n    assign out_valid = (occupancy != ZERO);\n    assign out_data = storage[read_index];\n\n    wire push = in_valid && in_ready;\n    wire pop = out_valid && out_ready;\n\n    wire [COUNT_W-32'd1:32'd0] next_occupancy =\n        (push && !pop) ? occupancy + ONE :\n        (pop && !push) ? occupancy - ONE : occupancy;\n    wire [COUNT_W-32'd1:32'd0] buffered_next_occupancy;\n\n    // Stateless, non-inverting buffers: each output equals its input.\n    // The direct and buffered buses feed identically enabled registers.\n    genvar bit_number;\n    generate\n        for (bit_number = 32'd0; bit_number < COUNT_W;\n             bit_number = bit_number + 32'd1) begin : g_count_buffers\n            buf count_buffer (\n                buffered_next_occupancy[bit_number],\n                next_occupancy[bit_number]\n            );\n        end\n    endgenerate\n\n    genvar entry_number;\n    generate\n        for (entry_number = 32'd0; entry_number < DEPTH;\n             entry_number = entry_number + 32'd1) begin : g_storage_init\n            initial storage[entry_number] = {DATA_W{1'b0}};\n        end\n    endgenerate\n\n    initial begin\n        write_index = ZERO;\n        read_index = ZERO;\n        occupancy = ZERO;\n        ready_count = ZERO;\n        before_fence = 1'b1;\n    end\n\n    always @(posedge clk) begin\n        // Neither endpoint register is refreshed during idle. This also\n        // makes arbitrary induction states capable of stalling forever.\n        if (push || pop) begin\n            occupancy <= next_occupancy;\n            ready_count <= buffered_next_occupancy;\n        end\n\n        if (push) begin\n            storage[write_index] <= in_data;\n            if (write_index == DEPTH - ONE)\n                write_index <= ZERO;\n            else\n                write_index <= write_index + ONE;\n        end\n\n        if (pop) begin\n            if (read_index == DEPTH - ONE)\n                read_index <= ZERO;\n            else\n                read_index <= read_index + ONE;\n\n            // A retired word with its high bit set is a fence event.\n            // Once that event occurs, the before-event scope stays closed.\n            if (out_data[DATA_W-32'd1])\n                before_fence <= 1'b0;\n        end\n    end\n\n    always @(posedge clk)\n        assert (!before_fence || (occupancy <= DEPTH));\nendmodule\n",
+   "top_module": "buffered_issue_fifo"
+  }
+ ]
+}

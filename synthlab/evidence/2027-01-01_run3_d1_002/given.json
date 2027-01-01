@@ -1,0 +1,449 @@
+{
+ "row": {
+  "id": "2027-01-01_run3_d1_002",
+  "generation": 1,
+  "parent": "2027-01-01_run3_d0_003",
+  "parent2": null,
+  "source_extension_id": "2027-01-01_03h35m56s_t004",
+  "ext_type": "structural",
+  "move": "STORAGE",
+  "added": "A five-entry request FIFO stores WORD_W-bit request tickets.",
+  "content_hash": "4da776e01c219ed2c2ed3743fb71b1012cab8f7a9f3444c13c509af17cc6ced1",
+  "top_module": "zq_short_scheduler",
+  "clock": "clk",
+  "antecedents": [
+   "cal_busy"
+  ],
+  "sanity_covers": [
+   "cal_busy && (block_timer == BLOCK_CYCLES)",
+   "cal_busy && (block_timer == ONE) && (deadline == (ONE + ONE))",
+   "req_valid && req_ready"
+  ],
+  "verilog": "module zq_short_scheduler #(\n    parameter integer WORD_W = 32'd16,\n    parameter [WORD_W-1:0] INTERVAL_CYCLES = 16'd8,\n    parameter [WORD_W-1:0] BLOCK_CYCLES = 16'd4,\n    parameter integer REQUEST_DEPTH = 5,\n    parameter [WORD_W-1:0] ZQ_SHORT_OPCODE = 16'h0056\n) (\n    input  wire                  clk,\n    input  wire                  rst_n,\n    input  wire                  i_ce,\n    input  wire                  req_valid,\n    output wire                  req_ready,\n    output wire                  zq_issue,\n    output wire [WORD_W-1:0]     zq_command,\n    output reg                   cal_busy,\n    output wire                  memory_blocked,\n    output wire                  calibration_done,\n    output wire [WORD_W-1:0]     req_ticket,\n    output wire [WORD_W-1:0]     issued_ticket,\n    output wire [WORD_W-1:0]     done_ticket,\n    output wire                  issued_forced,\n    output wire                  request_done\n);\n    // Supported configuration: WORD_W >= 2, INTERVAL_CYCLES >= 1,\n    // and 1 <= BLOCK_CYCLES < the largest WORD_W-bit value.\n    // i_ce is the controller clock enable. With it low, every state\n    // register holds, including during calibration. Timing is measured\n    // in enabled controller cycles.\n    localparam [WORD_W-1:0] ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] ONE = {{(WORD_W-1){1'b0}}, 1'b1};\n\n    reg [WORD_W-1:0] interval_count;\n    reg [WORD_W-1:0] block_timer;\n    reg [WORD_W-1:0] deadline;\n    localparam integer REQUEST_PTR_W = $clog2(REQUEST_DEPTH);\n    reg [WORD_W-1:0] request_mem [0:REQUEST_DEPTH-1];\n    reg [REQUEST_PTR_W:0] request_rd, request_wr;\n    reg [WORD_W-1:0] next_ticket, completed_ticket;\n    reg active_forced;\n    wire request_empty = (request_rd == request_wr);\n    wire request_full =\n        (request_rd[REQUEST_PTR_W-1:0] == request_wr[REQUEST_PTR_W-1:0]) &&\n        (request_rd[REQUEST_PTR_W] != request_wr[REQUEST_PTR_W]);\n    wire [REQUEST_PTR_W:0] request_used = (request_rd[REQUEST_PTR_W] == request_wr[REQUEST_PTR_W])\n        ? (request_wr[REQUEST_PTR_W-1:0] - request_rd[REQUEST_PTR_W-1:0])\n        : (REQUEST_DEPTH + request_wr[REQUEST_PTR_W-1:0] - request_rd[REQUEST_PTR_W-1:0]);\n    wire request_push = req_valid && req_ready;\n    wire [REQUEST_PTR_W:0] request_outstanding = request_used + active_forced;\n    assign req_ticket = next_ticket;\n    assign issued_ticket = request_mem[request_rd[REQUEST_PTR_W-1:0]];\n    assign done_ticket = completed_ticket;\n    assign issued_forced = zq_issue && !request_empty;\n    assign request_done = calibration_done && active_forced;\n    integer init_slot, slot;\n\n    // Ticketed requests may wait behind an active calibration.\n    // Backpressure preserves every accepted request until completion.\n    assign req_ready = i_ce && !request_full;\n\n    // The DRAM command interface is a non-backpressured issue strobe.\n    // A forced request and an expired interval can share one calibration.\n    assign zq_issue = i_ce && !cal_busy &&\n                      (!request_empty || (interval_count == ZERO));\n    assign zq_command = ZQ_SHORT_OPCODE;\n    assign memory_blocked = cal_busy;\n    assign calibration_done = i_ce && cal_busy && (block_timer == ONE);\n\n    initial begin\n        interval_count = INTERVAL_CYCLES - ONE;\n        block_timer = ZERO;\n        deadline = ZERO;\n        cal_busy = 1'b0;\n        request_rd = 0; request_wr = 0;\n        next_ticket = ZERO; completed_ticket = ZERO;\n        active_forced = 1'b0;\n        for (init_slot = 0; init_slot < REQUEST_DEPTH; init_slot = init_slot + 1)\n            request_mem[init_slot] = ZERO;\n    end\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            request_rd <= 0; request_wr <= 0;\n            next_ticket <= ZERO; completed_ticket <= ZERO;\n            active_forced <= 1'b0;\n            for (slot = 0; slot < REQUEST_DEPTH; slot = slot + 1)\n                request_mem[slot] <= ZERO;\n        end else if (i_ce) begin\n            if (request_push) begin\n                request_mem[request_wr[REQUEST_PTR_W-1:0]] <= next_ticket;\n                next_ticket <= next_ticket + ONE;\n                request_wr <= (request_wr[REQUEST_PTR_W-1:0] == REQUEST_DEPTH-1)\n                    ? {~request_wr[REQUEST_PTR_W], {REQUEST_PTR_W{1'b0}}} : request_wr + 1'b1;\n            end\n            if (issued_forced)\n                request_rd <= (request_rd[REQUEST_PTR_W-1:0] == REQUEST_DEPTH-1)\n                    ? {~request_rd[REQUEST_PTR_W], {REQUEST_PTR_W{1'b0}}} : request_rd + 1'b1;\n            if (zq_issue) active_forced <= !request_empty;\n            else if (calibration_done) active_forced <= 1'b0;\n            if (request_done) completed_ticket <= completed_ticket + ONE;\n        end\n    end\n\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            interval_count <= INTERVAL_CYCLES - ONE;\n            block_timer <= ZERO;\n            deadline <= ZERO;\n            cal_busy <= 1'b0;\n        end else if (i_ce) begin\n            if (cal_busy) begin\n                // Completion depends on the physical blocking timer,\n                // not on the independently maintained response deadline.\n                // No subsequent request is needed to make progress.\n                if (block_timer == ONE) begin\n                    cal_busy <= 1'b0;\n                    block_timer <= ZERO;\n                    deadline <= ZERO;\n                end else begin\n                    block_timer <= block_timer - ONE;\n                    if (deadline != ZERO)\n                        deadline <= deadline - ONE;\n                end\n            end else if (zq_issue) begin\n                // Accept the forced request, or issue periodic maintenance.\n                cal_busy <= 1'b1;\n                block_timer <= BLOCK_CYCLES;\n                deadline <= BLOCK_CYCLES + ONE;\n                interval_count <= INTERVAL_CYCLES - ONE;\n            end else begin\n                interval_count <= interval_count - ONE;\n            end\n        end\n    end\n    always @(posedge clk)\n        if (issued_forced)\n            assert (issued_ticket == completed_ticket);\n\n    // Global bounded-response safety: an accepted calibration must finish\n    // before its enabled-cycle deadline expires.\n    assert property (!cal_busy || (deadline != ZERO));\nendmodule\n",
+  "property": [
+   "issued_ticket == completed_ticket",
+   "!cal_busy || (deadline != ZERO)"
+  ],
+  "invariants": [
+   "interval_count <= (INTERVAL_CYCLES - ONE)",
+   "cal_busy || ((block_timer == ZERO) && (deadline == ZERO))",
+   "!cal_busy || ((block_timer >= ONE) && (block_timer <= BLOCK_CYCLES))",
+   "!cal_busy || (deadline == (block_timer + ONE))",
+   "request_rd[REQUEST_PTR_W-1:0] < REQUEST_DEPTH",
+   "request_wr[REQUEST_PTR_W-1:0] < REQUEST_DEPTH",
+   "request_used <= REQUEST_DEPTH",
+   "!active_forced || cal_busy",
+   "next_ticket == ((completed_ticket + request_used + (active_forced ? ONE : ZERO)) & {WORD_W{1'b1}})",
+   "(((0 + REQUEST_DEPTH - request_rd[REQUEST_PTR_W-1:0]) % REQUEST_DEPTH) >= request_used) || (request_mem[0] == ((completed_ticket + (active_forced ? ONE : ZERO) + ((0 + REQUEST_DEPTH - request_rd[REQUEST_PTR_W-1:0]) % REQUEST_DEPTH)) & {WORD_W{1'b1}}))",
+   "(((1 + REQUEST_DEPTH - request_rd[REQUEST_PTR_W-1:0]) % REQUEST_DEPTH) >= request_used) || (request_mem[1] == ((completed_ticket + (active_forced ? ONE : ZERO) + ((1 + REQUEST_DEPTH - request_rd[REQUEST_PTR_W-1:0]) % REQUEST_DEPTH)) & {WORD_W{1'b1}}))",
+   "(((2 + REQUEST_DEPTH - request_rd[REQUEST_PTR_W-1:0]) % REQUEST_DEPTH) >= request_used) || (request_mem[2] == ((completed_ticket + (active_forced ? ONE : ZERO) + ((2 + REQUEST_DEPTH - request_rd[REQUEST_PTR_W-1:0]) % REQUEST_DEPTH)) & {WORD_W{1'b1}}))",
+   "(((3 + REQUEST_DEPTH - request_rd[REQUEST_PTR_W-1:0]) % REQUEST_DEPTH) >= request_used) || (request_mem[3] == ((completed_ticket + (active_forced ? ONE : ZERO) + ((3 + REQUEST_DEPTH - request_rd[REQUEST_PTR_W-1:0]) % REQUEST_DEPTH)) & {WORD_W{1'b1}}))",
+   "(((4 + REQUEST_DEPTH - request_rd[REQUEST_PTR_W-1:0]) % REQUEST_DEPTH) >= request_used) || (request_mem[4] == ((completed_ticket + (active_forced ? ONE : ZERO) + ((4 + REQUEST_DEPTH - request_rd[REQUEST_PTR_W-1:0]) % REQUEST_DEPTH)) & {WORD_W{1'b1}}))"
+  ],
+  "metrics": {
+   "state_bits": 170,
+   "coi_ratio": 0.257,
+   "pdr_wall_s": 121.11468746699938,
+   "engine_alone": "timed_out",
+   "without_main_s": 247.75940386000002,
+   "clause_count": 14,
+   "invariant_templates": [
+    "id <= ( id - id )",
+    "id || ( ( id == id ) && ( id == id ) )",
+    "! id || ( ( id >= id ) && ( id <= id ) )",
+    "! id || ( id == ( id + id ) )",
+    "id [ id - N : N ] < id",
+    "id [ id - N : N ] < id",
+    "id <= id",
+    "! id || id",
+    "id == ( ( id + id + ( id ? id : id ) ) & { id { N } } )",
+    "( ( ( N + id - id [ id - N : N ] ) % id ) >= id ) || ( id [ N ] == ( ( id + ( id ? id : id ) + ( ( N + id - id [ id - N : N ] ) % id ) ) & { id { N } } ) )",
+    "( ( ( N + id - id [ id - N : N ] ) % id ) >= id ) || ( id [ N ] == ( ( id + ( id ? id : id ) + ( ( N + id - id [ id - N : N ] ) % id ) ) & { id { N } } ) )",
+    "( ( ( N + id - id [ id - N : N ] ) % id ) >= id ) || ( id [ N ] == ( ( id + ( id ? id : id ) + ( ( N + id - id [ id - N : N ] ) % id ) ) & { id { N } } ) )",
+    "( ( ( N + id - id [ id - N : N ] ) % id ) >= id ) || ( id [ N ] == ( ( id + ( id ? id : id ) + ( ( N + id - id [ id - N : N ] ) % id ) ) & { id { N } } ) )",
+    "( ( ( N + id - id [ id - N : N ] ) % id ) >= id ) || ( id [ N ] == ( ( id + ( id ? id : id ) + ( ( N + id - id [ id - N : N ] ) % id ) ) & { id { N } } ) )"
+   ]
+  },
+  "invariants_compact": [
+   "interval_count <= (INTERVAL_CYCLES - ONE)",
+   "cal_busy || ((block_timer == ZERO) && (deadline == ZERO))",
+   "!cal_busy || ((block_timer >= ONE) && (block_timer <= BLOCK_CYCLES))",
+   "!cal_busy || (deadline == (block_timer + ONE))",
+   "request_rd[REQUEST_PTR_W-1:0] < REQUEST_DEPTH",
+   "request_wr[REQUEST_PTR_W-1:0] < REQUEST_DEPTH",
+   "request_used <= REQUEST_DEPTH",
+   "!active_forced || cal_busy",
+   "next_ticket == ((completed_ticket + request_used + (active_forced ? ONE : ZERO)) & {WORD_W{1'b1}})",
+   "forall k in 0..4: (((k + REQUEST_DEPTH - request_rd[REQUEST_PTR_W-1:0]) % REQUEST_DEPTH) >= request_used) || (request_mem[k] == ((completed_ticket + (active_forced ? ONE : ZERO) + ((k + REQUEST_DEPTH - request_rd[REQUEST_PTR_W-1:0]) % REQUEST_DEPTH)) & {WORD_W{1'b1}}))"
+  ]
+ },
+ "record": {
+  "extension_id": "2027-01-01_03h35m56s_t004",
+  "ext_type": "structural",
+  "move": "STORAGE",
+  "k": 1,
+  "parent_id": "2027-01-01_run3_d0_003",
+  "parent2_id": null,
+  "batch_task": 4,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "d0d9fa1ec094",
+  "usage": {
+   "input": 10336,
+   "output": 11548
+  },
+  "new_state": "A five-entry request FIFO stores WORD_W-bit request tickets. request_wr and request_rd implement wrapped FIFO addressing; next_ticket labels accepted requests, completed_ticket labels completed forced calibrations, and active_forced distinguishes a queued request's calibration from periodic maintenance. FIFO occupancy gates req_ready, and FIFO nonemptiness replaces req_valid in the existing calibration-start condition, thereby gating writes to cal_busy, block_timer, deadline, and interval_count. Ticket outputs identify acceptance, issue, and completion. The new assertion reads the FIFO head and completed_ticket and checks that forced calibrations issue in completion-ticket order.",
+  "coupling": "Queued tickets must follow the completed-ticket sequence, with exactly one ticket reserved ahead of the queue while a forced calibration is active.",
+  "induction_gap": "With default parameters, take cal_busy=0, block_timer=0, deadline=0, interval_count=7, request_rd=0, request_wr=1, next_ticket=1, completed_ticket=0, active_forced=0, and request_mem[0]=7. Hold i_ce=0: every register holds and the new assertion remains disabled indefinitely, including through twenty induction steps. At the first rising edge with i_ce=1, the nonempty FIFO causes issued_forced=1, but issued_ticket=7 differs from completed_ticket=0, violating the new assertion. This state is unreachable because acceptance would have stored ticket zero in that entry.",
+  "why_parent_insufficient": "All four parent clauses hold in the counterexample: the interval is in range, idle timers are zero, and both busy-only clauses are vacuous. None constrains FIFO ticket values, ticket accounting, or the relationship between an active forced request and cal_busy, so they cannot establish the added issue-order assertion.",
+  "patch": "@@ parameter [WORD_W-1:0] BLOCK_CYCLES = 16'd4, @@\n+     parameter integer REQUEST_DEPTH = 5,\n@@ output wire                  memory_blocked, @@\n-     output wire                  calibration_done\n+     output wire                  calibration_done,\n+     output wire [WORD_W-1:0]     req_ticket,\n+     output wire [WORD_W-1:0]     issued_ticket,\n+     output wire [WORD_W-1:0]     done_ticket,\n+     output wire                  issued_forced,\n+     output wire                  request_done\n@@ reg [WORD_W-1:0] deadline; @@\n+     localparam integer REQUEST_PTR_W = $clog2(REQUEST_DEPTH);\n+     reg [WORD_W-1:0] request_mem [0:REQUEST_DEPTH-1];\n+     reg [REQUEST_PTR_W:0] request_rd, request_wr;\n+     reg [WORD_W-1:0] next_ticket, completed_ticket;\n+     reg active_forced;\n+     wire request_empty = (request_rd == request_wr);\n+     wire request_full =\n+         (request_rd[REQUEST_PTR_W-1:0] == request_wr[REQUEST_PTR_W-1:0]) &&\n+         (request_rd[REQUEST_PTR_W] != request_wr[REQUEST_PTR_W]);\n+     wire [REQUEST_PTR_W:0] request_used = (request_rd[REQUEST_PTR_W] == request_wr[REQUEST_PTR_W])\n+         ? (request_wr[REQUEST_PTR_W-1:0] - request_rd[REQUEST_PTR_W-1:0])\n+         : (REQUEST_DEPTH + request_wr[REQUEST_PTR_W-1:0] - request_rd[REQUEST_PTR_W-1:0]);\n+     wire request_push = req_valid && req_ready;\n+     wire [REQUEST_PTR_W:0] request_outstanding = request_used + active_forced;\n+     assign req_ticket = next_ticket;\n+     assign issued_ticket = request_mem[request_rd[REQUEST_PTR_W-1:0]];\n+     assign done_ticket = completed_ticket;\n+     assign issued_forced = zq_issue && !request_empty;\n+     assign request_done = calibration_done && active_forced;\n+     integer init_slot, slot;\n-     // A request forces an early calibration. Requests presented while\n-     // busy or clock-disabled are refused explicitly through req_ready.\n-     assign req_ready = i_ce && !cal_busy;\n+     // Ticketed requests may wait behind an active calibration.\n+     // Backpressure preserves every accepted request until completion.\n+     assign req_ready = i_ce && !request_full;\n@@ assign zq_issue = i_ce && !cal_busy && @@\n-                       (req_valid || (interval_count == ZERO));\n+                       (!request_empty || (interval_count == ZERO));\n@@ initial begin @@\n=         cal_busy = 1'b0;\n+         request_rd = 0; request_wr = 0;\n+         next_ticket = ZERO; completed_ticket = ZERO;\n+         active_forced = 1'b0;\n+         for (init_slot = 0; init_slot < REQUEST_DEPTH; init_slot = init_slot + 1)\n+             request_mem[init_slot] = ZERO;\n=     end\n+     always @(posedge clk or negedge rst_n) begin\n+         if (!rst_n) begin\n+             request_rd <= 0; request_wr <= 0;\n+             next_ticket <= ZERO; completed_ticket <= ZERO;\n+             active_forced <= 1'b0;\n+             for (slot = 0; slot < REQUEST_DEPTH; slot = slot + 1)\n+                 request_mem[slot] <= ZERO;\n+         end else if (i_ce) begin\n+             if (request_push) begin\n+                 request_mem[request_wr[REQUEST_PTR_W-1:0]] <= next_ticket;\n+                 next_ticket <= next_ticket + ONE;\n+                 request_wr <= (request_wr[REQUEST_PTR_W-1:0] == REQUEST_DEPTH-1)\n+                     ? {~request_wr[REQUEST_PTR_W], {REQUEST_PTR_W{1'b0}}} : request_wr + 1'b1;\n+             end\n+             if (issued_forced)\n+                 request_rd <= (request_rd[REQUEST_PTR_W-1:0] == REQUEST_DEPTH-1)\n+                     ? {~request_rd[REQUEST_PTR_W], {REQUEST_PTR_W{1'b0}}} : request_rd + 1'b1;\n+             if (zq_issue) active_forced <= !request_empty;\n+             else if (calibration_done) active_forced <= 1'b0;\n+             if (request_done) completed_ticket <= completed_ticket + ONE;\n+         end\n+     end\n@@ // No subsequent request is needed to make progress. @@\n=                     deadline <= ZERO;\n=                 end else begin\n=                     block_timer <= block_timer - ONE;\n=                     if (deadline != ZERO)\n=                         deadline <= deadline - ONE;\n=                 end\n-             end else if (req_valid || (interval_count == ZERO)) begin\n+             end else if (zq_issue) begin\n@@ // Accept the forced request, or issue periodic maintenance. @@\n=                 cal_busy <= 1'b1;\n=                 block_timer <= BLOCK_CYCLES;\n=                 deadline <= BLOCK_CYCLES + ONE;\n=                 interval_count <= INTERVAL_CYCLES - ONE;\n=             end else begin\n=                 interval_count <= interval_count - ONE;\n=             end\n=         end\n=     end\n+     always @(posedge clk)\n+         if (issued_forced)\n+             assert (issued_ticket == completed_ticket);",
+  "dispositions": [
+   {
+    "reason": "Queued requests do not change the interval reload value or countdown bounds.",
+    "status": "kept",
+    "clause": "interval_count <= (INTERVAL_CYCLES - ONE)",
+    "replaced_by": []
+   },
+   {
+    "reason": "The existing calibration completion and idle timer behavior is unchanged.",
+    "status": "kept",
+    "clause": "cal_busy || ((block_timer == ZERO) && (deadline == ZERO))",
+    "replaced_by": []
+   },
+   {
+    "reason": "Every calibration still loads BLOCK_CYCLES and follows the original physical countdown.",
+    "status": "kept",
+    "clause": "!cal_busy || ((block_timer >= ONE) && (block_timer <= BLOCK_CYCLES))",
+    "replaced_by": []
+   },
+   {
+    "reason": "Request buffering changes when a forced calibration starts, not its deadline accounting.",
+    "status": "kept",
+    "clause": "!cal_busy || (deadline == (block_timer + ONE))",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "request_done",
+    "held": "request_outstanding",
+    "inputs": [
+     {
+      "offer": "i_ce && req_valid",
+      "ready": "req_ready"
+     }
+    ],
+    "flush": "",
+    "name": "ticketed forced calibration requests"
+   }
+  ],
+  "invariants": [
+   "interval_count <= (INTERVAL_CYCLES - ONE)",
+   "cal_busy || ((block_timer == ZERO) && (deadline == ZERO))",
+   "!cal_busy || ((block_timer >= ONE) && (block_timer <= BLOCK_CYCLES))",
+   "!cal_busy || (deadline == (block_timer + ONE))",
+   "request_rd[REQUEST_PTR_W-1:0] < REQUEST_DEPTH",
+   "request_wr[REQUEST_PTR_W-1:0] < REQUEST_DEPTH",
+   "request_used <= REQUEST_DEPTH",
+   "!active_forced || cal_busy",
+   "next_ticket == ((completed_ticket + request_used + (active_forced ? ONE : ZERO)) & {WORD_W{1'b1}})",
+   "(((0 + REQUEST_DEPTH - request_rd[REQUEST_PTR_W-1:0]) % REQUEST_DEPTH) >= request_used) || (request_mem[0] == ((completed_ticket + (active_forced ? ONE : ZERO) + ((0 + REQUEST_DEPTH - request_rd[REQUEST_PTR_W-1:0]) % REQUEST_DEPTH)) & {WORD_W{1'b1}}))",
+   "(((1 + REQUEST_DEPTH - request_rd[REQUEST_PTR_W-1:0]) % REQUEST_DEPTH) >= request_used) || (request_mem[1] == ((completed_ticket + (active_forced ? ONE : ZERO) + ((1 + REQUEST_DEPTH - request_rd[REQUEST_PTR_W-1:0]) % REQUEST_DEPTH)) & {WORD_W{1'b1}}))",
+   "(((2 + REQUEST_DEPTH - request_rd[REQUEST_PTR_W-1:0]) % REQUEST_DEPTH) >= request_used) || (request_mem[2] == ((completed_ticket + (active_forced ? ONE : ZERO) + ((2 + REQUEST_DEPTH - request_rd[REQUEST_PTR_W-1:0]) % REQUEST_DEPTH)) & {WORD_W{1'b1}}))",
+   "(((3 + REQUEST_DEPTH - request_rd[REQUEST_PTR_W-1:0]) % REQUEST_DEPTH) >= request_used) || (request_mem[3] == ((completed_ticket + (active_forced ? ONE : ZERO) + ((3 + REQUEST_DEPTH - request_rd[REQUEST_PTR_W-1:0]) % REQUEST_DEPTH)) & {WORD_W{1'b1}}))",
+   "(((4 + REQUEST_DEPTH - request_rd[REQUEST_PTR_W-1:0]) % REQUEST_DEPTH) >= request_used) || (request_mem[4] == ((completed_ticket + (active_forced ? ONE : ZERO) + ((4 + REQUEST_DEPTH - request_rd[REQUEST_PTR_W-1:0]) % REQUEST_DEPTH)) & {WORD_W{1'b1}}))"
+  ],
+  "invariants_compact": [
+   "interval_count <= (INTERVAL_CYCLES - ONE)",
+   "cal_busy || ((block_timer == ZERO) && (deadline == ZERO))",
+   "!cal_busy || ((block_timer >= ONE) && (block_timer <= BLOCK_CYCLES))",
+   "!cal_busy || (deadline == (block_timer + ONE))",
+   "request_rd[REQUEST_PTR_W-1:0] < REQUEST_DEPTH",
+   "request_wr[REQUEST_PTR_W-1:0] < REQUEST_DEPTH",
+   "request_used <= REQUEST_DEPTH",
+   "!active_forced || cal_busy",
+   "next_ticket == ((completed_ticket + request_used + (active_forced ? ONE : ZERO)) & {WORD_W{1'b1}})",
+   "forall k in 0..4: (((k + REQUEST_DEPTH - request_rd[REQUEST_PTR_W-1:0]) % REQUEST_DEPTH) >= request_used) || (request_mem[k] == ((completed_ticket + (active_forced ? ONE : ZERO) + ((k + REQUEST_DEPTH - request_rd[REQUEST_PTR_W-1:0]) % REQUEST_DEPTH)) & {WORD_W{1'b1}}))"
+  ],
+  "child_verilog": "module zq_short_scheduler #(\n    parameter integer WORD_W = 32'd16,\n    parameter [WORD_W-1:0] INTERVAL_CYCLES = 16'd8,\n    parameter [WORD_W-1:0] BLOCK_CYCLES = 16'd4,\n    parameter integer REQUEST_DEPTH = 5,\n    parameter [WORD_W-1:0] ZQ_SHORT_OPCODE = 16'h0056\n) (\n    input  wire                  clk,\n    input  wire                  rst_n,\n    input  wire                  i_ce,\n    input  wire                  req_valid,\n    output wire                  req_ready,\n    output wire                  zq_issue,\n    output wire [WORD_W-1:0]     zq_command,\n    output reg                   cal_busy,\n    output wire                  memory_blocked,\n    output wire                  calibration_done,\n    output wire [WORD_W-1:0]     req_ticket,\n    output wire [WORD_W-1:0]     issued_ticket,\n    output wire [WORD_W-1:0]     done_ticket,\n    output wire                  issued_forced,\n    output wire                  request_done\n);\n    // Supported configuration: WORD_W >= 2, INTERVAL_CYCLES >= 1,\n    // and 1 <= BLOCK_CYCLES < the largest WORD_W-bit value.\n    // i_ce is the controller clock enable. With it low, every state\n    // register holds, including during calibration. Timing is measured\n    // in enabled controller cycles.\n    localparam [WORD_W-1:0] ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] ONE = {{(WORD_W-1){1'b0}}, 1'b1};\n\n    reg [WORD_W-1:0] interval_count;\n    reg [WORD_W-1:0] block_timer;\n    reg [WORD_W-1:0] deadline;\n    localparam integer REQUEST_PTR_W = $clog2(REQUEST_DEPTH);\n    reg [WORD_W-1:0] request_mem [0:REQUEST_DEPTH-1];\n    reg [REQUEST_PTR_W:0] request_rd, request_wr;\n    reg [WORD_W-1:0] next_ticket, completed_ticket;\n    reg active_forced;\n    wire request_empty = (request_rd == request_wr);\n    wire request_full =\n        (request_rd[REQUEST_PTR_W-1:0] == request_wr[REQUEST_PTR_W-1:0]) &&\n        (request_rd[REQUEST_PTR_W] != request_wr[REQUEST_PTR_W]);\n    wire [REQUEST_PTR_W:0] request_used = (request_rd[REQUEST_PTR_W] == request_wr[REQUEST_PTR_W])\n        ? (request_wr[REQUEST_PTR_W-1:0] - request_rd[REQUEST_PTR_W-1:0])\n        : (REQUEST_DEPTH + request_wr[REQUEST_PTR_W-1:0] - request_rd[REQUEST_PTR_W-1:0]);\n    wire request_push = req_valid && req_ready;\n    wire [REQUEST_PTR_W:0] request_outstanding = request_used + active_forced;\n    assign req_ticket = next_ticket;\n    assign issued_ticket = request_mem[request_rd[REQUEST_PTR_W-1:0]];\n    assign done_ticket = completed_ticket;\n    assign issued_forced = zq_issue && !request_empty;\n    assign request_done = calibration_done && active_forced;\n    integer init_slot, slot;\n\n    // Ticketed requests may wait behind an active calibration.\n    // Backpressure preserves every accepted request until completion.\n    assign req_ready = i_ce && !request_full;\n\n    // The DRAM command interface is a non-backpressured issue strobe.\n    // A forced request and an expired interval can share one calibration.\n    assign zq_issue = i_ce && !cal_busy &&\n                      (!request_empty || (interval_count == ZERO));\n    assign zq_command = ZQ_SHORT_OPCODE;\n    assign memory_blocked = cal_busy;\n    assign calibration_done = i_ce && cal_busy && (block_timer == ONE);\n\n    initial begin\n        interval_count = INTERVAL_CYCLES - ONE;\n        block_timer = ZERO;\n        deadline = ZERO;\n        cal_busy = 1'b0;\n        request_rd = 0; request_wr = 0;\n        next_ticket = ZERO; completed_ticket = ZERO;\n        active_forced = 1'b0;\n        for (init_slot = 0; init_slot < REQUEST_DEPTH; init_slot = init_slot + 1)\n            request_mem[init_slot] = ZERO;\n    end\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            request_rd <= 0; request_wr <= 0;\n            next_ticket <= ZERO; completed_ticket <= ZERO;\n            active_forced <= 1'b0;\n            for (slot = 0; slot < REQUEST_DEPTH; slot = slot + 1)\n                request_mem[slot] <= ZERO;\n        end else if (i_ce) begin\n            if (request_push) begin\n                request_mem[request_wr[REQUEST_PTR_W-1:0]] <= next_ticket;\n                next_ticket <= next_ticket + ONE;\n                request_wr <= (request_wr[REQUEST_PTR_W-1:0] == REQUEST_DEPTH-1)\n                    ? {~request_wr[REQUEST_PTR_W], {REQUEST_PTR_W{1'b0}}} : request_wr + 1'b1;\n            end\n            if (issued_forced)\n                request_rd <= (request_rd[REQUEST_PTR_W-1:0] == REQUEST_DEPTH-1)\n                    ? {~request_rd[REQUEST_PTR_W], {REQUEST_PTR_W{1'b0}}} : request_rd + 1'b1;\n            if (zq_issue) active_forced <= !request_empty;\n            else if (calibration_done) active_forced <= 1'b0;\n            if (request_done) completed_ticket <= completed_ticket + ONE;\n        end\n    end\n\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            interval_count <= INTERVAL_CYCLES - ONE;\n            block_timer <= ZERO;\n            deadline <= ZERO;\n            cal_busy <= 1'b0;\n        end else if (i_ce) begin\n            if (cal_busy) begin\n                // Completion depends on the physical blocking timer,\n                // not on the independently maintained response deadline.\n                // No subsequent request is needed to make progress.\n                if (block_timer == ONE) begin\n                    cal_busy <= 1'b0;\n                    block_timer <= ZERO;\n                    deadline <= ZERO;\n                end else begin\n                    block_timer <= block_timer - ONE;\n                    if (deadline != ZERO)\n                        deadline <= deadline - ONE;\n                end\n            end else if (zq_issue) begin\n                // Accept the forced request, or issue periodic maintenance.\n                cal_busy <= 1'b1;\n                block_timer <= BLOCK_CYCLES;\n                deadline <= BLOCK_CYCLES + ONE;\n                interval_count <= INTERVAL_CYCLES - ONE;\n            end else begin\n                interval_count <= interval_count - ONE;\n            end\n        end\n    end\n    always @(posedge clk)\n        if (issued_forced)\n            assert (issued_ticket == completed_ticket);\n\n    // Global bounded-response safety: an accepted calibration must finish\n    // before its enabled-cycle deadline expires.\n    assert property (!cal_busy || (deadline != ZERO));\nendmodule\n",
+  "new_inputs": [],
+  "own_property": "issued_ticket == completed_ticket",
+  "p2_new_ids": [
+   "completed_ticket",
+   "issued_ticket"
+  ],
+  "parent_state_bits": 49,
+  "child_state_bits": 170,
+  "state_grew": true,
+  "new_identifiers": [
+   "REQUEST_DEPTH",
+   "REQUEST_PTR_W",
+   "active_forced",
+   "clog2",
+   "completed_ticket",
+   "done_ticket",
+   "for",
+   "init_slot",
+   "issued_forced",
+   "issued_ticket",
+   "next_ticket",
+   "req_ticket",
+   "request_done",
+   "request_empty",
+   "request_full",
+   "request_mem",
+   "request_outstanding",
+   "request_push",
+   "request_rd",
+   "request_used",
+   "request_wr",
+   "slot"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2027-01-01_03h35m56s_t004_d0_003_e639e0",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 45.2,
+   "reset": "(!rst_n)",
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_03h35m56s_t004_d0_003_e639e0/nothing_lost/nothing_lost_bmc_5563854a/job"
+  },
+  "freeze_check": {
+   "result": "moves",
+   "moved": 199,
+   "still": 3,
+   "last_move": 1996,
+   "channels": [
+    {
+     "name": "req",
+     "valid": "req_valid",
+     "ready": "req_ready",
+     "side": "in"
+    }
+   ]
+  },
+  "p2_unaided_tier": "NOT_INDUCTIVE",
+  "p2_unaided_result": {
+   "tier": 4,
+   "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+   "runs": [
+    {
+     "mode": "prove",
+     "rc": 4,
+     "depth": 20,
+     "engine": "smtbmc yices",
+     "duration_s": 181.2250140240003,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_03h35m56s_t004_d0_003_e639e0/p2_alone/zq_short_scheduler_prove_7db4bf25/job",
+     "log_excerpt": "SBY  3:40:39 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY  3:40:39 [job] engine_0.induction: ##   0:00:00  Assert failed in zq_short_scheduler: zq_short_scheduler.sv:135.13-135.55 (_witness_.check_assert_zq_short_scheduler_sv_135_59)\nSBY  3:40:39 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  3:40:39 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 10..\nSBY  3:40:39 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 10..\nSBY  3:40:39 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  3:40:39 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  3:40:39 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  3:40:39 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY  3:40:39 [job] engine_0.induction: finished (returncode=1)\nSBY  3:40:39 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  3:40:40 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 11..\nSBY  3:40:40 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 11..\nSBY  3:40:40 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 12..\nSBY  3:40:40 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 12..\nSBY  3:40:40 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 13..\nSBY  3:40:40 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 13..\nSBY  3:40:41 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 14..\nSBY  3:40:41 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 14..\nSBY  3:40:43 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 15..\nSBY  3:40:43 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 15..\nSBY  3:40:50 [job] engine_0.basecase: ##   0:00:11  Checking assumptions in step 16..\nSBY  3:40:50 [job] engine_0.basecase: ##   0:00:11  Checking assertions in step 16..\nSBY  3:41:08 [job] engine_0.basecase: ##   0:00:29  Checking assumptions in step 17..\nSBY  3:41:08 [job] engine_0.basecase: ##   0:00:29  Checking assertions in step 17..\nSBY  3:41:49 [job] engine_0.basecase: ##   0:01:09  Checking assumptions in step 18..\nSBY  3:41:49 [job] engine_0.basecase: ##   0:01:09  Checking assertions in step 18..\nSBY  3:42:21 [job] engine_0.basecase: ##   0:01:41  Checking assumptions in step 19..\nSBY  3:42:21 [job] engine_0.basecase: ##   0:01:41  Checking assertions in step 19..\nSBY  3:43:21 [job] engine_0.basecase: ##   0:02:41  waiting for solver (1 minute)\nSBY  3:43:40 [job] engine_0.basecase: ##   0:03:00  Status: passed\nSBY  3:43:40 [job] engine_0.basecase: finished (returncode=0)\nSBY  3:43:40 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  3:43:40 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:03:01 (181)\nSBY  3:43:40 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:02:59 (179)\nSBY  3:43:40 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  3:43:40 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  3:43:40 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  3:43:40 [job] summary:   failed assertion zq_short_scheduler._witness_.check_assert_zq_short_scheduler_sv_135_59 at zq_short_scheduler.sv:135.13-135.55\nSBY  3:43:40 [job] DONE (UNKNOWN, rc=4)",
+     "trace_paths": [
+      "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_03h35m56s_t004_d0_003_e639e0/p2_alone/zq_short_scheduler_prove_7db4bf25/job/engine_0/trace_induct.vcd"
+     ],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": null,
+     "notes": [
+      "vacuity_check: not_applicable (no antecedent)"
+     ],
+     "failed_assert_lines": [
+      135
+     ],
+     "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    active_forced = 0\n    block_timer = 16'h0000\n    cal_busy = 0\n    calibration_done = 0\n    clk = 1\n    completed_ticket = 16'h0000\n    done_ticket = 16'h0000\n    i_ce = 0\n    init_slot = 32'h00000005\n    interval_count = 16'h0000\n    issued_forced = 0\n    issued_ticket = 16'h8000\n    memory_blocked = 0\n    next_ticket = 16'h0000\n    req_ready = 0\n    req_ticket = 16'h0000\n    req_valid = 0\n    request_done = 0\n    request_empty = 0\n    request_full = 1\n    request_mem<0> = 16'h8000\n    request_mem<1> = 16'h0000\n    request_mem<2> = 16'h0000\n    request_mem<3> = 16'h0000\n    request_mem<4> = 16'h0000\n    request_push = 0\n    request_rd = 4'h0\n    request_wr = 4'h8\n    rst_n = 1\n    zq_command = 16'h0056\n    zq_issue = 0\n  At failure (step 21):\n    active_forced = 0\n    block_timer = 16'h0000\n    cal_busy = 0\n    calibration_done = 0\n    clk = 1\n    completed_ticket = 16'h0000\n    done_ticket = 16'h0000\n    i_ce = 0\n    init_slot = 32'h00000005\n    interval_count = 16'h0007\n    issued_forced = 0\n    issued_ticket = 16'h0000\n    memory_blocked = 0\n    next_ticket = 16'h0000\n    req_ready = 0\n    req_ticket = 16'h0000\n    req_valid = 0\n    request_done = 0\n    request_empty = 1\n    request_full = 0\n    request_mem<0> = 16'h0000\n    request_mem<1> = 16'h0000\n    request_mem<2> = 16'h0000\n    request_mem<3> = 16'h0000\n    request_mem<4> = 16'h0000\n    request_push = 0\n    request_rd = 4'h0\n    request_wr = 4'h0\n    rst_n = 0\n    zq_command = 16'h0056\n    zq_issue = 0",
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_03h35m56s_t004_d0_003_e639e0/p2_alone/zq_short_scheduler_prove_7db4bf25/job/logfile.txt"
+    },
+    {
+     "mode": "prove",
+     "rc": 8,
+     "depth": 20,
+     "engine": "abc pdr",
+     "duration_s": 121.22278351500017,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_03h35m56s_t004_d0_003_e639e0/p2_alone/zq_short_scheduler_pdr2nd_prove_47dd7e0c/job",
+     "log_excerpt": "SBY  3:45:26 [job] engine_0: 65 : ... 81 62 106 44 46 63 71 56 21 23 150 88 132 59 90 7455 ~106        0     0     35.00 sec  T/O =  0  PRV =  0\nSBY  3:45:27 [job] engine_0: 66 : ... 62 106 44 46 63 71 56 21 23 150 88 132 59 90 111 7344 ~106       0     0     35.37 sec  T/O =  0  PRV =  0\nSBY  3:45:27 [job] engine_0: 67 : ... 106 44 46 63 71 56 21 23 150 88 132 59 90 111 126 7218 ~106      0     0     35.75 sec  T/O =  0  PRV =  0\nSBY  3:45:27 [job] engine_0: 68 : ... 44 46 63 71 56 21 23 150 88 132 59 90 111 126 105 7113 ~106      0     0     36.13 sec  T/O =  0  PRV =  0\nSBY  3:45:28 [job] engine_0: 69 : ... 46 63 71 56 21 23 150 88 132 59 90 111 126 105 37 7076 ~106      0     0     36.58 sec  T/O =  0  PRV =  0\nSBY  3:45:28 [job] engine_0: 70 : ... 63 71 56 21 23 150 88 132 59 90 111 126 105 37 42 7034 ~106      0     0     36.94 sec  T/O =  0  PRV =  0\nSBY  3:45:28 [job] engine_0: 71 : ... 56 21 23 150 88 132 59 90 111 126 105 37 42 149 6885 ~106        0     0     37.21 sec  T/O =  0  PRV =  0\nSBY  3:45:29 [job] engine_0: 72 : ... 21 23 150 88 132 59 90 111 126 105 37 42 149 121 6764 ~106       0     0     37.58 sec  T/O =  0  PRV =  0\nSBY  3:45:29 [job] engine_0: 73 : ... 23 150 88 132 59 90 111 126 105 37 42 149 121 162 6602 ~106      0     0     37.99 sec  T/O =  0  PRV =  0\nSBY  3:45:30 [job] engine_0: 74 : ... 150 88 132 59 90 111 126 105 37 42 149 121 162 83 6519 ~106      0     0     38.40 sec  T/O =  0  PRV =  0\nSBY  3:45:30 [job] engine_0: 75 : ... 88 132 59 90 111 126 105 37 42 149 121 162 83 111 6408 ~106      0     0     38.83 sec  T/O =  0  PRV =  0\nSBY  3:45:30 [job] engine_0: 76 : ... 59 90 111 126 105 37 42 149 121 162 83 111 130 6278 ~106         0     0     39.26 sec  T/O =  0  PRV =  0\nSBY  3:45:31 [job] engine_0: 77 : ... 90 111 126 105 37 42 149 121 162 83 111 130 121 6157 ~106        0     0     39.69 sec  T/O =  0  PRV =  0\nSBY  3:45:31 [job] engine_0: 78 : ... 111 126 105 37 42 149 121 162 83 111 130 121 122 6035 ~106       0     0     40.12 sec  T/O =  0  PRV =  0\nSBY  3:45:32 [job] engine_0: 79 : ... 126 105 37 42 149 121 162 83 111 130 121 122 54 5981 ~106        0     0     40.57 sec  T/O =  0  PRV =  0\nSBY  3:45:32 [job] engine_0: 80 : ... 105 37 42 149 121 162 83 111 130 121 122 54 59 5922 ~106         0     0     41.00 sec  T/O =  0  PRV =  0\nSBY  3:45:33 [job] engine_0: 81 : ... 37 42 149 121 162 83 111 130 121 122 54 59 302 5620 ~106         0     0     41.48 sec  T/O =  0  PRV =  0\nSBY  3:45:33 [job] engine_0: 82 : ... 42 149 121 162 83 111 130 121 122 54 59 302 224 5396 ~106        0     0     41.94 sec  T/O =  0  PRV =  0\nSBY  3:45:34 [job] engine_0: 83 : ... 149 121 162 83 111 130 121 122 54 59 302 224 181 5215 ~106       0     0     42.43 sec  T/O =  0  PRV =  0\nSBY  3:45:34 [job] engine_0: 84 : ... 121 162 83 111 130 121 122 54 59 302 224 181 121 5094 ~106       0     0     42.94 sec  T/O =  0  PRV =  0\nSBY  3:45:35 [job] engine_0: 85 : ... 162 83 111 130 121 122 54 59 302 224 181 121 174 4920 ~106       0     0     43.46 sec  T/O =  0  PRV =  0\nSBY  3:45:35 [job] engine_0: 86 : ... 83 111 130 121 122 54 59 302 224 181 121 174 306 4614 ~106       0     0     43.97 sec  T/O =  0  PRV =  0\nSBY  3:45:36 [job] engine_0: 87 : ... 111 130 121 122 54 59 302 224 181 121 174 306 253 4361 ~106      0     0     44.49 sec  T/O =  0  PRV =  0\nSBY  3:45:36 [job] engine_0: 88 : ... 130 121 122 54 59 302 224 181 121 174 306 253 182 4179 ~106      0     0     45.06 sec  T/O =  0  PRV =  0\nSBY  3:45:37 [job] engine_0: 89 : ... 121 122 54 59 302 224 181 121 174 306 253 182 106 4073 ~106      0     0     45.64 sec  T/O =  0  PRV =  0\nSBY  3:45:37 [job] engine_0: 90 : ... 122 54 59 302 224 181 121 174 306 253 182 106 125 3948 ~106      0     0     46.17 sec  T/O =  0  PRV =  0\nSBY  3:45:38 [job] engine_0: 91 : ... 54 59 302 224 181 121 174 306 253 182 106 125 305 3643 ~106      0     0     46.56 sec  T/O =  0  PRV =  0\nSBY  3:45:38 [job] engine_0: 92 : ... 302 224 181 121 174 306 253 182 106 125 305 410 3233 ~106        0     0     46.96 sec  T/O =  0  PRV =  0\nSBY  3:45:39 [job] engine_0: 93 : ... 224 181 121 174 306 253 182 106 125 305 410 338 2895 ~106        0     0     47.39 sec  T/O =  0  PRV =  0\nSBY  3:45:39 [job] engine_0: 94 : ... 181 121 174 306 253 182 106 125 305 410 338 328 2567 ~106        0     0     47.84 sec  T/O =  0  PRV =  0\nSBY  3:45:40 [job] engine_0: 95 : ... 121 174 306 253 182 106 125 305 410 338 328 379 2188 ~106        0     0     48.32 sec  T/O =  0  PRV =  0\nSBY  3:45:40 [job] engine_0: 96 : ... 174 306 253 182 106 125 305 410 342 333 391 557 1660 ~106       12    21     49.22 sec  T/O =  0  PRV =  0\nSBY  3:45:40 [job] engine_0: 96 : ... 174 306 253 182 106 125 305 410 343 334 393 561 1665 ~106        7    23     49.24 sec  T/O =  0  PRV =  0\nSBY  3:45:41 [job] Reached TIMEOUT (120 seconds). Terminating all subprocesses.\nSBY  3:45:41 [job] engine_0: terminating process\nSBY  3:45:41 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:02:01 (121)\nSBY  3:45:41 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  3:45:41 [job] summary: engine_0 (abc pdr) did not return a status\nSBY  3:45:41 [job] summary: engine_0 did not produce any traces\nSBY  3:45:41 [job] DONE (TIMEOUT, rc=8)",
+     "trace_paths": [],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": null,
+     "notes": [
+      "pdr_second_opinion: inconclusive (rc=8) - NOT_INDUCTIVE retained; safe error direction is yield, not contamination"
+     ],
+     "failed_assert_lines": [],
+     "trace_text": null,
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_03h35m56s_t004_d0_003_e639e0/p2_alone/zq_short_scheduler_pdr2nd_prove_47dd7e0c/job/logfile.txt"
+    }
+   ]
+  },
+  "grade_wall_s": 372.35,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 3.0297404689999894,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_03h35m56s_t004_d0_003_e639e0/with/zq_short_scheduler_prove_b2318751/job",
+      "log_excerpt": "SBY  3:45:42 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY  3:45:42 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY  3:45:42 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY  3:45:42 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY  3:45:42 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY  3:45:42 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 9..\nSBY  3:45:42 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 10..\nSBY  3:45:42 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 10..\nSBY  3:45:42 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 11..\nSBY  3:45:42 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 11..\nSBY  3:45:42 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 12..\nSBY  3:45:42 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 12..\nSBY  3:45:43 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 13..\nSBY  3:45:43 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 13..\nSBY  3:45:43 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 14..\nSBY  3:45:43 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 14..\nSBY  3:45:43 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 15..\nSBY  3:45:43 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 15..\nSBY  3:45:44 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 16..\nSBY  3:45:44 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 16..\nSBY  3:45:44 [job] engine_0.induction: ##   0:00:01  Temporal induction successful.\nSBY  3:45:44 [job] engine_0.induction: ##   0:00:01  Status: passed\nSBY  3:45:44 [job] engine_0.induction: finished (returncode=0)\nSBY  3:45:44 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY  3:45:44 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 17..\nSBY  3:45:44 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 17..\nSBY  3:45:44 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 18..\nSBY  3:45:44 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 18..\nSBY  3:45:44 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 19..\nSBY  3:45:44 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 19..\nSBY  3:45:44 [job] engine_0.basecase: ##   0:00:02  Status: passed\nSBY  3:45:44 [job] engine_0.basecase: finished (returncode=0)\nSBY  3:45:44 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  3:45:44 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:02 (2)\nSBY  3:45:44 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:03 (3)\nSBY  3:45:44 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  3:45:44 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY  3:45:44 [job] summary: engine_0 did not produce any traces\nSBY  3:45:44 [job] summary: successful proof by k-induction.\nSBY  3:45:44 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_03h35m56s_t004_d0_003_e639e0/with/zq_short_scheduler_prove_b2318751/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.3561792340001375,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_03h35m56s_t004_d0_003_e639e0/with/zq_short_scheduler_cover_d110cf74/job",
+      "log_excerpt": "SBY  3:45:45 [job] engine_0: ##   0:00:00  Solver: yices\nSBY  3:45:45 [job] engine_0: ##   0:00:00  Checking cover reachability in step 0..\nSBY  3:45:45 [job] engine_0: ##   0:00:00  Checking cover reachability in step 1..\nSBY  3:45:45 [job] engine_0: ##   0:00:00  Reached cover statement in step 1 at zq_short_scheduler: zq_short_scheduler.sv:162.5-162.35 (_witness_.check_cover_zq_short_scheduler_sv_162_169)\nSBY  3:45:45 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace0.vcd\nSBY  3:45:45 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace0_tb.v\nSBY  3:45:45 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace0.smtc\nSBY  3:45:45 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace0.yw\nSBY  3:45:45 [job] engine_0: ##   0:00:00  Checking cover reachability in step 1..\nSBY  3:45:45 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY  3:45:45 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY  3:45:45 [job] engine_0: ##   0:00:00  Reached cover statement in step 3 at zq_short_scheduler: zq_short_scheduler.sv:159.5-159.21 (_witness_.check_cover_zq_short_scheduler_sv_159_160)\nSBY  3:45:45 [job] engine_0: ##   0:00:00  Reached cover statement in step 3 at zq_short_scheduler: zq_short_scheduler.sv:160.5-160.54 (_witness_.check_cover_zq_short_scheduler_sv_160_161)\nSBY  3:45:45 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY  3:45:45 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY  3:45:45 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY  3:45:45 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY  3:45:45 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY  3:45:45 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY  3:45:45 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY  3:45:45 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY  3:45:45 [job] engine_0: ##   0:00:00  Reached cover statement in step 6 at zq_short_scheduler: zq_short_scheduler.sv:161.5-161.74 (_witness_.check_cover_zq_short_scheduler_sv_161_164)\nSBY  3:45:45 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY  3:45:45 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY  3:45:45 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY  3:45:45 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY  3:45:45 [job] engine_0: ##   0:00:00  Status: passed\nSBY  3:45:45 [job] engine_0: finished (returncode=0)\nSBY  3:45:45 [job] engine_0: Status returned by engine: pass\nSBY  3:45:45 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  3:45:45 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  3:45:45 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY  3:45:45 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY  3:45:45 [job] summary:   reached cover statement zq_short_scheduler._witness_.check_cover_zq_short_scheduler_sv_162_169 at zq_short_scheduler.sv:162.5-162.35 step 1\nSBY  3:45:45 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY  3:45:45 [job] summary:   reached cover statement zq_short_scheduler._witness_.check_cover_zq_short_scheduler_sv_159_160 at zq_short_scheduler.sv:159.5-159.21 step 3\nSBY  3:45:45 [job] summary:   reached cover statement zq_short_scheduler._witness_.check_cover_zq_short_scheduler_sv_160_161 at zq_short_scheduler.sv:160.5-160.54 step 3\nSBY  3:45:45 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY  3:45:45 [job] summary:   reached cover statement zq_short_scheduler._witness_.check_cover_zq_short_scheduler_sv_161_164 at zq_short_scheduler.sv:161.5-161.74 step 6\nSBY  3:45:45 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_03h35m56s_t004_d0_003_e639e0/with/zq_short_scheduler_cover_d110cf74/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_03h35m56s_t004_d0_003_e639e0/with/zq_short_scheduler_cover_d110cf74/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_03h35m56s_t004_d0_003_e639e0/with/zq_short_scheduler_cover_d110cf74/job/engine_0/trace2.vcd"
+      ],
+      "reached_covers": [
+       "cal_busy",
+       "cal_busy && (block_timer == BLOCK_CYCLES)",
+       "cal_busy && (block_timer == ONE) && (deadline == (ONE + ONE))",
+       "req_valid && req_ready"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    active_forced = 0\n    block_timer = 16'h0000\n    cal_busy = 0\n    calibration_done = 0\n    clk = 1\n    completed_ticket = 16'h0000\n    deadline = 16'h0000\n    done_ticket = 16'h0000\n    i_ce = 1\n    init_slot = 32'h00000005\n    interval_count = 16'h0007\n    issued_forced = 0\n    issued_ticket = 16'h0000\n    memory_blocked = 0\n    next_ticket = 16'h0000\n    req_ready = 1\n    req_ticket = 16'h0000\n    req_valid = 1\n    request_done = 0\n    request_empty = 1\n    request_full = 0\n    request_mem<0> = 16'h0000\n    request_mem<1> = 16'h0000\n    request_mem<2> = 16'h0000\n    request_mem<3> = 16'h0000\n    request_mem<4> = 16'h0000\n    request_push = 1\n    request_rd = 4'h0\n    request_wr = 4'h0\n    rst_n = 0\n    zq_command = 16'h0056\n    zq_issue = 0\n  At cover reached (step 2):\n    active_forced = 0\n    block_timer = 16'h0000\n    cal_busy = 0\n    calibration_done = 0\n    clk = 1\n    completed_ticket = 16'h0000\n    deadline = 16'h0000\n    done_ticket = 16'h0000\n    i_ce = 0\n    init_slot = 32'h00000005\n    interval_count = 16'h0007\n    issued_forced = 0\n    issued_ticket = 16'h0000\n    memory_blocked = 0\n    next_ticket = 16'h0000\n    req_ready = 0\n    req_ticket = 16'h0000\n    req_valid = 0\n    request_done = 0\n    request_empty = 1\n    request_full = 0\n    request_mem<0> = 16'h0000\n    request_mem<1> = 16'h0000\n    request_mem<2> = 16'h0000\n    request_mem<3> = 16'h0000\n    request_mem<4> = 16'h0000\n    request_push = 0\n    request_rd = 4'h0\n    request_wr = 4'h0\n    rst_n = 0\n    zq_command = 16'h0056\n    zq_issue = 0",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_03h35m56s_t004_d0_003_e639e0/with/zq_short_scheduler_cover_d110cf74/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 4,
+    "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 4,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 247.75940386000002,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_03h35m56s_t004_d0_003_e639e0/without/zq_short_scheduler_prove_4dba74a7/job",
+      "log_excerpt": "SBY  3:45:45 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY  3:45:45 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY  3:45:45 [job] engine_0.induction: ##   0:00:00  Assert failed in zq_short_scheduler: zq_short_scheduler.sv:135.56-139.54 (_witness_.check_assert_zq_short_scheduler_sv_135_61)\nSBY  3:45:45 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  3:45:45 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  3:45:45 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  3:45:45 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  3:45:45 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY  3:45:45 [job] engine_0.induction: finished (returncode=1)\nSBY  3:45:45 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  3:45:46 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 11..\nSBY  3:45:46 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 11..\nSBY  3:45:46 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 12..\nSBY  3:45:46 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 12..\nSBY  3:45:46 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 13..\nSBY  3:45:46 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 13..\nSBY  3:45:47 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 14..\nSBY  3:45:47 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 14..\nSBY  3:45:50 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 15..\nSBY  3:45:50 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 15..\nSBY  3:45:57 [job] engine_0.basecase: ##   0:00:11  Checking assumptions in step 16..\nSBY  3:45:57 [job] engine_0.basecase: ##   0:00:11  Checking assertions in step 16..\nSBY  3:46:14 [job] engine_0.basecase: ##   0:00:29  Checking assumptions in step 17..\nSBY  3:46:14 [job] engine_0.basecase: ##   0:00:29  Checking assertions in step 17..\nSBY  3:46:38 [job] engine_0.basecase: ##   0:00:52  Checking assumptions in step 18..\nSBY  3:46:38 [job] engine_0.basecase: ##   0:00:52  Checking assertions in step 18..\nSBY  3:47:38 [job] engine_0.basecase: ##   0:01:52  waiting for solver (1 minute)\nSBY  3:47:38 [job] engine_0.basecase: ##   0:01:52  Checking assumptions in step 19..\nSBY  3:47:38 [job] engine_0.basecase: ##   0:01:52  Checking assertions in step 19..\nSBY  3:48:38 [job] engine_0.basecase: ##   0:02:52  waiting for solver (1 minute)\nSBY  3:49:53 [job] engine_0.basecase: ##   0:04:07  Status: passed\nSBY  3:49:53 [job] engine_0.basecase: finished (returncode=0)\nSBY  3:49:53 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  3:49:53 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:04:07 (247)\nSBY  3:49:53 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:04:04 (244)\nSBY  3:49:53 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  3:49:53 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  3:49:53 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  3:49:53 [job] summary:   failed assertion zq_short_scheduler._witness_.check_assert_zq_short_scheduler_sv_135_61 at zq_short_scheduler.sv:135.56-139.54\nSBY  3:49:53 [job] DONE (UNKNOWN, rc=4)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_03h35m56s_t004_d0_003_e639e0/without/zq_short_scheduler_prove_4dba74a7/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "vacuity_check: not_applicable (no antecedent)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       135
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    active_forced = 0\n    block_timer = 16'h0000\n    cal_busy = 1\n    calibration_done = 0\n    clk = 1\n    completed_ticket = 16'h0000\n    deadline = 16'h0001\n    done_ticket = 16'h0000\n    i_ce = 0\n    init_slot = 32'h00000005\n    interval_count = 16'h0000\n    issued_forced = 0\n    issued_ticket = 16'h8000\n    memory_blocked = 1\n    next_ticket = 16'h0000\n    req_ready = 0\n    req_ticket = 16'h0000\n    req_valid = 0\n    request_done = 0\n    request_empty = 0\n    request_full = 1\n    request_mem<0> = 16'h8000\n    request_mem<1> = 16'h0000\n    request_mem<2> = 16'h0000\n    request_mem<3> = 16'h0000\n    request_mem<4> = 16'h0000\n    request_push = 0\n    request_rd = 4'h0\n    request_wr = 4'h8\n    rst_n = 1\n    zq_command = 16'h0056\n    zq_issue = 0\n  At failure (step 21):\n    active_forced = 0\n    block_timer = 16'hffff\n    cal_busy = 1\n    calibration_done = 0\n    clk = 1\n    completed_ticket = 16'h0000\n    deadline = 16'h0000\n    done_ticket = 16'h0000\n    i_ce = 0\n    init_slot = 32'h00000005\n    interval_count = 16'h0000\n    issued_forced = 0\n    issued_ticket = 16'h8000\n    memory_blocked = 1\n    next_ticket = 16'h0000\n    req_ready = 0\n    req_ticket = 16'h0000\n    req_valid = 0\n    request_done = 0\n    request_empty = 0\n    request_full = 1\n    request_mem<0> = 16'h8000\n    request_mem<1> = 16'h0000\n    request_mem<2> = 16'h0000\n    request_mem<3> = 16'h0000\n    request_mem<4> = 16'h0000\n    request_push = 0\n    request_rd = 4'h0\n    request_wr = 4'h8\n    rst_n = 1\n    zq_command = 16'h0056\n    zq_issue = 0",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_03h35m56s_t004_d0_003_e639e0/without/zq_short_scheduler_prove_4dba74a7/job/logfile.txt"
+     },
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "abc pdr",
+      "duration_s": 121.11468746699938,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_03h35m56s_t004_d0_003_e639e0/without/zq_short_scheduler_pdr2nd_prove_8dca9200/job",
+      "log_excerpt": "SBY  3:51:48 [job] engine_0: 99 : ... 127 130 264 275 307 329 632 892 1197 1538 1810 1227 ~194        18    79     45.30 sec  T/O =  0  PRV =  1\nSBY  3:51:48 [job] engine_0: 99 : ... 127 131 269 279 311 334 637 897 1206 1548 1821 1228 ~194        28    79     45.39 sec  T/O =  0  PRV =  1\nSBY  3:51:48 [job] engine_0: 99 : ... 127 131 269 279 311 334 639 900 1213 1553 1836 1260 ~194        27    79     45.46 sec  T/O =  0  PRV =  1\nSBY  3:51:48 [job] engine_0: 99 : ... 127 131 269 279 311 334 639 900 1214 1556 1864 1289 ~194        11    79     45.53 sec  T/O =  0  PRV =  1\nSBY  3:51:48 [job] engine_0: 99 : ... 127 131 269 279 311 334 639 900 1217 1560 1885 1313 ~194         7    79     45.59 sec  T/O =  0  PRV =  1\nSBY  3:51:48 [job] engine_0: 99 : ... 127 131 269 279 311 334 639 901 1218 1568 1900 1336 ~194        10    79     45.65 sec  T/O =  0  PRV =  1\nSBY  3:51:49 [job] engine_0: 99 : ... 127 131 269 279 311 334 639 901 1218 1570 1912 1353 ~194         6    79     45.68 sec  T/O =  0  PRV =  1\nSBY  3:51:50 [job] engine_0: 100 : ... 122 119 242 225 242 226 488 608 841 841 1241 1265 1212 ~194     21    79     47.57 sec  T/O =  0  PRV =  1\nSBY  3:51:50 [job] engine_0: 100 : ... 122 119 242 225 242 226 488 608 842 844 1254 1282 1227 ~194     13    79     47.63 sec  T/O =  0  PRV =  1\nSBY  3:51:51 [job] engine_0: 100 : ... 124 123 242 225 242 226 488 609 842 844 1260 1289 1238 ~194     19    79     47.71 sec  T/O =  0  PRV =  1\nSBY  3:51:51 [job] engine_0: 100 : ... 124 123 242 225 242 226 488 609 842 846 1266 1312 1261 ~194     12    79     47.76 sec  T/O =  0  PRV =  1\nSBY  3:51:51 [job] engine_0: 100 : ... 124 123 242 225 242 227 489 618 851 858 1268 1324 1271 ~194     22    79     47.84 sec  T/O =  0  PRV =  1\nSBY  3:51:51 [job] engine_0: 100 : ... 124 123 242 225 242 227 489 618 851 860 1279 1348 1297 ~194     24    79     47.91 sec  T/O =  0  PRV =  1\nSBY  3:51:51 [job] engine_0: 100 : ... 124 123 242 225 242 227 489 619 859 868 1291 1359 1309 ~194     18    79     47.96 sec  T/O =  0  PRV =  1\nSBY  3:51:51 [job] engine_0: 100 : ... 124 123 242 225 242 227 489 621 868 873 1295 1376 1327 ~194     13    79     48.02 sec  T/O =  0  PRV =  1\nSBY  3:51:51 [job] engine_0: 100 : ... 124 123 242 225 242 227 489 621 868 874 1302 1402 1351 ~194     11    79     48.06 sec  T/O =  0  PRV =  1\nSBY  3:51:51 [job] engine_0: 100 : ... 124 123 242 225 242 227 489 623 871 877 1316 1421 1361 ~194     12    79     48.12 sec  T/O =  0  PRV =  1\nSBY  3:51:51 [job] engine_0: 100 : ... 124 123 242 225 242 227 489 623 878 883 1326 1442 1378 ~194     22    79     48.20 sec  T/O =  0  PRV =  1\nSBY  3:51:51 [job] engine_0: 100 : ... 124 123 242 225 242 227 489 623 880 888 1335 1454 1409 ~194     17    79     48.26 sec  T/O =  0  PRV =  1\nSBY  3:51:51 [job] engine_0: 100 : ... 124 123 242 226 245 234 495 628 886 899 1344 1457 1409 ~194     27    79     48.34 sec  T/O =  0  PRV =  1\nSBY  3:51:51 [job] engine_0: 100 : ... 124 123 242 226 245 234 498 629 890 906 1352 1476 1423 ~194     28    79     48.41 sec  T/O =  0  PRV =  1\nSBY  3:51:51 [job] engine_0: 100 : ... 124 123 242 226 245 234 498 629 890 906 1356 1500 1460 ~194     14    79     48.48 sec  T/O =  0  PRV =  1\nSBY  3:51:51 [job] engine_0: 100 : ... 124 123 242 226 245 235 498 632 896 910 1367 1512 1478 ~194     14    79     48.58 sec  T/O =  0  PRV =  1\nSBY  3:51:52 [job] engine_0: 100 : ... 124 123 242 226 245 235 502 633 897 914 1374 1529 1500 ~194     10    79     48.68 sec  T/O =  0  PRV =  1\nSBY  3:51:52 [job] engine_0: 100 : ... 124 123 242 226 245 238 502 637 898 917 1381 1543 1521 ~194     21    79     48.79 sec  T/O =  0  PRV =  1\nSBY  3:51:52 [job] engine_0: 100 : ... 124 123 242 226 245 238 502 637 898 920 1391 1567 1547 ~194      8    79     48.89 sec  T/O =  0  PRV =  1\nSBY  3:51:52 [job] engine_0: 100 : ... 124 123 242 226 245 238 502 637 898 920 1391 1570 1555 ~194      4    79     48.90 sec  T/O =  0  PRV =  1\nSBY  3:51:53 [job] engine_0: 101 : ... 115 233 212 224 199 453 519 765 654 805 1062 1209 1341 ~196      9    79     50.60 sec  T/O =  0  PRV =  1\nSBY  3:51:53 [job] engine_0: 101 : ... 115 233 212 224 199 453 519 766 658 810 1074 1225 1351 ~196     21    79     50.66 sec  T/O =  0  PRV =  1\nSBY  3:51:54 [job] engine_0: 101 : ... 115 233 212 224 199 453 519 766 660 816 1085 1236 1378 ~196     14    79     50.72 sec  T/O =  0  PRV =  1\nSBY  3:51:54 [job] engine_0: 101 : ... 115 233 213 224 202 459 525 771 661 820 1090 1238 1380 ~196     28    79     50.80 sec  T/O =  0  PRV =  1\nSBY  3:51:54 [job] engine_0: 101 : ... 115 233 213 224 202 460 527 771 666 827 1104 1258 1385 ~196     31    79     50.87 sec  T/O =  0  PRV =  1\nSBY  3:51:54 [job] engine_0: 101 : ... 115 233 213 224 202 465 538 780 679 839 1110 1262 1385 ~196     44    79     50.96 sec  T/O =  0  PRV =  1\nSBY  3:51:54 [job] Reached TIMEOUT (120 seconds). Terminating all subprocesses.\nSBY  3:51:54 [job] engine_0: terminating process\nSBY  3:51:54 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:02:01 (121)\nSBY  3:51:54 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  3:51:54 [job] summary: engine_0 (abc pdr) did not return a status\nSBY  3:51:54 [job] summary: engine_0 did not produce any traces\nSBY  3:51:54 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "pdr_second_opinion: inconclusive (rc=8) - NOT_INDUCTIVE retained; safe error direction is yield, not contamination"
+      ],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_03h35m56s_t004_d0_003_e639e0/without/zq_short_scheduler_pdr2nd_prove_8dca9200/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "new_shapes": [
+   "! id || id",
+   "( ( ( N + id - id [ id - N : N ] ) % id ) >= id ) || ( id [ N ] == ( ( id + ( id ? id : id ) + ( ( N + id - id [ id - N : N ] ) % id ) ) & { id { N } } ) )",
+   "id <= id",
+   "id == ( ( id + id + ( id ? id : id ) ) & { id { N } } )",
+   "id [ id - N : N ] < id"
+  ],
+  "grew_by": 2.469,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2027-01-01_run3_d1_002",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 4871,
+   "output": 193
+  },
+  "stop": "ok",
+  "parent_key": "2027-01-01_run3_d0_003",
+  "parent_label": "weak",
+  "reason": "The FIFO adds useful request buffering with backpressure, and the helper facts relate each queued ticket to its expected completion order.",
+  "concern": "Checked five-entry pointer wraparound and simultaneous enqueue/dequeue: full queues reject new requests, and accepted requests drain without requiring further input.",
+  "stored_data_facts": true,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "ZQ calibration scheduler: Periodically issues ZQ short calibration commands to retune DRAM output impedance, keeping an interval counter, a calibration-in-progress flag and a blocking-period timer."
+ ],
+ "parents": [
+  {
+   "id": "2027-01-01_run3_d0_003",
+   "invariants": [
+    "interval_count <= (INTERVAL_CYCLES - ONE)",
+    "cal_busy || ((block_timer == ZERO) && (deadline == ZERO))",
+    "!cal_busy || ((block_timer >= ONE) && (block_timer <= BLOCK_CYCLES))",
+    "!cal_busy || (deadline == (block_timer + ONE))"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2027-01-01_run3_d1_000",
+  "verilog": "module phy_settle_window #(\n    parameter integer COUNT_W = 64,\n    parameter [COUNT_W-1:0] MAX_TICKS = 64'd8\n) (\n    input  wire                   clk,\n    input  wire                   i_ce,\n    input  wire                   observe_begin,\n    input  wire                   observe_end,\n    output reg  [COUNT_W-1:0]     settle_ticks,\n    output reg  [COUNT_W-1:0]     previous_ticks,\noutput reg                    window_active,\noutput wire                   history_ready,\noutput wire                   history_valid,\noutput wire [COUNT_W-1:0]      history_ticks\n);\n    localparam [COUNT_W-1:0] ZERO = {COUNT_W{1'b0}};\n    localparam [COUNT_W-1:0] ONE  = {{(COUNT_W-1){1'b0}}, 1'b1};\nlocalparam integer HISTORY_DEPTH = 5, PTR_W = $clog2(HISTORY_DEPTH);\nreg [COUNT_W-1:0] history_mem [0:HISTORY_DEPTH-1];\nreg [PTR_W:0] history_rd, history_wr;\nwire history_empty = (history_rd == history_wr);\nwire history_full = (history_rd[PTR_W-1:0] == history_wr[PTR_W-1:0]) &&\n                    (history_rd[PTR_W] != history_wr[PTR_W]);\nwire [PTR_W:0] history_used = (history_rd[PTR_W] == history_wr[PTR_W]) ?\n    (history_wr[PTR_W-1:0] - history_rd[PTR_W-1:0]) : (HISTORY_DEPTH + history_wr[PTR_W-1:0] - history_rd[PTR_W-1:0]);\nwire history_push = i_ce && observe_begin && history_ready;\nwire history_pop = i_ce && observe_end && history_valid;\nassign history_ready = !history_full;\nassign history_valid = !history_empty;\nassign history_ticks = history_mem[history_rd[PTR_W-1:0]];\ninteger slot;\n\n    initial begin\n        settle_ticks   = ZERO;\n        previous_ticks = ZERO;\n        window_active  = 1'b0;\nhistory_rd = 0;\nhistory_wr = 0;\nfor (slot = 0; slot < HISTORY_DEPTH; slot = slot + 1)\n    history_mem[slot] = ZERO;\n    end\nalways @(posedge clk) begin\n    if (history_push) begin\n        history_mem[history_wr[PTR_W-1:0]] <= settle_ticks;\n        if (history_wr[PTR_W-1:0] == HISTORY_DEPTH-1) history_wr <= {~history_wr[PTR_W], {PTR_W{1'b0}}};\n        else history_wr <= history_wr + 1'b1;\n    end\n    if (history_pop) begin\n        if (history_rd[PTR_W-1:0] == HISTORY_DEPTH-1) history_rd <= {~history_rd[PTR_W], {PTR_W{1'b0}}};\n        else history_rd <= history_rd + 1'b1;\n    end\nend\nalways @(posedge clk)\n    assert (!history_valid || (history_ticks <= settle_ticks));\n\n    // Enabled PHY settling intervals accumulate up to a fixed limit.\n    // The second register retains the preceding enabled sample.\n    always @(posedge clk) begin\n        if (i_ce) begin\n            previous_ticks <= settle_ticks;\n            if (settle_ticks < MAX_TICKS)\n                settle_ticks <= settle_ticks + ONE;\n            else\n                settle_ticks <= MAX_TICKS;\n\n            // Enabled status samples open and close the observation window.\n            // Closing has priority; otherwise the window remains latched.\n            if (observe_end)\n                window_active <= 1'b0;\n            else if (observe_begin)\n                window_active <= 1'b1;\n        end\n    end\n\n    // Throughout the latched window, settling progress never retreats.\n    always @(posedge clk)\n        assert (!window_active || (settle_ticks >= previous_ticks));\nendmodule\n"
+ },
+ "closest_logic": [
+  {
+   "id": "2026-12-31_run3_d1_008",
+   "verilog": "module qualified_startup_por #(\n    parameter [63:0] HOLD_CYCLES = 64'd6,\n    parameter integer RECOVERY_DEPTH = 6\n) (\n    input  wire        clk,\n    input  wire        rst_n,\n    input  wire        i_ce,\n    input  wire        clock_stable,\n    output wire        reset_asserted,\n    output wire        arm_valid,\n    output wire        start_valid,\n    output reg  [63:0] arm_cycle,\n    output reg  [63:0] start_cycle,\n    output reg  [63:0] finish_cycle,\n    output reg  [63:0] stable_count,\n    output wire        sample_ready,\n    output wire        recovery_busy,\n    output wire        recovery_retired,\n    output wire [63:0] recovery_due,\n    output reg  [63:0] recovery_issued,\n    output reg  [63:0] recovery_done,\n    output reg  [63:0] retry_events\n);\n    // Three ordered milestones require at least three stable cycles.\n    localparam [63:0] EFFECTIVE_HOLD =\n        (HOLD_CYCLES < 64'd3) ? 64'd3 : HOLD_CYCLES;\n\n    localparam [1:0] WAIT_STABLE = 2'd0;\n    localparam [1:0] ARMED       = 2'd1;\n    localparam [1:0] COUNTING    = 2'd2;\n    localparam [1:0] RELEASED    = 2'd3;\n\n    reg [1:0]  phase;\n    reg [63:0] ticks;\n    reg [63:0] remaining;\n\n    localparam integer REC_AW = $clog2(RECOVERY_DEPTH);\n    localparam integer REC_CW = $clog2(RECOVERY_DEPTH + 1);\n    reg [63:0] recovery_q [0:RECOVERY_DEPTH-1];\n    reg [REC_AW:0] recovery_wr, recovery_rd;\n    reg active_valid;\n    reg [63:0] active_work;\n    wire [REC_AW-1:0] wr_addr = recovery_wr[REC_AW-1:0];\n    wire [REC_AW-1:0] rd_addr = recovery_rd[REC_AW-1:0];\n    wire recovery_full = (wr_addr == rd_addr) &&\n        (recovery_wr[REC_AW] != recovery_rd[REC_AW]);\n    wire recovery_empty = (recovery_wr == recovery_rd);\n    wire recovery_push = i_ce && !clock_stable && sample_ready;\n    wire recovery_load = i_ce && !active_valid && !recovery_empty;\n    wire recovery_serve = i_ce && active_valid && (active_work != 64'd0);\n    wire [REC_CW-1:0] queued_jobs =\n        (recovery_wr[REC_AW] == recovery_rd[REC_AW]) ?\n        (wr_addr - rd_addr) : (RECOVERY_DEPTH + wr_addr - rd_addr);\n    wire [REC_CW:0] recovery_held = {1'b0, queued_jobs} + active_valid;\n    integer q_init, q_reset;\n    assign sample_ready = clock_stable || !recovery_full;\n    assign recovery_busy = active_valid || !recovery_empty;\n    assign recovery_due = recovery_issued - recovery_done;\n    assign recovery_retired = i_ce && active_valid && (active_work == 64'd0);\n\n    assign reset_asserted = (phase != RELEASED);\n    assign arm_valid = (phase != WAIT_STABLE);\n    assign start_valid = (phase == COUNTING) || (phase == RELEASED);\n\n    initial begin\n        phase        = WAIT_STABLE;\n        ticks        = 64'd0;\n        remaining    = 64'd0;\n        stable_count = 64'd0;\n        arm_cycle    = 64'd0;\n        start_cycle  = 64'd0;\n        finish_cycle = 64'd0;\n        recovery_wr  = {(REC_AW+1){1'b0}};\n        recovery_rd  = {(REC_AW+1){1'b0}};\n        active_valid = 1'b0;\n        active_work  = 64'd0;\n        recovery_issued = 64'd0;\n        recovery_done = 64'd0;\n        retry_events = 64'd0;\n        for (q_init = 0; q_init < RECOVERY_DEPTH; q_init = q_init + 1)\n            recovery_q[q_init] = 64'd0;\n    end\n\n    // Autonomous qualification: the first stable cycle arms, the second\n    // starts, and the programmed final stable cycle finishes. An unstable\n    // sample restarts qualification. Timestamps use modulo-64-bit arithmetic.\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            phase        <= WAIT_STABLE;\n            ticks        <= 64'd0;\n            remaining    <= 64'd0;\n            stable_count <= 64'd0;\n            arm_cycle    <= 64'd0;\n            start_cycle  <= 64'd0;\n            finish_cycle <= 64'd0;\n        end else if (i_ce && sample_ready) begin\n            if (!clock_stable) begin\n                phase        <= WAIT_STABLE;\n                ticks        <= ticks + 64'd1;\n                remaining    <= 64'd0;\n                stable_count <= 64'd0;\n                arm_cycle    <= 64'd0;\n                start_cycle  <= 64'd0;\n                finish_cycle <= 64'd0;\n            end else begin\n                case (phase)\n                    WAIT_STABLE: begin\n                        phase        <= ARMED;\n                        ticks        <= ticks + 64'd1;\n                        arm_cycle    <= ticks;\n                        stable_count <= 64'd1;\n                        remaining    <= EFFECTIVE_HOLD - 64'd1;\n                    end\n                    ARMED: begin\n                        phase        <= COUNTING;\n                        ticks        <= ticks + 64'd1;\n                        start_cycle  <= ticks;\n                        stable_count <= stable_count + 64'd1;\n                        remaining    <= remaining - 64'd1;\n                    end\n                    COUNTING: begin\n                        ticks        <= ticks + 64'd1;\n                        stable_count <= stable_count + 64'd1;\n                        remaining    <= remaining - 64'd1;\n                        if (remaining == 64'd1) begin\n                            phase        <= RELEASED;\n                            finish_cycle <= ticks;\n                        end\n                    end\n                    RELEASED: begin\n                        // Hold the completed diagnostic record until unstable.\n                    end\n                endcase\n            end\n        end\n    end\n\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            recovery_wr  <= {(REC_AW+1){1'b0}};\n            recovery_rd  <= {(REC_AW+1){1'b0}};\n            active_valid <= 1'b0;\n            active_work  <= 64'd0;\n            recovery_issued <= 64'd0;\n            recovery_done <= 64'd0;\n            retry_events <= 64'd0;\n            for (q_reset = 0; q_reset < RECOVERY_DEPTH; q_reset = q_reset + 1)\n                recovery_q[q_reset] <= 64'd0;\n        end else if (i_ce) begin\n            if (recovery_push) begin\n                recovery_q[wr_addr] <= stable_count;\n                recovery_issued <= recovery_issued + stable_count;\n                retry_events <= retry_events + 64'd1;\n                if (wr_addr == RECOVERY_DEPTH-1)\n                    recovery_wr <= {~recovery_wr[REC_AW], {REC_AW{1'b0}}};\n                else\n                    recovery_wr <= recovery_wr + 1'b1;\n            end\n            if (recovery_load) begin\n                active_valid <= 1'b1;\n                active_work <= recovery_q[rd_addr];\n                recovery_q[rd_addr] <= 64'd0;\n                if (rd_addr == RECOVERY_DEPTH-1)\n                    recovery_rd <= {~recovery_rd[REC_AW], {REC_AW{1'b0}}};\n                else\n                    recovery_rd <= recovery_rd + 1'b1;\n            end\n            if (recovery_serve) begin\n                active_work <= active_work - 64'd1;\n                recovery_done <= recovery_done + 64'd1;\n            end\n            if (recovery_retired) active_valid <= 1'b0;\n        end\n    end\n\n    always @(*) begin\n        if (!recovery_busy)\n            assert (recovery_done == ticks - stable_count - retry_events);\n    end\n\n    // Global chain precedence: start follows arm by one stable cycle;\n    // finish follows that start by the rest of the programmed interval.\n    always @(*) begin\n        if ((phase == COUNTING) || (phase == RELEASED))\n            assert (\n                ((start_cycle - arm_cycle) == 64'd1) &&\n                ((phase != RELEASED) ||\n                 ((finish_cycle - start_cycle) ==\n                  (EFFECTIVE_HOLD - 64'd2)))\n            );\n    end\nendmodule",
+   "top_module": "qualified_startup_por"
+  },
+  {
+   "id": "2027-01-01_run3_d0_003",
+   "verilog": "module zq_short_scheduler #(\n    parameter integer WORD_W = 32'd16,\n    parameter [WORD_W-1:0] INTERVAL_CYCLES = 16'd8,\n    parameter [WORD_W-1:0] BLOCK_CYCLES = 16'd4,\n    parameter [WORD_W-1:0] ZQ_SHORT_OPCODE = 16'h0056\n) (\n    input  wire                  clk,\n    input  wire                  rst_n,\n    input  wire                  i_ce,\n    input  wire                  req_valid,\n    output wire                  req_ready,\n    output wire                  zq_issue,\n    output wire [WORD_W-1:0]     zq_command,\n    output reg                   cal_busy,\n    output wire                  memory_blocked,\n    output wire                  calibration_done\n);\n    // Supported configuration: WORD_W >= 2, INTERVAL_CYCLES >= 1,\n    // and 1 <= BLOCK_CYCLES < the largest WORD_W-bit value.\n    // i_ce is the controller clock enable. With it low, every state\n    // register holds, including during calibration. Timing is measured\n    // in enabled controller cycles.\n    localparam [WORD_W-1:0] ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] ONE = {{(WORD_W-1){1'b0}}, 1'b1};\n\n    reg [WORD_W-1:0] interval_count;\n    reg [WORD_W-1:0] block_timer;\n    reg [WORD_W-1:0] deadline;\n\n    // A request forces an early calibration. Requests presented while\n    // busy or clock-disabled are refused explicitly through req_ready.\n    assign req_ready = i_ce && !cal_busy;\n\n    // The DRAM command interface is a non-backpressured issue strobe.\n    // A forced request and an expired interval can share one calibration.\n    assign zq_issue = i_ce && !cal_busy &&\n                      (req_valid || (interval_count == ZERO));\n    assign zq_command = ZQ_SHORT_OPCODE;\n    assign memory_blocked = cal_busy;\n    assign calibration_done = i_ce && cal_busy && (block_timer == ONE);\n\n    initial begin\n        interval_count = INTERVAL_CYCLES - ONE;\n        block_timer = ZERO;\n        deadline = ZERO;\n        cal_busy = 1'b0;\n    end\n\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            interval_count <= INTERVAL_CYCLES - ONE;\n            block_timer <= ZERO;\n            deadline <= ZERO;\n            cal_busy <= 1'b0;\n        end else if (i_ce) begin\n            if (cal_busy) begin\n                // Completion depends on the physical blocking timer,\n                // not on the independently maintained response deadline.\n                // No subsequent request is needed to make progress.\n                if (block_timer == ONE) begin\n                    cal_busy <= 1'b0;\n                    block_timer <= ZERO;\n                    deadline <= ZERO;\n                end else begin\n                    block_timer <= block_timer - ONE;\n                    if (deadline != ZERO)\n                        deadline <= deadline - ONE;\n                end\n            end else if (req_valid || (interval_count == ZERO)) begin\n                // Accept the forced request, or issue periodic maintenance.\n                cal_busy <= 1'b1;\n                block_timer <= BLOCK_CYCLES;\n                deadline <= BLOCK_CYCLES + ONE;\n                interval_count <= INTERVAL_CYCLES - ONE;\n            end else begin\n                interval_count <= interval_count - ONE;\n            end\n        end\n    end\n\n    // Global bounded-response safety: an accepted calibration must finish\n    // before its enabled-cycle deadline expires.\n    assert property (!cal_busy || (deadline != ZERO));\nendmodule\n",
+   "top_module": "zq_short_scheduler"
+  }
+ ]
+}

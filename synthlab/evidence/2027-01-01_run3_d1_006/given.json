@@ -1,0 +1,487 @@
+{
+ "row": {
+  "id": "2027-01-01_run3_d1_006",
+  "generation": 1,
+  "parent": "2027-01-01_run3_d0_007",
+  "parent2": null,
+  "source_extension_id": "2027-01-01_03h35m56s_t006",
+  "ext_type": "structural",
+  "move": "STORAGE",
+  "added": "Add a five-entry request-descriptor FIFO with address, length, burst, size, predecoded stride, final address, and response-code arrays. request_rd and request_wr include wrap bits and control admission, dispatch eligibility, and retirement.",
+  "content_hash": "b2b4cfb1fa4029e3c113013c5d5f5fe6e3d7344b0f2deeab178c9a63afd91f5d",
+  "top_module": "axi_diag_read_slave",
+  "clock": "clk",
+  "antecedents": [
+   "past_valid",
+   "before_upper_completion"
+  ],
+  "sanity_covers": [
+   "past_valid && before_upper_completion && (phase == PH_GRANT) && addr_armed && !read_started",
+   "past_valid && before_upper_completion && (phase == PH_DATA) && read_started && rvalid",
+   "past_valid && before_upper_completion && burst_finished && addr_armed && read_started"
+  ],
+  "verilog": "module axi_diag_read_slave #(\nparameter integer WORD_W = 8,\nparameter integer REQUEST_DEPTH = 5\n) (\n    input  wire                  clk,\n\n    input  wire                  arvalid,\n    output wire                  arready,\n    input  wire [WORD_W-1:0]     araddr,\n    input  wire [WORD_W-1:0]     arlen,\n    input  wire [1:0]            arburst,\n    input  wire [2:0]            arsize,\n\n    output wire                  rvalid,\n    input  wire                  rready,\n    output wire [WORD_W-1:0]     rdata,\n    output wire [1:0]            rresp,\n    output wire                  rlast,\n\n    output reg                   addr_armed,\n    output reg                   read_started,\noutput reg                   burst_finished,\noutput wire [$clog2(REQUEST_DEPTH+1)-1:0] queued_requests,\noutput wire [WORD_W-1:0]     rburst_end\n);\n    localparam [WORD_W-1:0] WORD_ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] WORD_ONE  = {{(WORD_W-1){1'b0}}, 1'b1};\n    localparam [1:0] PH_IDLE  = 2'd0;\n    localparam [1:0] PH_GRANT = 2'd1;\n    localparam [1:0] PH_DATA  = 2'd2;\n    localparam [1:0] RESP_OKAY   = 2'b00;\n    localparam [1:0] RESP_SLVERR = 2'b10;\n\n    reg [1:0] phase;\n    reg [WORD_W-1:0] captured_addr;\n    reg [WORD_W-1:0] captured_len;\n    reg [1:0] captured_burst;\n    reg [2:0] captured_size;\n    reg [WORD_W-1:0] cursor;\n    reg [WORD_W-1:0] remaining_m1;\n    reg [1:0] response_code;\n    reg before_upper_completion;\n    reg past_valid;\n\n   localparam integer REQUEST_PTR_W = $clog2(REQUEST_DEPTH);\n   localparam integer REQUEST_COUNT_W = $clog2(REQUEST_DEPTH + 1);\n   reg [WORD_W-1:0] request_addr [0:REQUEST_DEPTH-1];\n   reg [WORD_W-1:0] request_len [0:REQUEST_DEPTH-1];\n   reg [1:0] request_burst [0:REQUEST_DEPTH-1];\n   reg [2:0] request_size [0:REQUEST_DEPTH-1];\n   reg [WORD_W-1:0] request_stride [0:REQUEST_DEPTH-1];\n   reg [WORD_W-1:0] request_last_addr [0:REQUEST_DEPTH-1];\n   reg [1:0] request_response [0:REQUEST_DEPTH-1];\n   reg [REQUEST_PTR_W:0] request_rd;\n   reg [REQUEST_PTR_W:0] request_wr;\n   wire [REQUEST_PTR_W-1:0] request_head = request_rd[REQUEST_PTR_W-1:0];\n   wire request_empty = (request_rd == request_wr);\n   wire request_full =\n       (request_rd[REQUEST_PTR_W-1:0] == request_wr[REQUEST_PTR_W-1:0]) &&\n       (request_rd[REQUEST_PTR_W] != request_wr[REQUEST_PTR_W]);\n   wire request_push = arvalid && arready;\n   wire request_pop = rvalid && rready && rlast;\n   wire [REQUEST_PTR_W:0] request_used =\n       (request_rd[REQUEST_PTR_W] == request_wr[REQUEST_PTR_W]) ?\n       ({1'b0, request_wr[REQUEST_PTR_W-1:0]} -\n        {1'b0, request_rd[REQUEST_PTR_W-1:0]}) :\n       (REQUEST_DEPTH + {1'b0, request_wr[REQUEST_PTR_W-1:0]} -\n        {1'b0, request_rd[REQUEST_PTR_W-1:0]});\n   reg [WORD_W-1:0] offered_stride;\n   reg [WORD_W-1:0] offered_last_addr;\n   reg [1:0] offered_response;\n   integer init_request;\n\n   // Decode address progression once, on the request side of the queue.\n   always @(*) begin\n       offered_stride = WORD_ZERO;\n       offered_last_addr = araddr;\n       offered_response = RESP_SLVERR;\n       if (arburst == 2'b01) begin\n           offered_stride = WORD_ONE << arsize;\n           offered_last_addr = araddr + (arlen << arsize);\n       end\n       if ((arsize == 3'd0) &&\n           ((arburst == 2'b00) || (arburst == 2'b01)))\n           offered_response = RESP_OKAY;\n   end\n\n   // Address admission runs independently of response backpressure.\n   // Each descriptor owns its slot through the final R handshake.\n   assign arready = !request_full;\n   assign queued_requests = request_used[REQUEST_COUNT_W-1:0];\n   assign rburst_end = request_last_addr[request_head];\n    assign rvalid  = (phase == PH_DATA);\n    assign rlast   = (remaining_m1 == WORD_ZERO);\n    assign rresp   = response_code;\n\n    // Diagnostic payload identifies the current address and captured length.\n    assign rdata = cursor ^ captured_len;\n\n    initial begin\n        phase                   = PH_IDLE;\n        captured_addr           = WORD_ZERO;\n        captured_len            = WORD_ZERO;\n        captured_burst          = 2'b00;\n        captured_size           = 3'd0;\n        cursor                  = WORD_ZERO;\n        remaining_m1            = WORD_ZERO;\n        response_code           = RESP_OKAY;\n        addr_armed              = 1'b0;\n        read_started            = 1'b0;\n        burst_finished          = 1'b0;\n        before_upper_completion = 1'b1;\n        past_valid              = 1'b0;\n       request_rd              = 0;\n       request_wr              = 0;\n       for (init_request = 0; init_request < REQUEST_DEPTH;\n            init_request = init_request + 1) begin\n           request_addr[init_request] = WORD_ZERO;\n           request_len[init_request] = WORD_ZERO;\n           request_burst[init_request] = 2'b00;\n           request_size[init_request] = 3'd0;\n           request_stride[init_request] = WORD_ZERO;\n           request_last_addr[init_request] = WORD_ZERO;\n           request_response[init_request] = RESP_OKAY;\n       end\n    end\n\n   // Retaining the active descriptor also keeps completion metadata stable.\n   always @(posedge clk) begin\n       if (request_push) begin\n           request_addr[request_wr[REQUEST_PTR_W-1:0]] <= araddr;\n           request_len[request_wr[REQUEST_PTR_W-1:0]] <= arlen;\n           request_burst[request_wr[REQUEST_PTR_W-1:0]] <= arburst;\n           request_size[request_wr[REQUEST_PTR_W-1:0]] <= arsize;\n           request_stride[request_wr[REQUEST_PTR_W-1:0]] <= offered_stride;\n           request_last_addr[request_wr[REQUEST_PTR_W-1:0]] <= offered_last_addr;\n           request_response[request_wr[REQUEST_PTR_W-1:0]] <= offered_response;\n           if (request_wr[REQUEST_PTR_W-1:0] == REQUEST_DEPTH - 1)\n               request_wr <= {~request_wr[REQUEST_PTR_W], {REQUEST_PTR_W{1'b0}}};\n           else\n               request_wr <= request_wr + 1'b1;\n       end\n       if (request_pop) begin\n           if (request_rd[REQUEST_PTR_W-1:0] == REQUEST_DEPTH - 1)\n               request_rd <= {~request_rd[REQUEST_PTR_W], {REQUEST_PTR_W{1'b0}}};\n           else\n               request_rd <= request_rd + 1'b1;\n       end\n   end\n\n    always @(posedge clk) begin\n        // This history guard also holds during the interface idle condition.\n        if (arvalid || rready)\n            past_valid <= 1'b1;\n\n        case (phase)\n            PH_IDLE: begin\n               if (!request_empty) begin\n                   // Reserve the oldest descriptor before starting its read.\n                    phase          <= PH_GRANT;\n                    addr_armed     <= 1'b1;\n                    read_started   <= 1'b0;\n                    burst_finished <= 1'b0;\n                end\n            end\n\n            PH_GRANT: begin\n               if (!request_empty) begin\n                   captured_addr  <= request_addr[request_head];\n                   captured_len   <= request_len[request_head];\n                   captured_burst <= request_burst[request_head];\n                   captured_size  <= request_size[request_head];\n                   cursor         <= request_addr[request_head];\n                   remaining_m1   <= request_len[request_head];\n                    read_started   <= 1'b1;\n                    phase          <= PH_DATA;\n\n                   // Unsupported requests still receive every response beat.\n                   response_code <= request_response[request_head];\n                end\n            end\n\n            PH_DATA: begin\n                if (rvalid && rready) begin\n                    if (remaining_m1 == WORD_ZERO) begin\n                        phase          <= PH_IDLE;\n                        burst_finished <= 1'b1;\n\n                        // Scope ends permanently on the first completed\n                        // transaction whose captured address is upper-half.\n                        if (captured_addr[WORD_W-1])\n                            before_upper_completion <= 1'b0;\n                    end else begin\n                        remaining_m1 <= remaining_m1 - WORD_ONE;\n                       cursor <= cursor + request_stride[request_head];\n                    end\n                end\n            end\n\n            default: begin end\n        endcase\n       // A stalled R beat keeps the active descriptor and payload stable.\n        // RVALID and its payload do not depend on receiver readiness.\n    end\n\n    // Chain precedence: start requires arm; finish requires arm and start.\n    // The check applies only before the first upper-half completion.\n    always @(posedge clk) begin\n        if (past_valid && before_upper_completion)\n            assert ((!$rose(read_started) || addr_armed) &&\n                    (!$rose(burst_finished) || (addr_armed && read_started)));\n    end\n\n   // A completed burst must terminate at its queued address boundary.\n   always @(posedge clk) begin\n       if (past_valid && rvalid && rready && rlast)\n           assert (rdata ==\n                   (request_last_addr[request_head] ^ captured_len));\n   end\nendmodule",
+  "property": [
+   "(!$rose(read_started) || addr_armed) &&\n                    (!$rose(burst_finished) || (addr_armed && read_started))",
+   "rdata ==\n                   (request_last_addr[request_head] ^ captured_len)"
+  ],
+  "invariants": [
+   "phase <= PH_DATA",
+   "(phase != PH_GRANT) || (addr_armed && !read_started && !burst_finished)",
+   "(phase != PH_DATA) || (addr_armed && read_started && !burst_finished)",
+   "remaining_m1 <= captured_len",
+   "(response_code == RESP_OKAY) || (response_code == RESP_SLVERR)",
+   "request_rd[REQUEST_PTR_W-1:0] < REQUEST_DEPTH",
+   "request_wr[REQUEST_PTR_W-1:0] < REQUEST_DEPTH",
+   "request_used <= REQUEST_DEPTH",
+   "(phase != PH_DATA) || !request_empty",
+   "(phase != PH_DATA) || ((captured_burst == request_burst[request_head]) && (captured_size == request_size[request_head]))",
+   "(request_response[0] == RESP_OKAY) || (request_response[0] == RESP_SLVERR)",
+   "(request_response[1] == RESP_OKAY) || (request_response[1] == RESP_SLVERR)",
+   "(request_response[2] == RESP_OKAY) || (request_response[2] == RESP_SLVERR)",
+   "(request_response[3] == RESP_OKAY) || (request_response[3] == RESP_SLVERR)",
+   "(request_response[4] == RESP_OKAY) || (request_response[4] == RESP_SLVERR)",
+   "request_stride[0] == ((request_burst[0] == 2'b01) ? (WORD_ONE << request_size[0]) : WORD_ZERO)",
+   "request_stride[1] == ((request_burst[1] == 2'b01) ? (WORD_ONE << request_size[1]) : WORD_ZERO)",
+   "request_stride[2] == ((request_burst[2] == 2'b01) ? (WORD_ONE << request_size[2]) : WORD_ZERO)",
+   "request_stride[3] == ((request_burst[3] == 2'b01) ? (WORD_ONE << request_size[3]) : WORD_ZERO)",
+   "request_stride[4] == ((request_burst[4] == 2'b01) ? (WORD_ONE << request_size[4]) : WORD_ZERO)",
+   "request_last_addr[0] == ((request_burst[0] == 2'b01) ? (request_addr[0] + (request_len[0] << request_size[0])) : request_addr[0])",
+   "request_last_addr[1] == ((request_burst[1] == 2'b01) ? (request_addr[1] + (request_len[1] << request_size[1])) : request_addr[1])",
+   "request_last_addr[2] == ((request_burst[2] == 2'b01) ? (request_addr[2] + (request_len[2] << request_size[2])) : request_addr[2])",
+   "request_last_addr[3] == ((request_burst[3] == 2'b01) ? (request_addr[3] + (request_len[3] << request_size[3])) : request_addr[3])",
+   "request_last_addr[4] == ((request_burst[4] == 2'b01) ? (request_addr[4] + (request_len[4] << request_size[4])) : request_addr[4])",
+   "(phase != PH_DATA) || (request_last_addr[request_head] == (cursor + ((captured_burst == 2'b01) ? (remaining_m1 << captured_size) : WORD_ZERO)))"
+  ],
+  "metrics": {
+   "state_bits": 214,
+   "coi_ratio": 0.186,
+   "pdr_wall_s": null,
+   "engine_alone": "not_tried",
+   "without_main_s": 301.9870121390004,
+   "clause_count": 26,
+   "invariant_templates": [
+    "id <= id",
+    "( id != id ) || ( id && ! id && ! id )",
+    "( id != id ) || ( id && id && ! id )",
+    "id <= id",
+    "( id == id ) || ( id == id )",
+    "id [ id - N : N ] < id",
+    "id [ id - N : N ] < id",
+    "id <= id",
+    "( id != id ) || ! id",
+    "( id != id ) || ( ( id == id [ id ] ) && ( id == id [ id ] ) )",
+    "( id [ N ] == id ) || ( id [ N ] == id )",
+    "( id [ N ] == id ) || ( id [ N ] == id )",
+    "( id [ N ] == id ) || ( id [ N ] == id )",
+    "( id [ N ] == id ) || ( id [ N ] == id )",
+    "( id [ N ] == id ) || ( id [ N ] == id )",
+    "id [ N ] == ( ( id [ N ] == N ) ? ( id << id [ N ] ) : id )",
+    "id [ N ] == ( ( id [ N ] == N ) ? ( id << id [ N ] ) : id )",
+    "id [ N ] == ( ( id [ N ] == N ) ? ( id << id [ N ] ) : id )",
+    "id [ N ] == ( ( id [ N ] == N ) ? ( id << id [ N ] ) : id )",
+    "id [ N ] == ( ( id [ N ] == N ) ? ( id << id [ N ] ) : id )",
+    "id [ N ] == ( ( id [ N ] == N ) ? ( id [ N ] + ( id [ N ] << id [ N ] ) ) : id [ N ] )",
+    "id [ N ] == ( ( id [ N ] == N ) ? ( id [ N ] + ( id [ N ] << id [ N ] ) ) : id [ N ] )",
+    "id [ N ] == ( ( id [ N ] == N ) ? ( id [ N ] + ( id [ N ] << id [ N ] ) ) : id [ N ] )",
+    "id [ N ] == ( ( id [ N ] == N ) ? ( id [ N ] + ( id [ N ] << id [ N ] ) ) : id [ N ] )",
+    "id [ N ] == ( ( id [ N ] == N ) ? ( id [ N ] + ( id [ N ] << id [ N ] ) ) : id [ N ] )",
+    "( id != id ) || ( id [ id ] == ( id + ( ( id == N ) ? ( id << id ) : id ) ) )"
+   ]
+  },
+  "invariants_compact": [
+   "phase <= PH_DATA",
+   "(phase != PH_GRANT) || (addr_armed && !read_started && !burst_finished)",
+   "(phase != PH_DATA) || (addr_armed && read_started && !burst_finished)",
+   "remaining_m1 <= captured_len",
+   "(response_code == RESP_OKAY) || (response_code == RESP_SLVERR)",
+   "request_rd[REQUEST_PTR_W-1:0] < REQUEST_DEPTH",
+   "request_wr[REQUEST_PTR_W-1:0] < REQUEST_DEPTH",
+   "request_used <= REQUEST_DEPTH",
+   "(phase != PH_DATA) || !request_empty",
+   "(phase != PH_DATA) || ((captured_burst == request_burst[request_head]) && (captured_size == request_size[request_head]))",
+   "forall k in 0..4: (request_response[k] == RESP_OKAY) || (request_response[k] == RESP_SLVERR)",
+   "forall k in 0..4: request_stride[k] == ((request_burst[k] == 2'b01) ? (WORD_ONE << request_size[k]) : WORD_ZERO)",
+   "forall k in 0..4: request_last_addr[k] == ((request_burst[k] == 2'b01) ? (request_addr[k] + (request_len[k] << request_size[k])) : request_addr[k])",
+   "(phase != PH_DATA) || (request_last_addr[request_head] == (cursor + ((captured_burst == 2'b01) ? (remaining_m1 << captured_size) : WORD_ZERO)))"
+  ]
+ },
+ "record": {
+  "extension_id": "2027-01-01_03h35m56s_t006",
+  "ext_type": "structural",
+  "move": "STORAGE",
+  "k": 1,
+  "parent_id": "2027-01-01_run3_d0_007",
+  "parent2_id": null,
+  "batch_task": 6,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "d0d9fa1ec094",
+  "usage": {
+   "input": 10769,
+   "output": 18181
+  },
+  "new_state": "Add a five-entry request-descriptor FIFO with address, length, burst, size, predecoded stride, final address, and response-code arrays. request_rd and request_wr include wrap bits and control admission, dispatch eligibility, and retirement. The address and length arrays feed captured_addr, cursor, captured_len, and remaining_m1; burst and size feed captured_burst and captured_size; response metadata feeds response_code; stride metadata advances cursor. The head stays allocated throughout its burst. queued_requests exposes occupancy, and rburst_end exposes the active descriptor's final address. The new assertion reads the queued final address together with existing response state and checks that the final accepted diagnostic payload identifies that address.",
+  "coupling": "While PH_DATA is active, the queue head retains the captured burst controls, and its predecoded final address equals cursor plus the address advance represented by remaining_m1; that descriptor remains allocated until the final R handshake.",
+  "induction_gap": "Use phase=PH_DATA, addr_armed=1, read_started=1, burst_finished=0, past_valid=1, before_upper_completion=1, captured_addr=0, captured_len=0, captured_burst=0, captured_size=0, cursor=0, remaining_m1=0, and response_code=RESP_OKAY. Set request_rd=0 and request_wr=1. Slot 0 contains address=1, length=0, burst=0, size=0, stride=0, final address=1, and response=RESP_OKAY; other slots contain their initial values. This state is unreachable because dispatch would have loaded cursor=1. With arvalid=rready=0 it is stationary indefinitely, and the new assertion is disabled, so it survives a twenty-step induction window. Raising rready then accepts the final beat with rdata=0 although the queued final-address payload is 1, immediately failing the new assertion.",
+  "why_parent_insufficient": "Every parent clause holds in the stated state: PH_DATA has the required markers, remaining_m1 and captured_len are both zero, and response_code is RESP_OKAY. None constrains queued descriptors, their decoded metadata, or the relation between the queue head and cursor. Consequently, the parent facts cannot exclude the mismatched queued final address or prove the new completion assertion.",
+  "patch": "@@ module axi_diag_read_slave #( @@\n- parameter integer WORD_W = 8\n+ parameter integer WORD_W = 8,\n+ parameter integer REQUEST_DEPTH = 5\n@@ output reg                   read_started, @@\n- output reg                   burst_finished\n+ output reg                   burst_finished,\n+ output wire [$clog2(REQUEST_DEPTH+1)-1:0] queued_requests,\n+ output wire [WORD_W-1:0]     rburst_end\n@@ reg past_valid; @@\n+\n+    localparam integer REQUEST_PTR_W = $clog2(REQUEST_DEPTH);\n+    localparam integer REQUEST_COUNT_W = $clog2(REQUEST_DEPTH + 1);\n+    reg [WORD_W-1:0] request_addr [0:REQUEST_DEPTH-1];\n+    reg [WORD_W-1:0] request_len [0:REQUEST_DEPTH-1];\n+    reg [1:0] request_burst [0:REQUEST_DEPTH-1];\n+    reg [2:0] request_size [0:REQUEST_DEPTH-1];\n+    reg [WORD_W-1:0] request_stride [0:REQUEST_DEPTH-1];\n+    reg [WORD_W-1:0] request_last_addr [0:REQUEST_DEPTH-1];\n+    reg [1:0] request_response [0:REQUEST_DEPTH-1];\n+    reg [REQUEST_PTR_W:0] request_rd;\n+    reg [REQUEST_PTR_W:0] request_wr;\n+    wire [REQUEST_PTR_W-1:0] request_head = request_rd[REQUEST_PTR_W-1:0];\n+    wire request_empty = (request_rd == request_wr);\n+    wire request_full =\n+        (request_rd[REQUEST_PTR_W-1:0] == request_wr[REQUEST_PTR_W-1:0]) &&\n+        (request_rd[REQUEST_PTR_W] != request_wr[REQUEST_PTR_W]);\n+    wire request_push = arvalid && arready;\n+    wire request_pop = rvalid && rready && rlast;\n+    wire [REQUEST_PTR_W:0] request_used =\n+        (request_rd[REQUEST_PTR_W] == request_wr[REQUEST_PTR_W]) ?\n+        ({1'b0, request_wr[REQUEST_PTR_W-1:0]} -\n+         {1'b0, request_rd[REQUEST_PTR_W-1:0]}) :\n+        (REQUEST_DEPTH + {1'b0, request_wr[REQUEST_PTR_W-1:0]} -\n+         {1'b0, request_rd[REQUEST_PTR_W-1:0]});\n+    reg [WORD_W-1:0] offered_stride;\n+    reg [WORD_W-1:0] offered_last_addr;\n+    reg [1:0] offered_response;\n+    integer init_request;\n+\n+    // Decode address progression once, on the request side of the queue.\n+    always @(*) begin\n+        offered_stride = WORD_ZERO;\n+        offered_last_addr = araddr;\n+        offered_response = RESP_SLVERR;\n+        if (arburst == 2'b01) begin\n+            offered_stride = WORD_ONE << arsize;\n+            offered_last_addr = araddr + (arlen << arsize);\n+        end\n+        if ((arsize == 3'd0) &&\n+            ((arburst == 2'b00) || (arburst == 2'b01)))\n+            offered_response = RESP_OKAY;\n+    end\n- // Read-only AXI diagnostic endpoint with registered address admission.\n- // Observing an offer arms admission; the subsequent AR handshake starts\n- // the read. Only the final R handshake finishes the transaction.\n- assign arready = (phase == PH_GRANT);\n+    // Address admission runs independently of response backpressure.\n+    // Each descriptor owns its slot through the final R handshake.\n+    assign arready = !request_full;\n+    assign queued_requests = request_used[REQUEST_COUNT_W-1:0];\n+    assign rburst_end = request_last_addr[request_head];\n@@ past_valid              = 1'b0; @@\n+        request_rd              = 0;\n+        request_wr              = 0;\n+        for (init_request = 0; init_request < REQUEST_DEPTH;\n+             init_request = init_request + 1) begin\n+            request_addr[init_request] = WORD_ZERO;\n+            request_len[init_request] = WORD_ZERO;\n+            request_burst[init_request] = 2'b00;\n+            request_size[init_request] = 3'd0;\n+            request_stride[init_request] = WORD_ZERO;\n+            request_last_addr[init_request] = WORD_ZERO;\n+            request_response[init_request] = RESP_OKAY;\n+        end\n= end\n+\n+    // Retaining the active descriptor also keeps completion metadata stable.\n+    always @(posedge clk) begin\n+        if (request_push) begin\n+            request_addr[request_wr[REQUEST_PTR_W-1:0]] <= araddr;\n+            request_len[request_wr[REQUEST_PTR_W-1:0]] <= arlen;\n+            request_burst[request_wr[REQUEST_PTR_W-1:0]] <= arburst;\n+            request_size[request_wr[REQUEST_PTR_W-1:0]] <= arsize;\n+            request_stride[request_wr[REQUEST_PTR_W-1:0]] <= offered_stride;\n+            request_last_addr[request_wr[REQUEST_PTR_W-1:0]] <= offered_last_addr;\n+            request_response[request_wr[REQUEST_PTR_W-1:0]] <= offered_response;\n+            if (request_wr[REQUEST_PTR_W-1:0] == REQUEST_DEPTH - 1)\n+                request_wr <= {~request_wr[REQUEST_PTR_W], {REQUEST_PTR_W{1'b0}}};\n+            else\n+                request_wr <= request_wr + 1'b1;\n+        end\n+        if (request_pop) begin\n+            if (request_rd[REQUEST_PTR_W-1:0] == REQUEST_DEPTH - 1)\n+                request_rd <= {~request_rd[REQUEST_PTR_W], {REQUEST_PTR_W{1'b0}}};\n+            else\n+                request_rd <= request_rd + 1'b1;\n+        end\n+    end\n@@ case (phase) @@\n= PH_IDLE: begin\n- if (arvalid) begin\n- // ARREADY is still low: this arms, but does not accept.\n+                if (!request_empty) begin\n+                    // Reserve the oldest descriptor before starting its read.\n@@ PH_GRANT: begin @@\n- if (arvalid && arready) begin\n- captured_addr  <= araddr;\n- captured_len   <= arlen;\n- captured_burst <= arburst;\n- captured_size  <= arsize;\n- cursor         <= araddr;\n- remaining_m1   <= arlen;\n+                if (!request_empty) begin\n+                    captured_addr  <= request_addr[request_head];\n+                    captured_len   <= request_len[request_head];\n+                    captured_burst <= request_burst[request_head];\n+                    captured_size  <= request_size[request_head];\n+                    cursor         <= request_addr[request_head];\n+                    remaining_m1   <= request_len[request_head];\n= read_started   <= 1'b1;\n= phase          <= PH_DATA;\n- // Byte transfers and FIXED/INCR bursts are supported.\n- // Other requests still receive every response beat.\n- if ((arsize == 3'd0) &&\n- ((arburst == 2'b00) || (arburst == 2'b01)))\n- response_code <= RESP_OKAY;\n- else\n- response_code <= RESP_SLVERR;\n+                    // Unsupported requests still receive every response beat.\n+                    response_code <= request_response[request_head];\n@@ remaining_m1 <= remaining_m1 - WORD_ONE; @@\n- if (captured_burst == 2'b01)\n- cursor <= cursor + (WORD_ONE << captured_size);\n+                        cursor <= cursor + request_stride[request_head];\n- // With ARVALID and RREADY low, every state register holds.\n+        // A stalled R beat keeps the active descriptor and payload stable.\n@@ (!$rose(burst_finished) || (addr_armed && read_started))); @@\n= end\n+\n+    // A completed burst must terminate at its queued address boundary.\n+    always @(posedge clk) begin\n+        if (past_valid && rvalid && rready && rlast)\n+            assert (rdata ==\n+                    (request_last_addr[request_head] ^ captured_len));\n+    end",
+  "dispositions": [
+   {
+    "reason": "The existing phase encoding and transition range are unchanged.",
+    "status": "kept",
+    "clause": "phase <= PH_DATA",
+    "replaced_by": []
+   },
+   {
+    "reason": "Selecting a queued descriptor arms the transaction before dispatch.",
+    "status": "kept",
+    "clause": "(phase != PH_GRANT) || (addr_armed && !read_started && !burst_finished)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Dispatch still establishes the existing active-read markers.",
+    "status": "kept",
+    "clause": "(phase != PH_DATA) || (addr_armed && read_started && !burst_finished)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Dispatch loads both length registers together, and response handshakes only decrement the remaining length.",
+    "status": "kept",
+    "clause": "remaining_m1 <= captured_len",
+    "replaced_by": []
+   },
+   {
+    "reason": "Response decoding moves to admission, but the supported response-code set is unchanged.",
+    "status": "kept",
+    "clause": "(response_code == RESP_OKAY) || (response_code == RESP_SLVERR)",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "request_pop",
+    "held": "request_used",
+    "inputs": [
+     {
+      "offer": "arvalid",
+      "ready": "arready"
+     }
+    ],
+    "flush": "",
+    "name": "buffered AXI read transactions"
+   }
+  ],
+  "invariants": [
+   "phase <= PH_DATA",
+   "(phase != PH_GRANT) || (addr_armed && !read_started && !burst_finished)",
+   "(phase != PH_DATA) || (addr_armed && read_started && !burst_finished)",
+   "remaining_m1 <= captured_len",
+   "(response_code == RESP_OKAY) || (response_code == RESP_SLVERR)",
+   "request_rd[REQUEST_PTR_W-1:0] < REQUEST_DEPTH",
+   "request_wr[REQUEST_PTR_W-1:0] < REQUEST_DEPTH",
+   "request_used <= REQUEST_DEPTH",
+   "(phase != PH_DATA) || !request_empty",
+   "(phase != PH_DATA) || ((captured_burst == request_burst[request_head]) && (captured_size == request_size[request_head]))",
+   "(request_response[0] == RESP_OKAY) || (request_response[0] == RESP_SLVERR)",
+   "(request_response[1] == RESP_OKAY) || (request_response[1] == RESP_SLVERR)",
+   "(request_response[2] == RESP_OKAY) || (request_response[2] == RESP_SLVERR)",
+   "(request_response[3] == RESP_OKAY) || (request_response[3] == RESP_SLVERR)",
+   "(request_response[4] == RESP_OKAY) || (request_response[4] == RESP_SLVERR)",
+   "request_stride[0] == ((request_burst[0] == 2'b01) ? (WORD_ONE << request_size[0]) : WORD_ZERO)",
+   "request_stride[1] == ((request_burst[1] == 2'b01) ? (WORD_ONE << request_size[1]) : WORD_ZERO)",
+   "request_stride[2] == ((request_burst[2] == 2'b01) ? (WORD_ONE << request_size[2]) : WORD_ZERO)",
+   "request_stride[3] == ((request_burst[3] == 2'b01) ? (WORD_ONE << request_size[3]) : WORD_ZERO)",
+   "request_stride[4] == ((request_burst[4] == 2'b01) ? (WORD_ONE << request_size[4]) : WORD_ZERO)",
+   "request_last_addr[0] == ((request_burst[0] == 2'b01) ? (request_addr[0] + (request_len[0] << request_size[0])) : request_addr[0])",
+   "request_last_addr[1] == ((request_burst[1] == 2'b01) ? (request_addr[1] + (request_len[1] << request_size[1])) : request_addr[1])",
+   "request_last_addr[2] == ((request_burst[2] == 2'b01) ? (request_addr[2] + (request_len[2] << request_size[2])) : request_addr[2])",
+   "request_last_addr[3] == ((request_burst[3] == 2'b01) ? (request_addr[3] + (request_len[3] << request_size[3])) : request_addr[3])",
+   "request_last_addr[4] == ((request_burst[4] == 2'b01) ? (request_addr[4] + (request_len[4] << request_size[4])) : request_addr[4])",
+   "(phase != PH_DATA) || (request_last_addr[request_head] == (cursor + ((captured_burst == 2'b01) ? (remaining_m1 << captured_size) : WORD_ZERO)))"
+  ],
+  "invariants_compact": [
+   "phase <= PH_DATA",
+   "(phase != PH_GRANT) || (addr_armed && !read_started && !burst_finished)",
+   "(phase != PH_DATA) || (addr_armed && read_started && !burst_finished)",
+   "remaining_m1 <= captured_len",
+   "(response_code == RESP_OKAY) || (response_code == RESP_SLVERR)",
+   "request_rd[REQUEST_PTR_W-1:0] < REQUEST_DEPTH",
+   "request_wr[REQUEST_PTR_W-1:0] < REQUEST_DEPTH",
+   "request_used <= REQUEST_DEPTH",
+   "(phase != PH_DATA) || !request_empty",
+   "(phase != PH_DATA) || ((captured_burst == request_burst[request_head]) && (captured_size == request_size[request_head]))",
+   "forall k in 0..4: (request_response[k] == RESP_OKAY) || (request_response[k] == RESP_SLVERR)",
+   "forall k in 0..4: request_stride[k] == ((request_burst[k] == 2'b01) ? (WORD_ONE << request_size[k]) : WORD_ZERO)",
+   "forall k in 0..4: request_last_addr[k] == ((request_burst[k] == 2'b01) ? (request_addr[k] + (request_len[k] << request_size[k])) : request_addr[k])",
+   "(phase != PH_DATA) || (request_last_addr[request_head] == (cursor + ((captured_burst == 2'b01) ? (remaining_m1 << captured_size) : WORD_ZERO)))"
+  ],
+  "child_verilog": "module axi_diag_read_slave #(\nparameter integer WORD_W = 8,\nparameter integer REQUEST_DEPTH = 5\n) (\n    input  wire                  clk,\n\n    input  wire                  arvalid,\n    output wire                  arready,\n    input  wire [WORD_W-1:0]     araddr,\n    input  wire [WORD_W-1:0]     arlen,\n    input  wire [1:0]            arburst,\n    input  wire [2:0]            arsize,\n\n    output wire                  rvalid,\n    input  wire                  rready,\n    output wire [WORD_W-1:0]     rdata,\n    output wire [1:0]            rresp,\n    output wire                  rlast,\n\n    output reg                   addr_armed,\n    output reg                   read_started,\noutput reg                   burst_finished,\noutput wire [$clog2(REQUEST_DEPTH+1)-1:0] queued_requests,\noutput wire [WORD_W-1:0]     rburst_end\n);\n    localparam [WORD_W-1:0] WORD_ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] WORD_ONE  = {{(WORD_W-1){1'b0}}, 1'b1};\n    localparam [1:0] PH_IDLE  = 2'd0;\n    localparam [1:0] PH_GRANT = 2'd1;\n    localparam [1:0] PH_DATA  = 2'd2;\n    localparam [1:0] RESP_OKAY   = 2'b00;\n    localparam [1:0] RESP_SLVERR = 2'b10;\n\n    reg [1:0] phase;\n    reg [WORD_W-1:0] captured_addr;\n    reg [WORD_W-1:0] captured_len;\n    reg [1:0] captured_burst;\n    reg [2:0] captured_size;\n    reg [WORD_W-1:0] cursor;\n    reg [WORD_W-1:0] remaining_m1;\n    reg [1:0] response_code;\n    reg before_upper_completion;\n    reg past_valid;\n\n   localparam integer REQUEST_PTR_W = $clog2(REQUEST_DEPTH);\n   localparam integer REQUEST_COUNT_W = $clog2(REQUEST_DEPTH + 1);\n   reg [WORD_W-1:0] request_addr [0:REQUEST_DEPTH-1];\n   reg [WORD_W-1:0] request_len [0:REQUEST_DEPTH-1];\n   reg [1:0] request_burst [0:REQUEST_DEPTH-1];\n   reg [2:0] request_size [0:REQUEST_DEPTH-1];\n   reg [WORD_W-1:0] request_stride [0:REQUEST_DEPTH-1];\n   reg [WORD_W-1:0] request_last_addr [0:REQUEST_DEPTH-1];\n   reg [1:0] request_response [0:REQUEST_DEPTH-1];\n   reg [REQUEST_PTR_W:0] request_rd;\n   reg [REQUEST_PTR_W:0] request_wr;\n   wire [REQUEST_PTR_W-1:0] request_head = request_rd[REQUEST_PTR_W-1:0];\n   wire request_empty = (request_rd == request_wr);\n   wire request_full =\n       (request_rd[REQUEST_PTR_W-1:0] == request_wr[REQUEST_PTR_W-1:0]) &&\n       (request_rd[REQUEST_PTR_W] != request_wr[REQUEST_PTR_W]);\n   wire request_push = arvalid && arready;\n   wire request_pop = rvalid && rready && rlast;\n   wire [REQUEST_PTR_W:0] request_used =\n       (request_rd[REQUEST_PTR_W] == request_wr[REQUEST_PTR_W]) ?\n       ({1'b0, request_wr[REQUEST_PTR_W-1:0]} -\n        {1'b0, request_rd[REQUEST_PTR_W-1:0]}) :\n       (REQUEST_DEPTH + {1'b0, request_wr[REQUEST_PTR_W-1:0]} -\n        {1'b0, request_rd[REQUEST_PTR_W-1:0]});\n   reg [WORD_W-1:0] offered_stride;\n   reg [WORD_W-1:0] offered_last_addr;\n   reg [1:0] offered_response;\n   integer init_request;\n\n   // Decode address progression once, on the request side of the queue.\n   always @(*) begin\n       offered_stride = WORD_ZERO;\n       offered_last_addr = araddr;\n       offered_response = RESP_SLVERR;\n       if (arburst == 2'b01) begin\n           offered_stride = WORD_ONE << arsize;\n           offered_last_addr = araddr + (arlen << arsize);\n       end\n       if ((arsize == 3'd0) &&\n           ((arburst == 2'b00) || (arburst == 2'b01)))\n           offered_response = RESP_OKAY;\n   end\n\n   // Address admission runs independently of response backpressure.\n   // Each descriptor owns its slot through the final R handshake.\n   assign arready = !request_full;\n   assign queued_requests = request_used[REQUEST_COUNT_W-1:0];\n   assign rburst_end = request_last_addr[request_head];\n    assign rvalid  = (phase == PH_DATA);\n    assign rlast   = (remaining_m1 == WORD_ZERO);\n    assign rresp   = response_code;\n\n    // Diagnostic payload identifies the current address and captured length.\n    assign rdata = cursor ^ captured_len;\n\n    initial begin\n        phase                   = PH_IDLE;\n        captured_addr           = WORD_ZERO;\n        captured_len            = WORD_ZERO;\n        captured_burst          = 2'b00;\n        captured_size           = 3'd0;\n        cursor                  = WORD_ZERO;\n        remaining_m1            = WORD_ZERO;\n        response_code           = RESP_OKAY;\n        addr_armed              = 1'b0;\n        read_started            = 1'b0;\n        burst_finished          = 1'b0;\n        before_upper_completion = 1'b1;\n        past_valid              = 1'b0;\n       request_rd              = 0;\n       request_wr              = 0;\n       for (init_request = 0; init_request < REQUEST_DEPTH;\n            init_request = init_request + 1) begin\n           request_addr[init_request] = WORD_ZERO;\n           request_len[init_request] = WORD_ZERO;\n           request_burst[init_request] = 2'b00;\n           request_size[init_request] = 3'd0;\n           request_stride[init_request] = WORD_ZERO;\n           request_last_addr[init_request] = WORD_ZERO;\n           request_response[init_request] = RESP_OKAY;\n       end\n    end\n\n   // Retaining the active descriptor also keeps completion metadata stable.\n   always @(posedge clk) begin\n       if (request_push) begin\n           request_addr[request_wr[REQUEST_PTR_W-1:0]] <= araddr;\n           request_len[request_wr[REQUEST_PTR_W-1:0]] <= arlen;\n           request_burst[request_wr[REQUEST_PTR_W-1:0]] <= arburst;\n           request_size[request_wr[REQUEST_PTR_W-1:0]] <= arsize;\n           request_stride[request_wr[REQUEST_PTR_W-1:0]] <= offered_stride;\n           request_last_addr[request_wr[REQUEST_PTR_W-1:0]] <= offered_last_addr;\n           request_response[request_wr[REQUEST_PTR_W-1:0]] <= offered_response;\n           if (request_wr[REQUEST_PTR_W-1:0] == REQUEST_DEPTH - 1)\n               request_wr <= {~request_wr[REQUEST_PTR_W], {REQUEST_PTR_W{1'b0}}};\n           else\n               request_wr <= request_wr + 1'b1;\n       end\n       if (request_pop) begin\n           if (request_rd[REQUEST_PTR_W-1:0] == REQUEST_DEPTH - 1)\n               request_rd <= {~request_rd[REQUEST_PTR_W], {REQUEST_PTR_W{1'b0}}};\n           else\n               request_rd <= request_rd + 1'b1;\n       end\n   end\n\n    always @(posedge clk) begin\n        // This history guard also holds during the interface idle condition.\n        if (arvalid || rready)\n            past_valid <= 1'b1;\n\n        case (phase)\n            PH_IDLE: begin\n               if (!request_empty) begin\n                   // Reserve the oldest descriptor before starting its read.\n                    phase          <= PH_GRANT;\n                    addr_armed     <= 1'b1;\n                    read_started   <= 1'b0;\n                    burst_finished <= 1'b0;\n                end\n            end\n\n            PH_GRANT: begin\n               if (!request_empty) begin\n                   captured_addr  <= request_addr[request_head];\n                   captured_len   <= request_len[request_head];\n                   captured_burst <= request_burst[request_head];\n                   captured_size  <= request_size[request_head];\n                   cursor         <= request_addr[request_head];\n                   remaining_m1   <= request_len[request_head];\n                    read_started   <= 1'b1;\n                    phase          <= PH_DATA;\n\n                   // Unsupported requests still receive every response beat.\n                   response_code <= request_response[request_head];\n                end\n            end\n\n            PH_DATA: begin\n                if (rvalid && rready) begin\n                    if (remaining_m1 == WORD_ZERO) begin\n                        phase          <= PH_IDLE;\n                        burst_finished <= 1'b1;\n\n                        // Scope ends permanently on the first completed\n                        // transaction whose captured address is upper-half.\n                        if (captured_addr[WORD_W-1])\n                            before_upper_completion <= 1'b0;\n                    end else begin\n                        remaining_m1 <= remaining_m1 - WORD_ONE;\n                       cursor <= cursor + request_stride[request_head];\n                    end\n                end\n            end\n\n            default: begin end\n        endcase\n       // A stalled R beat keeps the active descriptor and payload stable.\n        // RVALID and its payload do not depend on receiver readiness.\n    end\n\n    // Chain precedence: start requires arm; finish requires arm and start.\n    // The check applies only before the first upper-half completion.\n    always @(posedge clk) begin\n        if (past_valid && before_upper_completion)\n            assert ((!$rose(read_started) || addr_armed) &&\n                    (!$rose(burst_finished) || (addr_armed && read_started)));\n    end\n\n   // A completed burst must terminate at its queued address boundary.\n   always @(posedge clk) begin\n       if (past_valid && rvalid && rready && rlast)\n           assert (rdata ==\n                   (request_last_addr[request_head] ^ captured_len));\n   end\nendmodule",
+  "new_inputs": [],
+  "own_property": "rdata ==\n                   (request_last_addr[request_head] ^ captured_len)",
+  "p2_new_ids": [
+   "captured_len",
+   "request_head",
+   "request_last_addr"
+  ],
+  "parent_state_bits": 40,
+  "child_state_bits": 214,
+  "state_grew": true,
+  "new_identifiers": [
+   "REQUEST_COUNT_W",
+   "REQUEST_DEPTH",
+   "REQUEST_PTR_W",
+   "clog2",
+   "for",
+   "init_request",
+   "offered_last_addr",
+   "offered_response",
+   "offered_stride",
+   "queued_requests",
+   "rburst_end",
+   "request_addr",
+   "request_burst",
+   "request_empty",
+   "request_full",
+   "request_head",
+   "request_last_addr",
+   "request_len",
+   "request_pop",
+   "request_push",
+   "request_rd",
+   "request_response",
+   "request_size",
+   "request_stride",
+   "request_used",
+   "request_wr"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2027-01-01_03h35m56s_t006_d0_007_ae5354",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 5.2,
+   "reset": null,
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_03h35m56s_t006_d0_007_ae5354/nothing_lost/nothing_lost_bmc_af5aa18e/job"
+  },
+  "freeze_check": {
+   "result": "moves",
+   "moved": 1792,
+   "still": 0,
+   "last_move": 1999,
+   "quiet": {
+    "bursts": [
+     1,
+     2,
+     4
+    ],
+    "stuck": false
+   },
+   "channels": [
+    {
+     "name": "ar",
+     "valid": "arvalid",
+     "ready": "arready",
+     "side": "in"
+    },
+    {
+     "name": "r",
+     "valid": "rvalid",
+     "ready": "rready",
+     "side": "out"
+    }
+   ]
+  },
+  "p2_unaided_tier": "TIMEOUT",
+  "p2_unaided_result": {
+   "tier": 1,
+   "reason": "prove run hit sby timeout (300s)",
+   "runs": [
+    {
+     "mode": "prove",
+     "rc": 8,
+     "depth": 20,
+     "engine": "smtbmc yices",
+     "duration_s": 301.60508199800006,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_03h35m56s_t006_d0_007_ae5354/p2_alone/axi_diag_read_slave_prove_8e13cb8e/job",
+     "log_excerpt": "SBY  3:48:47 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY  3:48:47 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 6..\nSBY  3:48:47 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY  3:48:47 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY  3:48:47 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY  3:48:47 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY  3:48:47 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY  3:48:47 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY  3:48:47 [job] engine_0.induction: ##   0:00:00  Assert failed in axi_diag_read_slave: axi_diag_read_slave.sv:216.12-217.69 (_witness_.check_assert_axi_diag_read_slave_sv_216_142)\nSBY  3:48:47 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  3:48:47 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY  3:48:47 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY  3:48:47 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  3:48:47 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  3:48:47 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  3:48:47 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY  3:48:47 [job] engine_0.induction: finished (returncode=1)\nSBY  3:48:47 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  3:48:48 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY  3:48:48 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY  3:48:48 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY  3:48:48 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 9..\nSBY  3:48:49 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 10..\nSBY  3:48:49 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 10..\nSBY  3:48:53 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 11..\nSBY  3:48:53 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 11..\nSBY  3:49:11 [job] engine_0.basecase: ##   0:00:24  Checking assumptions in step 12..\nSBY  3:49:11 [job] engine_0.basecase: ##   0:00:24  Checking assertions in step 12..\nSBY  3:50:11 [job] engine_0.basecase: ##   0:01:24  waiting for solver (1 minute)\nSBY  3:50:17 [job] engine_0.basecase: ##   0:01:30  Checking assumptions in step 13..\nSBY  3:50:17 [job] engine_0.basecase: ##   0:01:30  Checking assertions in step 13..\nSBY  3:51:17 [job] engine_0.basecase: ##   0:02:30  waiting for solver (1 minute)\nSBY  3:53:48 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY  3:53:48 [job] engine_0.basecase: terminating process\nSBY  3:53:48 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY  3:53:48 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  3:53:48 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  3:53:48 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  3:53:48 [job] summary:   failed assertion axi_diag_read_slave._witness_.check_assert_axi_diag_read_slave_sv_216_142 at axi_diag_read_slave.sv:216.12-217.69\nSBY  3:53:48 [job] DONE (TIMEOUT, rc=8)",
+     "trace_paths": [
+      "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_03h35m56s_t006_d0_007_ae5354/p2_alone/axi_diag_read_slave_prove_8e13cb8e/job/engine_0/trace_induct.vcd"
+     ],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": "sby",
+     "notes": [
+      "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)"
+     ],
+     "failed_assert_lines": [
+      216
+     ],
+     "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    addr_armed = 0\n    araddr = 8'h00\n    arburst = 2'h0\n    arlen = 8'h00\n    arready = 0\n    arsize = 3'h0\n    arvalid = 0\n    burst_finished = 0\n    captured_len = 8'h00\n    clk = 1\n    cursor = 8'h00\n    init_request = 32'h00000005\n    offered_last_addr = 8'h00\n    offered_response = 2'h0\n    offered_stride = 8'h00\n    past_valid = 1\n    phase = 2'h2\n    queued_requests = 3'h5\n    rburst_end = 8'h80\n    rdata = 8'h00\n    read_started = 0\n    remaining_m1 = 8'h00\n    request_addr<0> = 8'h00\n    request_addr<1> = 8'h00\n    request_addr<4> = 8'bxxxxxxxx\n    request_empty = 0\n    request_full = 1\n    request_head = 3'h0\n    request_last_addr<0> = 8'h80\n    request_last_addr<1> = 8'h01\n    request_last_addr<4> = 8'bxxxxxxxx\n    request_len<0> = 8'h00\n    request_len<1> = 8'h02\n    request_len<4> = 8'bxxxxxxxx\n    request_pop = 0\n    request_push = 0\n    request_rd = 4'h0\n    request_response<0> = 2'h0\n    request_response<1> = 2'h0\n    request_response<4> = 2'bxx\n    request_stride<0> = 8'h00\n    request_stride<1> = 8'h80\n    request_stride<4> = 8'bxxxxxxxx\n    request_used = 4'h5\n    request_wr = 4'h8\n    response_code = 2'h0\n    rlast = 1\n    rready = 0\n    rresp = 2'h0\n    rvalid = 1\n  At failure (step 21):\n    addr_armed = 0\n    araddr = 8'h00\n    arburst = 2'h0\n    arlen = 8'h00\n    arready = 1\n    arsize = 3'h0\n    arvalid = 0\n    burst_finished = 1\n    captured_len = 8'h00\n    clk = 1\n    cursor = 8'h00\n    init_request = 32'h00000005\n    offered_last_addr = 8'h00\n    offered_response = 2'h0\n    offered_stride = 8'h00\n    past_valid = 1\n    phase = 2'h0\n    queued_requests = 3'h4\n    rburst_end = 8'h01\n    rdata = 8'h00\n    read_started = 0\n    remaining_m1 = 8'h00\n    request_addr<0> = 8'h00\n    request_addr<1> = 8'h00\n    request_addr<4> = 8'bxxxxxxxx\n    request_empty = 0\n    request_full = 0\n    request_head = 3'h1\n    request_last_addr<0> = 8'h80\n    request_last_addr<1> = 8'h01\n    request_last_addr<4> = 8'bxxxxxxxx\n    request_len<0> = 8'h00\n    request_len<1> = 8'h02\n    request_len<4> = 8'bxxxxxxxx\n    request_pop = 0\n    request_push = 0\n    request_rd = 4'h1\n    request_response<0> = 2'h0\n    request_response<1> = 2'h0\n    request_response<4> = 2'bxx\n    request_stride<0> = 8'h00\n    request_stride<1> = 8'h80\n    request_stride<4> = 8'bxxxxxxxx\n    request_used = 4'h4\n    request_wr = 4'h8\n    response_code = 2'h0\n    rlast = 1\n    rready = 0\n    rresp = 2'h0\n    rvalid = 0",
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_03h35m56s_t006_d0_007_ae5354/p2_alone/axi_diag_read_slave_prove_8e13cb8e/job/logfile.txt"
+    }
+   ]
+  },
+  "grade_wall_s": 540.56,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 238.04291800200008,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_03h35m56s_t006_d0_007_ae5354/with/axi_diag_read_slave_prove_436d23c9/job",
+      "log_excerpt": "SBY  3:53:51 [job] engine_0.induction: finished (returncode=0)\nSBY  3:53:51 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY  3:53:53 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 6..\nSBY  3:53:53 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 6..\nSBY  3:53:56 [job] engine_0.basecase: ##   0:00:07  Checking assumptions in step 7..\nSBY  3:53:56 [job] engine_0.basecase: ##   0:00:07  Checking assertions in step 7..\nSBY  3:53:59 [job] engine_0.basecase: ##   0:00:10  Checking assumptions in step 8..\nSBY  3:53:59 [job] engine_0.basecase: ##   0:00:10  Checking assertions in step 8..\nSBY  3:54:06 [job] engine_0.basecase: ##   0:00:16  Checking assumptions in step 9..\nSBY  3:54:06 [job] engine_0.basecase: ##   0:00:16  Checking assertions in step 9..\nSBY  3:54:14 [job] engine_0.basecase: ##   0:00:25  Checking assumptions in step 10..\nSBY  3:54:14 [job] engine_0.basecase: ##   0:00:25  Checking assertions in step 10..\nSBY  3:54:24 [job] engine_0.basecase: ##   0:00:34  Checking assumptions in step 11..\nSBY  3:54:24 [job] engine_0.basecase: ##   0:00:34  Checking assertions in step 11..\nSBY  3:54:39 [job] engine_0.basecase: ##   0:00:50  Checking assumptions in step 12..\nSBY  3:54:39 [job] engine_0.basecase: ##   0:00:50  Checking assertions in step 12..\nSBY  3:54:53 [job] engine_0.basecase: ##   0:01:04  Checking assumptions in step 13..\nSBY  3:54:53 [job] engine_0.basecase: ##   0:01:04  Checking assertions in step 13..\nSBY  3:55:17 [job] engine_0.basecase: ##   0:01:28  Checking assumptions in step 14..\nSBY  3:55:17 [job] engine_0.basecase: ##   0:01:28  Checking assertions in step 14..\nSBY  3:55:39 [job] engine_0.basecase: ##   0:01:50  Checking assumptions in step 15..\nSBY  3:55:39 [job] engine_0.basecase: ##   0:01:50  Checking assertions in step 15..\nSBY  3:56:13 [job] engine_0.basecase: ##   0:02:23  Checking assumptions in step 16..\nSBY  3:56:13 [job] engine_0.basecase: ##   0:02:23  Checking assertions in step 16..\nSBY  3:56:27 [job] engine_0.basecase: ##   0:02:38  Checking assumptions in step 17..\nSBY  3:56:27 [job] engine_0.basecase: ##   0:02:38  Checking assertions in step 17..\nSBY  3:56:45 [job] engine_0.basecase: ##   0:02:56  Checking assumptions in step 18..\nSBY  3:56:46 [job] engine_0.basecase: ##   0:02:57  Checking assertions in step 18..\nSBY  3:57:38 [job] engine_0.basecase: ##   0:03:48  Checking assumptions in step 19..\nSBY  3:57:38 [job] engine_0.basecase: ##   0:03:49  Checking assertions in step 19..\nSBY  3:57:46 [job] engine_0.basecase: ##   0:03:57  Status: passed\nSBY  3:57:46 [job] engine_0.basecase: finished (returncode=0)\nSBY  3:57:46 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  3:57:46 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:03:57 (237)\nSBY  3:57:46 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:03:56 (236)\nSBY  3:57:46 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  3:57:46 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY  3:57:46 [job] summary: engine_0 did not produce any traces\nSBY  3:57:46 [job] summary: successful proof by k-induction.\nSBY  3:57:46 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_03h35m56s_t006_d0_007_ae5354/with/axi_diag_read_slave_prove_436d23c9/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.4461146359999475,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_03h35m56s_t006_d0_007_ae5354/with/axi_diag_read_slave_cover_972980e1/job",
+      "log_excerpt": "SBY  3:57:47 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY  3:57:47 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY  3:57:47 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY  3:57:47 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY  3:57:47 [job] engine_0: ##   0:00:00  Reached cover statement in step 3 at axi_diag_read_slave: axi_diag_read_slave.sv:253.5-253.104 (_witness_.check_cover_axi_diag_read_slave_sv_253_347)\nSBY  3:57:47 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY  3:57:47 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY  3:57:47 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY  3:57:47 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY  3:57:47 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY  3:57:47 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY  3:57:47 [job] engine_0: ##   0:00:00  Reached cover statement in step 4 at axi_diag_read_slave: axi_diag_read_slave.sv:254.5-254.98 (_witness_.check_cover_axi_diag_read_slave_sv_254_354)\nSBY  3:57:47 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace3.vcd\nSBY  3:57:47 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace3_tb.v\nSBY  3:57:47 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace3.smtc\nSBY  3:57:47 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace3.yw\nSBY  3:57:47 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY  3:57:47 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY  3:57:47 [job] engine_0: ##   0:00:00  Reached cover statement in step 5 at axi_diag_read_slave: axi_diag_read_slave.sv:255.5-255.98 (_witness_.check_cover_axi_diag_read_slave_sv_255_360)\nSBY  3:57:47 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace4.vcd\nSBY  3:57:47 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace4_tb.v\nSBY  3:57:47 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace4.smtc\nSBY  3:57:47 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace4.yw\nSBY  3:57:47 [job] engine_0: ##   0:00:00  Status: passed\nSBY  3:57:47 [job] engine_0: finished (returncode=0)\nSBY  3:57:47 [job] engine_0: Status returned by engine: pass\nSBY  3:57:47 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  3:57:47 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  3:57:47 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY  3:57:47 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY  3:57:47 [job] summary:   reached cover statement axi_diag_read_slave._witness_.check_cover_axi_diag_read_slave_sv_252_346 at axi_diag_read_slave.sv:252.5-252.36 step 1\nSBY  3:57:47 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY  3:57:47 [job] summary:   reached cover statement axi_diag_read_slave._witness_.check_cover_axi_diag_read_slave_sv_251_345 at axi_diag_read_slave.sv:251.5-251.23 step 2\nSBY  3:57:47 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY  3:57:47 [job] summary:   reached cover statement axi_diag_read_slave._witness_.check_cover_axi_diag_read_slave_sv_253_347 at axi_diag_read_slave.sv:253.5-253.104 step 3\nSBY  3:57:47 [job] summary: cover trace: job/engine_0/trace3.vcd\nSBY  3:57:47 [job] summary:   reached cover statement axi_diag_read_slave._witness_.check_cover_axi_diag_read_slave_sv_254_354 at axi_diag_read_slave.sv:254.5-254.98 step 4\nSBY  3:57:47 [job] summary: cover trace: job/engine_0/trace4.vcd\nSBY  3:57:47 [job] summary:   reached cover statement axi_diag_read_slave._witness_.check_cover_axi_diag_read_slave_sv_255_360 at axi_diag_read_slave.sv:255.5-255.98 step 5\nSBY  3:57:47 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_03h35m56s_t006_d0_007_ae5354/with/axi_diag_read_slave_cover_972980e1/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_03h35m56s_t006_d0_007_ae5354/with/axi_diag_read_slave_cover_972980e1/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_03h35m56s_t006_d0_007_ae5354/with/axi_diag_read_slave_cover_972980e1/job/engine_0/trace2.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_03h35m56s_t006_d0_007_ae5354/with/axi_diag_read_slave_cover_972980e1/job/engine_0/trace3.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_03h35m56s_t006_d0_007_ae5354/with/axi_diag_read_slave_cover_972980e1/job/engine_0/trace4.vcd"
+      ],
+      "reached_covers": [
+       "past_valid",
+       "before_upper_completion",
+       "past_valid && before_upper_completion && (phase == PH_GRANT) && addr_armed && !read_started",
+       "past_valid && before_upper_completion && (phase == PH_DATA) && read_started && rvalid",
+       "past_valid && before_upper_completion && burst_finished && addr_armed && read_started"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    addr_armed = 0\n    araddr = 8'h00\n    arburst = 2'h0\n    arlen = 8'h00\n    arready = 1\n    arsize = 3'h0\n    arvalid = 0\n    before_upper_completion = 1\n    burst_finished = 0\n    captured_addr = 8'h00\n    captured_len = 8'h00\n    clk = 1\n    cursor = 8'h00\n    init_request = 32'h00000005\n    offered_last_addr = 8'h00\n    offered_response = 2'h0\n    offered_stride = 8'h00\n    past_valid = 0\n    phase = 2'h0\n    queued_requests = 3'h0\n    rburst_end = 8'h00\n    rdata = 8'h00\n    read_started = 0\n    remaining_m1 = 8'h00\n    request_addr<0> = 8'h00\n    request_addr<1> = 8'h00\n    request_addr<2> = 8'h00\n    request_addr<3> = 8'h00\n    request_addr<4> = 8'h00\n    request_empty = 1\n    request_full = 0\n    request_head = 3'h0\n    request_last_addr<0> = 8'h00\n    request_last_addr<1> = 8'h00\n    request_last_addr<2> = 8'h00\n    request_last_addr<3> = 8'h00\n    request_last_addr<4> = 8'h00\n    request_len<0> = 8'h00\n    request_len<1> = 8'h00\n    request_len<2> = 8'h00\n    request_len<3> = 8'h00\n    request_len<4> = 8'h00\n    request_pop = 0\n    request_push = 0\n    request_rd = 4'h0\n    request_response<0> = 2'h0\n    request_response<1> = 2'h0\n    request_response<2> = 2'h0\n    request_response<3> = 2'h0\n    request_response<4> = 2'h0\n    request_stride<0> = 8'h00\n    request_stride<1> = 8'h00\n    request_stride<2> = 8'h00\n    request_stride<3> = 8'h00\n    request_stride<4> = 8'h00\n    request_used = 4'h0\n    request_wr = 4'h0\n    response_code = 2'h0\n    rlast = 1\n    rready = 0\n    rresp = 2'h0\n    rvalid = 0\n  At cover reached (step 2):\n    addr_armed = 0\n    araddr = 8'h00\n    arburst = 2'h0\n    arlen = 8'h00\n    arready = 1\n    arsize = 3'h0\n    arvalid = 0\n    before_upper_completion = 1\n    burst_finished = 0\n    captured_addr = 8'h00\n    captured_len = 8'h00\n    clk = 1\n    cursor = 8'h00\n    init_request = 32'h00000005\n    offered_last_addr = 8'h00\n    offered_response = 2'h0\n    offered_stride = 8'h00\n    past_valid = 0\n    phase = 2'h0\n    queued_requests = 3'h0\n    rburst_end = 8'h00\n    rdata = 8'h00\n    read_started = 0\n    remaining_m1 = 8'h00\n    request_addr<0> = 8'h00\n    request_addr<1> = 8'h00\n    request_addr<2> = 8'h00\n    request_addr<3> = 8'h00\n    request_addr<4> = 8'h00\n    request_empty = 1\n    request_full = 0\n    request_head = 3'h0\n    request_last_addr<0> = 8'h00\n    request_last_addr<1> = 8'h00\n    request_last_addr<2> = 8'h00\n    request_last_addr<3> = 8'h00\n    request_last_addr<4> = 8'h00\n    request_len<0> = 8'h00\n    request_len<1> = 8'h00\n    request_len<2> = 8'h00\n    request_len<3> = 8'h00\n    request_len<4> = 8'h00\n    request_pop = 0\n    request_push = 0\n    request_rd = 4'h0\n    request_response<0> = 2'h0\n    request_response<1> = 2'h0\n    request_response<2> = 2'h0\n    request_response<3> = 2'h0\n    request_response<4> = 2'h0\n    request_stride<0> = 8'h00\n    request_stride<1> = 8'h00\n    request_stride<2> = 8'h00\n    request_stride<3> = 8'h00\n    request_stride<4> = 8'h00\n    request_used = 4'h0\n    request_wr = 4'h0\n    response_code = 2'h0\n    rlast = 1\n    rready = 0\n    rresp = 2'h0\n    rvalid = 0",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_03h35m56s_t006_d0_007_ae5354/with/axi_diag_read_slave_cover_972980e1/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 1,
+    "reason": "prove run hit sby timeout (300s)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 301.9870121390004,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_03h35m56s_t006_d0_007_ae5354/without/axi_diag_read_slave_prove_2416c548/job",
+      "log_excerpt": "SBY  3:57:47 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY  3:57:47 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY  3:57:47 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY  3:57:47 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY  3:57:47 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY  3:57:47 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY  3:57:48 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY  3:57:48 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY  3:57:48 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY  3:57:48 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY  3:57:48 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY  3:57:48 [job] engine_0.induction: ##   0:00:00  Assert failed in axi_diag_read_slave: axi_diag_read_slave.sv:210.13-211.78 (_witness_.check_assert_axi_diag_read_slave_sv_210_142)\nSBY  3:57:48 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  3:57:48 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY  3:57:48 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  3:57:48 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  3:57:48 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  3:57:48 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY  3:57:48 [job] engine_0.induction: finished (returncode=1)\nSBY  3:57:48 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  3:57:48 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY  3:57:48 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 9..\nSBY  3:57:49 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 10..\nSBY  3:57:49 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 10..\nSBY  3:57:53 [job] engine_0.basecase: ##   0:00:06  Checking assumptions in step 11..\nSBY  3:57:53 [job] engine_0.basecase: ##   0:00:06  Checking assertions in step 11..\nSBY  3:58:10 [job] engine_0.basecase: ##   0:00:22  Checking assumptions in step 12..\nSBY  3:58:10 [job] engine_0.basecase: ##   0:00:22  Checking assertions in step 12..\nSBY  3:59:10 [job] engine_0.basecase: ##   0:01:22  waiting for solver (1 minute)\nSBY  3:59:25 [job] engine_0.basecase: ##   0:01:37  Checking assumptions in step 13..\nSBY  3:59:25 [job] engine_0.basecase: ##   0:01:37  Checking assertions in step 13..\nSBY  4:00:25 [job] engine_0.basecase: ##   0:02:37  waiting for solver (1 minute)\nSBY  4:02:49 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY  4:02:49 [job] engine_0.basecase: terminating process\nSBY  4:02:49 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY  4:02:49 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  4:02:49 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  4:02:49 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  4:02:49 [job] summary:   failed assertion axi_diag_read_slave._witness_.check_assert_axi_diag_read_slave_sv_210_142 at axi_diag_read_slave.sv:210.13-211.78\nSBY  4:02:49 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_03h35m56s_t006_d0_007_ae5354/without/axi_diag_read_slave_prove_2416c548/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": "sby",
+      "notes": [
+       "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       210
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    anyinit_procdff_416 = 0\n    anyinit_procdff_417 = 0\n    addr_armed = 0\n    araddr = 8'h00\n    arburst = 2'h0\n    arlen = 8'h00\n    arready = 1\n    arsize = 3'h0\n    arvalid = 0\n    before_upper_completion = 1\n    burst_finished = 0\n    captured_addr = 8'h00\n    captured_len = 8'hc0\n    clk = 1\n    cursor = 8'hc0\n    init_request = 32'h00000005\n    offered_last_addr = 8'h00\n    offered_response = 2'h0\n    offered_stride = 8'h00\n    past_valid = 0\n    phase = 2'h1\n    queued_requests = 3'h0\n    rburst_end = 8'h00\n    rdata = 8'h00\n    read_started = 0\n    remaining_m1 = 8'h00\n    request_addr<0> = 8'bxxxxxxxx\n    request_addr<1> = 8'h00\n    request_addr<2> = 8'h01\n    request_addr<4> = 8'bxxxxxxxx\n    request_empty = 1\n    request_full = 0\n    request_head = 3'h1\n    request_last_addr<0> = 8'bxxxxxxxx\n    request_last_addr<1> = 8'h00\n    request_last_addr<2> = 8'h02\n    request_last_addr<4> = 8'bxxxxxxxx\n    request_len<0> = 8'bxxxxxxxx\n    request_len<1> = 8'h00\n    request_len<2> = 8'h80\n    request_len<4> = 8'bxxxxxxxx\n    request_pop = 0\n    request_push = 0\n    request_rd = 4'h9\n    request_response<0> = 2'bxx\n    request_response<1> = 2'h0\n    request_response<2> = 2'h0\n    request_response<4> = 2'bxx\n    request_stride<0> = 8'bxxxxxxxx\n    request_stride<1> = 8'h00\n    request_stride<2> = 8'h00\n    request_stride<4> = 8'bxxxxxxxx\n    request_used = 4'h0\n    request_wr = 4'h9\n    response_code = 2'h0\n    rlast = 1\n    rready = 0\n    rresp = 2'h0\n    rvalid = 0\n  At failure (step 21):\n    anyinit_procdff_416 = 1\n    anyinit_procdff_417 = 0\n    addr_armed = 0\n    araddr = 8'h00\n    arburst = 2'h0\n    arlen = 8'h00\n    arready = 1\n    arsize = 3'h0\n    arvalid = 0\n    before_upper_completion = 0\n    burst_finished = 1\n    captured_addr = 8'h80\n    captured_len = 8'h00\n    clk = 1\n    cursor = 8'h80\n    init_request = 32'h00000005\n    offered_last_addr = 8'h00\n    offered_response = 2'h0\n    offered_stride = 8'h00\n    past_valid = 1\n    phase = 2'h0\n    queued_requests = 3'h0\n    rburst_end = 8'h02\n    rdata = 8'h80\n    read_started = 1\n    remaining_m1 = 8'h00\n    request_addr<0> = 8'bxxxxxxxx\n    request_addr<1> = 8'h80\n    request_addr<2> = 8'h01\n    request_addr<4> = 8'bxxxxxxxx\n    request_empty = 1\n    request_full = 0\n    request_head = 3'h2\n    request_last_addr<0> = 8'bxxxxxxxx\n    request_last_addr<1> = 8'h80\n    request_last_addr<2> = 8'h02\n    request_last_addr<4> = 8'bxxxxxxxx\n    request_len<0> = 8'bxxxxxxxx\n    request_len<1> = 8'h00\n    request_len<2> = 8'h80\n    request_len<4> = 8'bxxxxxxxx\n    request_pop = 0\n    request_push = 0\n    request_rd = 4'ha\n    request_response<0> = 2'bxx\n    request_response<1> = 2'h2\n    request_response<2> = 2'h0\n    request_response<4> = 2'bxx\n    request_stride<0> = 8'bxxxxxxxx\n    request_stride<1> = 8'h00\n    request_stride<2> = 8'h00\n    request_stride<4> = 8'bxxxxxxxx\n    request_used = 4'h0\n    request_wr = 4'ha\n    response_code = 2'h2\n    rlast = 1\n    rready = 0\n    rresp = 2'h2\n    rvalid = 0",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_03h35m56s_t006_d0_007_ae5354/without/axi_diag_read_slave_prove_2416c548/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "new_shapes": [
+   "( id != id ) || ! id",
+   "( id != id ) || ( ( id == id [ id ] ) && ( id == id [ id ] ) )",
+   "( id != id ) || ( id [ id ] == ( id + ( ( id == N ) ? ( id << id ) : id ) ) )",
+   "( id [ N ] == id ) || ( id [ N ] == id )",
+   "id [ N ] == ( ( id [ N ] == N ) ? ( id << id [ N ] ) : id )",
+   "id [ N ] == ( ( id [ N ] == N ) ? ( id [ N ] + ( id [ N ] << id [ N ] ) ) : id [ N ] )",
+   "id [ id - N : N ] < id"
+  ],
+  "grew_by": 4.35,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2027-01-01_run3_d1_006",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 6679,
+   "output": 155
+  },
+  "stop": "ok",
+  "parent_key": "2027-01-01_run3_d0_007",
+  "parent_label": "weak",
+  "reason": "The descriptor queue adds useful request buffering with proper backpressure and facts connecting stored requests to their decoded addresses and active responses.",
+  "concern": "Checked pointer wrap, simultaneous admission and retirement, and stalled responses: full storage blocks admission, and the active descriptor stays intact until its final response is accepted.",
+  "stored_data_facts": true,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "AXI slave port: Accepts channel transactions and returns data or responses, keeping captured address, burst parameters, and response code registers."
+ ],
+ "parents": [
+  {
+   "id": "2027-01-01_run3_d0_007",
+   "invariants": [
+    "phase <= PH_DATA",
+    "(phase != PH_GRANT) || (addr_armed && !read_started && !burst_finished)",
+    "(phase != PH_DATA) || (addr_armed && read_started && !burst_finished)",
+    "remaining_m1 <= captured_len",
+    "(response_code == RESP_OKAY) || (response_code == RESP_SLVERR)"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2027-01-01_run3_d0_007",
+  "verilog": "module axi_diag_read_slave #(\n    parameter integer WORD_W = 8\n) (\n    input  wire                  clk,\n\n    input  wire                  arvalid,\n    output wire                  arready,\n    input  wire [WORD_W-1:0]     araddr,\n    input  wire [WORD_W-1:0]     arlen,\n    input  wire [1:0]            arburst,\n    input  wire [2:0]            arsize,\n\n    output wire                  rvalid,\n    input  wire                  rready,\n    output wire [WORD_W-1:0]     rdata,\n    output wire [1:0]            rresp,\n    output wire                  rlast,\n\n    output reg                   addr_armed,\n    output reg                   read_started,\n    output reg                   burst_finished\n);\n    localparam [WORD_W-1:0] WORD_ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] WORD_ONE  = {{(WORD_W-1){1'b0}}, 1'b1};\n    localparam [1:0] PH_IDLE  = 2'd0;\n    localparam [1:0] PH_GRANT = 2'd1;\n    localparam [1:0] PH_DATA  = 2'd2;\n    localparam [1:0] RESP_OKAY   = 2'b00;\n    localparam [1:0] RESP_SLVERR = 2'b10;\n\n    reg [1:0] phase;\n    reg [WORD_W-1:0] captured_addr;\n    reg [WORD_W-1:0] captured_len;\n    reg [1:0] captured_burst;\n    reg [2:0] captured_size;\n    reg [WORD_W-1:0] cursor;\n    reg [WORD_W-1:0] remaining_m1;\n    reg [1:0] response_code;\n    reg before_upper_completion;\n    reg past_valid;\n\n    // Read-only AXI diagnostic endpoint with registered address admission.\n    // Observing an offer arms admission; the subsequent AR handshake starts\n    // the read. Only the final R handshake finishes the transaction.\n    assign arready = (phase == PH_GRANT);\n    assign rvalid  = (phase == PH_DATA);\n    assign rlast   = (remaining_m1 == WORD_ZERO);\n    assign rresp   = response_code;\n\n    // Diagnostic payload identifies the current address and captured length.\n    assign rdata = cursor ^ captured_len;\n\n    initial begin\n        phase                   = PH_IDLE;\n        captured_addr           = WORD_ZERO;\n        captured_len            = WORD_ZERO;\n        captured_burst          = 2'b00;\n        captured_size           = 3'd0;\n        cursor                  = WORD_ZERO;\n        remaining_m1            = WORD_ZERO;\n        response_code           = RESP_OKAY;\n        addr_armed              = 1'b0;\n        read_started            = 1'b0;\n        burst_finished          = 1'b0;\n        before_upper_completion = 1'b1;\n        past_valid              = 1'b0;\n    end\n\n    always @(posedge clk) begin\n        // This history guard also holds during the interface idle condition.\n        if (arvalid || rready)\n            past_valid <= 1'b1;\n\n        case (phase)\n            PH_IDLE: begin\n                if (arvalid) begin\n                    // ARREADY is still low: this arms, but does not accept.\n                    phase          <= PH_GRANT;\n                    addr_armed     <= 1'b1;\n                    read_started   <= 1'b0;\n                    burst_finished <= 1'b0;\n                end\n            end\n\n            PH_GRANT: begin\n                if (arvalid && arready) begin\n                    captured_addr  <= araddr;\n                    captured_len   <= arlen;\n                    captured_burst <= arburst;\n                    captured_size  <= arsize;\n                    cursor         <= araddr;\n                    remaining_m1   <= arlen;\n                    read_started   <= 1'b1;\n                    phase          <= PH_DATA;\n\n                    // Byte transfers and FIXED/INCR bursts are supported.\n                    // Other requests still receive every response beat.\n                    if ((arsize == 3'd0) &&\n                        ((arburst == 2'b00) || (arburst == 2'b01)))\n                        response_code <= RESP_OKAY;\n                    else\n                        response_code <= RESP_SLVERR;\n                end\n            end\n\n            PH_DATA: begin\n                if (rvalid && rready) begin\n                    if (remaining_m1 == WORD_ZERO) begin\n                        phase          <= PH_IDLE;\n                        burst_finished <= 1'b1;\n\n                        // Scope ends permanently on the first completed\n                        // transaction whose captured address is upper-half.\n                        if (captured_addr[WORD_W-1])\n                            before_upper_completion <= 1'b0;\n                    end else begin\n                        remaining_m1 <= remaining_m1 - WORD_ONE;\n                        if (captured_burst == 2'b01)\n                            cursor <= cursor + (WORD_ONE << captured_size);\n                    end\n                end\n            end\n\n            default: begin end\n        endcase\n        // With ARVALID and RREADY low, every state register holds.\n        // RVALID and its payload do not depend on receiver readiness.\n    end\n\n    // Chain precedence: start requires arm; finish requires arm and start.\n    // The check applies only before the first upper-half completion.\n    always @(posedge clk) begin\n        if (past_valid && before_upper_completion)\n            assert ((!$rose(read_started) || addr_armed) &&\n                    (!$rose(burst_finished) || (addr_armed && read_started)));\n    end\nendmodule"
+ },
+ "closest_logic": [
+  {
+   "id": "2027-01-01_run3_d0_007",
+   "verilog": "module axi_diag_read_slave #(\n    parameter integer WORD_W = 8\n) (\n    input  wire                  clk,\n\n    input  wire                  arvalid,\n    output wire                  arready,\n    input  wire [WORD_W-1:0]     araddr,\n    input  wire [WORD_W-1:0]     arlen,\n    input  wire [1:0]            arburst,\n    input  wire [2:0]            arsize,\n\n    output wire                  rvalid,\n    input  wire                  rready,\n    output wire [WORD_W-1:0]     rdata,\n    output wire [1:0]            rresp,\n    output wire                  rlast,\n\n    output reg                   addr_armed,\n    output reg                   read_started,\n    output reg                   burst_finished\n);\n    localparam [WORD_W-1:0] WORD_ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] WORD_ONE  = {{(WORD_W-1){1'b0}}, 1'b1};\n    localparam [1:0] PH_IDLE  = 2'd0;\n    localparam [1:0] PH_GRANT = 2'd1;\n    localparam [1:0] PH_DATA  = 2'd2;\n    localparam [1:0] RESP_OKAY   = 2'b00;\n    localparam [1:0] RESP_SLVERR = 2'b10;\n\n    reg [1:0] phase;\n    reg [WORD_W-1:0] captured_addr;\n    reg [WORD_W-1:0] captured_len;\n    reg [1:0] captured_burst;\n    reg [2:0] captured_size;\n    reg [WORD_W-1:0] cursor;\n    reg [WORD_W-1:0] remaining_m1;\n    reg [1:0] response_code;\n    reg before_upper_completion;\n    reg past_valid;\n\n    // Read-only AXI diagnostic endpoint with registered address admission.\n    // Observing an offer arms admission; the subsequent AR handshake starts\n    // the read. Only the final R handshake finishes the transaction.\n    assign arready = (phase == PH_GRANT);\n    assign rvalid  = (phase == PH_DATA);\n    assign rlast   = (remaining_m1 == WORD_ZERO);\n    assign rresp   = response_code;\n\n    // Diagnostic payload identifies the current address and captured length.\n    assign rdata = cursor ^ captured_len;\n\n    initial begin\n        phase                   = PH_IDLE;\n        captured_addr           = WORD_ZERO;\n        captured_len            = WORD_ZERO;\n        captured_burst          = 2'b00;\n        captured_size           = 3'd0;\n        cursor                  = WORD_ZERO;\n        remaining_m1            = WORD_ZERO;\n        response_code           = RESP_OKAY;\n        addr_armed              = 1'b0;\n        read_started            = 1'b0;\n        burst_finished          = 1'b0;\n        before_upper_completion = 1'b1;\n        past_valid              = 1'b0;\n    end\n\n    always @(posedge clk) begin\n        // This history guard also holds during the interface idle condition.\n        if (arvalid || rready)\n            past_valid <= 1'b1;\n\n        case (phase)\n            PH_IDLE: begin\n                if (arvalid) begin\n                    // ARREADY is still low: this arms, but does not accept.\n                    phase          <= PH_GRANT;\n                    addr_armed     <= 1'b1;\n                    read_started   <= 1'b0;\n                    burst_finished <= 1'b0;\n                end\n            end\n\n            PH_GRANT: begin\n                if (arvalid && arready) begin\n                    captured_addr  <= araddr;\n                    captured_len   <= arlen;\n                    captured_burst <= arburst;\n                    captured_size  <= arsize;\n                    cursor         <= araddr;\n                    remaining_m1   <= arlen;\n                    read_started   <= 1'b1;\n                    phase          <= PH_DATA;\n\n                    // Byte transfers and FIXED/INCR bursts are supported.\n                    // Other requests still receive every response beat.\n                    if ((arsize == 3'd0) &&\n                        ((arburst == 2'b00) || (arburst == 2'b01)))\n                        response_code <= RESP_OKAY;\n                    else\n                        response_code <= RESP_SLVERR;\n                end\n            end\n\n            PH_DATA: begin\n                if (rvalid && rready) begin\n                    if (remaining_m1 == WORD_ZERO) begin\n                        phase          <= PH_IDLE;\n                        burst_finished <= 1'b1;\n\n                        // Scope ends permanently on the first completed\n                        // transaction whose captured address is upper-half.\n                        if (captured_addr[WORD_W-1])\n                            before_upper_completion <= 1'b0;\n                    end else begin\n                        remaining_m1 <= remaining_m1 - WORD_ONE;\n                        if (captured_burst == 2'b01)\n                            cursor <= cursor + (WORD_ONE << captured_size);\n                    end\n                end\n            end\n\n            default: begin end\n        endcase\n        // With ARVALID and RREADY low, every state register holds.\n        // RVALID and its payload do not depend on receiver readiness.\n    end\n\n    // Chain precedence: start requires arm; finish requires arm and start.\n    // The check applies only before the first upper-half completion.\n    always @(posedge clk) begin\n        if (past_valid && before_upper_completion)\n            assert ((!$rose(read_started) || addr_armed) &&\n                    (!$rose(burst_finished) || (addr_armed && read_started)));\n    end\nendmodule",
+   "top_module": "axi_diag_read_slave"
+  },
+  {
+   "id": "2027-01-01_run3_d1_003",
+   "verilog": "module coefficient_register_loader #(\n    parameter integer WORD_W  = 32'd64,\n    parameter integer INDEX_W = 32'd64,\nparameter integer ENTRIES = 32'd32,\nparameter integer COMMAND_DEPTH = 32'd4\n) (\n    input  wire                                      clk,\n    input  wire                                      i_ce,\n    input  wire                                      i_load_base,\n    input  wire [WORD_W-32'd1:32'd0]                 i_word,\n    output wire [ENTRIES*WORD_W-32'd1:32'd0]         o_coefficients,\noutput reg  [INDEX_W-32'd1:32'd0]                observed_index,\noutput wire                                     o_command_ready,\noutput wire [$clog2(COMMAND_DEPTH):0]             o_pending_commands,\noutput reg  [INDEX_W-32'd1:32'd0]                committed_index,\noutput reg                                      o_bank_busy\n);\n// An enabled command is accepted when o_command_ready is high.\n    // A base command interprets i_word as a destination modulo ENTRIES.\n    // A word command stores i_word and advances the destination cyclically.\n// RAM updates drain in order, with one recovery cycle after each word.\n    // Parameters require ENTRIES >= 2 and 2*ENTRIES to fit in INDEX_W bits.\n// COMMAND_DEPTH is a power of two, with four or eight entries.\n    localparam [INDEX_W-32'd1:32'd0] ENTRY_COUNT = ENTRIES;\n    localparam [INDEX_W-32'd1:32'd0] INDEX_ZERO = {INDEX_W{1'b0}};\n    localparam [INDEX_W-32'd1:32'd0] INDEX_ONE =\n        {{(INDEX_W-32'd1){1'b0}}, 1'b1};\n\n    reg [WORD_W-32'd1:32'd0] coefficients [32'd0:ENTRIES-32'd1];\n    reg [INDEX_W-32'd1:32'd0] write_index;\n\n    // Retain the earlier base command and the number of subsequent words,\n    // modulo the bank size, independently of the physical write selector.\n    reg [INDEX_W-32'd1:32'd0] base_shadow;\n    reg [INDEX_W-32'd1:32'd0] write_offset;\n    reg last_was_word;\n    reg armed;\n    reg pv;\n\n    wire [INDEX_W-32'd1:32'd0] decoded_base = i_word % ENTRY_COUNT;\n    wire [INDEX_W-32'd1:32'd0] expected_index =\n        (base_shadow + write_offset) % ENTRY_COUNT;\n\nlocalparam integer COMMAND_PTR_W = $clog2(COMMAND_DEPTH);\nreg [WORD_W-32'd1:32'd0] command_word [0:COMMAND_DEPTH-1];\nreg [COMMAND_DEPTH-1:0] command_base;\nreg [COMMAND_PTR_W:0] command_rd, command_wr;\nwire command_empty = (command_rd == command_wr);\nwire command_full =\n    (command_rd[COMMAND_PTR_W-1:0] == command_wr[COMMAND_PTR_W-1:0]) &&\n    (command_rd[COMMAND_PTR_W] != command_wr[COMMAND_PTR_W]);\nwire [COMMAND_PTR_W:0] command_used = command_wr - command_rd;\nwire command_push = i_ce && o_command_ready;\nwire command_pop = !command_empty && !o_bank_busy;\nwire [INDEX_W-32'd1:32'd0] commit_next =\n    command_base[command_rd[COMMAND_PTR_W-1:0]] ?\n    (command_word[command_rd[COMMAND_PTR_W-1:0]] % ENTRY_COUNT) :\n    ((committed_index == ENTRY_COUNT - INDEX_ONE) ?\n     INDEX_ZERO : committed_index + INDEX_ONE);\nassign o_command_ready = !command_full;\nassign o_pending_commands = command_used;\ninteger command_slot;\n\n    genvar entry;\n    generate\n        for (entry = 32'd0; entry < ENTRIES; entry = entry + 32'd1) begin : g_bank\n            initial coefficients[entry] = {WORD_W{1'b0}};\n            assign o_coefficients[entry*WORD_W +: WORD_W] = coefficients[entry];\n        end\n    endgenerate\n\n    initial begin\n        write_index   = INDEX_ZERO;\n        base_shadow   = INDEX_ZERO;\n        write_offset  = INDEX_ZERO;\n        observed_index = INDEX_ZERO;\n        last_was_word = 1'b0;\n        armed         = 1'b0;\n        pv            = 1'b0;\ncommand_rd = {(COMMAND_PTR_W+1){1'b0}};\ncommand_wr = {(COMMAND_PTR_W+1){1'b0}};\ncommand_base = {COMMAND_DEPTH{1'b0}};\ncommitted_index = INDEX_ZERO;\no_bank_busy = 1'b0;\nfor (command_slot = 0; command_slot < COMMAND_DEPTH; command_slot = command_slot + 1)\n    command_word[command_slot] = {WORD_W{1'b0}};\n    end\n\nalways @(posedge clk) begin\n    if (command_push) begin\n        command_word[command_wr[COMMAND_PTR_W-1:0]] <= i_word;\n        command_base[command_wr[COMMAND_PTR_W-1:0]] <= i_load_base;\n        command_wr <= command_wr + 1'b1;\n    end\n    o_bank_busy <= 1'b0;\n    if (command_pop) begin\n        command_rd <= command_rd + 1'b1;\n        committed_index <= commit_next;\n        if (!command_base[command_rd[COMMAND_PTR_W-1:0]]) begin\n            coefficients[committed_index] <= command_word[command_rd[COMMAND_PTR_W-1:0]];\n            o_bank_busy <= 1'b1;\n        end\n    end\nend\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n// A stalled command must not leave a fresh word observation.\n            pv <= 1'b1;\nlast_was_word <= 1'b0;\nif (o_command_ready) begin\n\n            if (i_load_base) begin\n                write_index   <= decoded_base;\n                base_shadow   <= decoded_base;\n                write_offset  <= INDEX_ZERO;\n                last_was_word <= 1'b0;\n\n                // Q is acceptance of a base command. The scope never closes.\n                armed <= 1'b1;\n            end else begin\n                observed_index <= write_index;\n                last_was_word <= 1'b1;\n\n                if (write_index == ENTRY_COUNT - INDEX_ONE)\n                    write_index <= INDEX_ZERO;\n                else\n                    write_index <= write_index + INDEX_ONE;\n\n                if (write_offset == ENTRY_COUNT - INDEX_ONE)\n                    write_offset <= INDEX_ZERO;\n                else\n                    write_offset <= write_offset + INDEX_ONE;\n            end\nend\n        end\n    end\n\nalways @(posedge clk) begin\n    if (command_push && command_empty)\n        assert (committed_index == write_index);\nend\n\n    // After the first base command, an observed word write must have been\n    // preceded by a word command at the destination reconstructed from the\n    // earlier base shadow and word offset. Only newly sampled commands are\n    // checked; idle cycles retain the previous observation unchanged.\n    always @(posedge clk) begin\n        if (pv && armed && $past(i_ce) && last_was_word)\n            assert (!$past(i_load_base) &&\n                    (observed_index == $past(expected_index)));\n    end\nendmodule\n",
+   "top_module": "coefficient_register_loader"
+  }
+ ]
+}

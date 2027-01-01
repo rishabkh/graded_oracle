@@ -1,0 +1,411 @@
+{
+ "row": {
+  "id": "2027-01-01_run3_d1_010",
+  "generation": 1,
+  "parent": "2027-01-01_run3_d0_013",
+  "parent2": null,
+  "source_extension_id": "2027-01-01_04h23m21s_t004",
+  "ext_type": "structural",
+  "move": "STORAGE",
+  "added": "Add a four-entry fall-through staging FIFO containing stage_words, stage_read, and stage_write. Its head supplies bank_words on the existing push operation; its empty state gates push, and its full state gates the existing in_ready output.",
+  "content_hash": "915d3c2c2407272fcc865e0f5f988cacbb78ec558fd44bf88fb4a3cde7fd4139",
+  "top_module": "sdram_return_select_fifo",
+  "clock": "clk",
+  "antecedents": [
+   "pv",
+   "window"
+  ],
+  "sanity_covers": [
+   "window && pv && out_valid && (occupancy == ONE)",
+   "window && pv && full && (occupancy == ENTRY_COUNT)",
+   "!window && pv && (occupancy == ZERO)"
+  ],
+  "verilog": "module sdram_return_select_fifo #(\n    parameter integer WORD_W  = 32'd64,\n    parameter integer COUNT_W = 32'd64,\nparameter integer ENTRIES = 32'd2,\nparameter integer STAGE_DEPTH = 32'd4\n) (\n    input  wire                         clk,\n    input  wire                         in_valid,\n    output wire                         in_ready,\n    input  wire [WORD_W-32'd1:32'd0]     in_word,\n    output wire                         out_valid,\n    input  wire                         out_ready,\noutput wire [WORD_W-32'd1:32'd0]     out_word,\noutput reg  [WORD_W-32'd1:32'd0]     pending_xor,\noutput wire [$clog2(ENTRIES + STAGE_DEPTH + 32'd1)-32'd1:32'd0]\n                                    buffered_count\n);\n    // ENTRIES >= 1; COUNT_W must represent ENTRIES.\n    localparam [COUNT_W-32'd1:32'd0] ZERO = {COUNT_W{1'b0}};\n    localparam [COUNT_W-32'd1:32'd0] ONE =\n        {{(COUNT_W-32'd1){1'b0}}, 1'b1};\n    localparam [COUNT_W-32'd1:32'd0] ENTRY_COUNT = ENTRIES;\n    localparam [COUNT_W-32'd1:32'd0] LAST_SLOT = ENTRY_COUNT - ONE;\nlocalparam integer STAGE_PTR_W = $clog2(STAGE_DEPTH);\nlocalparam [STAGE_PTR_W-1:0] STAGE_LAST = STAGE_DEPTH - 1;\nlocalparam [STAGE_PTR_W:0] STAGE_CAPACITY = STAGE_DEPTH;\n\n    reg [WORD_W-32'd1:32'd0] bank_words [32'd0:ENTRIES-32'd1];\n    reg [COUNT_W-32'd1:32'd0] read_sel;\n    reg [COUNT_W-32'd1:32'd0] write_sel;\n    reg [COUNT_W-32'd1:32'd0] occupancy;\n    reg full;\n    reg window;\n    reg pv;\n\n// Fall-through capture absorbs return bursts before the bank multiplexer.\nreg [WORD_W-32'd1:32'd0] stage_words [0:STAGE_DEPTH-1];\nreg [STAGE_PTR_W:0] stage_read;\nreg [STAGE_PTR_W:0] stage_write;\nwire stage_empty = (stage_read == stage_write);\nwire stage_full =\n    (stage_read[STAGE_PTR_W-1:0] == stage_write[STAGE_PTR_W-1:0]) &&\n    (stage_read[STAGE_PTR_W] != stage_write[STAGE_PTR_W]);\nwire [STAGE_PTR_W:0] stage_used =\n    (stage_read[STAGE_PTR_W] == stage_write[STAGE_PTR_W])\n    ? (stage_write[STAGE_PTR_W-1:0] - stage_read[STAGE_PTR_W-1:0])\n    : (STAGE_DEPTH + stage_write[STAGE_PTR_W-1:0] - stage_read[STAGE_PTR_W-1:0]);\nwire accept = in_valid && in_ready;\nassign buffered_count = occupancy + stage_used;\n\n    wire empty = !full && (read_sel == write_sel);\nassign in_ready = !stage_full || push;\n    assign out_valid = !empty;\n\nwire push = !full && (!stage_empty || in_valid);\n    wire pop = out_valid && out_ready;\nwire bypass = stage_empty && push;\nwire stage_push = accept && !bypass;\nwire stage_pop = push && !stage_empty;\nwire [WORD_W-32'd1:32'd0] bank_input = stage_empty\n    ? in_word : stage_words[stage_read[STAGE_PTR_W-1:0]];\n\n    // Registered-select multiplexer over the retained return words.\n    // Its select code is captured only on the read-load strobe.\n    wire read_select_load = pop;\n    wire [COUNT_W-32'd1:32'd0] read_select_code =\n        (read_sel == LAST_SLOT) ? ZERO : (read_sel + ONE);\n    wire [COUNT_W-32'd1:32'd0] write_select_code =\n        (write_sel == LAST_SLOT) ? ZERO : (write_sel + ONE);\n    assign out_word = bank_words[read_sel];\n\n    // Q: first acceptance of a new nonempty interval.\n    // R: consumption of the final word without a replacement.\n    wire scope_open = push && !window;\n    wire scope_close = pop && !push && (occupancy == ONE);\n\n    integer slot;\n    initial begin\n        read_sel = ZERO;\n        write_sel = ZERO;\n        occupancy = ZERO;\n        full = 1'b0;\n        window = 1'b0;\n        pv = 1'b0;\nstage_read = 0;\nstage_write = 0;\npending_xor = {WORD_W{1'b0}};\nfor (slot = 0; slot < STAGE_DEPTH; slot = slot + 1)\n    stage_words[slot] = {WORD_W{1'b0}};\n        for (slot = 32'd0; slot < ENTRIES; slot = slot + 32'd1)\n            bank_words[slot] = {WORD_W{1'b0}};\n    end\n\n    always @(posedge clk) begin\n        if (push) begin\nbank_words[write_sel] <= bank_input;\n            write_sel <= write_select_code;\n        end\n\n        if (read_select_load)\n            read_sel <= read_select_code;\n\n        if (push && !pop) begin\n            occupancy <= occupancy + ONE;\n            full <= (write_select_code == read_sel);\n        end else if (pop && !push) begin\n            occupancy <= occupancy - ONE;\n            full <= 1'b0;\n        end\n\n        if (scope_open)\n            window <= 1'b1;\n        else if (scope_close)\n            window <= 1'b0;\n\n        // Event-gated history validity preserves the all-state idle condition.\n        if (push || pop)\n            pv <= 1'b1;\n    end\n\nalways @(posedge clk) begin\n    if (stage_push) begin\n        stage_words[stage_write[STAGE_PTR_W-1:0]] <= in_word;\n        if (stage_write[STAGE_PTR_W-1:0] == STAGE_LAST)\n            stage_write <= {~stage_write[STAGE_PTR_W], {STAGE_PTR_W{1'b0}}};\n        else\n            stage_write <= stage_write + 1'b1;\n    end\n    if (stage_pop) begin\n        if (stage_read[STAGE_PTR_W-1:0] == STAGE_LAST)\n            stage_read <= {~stage_read[STAGE_PTR_W], {STAGE_PTR_W{1'b0}}};\n        else\n            stage_read <= stage_read + 1'b1;\n    end\n    case ({accept, pop})\n        2'b10: pending_xor <= pending_xor ^ in_word;\n        2'b01: pending_xor <= pending_xor ^ out_word;\n        2'b11: pending_xor <= pending_xor ^ in_word ^ out_word;\n        default: pending_xor <= pending_xor;\n    endcase\nend\n\n// A completed drain leaves no outstanding-data signature.\nalways @(posedge clk) begin\n    if (pv && empty && stage_empty)\n        assert (pending_xor == {WORD_W{1'b0}});\nend\n\n    // During each latched window, check the previous cycle's occupancy.\n    always @(posedge clk) begin\n        if (pv && window)\n            assert ($past(occupancy) <= ENTRY_COUNT);\n    end\nendmodule\n",
+  "property": [
+   "pending_xor == {WORD_W{1'b0}}",
+   "$past(occupancy) <= ENTRY_COUNT"
+  ],
+  "invariants": [
+   "read_sel < ENTRY_COUNT",
+   "write_sel < ENTRY_COUNT",
+   "!full || (write_sel == read_sel)",
+   "occupancy <= ENTRY_COUNT",
+   "occupancy == (full ? ENTRY_COUNT : ((write_sel >= read_sel) ? (write_sel - read_sel) : (ENTRY_COUNT - read_sel + write_sel)))",
+   "stage_used <= STAGE_CAPACITY",
+   "pending_xor == (((stage_used > 0) ? stage_words[stage_read[STAGE_PTR_W-1:0]] : {WORD_W{1'b0}}) ^ ((stage_used > 1) ? stage_words[(stage_read[STAGE_PTR_W-1:0] + 1) % STAGE_DEPTH] : {WORD_W{1'b0}}) ^ ((stage_used > 2) ? stage_words[(stage_read[STAGE_PTR_W-1:0] + 2) % STAGE_DEPTH] : {WORD_W{1'b0}}) ^ ((stage_used > 3) ? stage_words[(stage_read[STAGE_PTR_W-1:0] + 3) % STAGE_DEPTH] : {WORD_W{1'b0}}) ^ ((occupancy > ZERO) ? bank_words[read_sel] : {WORD_W{1'b0}}) ^ ((occupancy > ONE) ? bank_words[read_select_code] : {WORD_W{1'b0}}))"
+  ],
+  "metrics": {
+   "state_bits": 713,
+   "coi_ratio": 0.299,
+   "pdr_wall_s": null,
+   "engine_alone": "not_tried",
+   "without_main_s": 901.1004705789999,
+   "clause_count": 7,
+   "invariant_templates": [
+    "id < id",
+    "id < id",
+    "! id || ( id == id )",
+    "id <= id",
+    "id == ( id ? id : ( ( id >= id ) ? ( id - id ) : ( id - id + id ) ) )",
+    "id <= id",
+    "id == ( ( ( id > N ) ? id [ id [ id - N : N ] ] : { id { N } } ) ^ ( ( id > N ) ? id [ ( id [ id - N : N ] + N ) % id ] : { id { N } } ) ^ ( ( id > N ) ? id [ ( id [ id - N : N ] + N ) % id ] : { id { N } } ) ^ ( ( id > N ) ? id [ ( id [ id - N : N ] + N ) % id ] : { id { N } } ) ^ ( ( id > id ) ? id [ id ] : { id { N } } ) ^ ( ( id > id ) ? id [ id ] : { id { N } } ) )"
+   ]
+  }
+ },
+ "record": {
+  "extension_id": "2027-01-01_04h23m21s_t004",
+  "ext_type": "structural",
+  "move": "STORAGE",
+  "k": 1,
+  "parent_id": "2027-01-01_run3_d0_013",
+  "parent2_id": null,
+  "batch_task": 4,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "d0d9fa1ec094",
+  "usage": {
+   "input": 10409,
+   "output": 11544
+  },
+  "new_state": "Add a four-entry fall-through staging FIFO containing stage_words, stage_read, and stage_write. Its head supplies bank_words on the existing push operation; its empty state gates push, and its full state gates the existing in_ready output. Both pointers include a wrap bit. Add the observable pending_xor register, updated on external acceptance and final consumption, and export buffered_count for all outstanding words. The new assertion reads the existing empty/pv state and the staging-empty state: after activity, draining both stores must leave a zero outstanding-data signature. All new registers use the module's existing initial-only initialization style.",
+  "coupling": "The outstanding-data signature must equal the XOR of all live staging words and all occupied bank words, so transferring a word between the two stores does not change the signature.",
+  "induction_gap": "At the supplied parameter values, take read_sel=0, write_sel=1, occupancy=ONE, full=0, window=1, and pv=1. Let all bank_words and stage_words be zero, stage_read=stage_write=0, and pending_xor be the WORD_W-bit value one. Every parent invariant and the staging-capacity bound holds. With in_valid=0 and out_ready=0, this unreachable state remains unchanged indefinitely and both assertions pass, so it survives twenty induction-prefix steps. Assert out_ready for one cycle: the final zero word is consumed, leaving both stores empty but pending_xor unchanged at one. The new assertion fails in the resulting state.",
+  "why_parent_insufficient": "All five parent clauses constrain only bank pointers, fullness, and occupancy. They remain true in the counterexample state but say nothing about staged payloads or pending_xor. They still establish the original occupancy property; they cannot establish the added drain-signature assertion without the cross-storage value relation.",
+  "patch": "@@ parameter integer COUNT_W = 32'd64, @@\n- parameter integer ENTRIES = 32'd2\n+ parameter integer ENTRIES = 32'd2,\n+ parameter integer STAGE_DEPTH = 32'd4\n@@ input  wire                         out_ready, @@\n- output wire [WORD_W-32'd1:32'd0]     out_word\n+ output wire [WORD_W-32'd1:32'd0]     out_word,\n+ output reg  [WORD_W-32'd1:32'd0]     pending_xor,\n+ output wire [$clog2(ENTRIES + STAGE_DEPTH + 32'd1)-32'd1:32'd0]\n+                                     buffered_count\n@@ localparam [COUNT_W-32'd1:32'd0] LAST_SLOT = ENTRY_COUNT - ONE; @@\n+ localparam integer STAGE_PTR_W = $clog2(STAGE_DEPTH);\n+ localparam [STAGE_PTR_W-1:0] STAGE_LAST = STAGE_DEPTH - 1;\n+ localparam [STAGE_PTR_W:0] STAGE_CAPACITY = STAGE_DEPTH;\n@@ reg pv; @@\n+\n+ // Fall-through capture absorbs return bursts before the bank multiplexer.\n+ reg [WORD_W-32'd1:32'd0] stage_words [0:STAGE_DEPTH-1];\n+ reg [STAGE_PTR_W:0] stage_read;\n+ reg [STAGE_PTR_W:0] stage_write;\n+ wire stage_empty = (stage_read == stage_write);\n+ wire stage_full =\n+     (stage_read[STAGE_PTR_W-1:0] == stage_write[STAGE_PTR_W-1:0]) &&\n+     (stage_read[STAGE_PTR_W] != stage_write[STAGE_PTR_W]);\n+ wire [STAGE_PTR_W:0] stage_used =\n+     (stage_read[STAGE_PTR_W] == stage_write[STAGE_PTR_W])\n+     ? (stage_write[STAGE_PTR_W-1:0] - stage_read[STAGE_PTR_W-1:0])\n+     : (STAGE_DEPTH + stage_write[STAGE_PTR_W-1:0] - stage_read[STAGE_PTR_W-1:0]);\n+ wire accept = in_valid && in_ready;\n+ assign buffered_count = occupancy + stage_used;\n@@ wire empty = !full && (read_sel == write_sel); @@\n- assign in_ready = !full;\n+ assign in_ready = !stage_full || push;\n@@ assign out_valid = !empty; @@\n- wire push = in_valid && in_ready;\n+ wire push = !full && (!stage_empty || in_valid);\n= wire pop = out_valid && out_ready;\n+ wire bypass = stage_empty && push;\n+ wire stage_push = accept && !bypass;\n+ wire stage_pop = push && !stage_empty;\n+ wire [WORD_W-32'd1:32'd0] bank_input = stage_empty\n+     ? in_word : stage_words[stage_read[STAGE_PTR_W-1:0]];\n@@ pv = 1'b0; @@\n+ stage_read = 0;\n+ stage_write = 0;\n+ pending_xor = {WORD_W{1'b0}};\n+ for (slot = 0; slot < STAGE_DEPTH; slot = slot + 1)\n+     stage_words[slot] = {WORD_W{1'b0}};\n@@ if (push) begin @@\n- bank_words[write_sel] <= in_word;\n+ bank_words[write_sel] <= bank_input;\n@@ if (push || pop) @@\n@@ pv <= 1'b1; @@\n@@ end @@\n+\n+ always @(posedge clk) begin\n+     if (stage_push) begin\n+         stage_words[stage_write[STAGE_PTR_W-1:0]] <= in_word;\n+         if (stage_write[STAGE_PTR_W-1:0] == STAGE_LAST)\n+             stage_write <= {~stage_write[STAGE_PTR_W], {STAGE_PTR_W{1'b0}}};\n+         else\n+             stage_write <= stage_write + 1'b1;\n+     end\n+     if (stage_pop) begin\n+         if (stage_read[STAGE_PTR_W-1:0] == STAGE_LAST)\n+             stage_read <= {~stage_read[STAGE_PTR_W], {STAGE_PTR_W{1'b0}}};\n+         else\n+             stage_read <= stage_read + 1'b1;\n+     end\n+     case ({accept, pop})\n+         2'b10: pending_xor <= pending_xor ^ in_word;\n+         2'b01: pending_xor <= pending_xor ^ out_word;\n+         2'b11: pending_xor <= pending_xor ^ in_word ^ out_word;\n+         default: pending_xor <= pending_xor;\n+     endcase\n+ end\n+\n+ // A completed drain leaves no outstanding-data signature.\n+ always @(posedge clk) begin\n+     if (pv && empty && stage_empty)\n+         assert (pending_xor == {WORD_W{1'b0}});\n+ end\n",
+  "dispositions": [
+   {
+    "reason": "The downstream bank retains its original read-pointer transition.",
+    "status": "kept",
+    "clause": "read_sel < ENTRY_COUNT",
+    "replaced_by": []
+   },
+   {
+    "reason": "The downstream bank retains its original write-pointer transition.",
+    "status": "kept",
+    "clause": "write_sel < ENTRY_COUNT",
+    "replaced_by": []
+   },
+   {
+    "reason": "The staging queue does not change the bank's full encoding.",
+    "status": "kept",
+    "clause": "!full || (write_sel == read_sel)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Bank transfers remain gated by !full.",
+    "status": "kept",
+    "clause": "occupancy <= ENTRY_COUNT",
+    "replaced_by": []
+   },
+   {
+    "reason": "The original bank pointers and occupancy still describe only the downstream bank.",
+    "status": "kept",
+    "clause": "occupancy == (full ? ENTRY_COUNT : ((write_sel >= read_sel) ? (write_sel - read_sel) : (ENTRY_COUNT - read_sel + write_sel)))",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "out_valid && out_ready",
+    "held": "buffered_count",
+    "inputs": [
+     {
+      "offer": "in_valid",
+      "ready": "in_ready"
+     }
+    ],
+    "flush": "",
+    "name": "return words through staging and bank"
+   }
+  ],
+  "invariants": [
+   "read_sel < ENTRY_COUNT",
+   "write_sel < ENTRY_COUNT",
+   "!full || (write_sel == read_sel)",
+   "occupancy <= ENTRY_COUNT",
+   "occupancy == (full ? ENTRY_COUNT : ((write_sel >= read_sel) ? (write_sel - read_sel) : (ENTRY_COUNT - read_sel + write_sel)))",
+   "stage_used <= STAGE_CAPACITY",
+   "pending_xor == (((stage_used > 0) ? stage_words[stage_read[STAGE_PTR_W-1:0]] : {WORD_W{1'b0}}) ^ ((stage_used > 1) ? stage_words[(stage_read[STAGE_PTR_W-1:0] + 1) % STAGE_DEPTH] : {WORD_W{1'b0}}) ^ ((stage_used > 2) ? stage_words[(stage_read[STAGE_PTR_W-1:0] + 2) % STAGE_DEPTH] : {WORD_W{1'b0}}) ^ ((stage_used > 3) ? stage_words[(stage_read[STAGE_PTR_W-1:0] + 3) % STAGE_DEPTH] : {WORD_W{1'b0}}) ^ ((occupancy > ZERO) ? bank_words[read_sel] : {WORD_W{1'b0}}) ^ ((occupancy > ONE) ? bank_words[read_select_code] : {WORD_W{1'b0}}))"
+  ],
+  "child_verilog": "module sdram_return_select_fifo #(\n    parameter integer WORD_W  = 32'd64,\n    parameter integer COUNT_W = 32'd64,\nparameter integer ENTRIES = 32'd2,\nparameter integer STAGE_DEPTH = 32'd4\n) (\n    input  wire                         clk,\n    input  wire                         in_valid,\n    output wire                         in_ready,\n    input  wire [WORD_W-32'd1:32'd0]     in_word,\n    output wire                         out_valid,\n    input  wire                         out_ready,\noutput wire [WORD_W-32'd1:32'd0]     out_word,\noutput reg  [WORD_W-32'd1:32'd0]     pending_xor,\noutput wire [$clog2(ENTRIES + STAGE_DEPTH + 32'd1)-32'd1:32'd0]\n                                    buffered_count\n);\n    // ENTRIES >= 1; COUNT_W must represent ENTRIES.\n    localparam [COUNT_W-32'd1:32'd0] ZERO = {COUNT_W{1'b0}};\n    localparam [COUNT_W-32'd1:32'd0] ONE =\n        {{(COUNT_W-32'd1){1'b0}}, 1'b1};\n    localparam [COUNT_W-32'd1:32'd0] ENTRY_COUNT = ENTRIES;\n    localparam [COUNT_W-32'd1:32'd0] LAST_SLOT = ENTRY_COUNT - ONE;\nlocalparam integer STAGE_PTR_W = $clog2(STAGE_DEPTH);\nlocalparam [STAGE_PTR_W-1:0] STAGE_LAST = STAGE_DEPTH - 1;\nlocalparam [STAGE_PTR_W:0] STAGE_CAPACITY = STAGE_DEPTH;\n\n    reg [WORD_W-32'd1:32'd0] bank_words [32'd0:ENTRIES-32'd1];\n    reg [COUNT_W-32'd1:32'd0] read_sel;\n    reg [COUNT_W-32'd1:32'd0] write_sel;\n    reg [COUNT_W-32'd1:32'd0] occupancy;\n    reg full;\n    reg window;\n    reg pv;\n\n// Fall-through capture absorbs return bursts before the bank multiplexer.\nreg [WORD_W-32'd1:32'd0] stage_words [0:STAGE_DEPTH-1];\nreg [STAGE_PTR_W:0] stage_read;\nreg [STAGE_PTR_W:0] stage_write;\nwire stage_empty = (stage_read == stage_write);\nwire stage_full =\n    (stage_read[STAGE_PTR_W-1:0] == stage_write[STAGE_PTR_W-1:0]) &&\n    (stage_read[STAGE_PTR_W] != stage_write[STAGE_PTR_W]);\nwire [STAGE_PTR_W:0] stage_used =\n    (stage_read[STAGE_PTR_W] == stage_write[STAGE_PTR_W])\n    ? (stage_write[STAGE_PTR_W-1:0] - stage_read[STAGE_PTR_W-1:0])\n    : (STAGE_DEPTH + stage_write[STAGE_PTR_W-1:0] - stage_read[STAGE_PTR_W-1:0]);\nwire accept = in_valid && in_ready;\nassign buffered_count = occupancy + stage_used;\n\n    wire empty = !full && (read_sel == write_sel);\nassign in_ready = !stage_full || push;\n    assign out_valid = !empty;\n\nwire push = !full && (!stage_empty || in_valid);\n    wire pop = out_valid && out_ready;\nwire bypass = stage_empty && push;\nwire stage_push = accept && !bypass;\nwire stage_pop = push && !stage_empty;\nwire [WORD_W-32'd1:32'd0] bank_input = stage_empty\n    ? in_word : stage_words[stage_read[STAGE_PTR_W-1:0]];\n\n    // Registered-select multiplexer over the retained return words.\n    // Its select code is captured only on the read-load strobe.\n    wire read_select_load = pop;\n    wire [COUNT_W-32'd1:32'd0] read_select_code =\n        (read_sel == LAST_SLOT) ? ZERO : (read_sel + ONE);\n    wire [COUNT_W-32'd1:32'd0] write_select_code =\n        (write_sel == LAST_SLOT) ? ZERO : (write_sel + ONE);\n    assign out_word = bank_words[read_sel];\n\n    // Q: first acceptance of a new nonempty interval.\n    // R: consumption of the final word without a replacement.\n    wire scope_open = push && !window;\n    wire scope_close = pop && !push && (occupancy == ONE);\n\n    integer slot;\n    initial begin\n        read_sel = ZERO;\n        write_sel = ZERO;\n        occupancy = ZERO;\n        full = 1'b0;\n        window = 1'b0;\n        pv = 1'b0;\nstage_read = 0;\nstage_write = 0;\npending_xor = {WORD_W{1'b0}};\nfor (slot = 0; slot < STAGE_DEPTH; slot = slot + 1)\n    stage_words[slot] = {WORD_W{1'b0}};\n        for (slot = 32'd0; slot < ENTRIES; slot = slot + 32'd1)\n            bank_words[slot] = {WORD_W{1'b0}};\n    end\n\n    always @(posedge clk) begin\n        if (push) begin\nbank_words[write_sel] <= bank_input;\n            write_sel <= write_select_code;\n        end\n\n        if (read_select_load)\n            read_sel <= read_select_code;\n\n        if (push && !pop) begin\n            occupancy <= occupancy + ONE;\n            full <= (write_select_code == read_sel);\n        end else if (pop && !push) begin\n            occupancy <= occupancy - ONE;\n            full <= 1'b0;\n        end\n\n        if (scope_open)\n            window <= 1'b1;\n        else if (scope_close)\n            window <= 1'b0;\n\n        // Event-gated history validity preserves the all-state idle condition.\n        if (push || pop)\n            pv <= 1'b1;\n    end\n\nalways @(posedge clk) begin\n    if (stage_push) begin\n        stage_words[stage_write[STAGE_PTR_W-1:0]] <= in_word;\n        if (stage_write[STAGE_PTR_W-1:0] == STAGE_LAST)\n            stage_write <= {~stage_write[STAGE_PTR_W], {STAGE_PTR_W{1'b0}}};\n        else\n            stage_write <= stage_write + 1'b1;\n    end\n    if (stage_pop) begin\n        if (stage_read[STAGE_PTR_W-1:0] == STAGE_LAST)\n            stage_read <= {~stage_read[STAGE_PTR_W], {STAGE_PTR_W{1'b0}}};\n        else\n            stage_read <= stage_read + 1'b1;\n    end\n    case ({accept, pop})\n        2'b10: pending_xor <= pending_xor ^ in_word;\n        2'b01: pending_xor <= pending_xor ^ out_word;\n        2'b11: pending_xor <= pending_xor ^ in_word ^ out_word;\n        default: pending_xor <= pending_xor;\n    endcase\nend\n\n// A completed drain leaves no outstanding-data signature.\nalways @(posedge clk) begin\n    if (pv && empty && stage_empty)\n        assert (pending_xor == {WORD_W{1'b0}});\nend\n\n    // During each latched window, check the previous cycle's occupancy.\n    always @(posedge clk) begin\n        if (pv && window)\n            assert ($past(occupancy) <= ENTRY_COUNT);\n    end\nendmodule\n",
+  "new_inputs": [],
+  "own_property": "pending_xor == {WORD_W{1'b0}}",
+  "p2_new_ids": [
+   "pending_xor"
+  ],
+  "parent_state_bits": 387,
+  "child_state_bits": 713,
+  "state_grew": true,
+  "new_identifiers": [
+   "STAGE_CAPACITY",
+   "STAGE_DEPTH",
+   "STAGE_LAST",
+   "STAGE_PTR_W",
+   "accept",
+   "bank_input",
+   "buffered_count",
+   "bypass",
+   "clog2",
+   "pending_xor",
+   "stage_empty",
+   "stage_full",
+   "stage_pop",
+   "stage_push",
+   "stage_read",
+   "stage_used",
+   "stage_words",
+   "stage_write"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2027-01-01_04h23m21s_t004_d0_013_78ccae",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 45.2,
+   "reset": null,
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t004_d0_013_78ccae/nothing_lost/nothing_lost_bmc_79ba5da6/job"
+  },
+  "freeze_check": {
+   "result": "moves",
+   "moved": 1485,
+   "still": 0,
+   "last_move": 1999,
+   "quiet": {
+    "bursts": [
+     1,
+     2,
+     4
+    ],
+    "stuck": false
+   },
+   "channels": [
+    {
+     "name": "in",
+     "valid": "in_valid",
+     "ready": "in_ready",
+     "side": "in"
+    },
+    {
+     "name": "out",
+     "valid": "out_valid",
+     "ready": "out_ready",
+     "side": "out"
+    }
+   ]
+  },
+  "p2_unaided_tier": "TIMEOUT",
+  "p2_unaided_result": {
+   "tier": 1,
+   "reason": "prove run hit sby timeout (300s)",
+   "runs": [
+    {
+     "mode": "prove",
+     "rc": 8,
+     "depth": 20,
+     "engine": "smtbmc yices",
+     "duration_s": 301.30514492,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t004_d0_013_78ccae/p2_alone/sdram_return_select_fifo_prove_843e98a9/job",
+     "log_excerpt": "SBY  4:27:35 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 5..\nSBY  4:27:35 [job] engine_0.induction: ##   0:00:00  Trying induction in step 12..\nSBY  4:27:35 [job] engine_0.induction: ##   0:00:00  Trying induction in step 11..\nSBY  4:27:35 [job] engine_0.induction: ##   0:00:00  Trying induction in step 10..\nSBY  4:27:35 [job] engine_0.induction: ##   0:00:00  Trying induction in step 9..\nSBY  4:27:35 [job] engine_0.induction: ##   0:00:00  Trying induction in step 8..\nSBY  4:27:35 [job] engine_0.induction: ##   0:00:00  Trying induction in step 7..\nSBY  4:27:35 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY  4:27:35 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY  4:27:35 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY  4:27:35 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 6..\nSBY  4:27:35 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 6..\nSBY  4:27:35 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY  4:27:35 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY  4:27:35 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY  4:27:35 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY  4:27:35 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY  4:27:35 [job] engine_0.induction: ##   0:00:00  Assert failed in sdram_return_select_fifo: sdram_return_select_fifo.sv:146.9-146.47 (_witness_.check_assert_sdram_return_select_fifo_sv_146_88)\nSBY  4:27:35 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  4:27:35 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  4:27:35 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  4:27:35 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  4:27:35 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY  4:27:35 [job] engine_0.induction: finished (returncode=1)\nSBY  4:27:35 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  4:27:36 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 7..\nSBY  4:27:36 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 7..\nSBY  4:27:44 [job] engine_0.basecase: ##   0:00:08  Checking assumptions in step 8..\nSBY  4:27:44 [job] engine_0.basecase: ##   0:00:08  Checking assertions in step 8..\nSBY  4:28:14 [job] engine_0.basecase: ##   0:00:38  Checking assumptions in step 9..\nSBY  4:28:14 [job] engine_0.basecase: ##   0:00:38  Checking assertions in step 9..\nSBY  4:29:14 [job] engine_0.basecase: ##   0:01:38  waiting for solver (1 minute)\nSBY  4:32:36 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY  4:32:36 [job] engine_0.basecase: terminating process\nSBY  4:32:36 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY  4:32:36 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  4:32:36 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  4:32:36 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  4:32:36 [job] summary:   failed assertion sdram_return_select_fifo._witness_.check_assert_sdram_return_select_fifo_sv_146_88 at sdram_return_select_fifo.sv:146.9-146.47\nSBY  4:32:36 [job] DONE (TIMEOUT, rc=8)",
+     "trace_paths": [
+      "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t004_d0_013_78ccae/p2_alone/sdram_return_select_fifo_prove_843e98a9/job/engine_0/trace_induct.vcd"
+     ],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": "sby",
+     "notes": [
+      "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)"
+     ],
+     "failed_assert_lines": [
+      146
+     ],
+     "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    accept = 0\n    bank_input = 64'h0000000000000000\n    bank_words<0> = 64'h0000000000000000\n    bank_words<1> = 64'h0000000000000000\n    buffered_count = 3'h1\n    bypass = 0\n    clk = 1\n    empty = 0\n    full = 1\n    in_ready = 1\n    in_valid = 0\n    in_word = 64'h0000000000000000\n    occupancy = 64'h0000000000000000\n    out_ready = 0\n    out_valid = 1\n    out_word = 64'h0000000000000000\n    pending_xor = 64'h8000000000000000\n    pop = 0\n    push = 0\n    pv = 0\n    read_sel = 64'hfffffffffffbfff6\n    read_select_code = 64'hfffffffffffbfff7\n    read_select_load = 0\n    slot = 32'h00000002\n    stage_empty = 0\n    stage_full = 0\n    stage_pop = 0\n    stage_push = 0\n    stage_read = 3'h3\n    stage_used = 3'h1\n    stage_words<0> = 64'h0000000000000000\n    stage_words<1> = 64'h0000000000000000\n    stage_words<2> = 64'h0000000000000000\n    stage_words<3> = 64'h0000000000000000\n    stage_write = 3'h4\n    write_sel = 64'hfffffffffffbfff7\n    write_select_code = 64'hfffffffffffbfff8\n  At failure (step 21):\n    accept = 0\n    bank_input = 64'h0000000000000000\n    bank_words<0> = 64'h0000000000000000\n    bank_words<1> = 64'h0000000000000000\n    buffered_count = 3'h7\n    bypass = 0\n    clk = 1\n    empty = 1\n    full = 0\n    in_ready = 1\n    in_valid = 0\n    in_word = 64'h0000000000000000\n    occupancy = 64'hffffffffffffffff\n    out_ready = 0\n    out_valid = 0\n    out_word = 64'h0000000000000000\n    pending_xor = 64'h8000000000000000\n    pop = 0\n    push = 0\n    pv = 1\n    read_sel = 64'hfffffffffffbffff\n    read_select_code = 64'hfffffffffffc0000\n    read_select_load = 0\n    slot = 32'h00000002\n    stage_empty = 1\n    stage_full = 0\n    stage_pop = 0\n    stage_push = 0\n    stage_read = 3'h3\n    stage_used = 3'h0\n    stage_words<0> = 64'h0000000000000000\n    stage_words<1> = 64'h0000000000000000\n    stage_words<2> = 64'h0000000000000000\n    stage_words<3> = 64'h0000000000000000\n    stage_write = 3'h3\n    write_sel = 64'hfffffffffffbffff\n    write_select_code = 64'hfffffffffffc0000",
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t004_d0_013_78ccae/p2_alone/sdram_return_select_fifo_prove_843e98a9/job/logfile.txt"
+    }
+   ]
+  },
+  "grade_wall_s": 1323.01,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 421.44845637800006,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t004_d0_013_78ccae/recheck/with/sdram_return_select_fifo_prove_bc6be426/job",
+      "log_excerpt": "SBY  4:37:42 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 6..\nSBY  4:37:48 [job] engine_0.basecase: ##   0:00:09  Checking assumptions in step 7..\nSBY  4:37:48 [job] engine_0.basecase: ##   0:00:09  Checking assertions in step 7..\nSBY  4:37:56 [job] engine_0.basecase: ##   0:00:17  Checking assumptions in step 8..\nSBY  4:37:56 [job] engine_0.basecase: ##   0:00:18  Checking assertions in step 8..\nSBY  4:38:07 [job] engine_0.basecase: ##   0:00:29  Checking assumptions in step 9..\nSBY  4:38:08 [job] engine_0.basecase: ##   0:00:29  Checking assertions in step 9..\nSBY  4:38:15 [job] engine_0.basecase: ##   0:00:36  Checking assumptions in step 10..\nSBY  4:38:15 [job] engine_0.basecase: ##   0:00:36  Checking assertions in step 10..\nSBY  4:38:33 [job] engine_0.basecase: ##   0:00:54  Checking assumptions in step 11..\nSBY  4:38:34 [job] engine_0.basecase: ##   0:00:55  Checking assertions in step 11..\nSBY  4:38:59 [job] engine_0.basecase: ##   0:01:20  Checking assumptions in step 12..\nSBY  4:38:59 [job] engine_0.basecase: ##   0:01:21  Checking assertions in step 12..\nSBY  4:39:16 [job] engine_0.basecase: ##   0:01:38  Checking assumptions in step 13..\nSBY  4:39:16 [job] engine_0.basecase: ##   0:01:38  Checking assertions in step 13..\nSBY  4:39:39 [job] engine_0.basecase: ##   0:02:01  Checking assumptions in step 14..\nSBY  4:39:39 [job] engine_0.basecase: ##   0:02:01  Checking assertions in step 14..\nSBY  4:40:21 [job] engine_0.basecase: ##   0:02:42  Checking assumptions in step 15..\nSBY  4:40:22 [job] engine_0.basecase: ##   0:02:43  Checking assertions in step 15..\nSBY  4:40:55 [job] engine_0.basecase: ##   0:03:17  Checking assumptions in step 16..\nSBY  4:40:56 [job] engine_0.basecase: ##   0:03:17  Checking assertions in step 16..\nSBY  4:41:56 [job] engine_0.basecase: ##   0:04:17  waiting for solver (1 minute)\nSBY  4:41:59 [job] engine_0.basecase: ##   0:04:20  Checking assumptions in step 17..\nSBY  4:41:59 [job] engine_0.basecase: ##   0:04:20  Checking assertions in step 17..\nSBY  4:42:59 [job] engine_0.basecase: ##   0:05:20  waiting for solver (1 minute)\nSBY  4:43:15 [job] engine_0.basecase: ##   0:05:36  Checking assumptions in step 18..\nSBY  4:43:16 [job] engine_0.basecase: ##   0:05:37  Checking assertions in step 18..\nSBY  4:43:37 [job] engine_0.basecase: ##   0:05:58  Checking assumptions in step 19..\nSBY  4:43:38 [job] engine_0.basecase: ##   0:05:59  Checking assertions in step 19..\nSBY  4:44:38 [job] engine_0.basecase: ##   0:06:59  waiting for solver (1 minute)\nSBY  4:44:39 [job] engine_0.basecase: ##   0:07:01  Status: passed\nSBY  4:44:39 [job] engine_0.basecase: finished (returncode=0)\nSBY  4:44:39 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  4:44:39 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:07:01 (421)\nSBY  4:44:39 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:07:04 (424)\nSBY  4:44:39 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  4:44:39 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY  4:44:39 [job] summary: engine_0 did not produce any traces\nSBY  4:44:39 [job] summary: successful proof by k-induction.\nSBY  4:44:39 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t004_d0_013_78ccae/recheck/with/sdram_return_select_fifo_prove_bc6be426/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.35335973100018236,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t004_d0_013_78ccae/recheck/with/sdram_return_select_fifo_cover_c0a1de18/job",
+      "log_excerpt": "SBY  4:44:40 [job] engine_0: starting process \"cd job; yosys-smtbmc -s yices --presat --unroll -c --noprogress -t 20  --append 0 --dump-vcd engine_0/trace%.vcd --dump-yw engine_0/trace%.yw --dump-vlogtb engine_0/trace%_tb.v --dump-smtc engine_0/trace%.smtc model/design_smt2.smt2\"\nSBY  4:44:40 [job] engine_0: ##   0:00:00  Solver: yices\nSBY  4:44:40 [job] engine_0: ##   0:00:00  Checking cover reachability in step 0..\nSBY  4:44:40 [job] engine_0: ##   0:00:00  Checking cover reachability in step 1..\nSBY  4:44:40 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY  4:44:40 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at sdram_return_select_fifo: sdram_return_select_fifo.sv:166.5-166.15 (_witness_.check_cover_sdram_return_select_fifo_sv_166_149)\nSBY  4:44:40 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at sdram_return_select_fifo: sdram_return_select_fifo.sv:167.5-167.19 (_witness_.check_cover_sdram_return_select_fifo_sv_167_150)\nSBY  4:44:40 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at sdram_return_select_fifo: sdram_return_select_fifo.sv:168.5-168.60 (_witness_.check_cover_sdram_return_select_fifo_sv_168_151)\nSBY  4:44:40 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace0.vcd\nSBY  4:44:40 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace0_tb.v\nSBY  4:44:40 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace0.smtc\nSBY  4:44:40 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace0.yw\nSBY  4:44:40 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY  4:44:40 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY  4:44:40 [job] engine_0: ##   0:00:00  Reached cover statement in step 3 at sdram_return_select_fifo: sdram_return_select_fifo.sv:170.5-170.49 (_witness_.check_cover_sdram_return_select_fifo_sv_170_161)\nSBY  4:44:40 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY  4:44:40 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY  4:44:40 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY  4:44:40 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY  4:44:40 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY  4:44:40 [job] engine_0: ##   0:00:00  Reached cover statement in step 3 at sdram_return_select_fifo: sdram_return_select_fifo.sv:169.5-169.63 (_witness_.check_cover_sdram_return_select_fifo_sv_169_156)\nSBY  4:44:40 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY  4:44:40 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY  4:44:40 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY  4:44:40 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY  4:44:40 [job] engine_0: ##   0:00:00  Status: passed\nSBY  4:44:40 [job] engine_0: finished (returncode=0)\nSBY  4:44:40 [job] engine_0: Status returned by engine: pass\nSBY  4:44:40 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  4:44:40 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  4:44:40 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY  4:44:40 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY  4:44:40 [job] summary:   reached cover statement sdram_return_select_fifo._witness_.check_cover_sdram_return_select_fifo_sv_166_149 at sdram_return_select_fifo.sv:166.5-166.15 step 2\nSBY  4:44:40 [job] summary:   reached cover statement sdram_return_select_fifo._witness_.check_cover_sdram_return_select_fifo_sv_167_150 at sdram_return_select_fifo.sv:167.5-167.19 step 2\nSBY  4:44:40 [job] summary:   reached cover statement sdram_return_select_fifo._witness_.check_cover_sdram_return_select_fifo_sv_168_151 at sdram_return_select_fifo.sv:168.5-168.60 step 2\nSBY  4:44:40 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY  4:44:40 [job] summary:   reached cover statement sdram_return_select_fifo._witness_.check_cover_sdram_return_select_fifo_sv_170_161 at sdram_return_select_fifo.sv:170.5-170.49 step 3\nSBY  4:44:40 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY  4:44:40 [job] summary:   reached cover statement sdram_return_select_fifo._witness_.check_cover_sdram_return_select_fifo_sv_169_156 at sdram_return_select_fifo.sv:169.5-169.63 step 3\nSBY  4:44:40 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t004_d0_013_78ccae/recheck/with/sdram_return_select_fifo_cover_c0a1de18/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t004_d0_013_78ccae/recheck/with/sdram_return_select_fifo_cover_c0a1de18/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t004_d0_013_78ccae/recheck/with/sdram_return_select_fifo_cover_c0a1de18/job/engine_0/trace2.vcd"
+      ],
+      "reached_covers": [
+       "pv",
+       "window",
+       "window && pv && out_valid && (occupancy == ONE)",
+       "window && pv && full && (occupancy == ENTRY_COUNT)",
+       "!window && pv && (occupancy == ZERO)"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    accept = 1\n    bank_input = 64'h0000000000000000\n    bank_words<0> = 64'h0000000000000000\n    bank_words<1> = 64'h0000000000000000\n    buffered_count = 3'h0\n    bypass = 1\n    clk = 1\n    empty = 1\n    full = 0\n    in_ready = 1\n    in_valid = 1\n    in_word = 64'h0000000000000000\n    occupancy = 64'h0000000000000000\n    out_ready = 0\n    out_valid = 0\n    out_word = 64'h0000000000000000\n    pending_xor = 64'h0000000000000000\n    pop = 0\n    push = 1\n    pv = 0\n    read_sel = 64'h0000000000000000\n    read_select_code = 64'h0000000000000001\n    read_select_load = 0\n    scope_close = 0\n    scope_open = 1\n    slot = 32'h00000002\n    stage_empty = 1\n    stage_full = 0\n    stage_pop = 0\n    stage_push = 0\n    stage_read = 3'h0\n    stage_used = 3'h0\n    stage_words<0> = 64'h0000000000000000\n    stage_words<1> = 64'h0000000000000000\n    stage_words<2> = 64'h0000000000000000\n    stage_words<3> = 64'h0000000000000000\n    stage_write = 3'h0\n    window = 0\n    write_sel = 64'h0000000000000000\n    write_select_code = 64'h0000000000000001\n  At cover reached (step 3):\n    accept = 0\n    bank_input = 64'h0000000000000000\n    bank_words<0> = 64'h0000000000000000\n    bank_words<1> = 64'h0000000000000000\n    buffered_count = 3'h1\n    bypass = 0\n    clk = 1\n    empty = 0\n    full = 0\n    in_ready = 1\n    in_valid = 0\n    in_word = 64'h0000000000000000\n    occupancy = 64'h0000000000000001\n    out_ready = 0\n    out_valid = 1\n    out_word = 64'h0000000000000000\n    pending_xor = 64'h0000000000000000\n    pop = 0\n    push = 0\n    pv = 1\n    read_sel = 64'h0000000000000000\n    read_select_code = 64'h0000000000000001\n    read_select_load = 0\n    scope_close = 0\n    scope_open = 0\n    slot = 32'h00000002\n    stage_empty = 1\n    stage_full = 0\n    stage_pop = 0\n    stage_push = 0\n    stage_read = 3'h0\n    stage_used = 3'h0\n    stage_words<0> = 64'h0000000000000000\n    stage_words<1> = 64'h0000000000000000\n    stage_words<2> = 64'h0000000000000000\n    stage_words<3> = 64'h0000000000000000\n    stage_write = 3'h0\n    window = 1\n    write_sel = 64'h0000000000000001\n    write_select_code = 64'h0000000000000000",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t004_d0_013_78ccae/recheck/with/sdram_return_select_fifo_cover_c0a1de18/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 1,
+    "reason": "prove run hit sby timeout (900s)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 901.1004705789999,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t004_d0_013_78ccae/recheck/without/sdram_return_select_fifo_prove_367f3d22/job",
+      "log_excerpt": "SBY  4:44:40 [job] engine_0.induction: ##   0:00:00  Trying induction in step 8..\nSBY  4:44:40 [job] engine_0.induction: ##   0:00:00  Trying induction in step 7..\nSBY  4:44:40 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY  4:44:40 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY  4:44:40 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY  4:44:40 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY  4:44:40 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 6..\nSBY  4:44:40 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 6..\nSBY  4:44:40 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY  4:44:40 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY  4:44:40 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY  4:44:40 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY  4:44:40 [job] engine_0.induction: ##   0:00:00  Assert failed in sdram_return_select_fifo: sdram_return_select_fifo.sv:152.13-152.53 (_witness_.check_assert_sdram_return_select_fifo_sv_152_94)\nSBY  4:44:40 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  4:44:40 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  4:44:40 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  4:44:40 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  4:44:40 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY  4:44:40 [job] engine_0.induction: finished (returncode=1)\nSBY  4:44:40 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  4:44:41 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY  4:44:41 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY  4:44:46 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 8..\nSBY  4:44:46 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 8..\nSBY  4:45:02 [job] engine_0.basecase: ##   0:00:21  Checking assumptions in step 9..\nSBY  4:45:02 [job] engine_0.basecase: ##   0:00:21  Checking assertions in step 9..\nSBY  4:46:02 [job] engine_0.basecase: ##   0:01:21  waiting for solver (1 minute)\nSBY  4:47:40 [job] engine_0.basecase: ##   0:02:59  Checking assumptions in step 10..\nSBY  4:47:40 [job] engine_0.basecase: ##   0:02:59  Checking assertions in step 10..\nSBY  4:48:40 [job] engine_0.basecase: ##   0:03:59  waiting for solver (1 minute)\nSBY  4:52:40 [job] engine_0.basecase: ##   0:07:59  waiting for solver (5 minutes)\nSBY  4:57:40 [job] engine_0.basecase: ##   0:12:59  waiting for solver (10 minutes)\nSBY  4:59:41 [job] Reached TIMEOUT (900 seconds). Terminating all subprocesses.\nSBY  4:59:41 [job] engine_0.basecase: terminating process\nSBY  4:59:41 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:15:01 (901)\nSBY  4:59:41 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  4:59:41 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  4:59:41 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  4:59:41 [job] summary:   failed assertion sdram_return_select_fifo._witness_.check_assert_sdram_return_select_fifo_sv_152_94 at sdram_return_select_fifo.sv:152.13-152.53\nSBY  4:59:41 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t004_d0_013_78ccae/recheck/without/sdram_return_select_fifo_prove_367f3d22/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": "sby",
+      "notes": [
+       "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       152
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    anyinit_procdff_169 = 64'h8000000000000000\n    accept = 0\n    bank_input = 64'h0000000000000000\n    bank_words<0> = 64'h0000000000000000\n    bank_words<1> = 64'h0000000000000000\n    buffered_count = 3'h6\n    bypass = 0\n    clk = 1\n    empty = 0\n    full = 1\n    in_ready = 1\n    in_valid = 0\n    in_word = 64'h0000000000000000\n    occupancy = 64'h8000000000000001\n    out_ready = 0\n    out_valid = 1\n    out_word = 64'h0000000000000000\n    pending_xor = 64'h8000000000000000\n    pop = 0\n    push = 0\n    pv = 0\n    read_sel = 64'hffffffffffffffff\n    read_select_code = 64'h0000000000000000\n    read_select_load = 0\n    scope_close = 0\n    scope_open = 0\n    slot = 32'h00000002\n    stage_empty = 0\n    stage_full = 0\n    stage_pop = 0\n    stage_push = 0\n    stage_read = 3'h7\n    stage_used = 3'h5\n    stage_words<0> = 64'h0000000000000000\n    stage_words<1> = 64'h0000000000000000\n    stage_words<2> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    stage_words<3> = 64'h0000000000000000\n    stage_write = 3'h4\n    window = 0\n    write_sel = 64'h7fffffffffffffff\n    write_select_code = 64'h8000000000000000\n  At failure (step 21):\n    anyinit_procdff_169 = 64'h8000000000000001\n    accept = 0\n    bank_input = 64'h0000000000000000\n    bank_words<0> = 64'h0000000000000000\n    bank_words<1> = 64'h0000000000000000\n    buffered_count = 3'h5\n    bypass = 0\n    clk = 1\n    empty = 0\n    full = 0\n    in_ready = 1\n    in_valid = 0\n    in_word = 64'h0000000000000000\n    occupancy = 64'h8000000000000002\n    out_ready = 0\n    out_valid = 1\n    out_word = 64'h0000000000000000\n    pending_xor = 64'h8000000000000000\n    pop = 0\n    push = 1\n    pv = 1\n    read_sel = 64'h0000000000000000\n    read_select_code = 64'h0000000000000001\n    read_select_load = 0\n    scope_close = 0\n    scope_open = 0\n    slot = 32'h00000002\n    stage_empty = 0\n    stage_full = 0\n    stage_pop = 1\n    stage_push = 0\n    stage_read = 3'h1\n    stage_used = 3'h3\n    stage_words<0> = 64'h0000000000000000\n    stage_words<1> = 64'h0000000000000000\n    stage_words<2> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    stage_words<3> = 64'h0000000000000000\n    stage_write = 3'h4\n    window = 1\n    write_sel = 64'h8000000000000001\n    write_select_code = 64'h8000000000000002",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t004_d0_013_78ccae/recheck/without/sdram_return_select_fifo_prove_367f3d22/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "first_result": {
+   "verdict": "NOT_PROVEN",
+   "reason": "with-invariants grade is TIMEOUT, not PROVEN",
+   "grade_wall_s": 302.0,
+   "result": {
+    "verdict": "NecessityVerdict.NOT_PROVEN",
+    "reason": "with-invariants grade is TIMEOUT, not PROVEN",
+    "with_invariants": {
+     "tier": 1,
+     "reason": "prove run hit sby timeout (300s)",
+     "runs": [
+      {
+       "mode": "prove",
+       "rc": 8,
+       "depth": 20,
+       "engine": "smtbmc yices",
+       "duration_s": 302.00231673299993,
+       "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t004_d0_013_78ccae/with/sdram_return_select_fifo_prove_df6aa126/job",
+       "log_excerpt": "SBY  4:32:36 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 3..\nSBY  4:32:36 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 4..\nSBY  4:32:36 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 4..\nSBY  4:32:37 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 5..\nSBY  4:32:37 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 5..\nSBY  4:32:38 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 6..\nSBY  4:32:39 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 6..\nSBY  4:32:39 [job] engine_0.induction: ##   0:00:02  Temporal induction successful.\nSBY  4:32:39 [job] engine_0.induction: ##   0:00:02  Status: passed\nSBY  4:32:39 [job] engine_0.induction: finished (returncode=0)\nSBY  4:32:39 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY  4:32:46 [job] engine_0.basecase: ##   0:00:10  Checking assumptions in step 7..\nSBY  4:32:46 [job] engine_0.basecase: ##   0:00:10  Checking assertions in step 7..\nSBY  4:32:57 [job] engine_0.basecase: ##   0:00:20  Checking assumptions in step 8..\nSBY  4:32:57 [job] engine_0.basecase: ##   0:00:21  Checking assertions in step 8..\nSBY  4:33:10 [job] engine_0.basecase: ##   0:00:34  Checking assumptions in step 9..\nSBY  4:33:11 [job] engine_0.basecase: ##   0:00:34  Checking assertions in step 9..\nSBY  4:33:21 [job] engine_0.basecase: ##   0:00:45  Checking assumptions in step 10..\nSBY  4:33:21 [job] engine_0.basecase: ##   0:00:45  Checking assertions in step 10..\nSBY  4:33:38 [job] engine_0.basecase: ##   0:01:02  Checking assumptions in step 11..\nSBY  4:33:39 [job] engine_0.basecase: ##   0:01:02  Checking assertions in step 11..\nSBY  4:34:05 [job] engine_0.basecase: ##   0:01:28  Checking assumptions in step 12..\nSBY  4:34:05 [job] engine_0.basecase: ##   0:01:28  Checking assertions in step 12..\nSBY  4:34:28 [job] engine_0.basecase: ##   0:01:51  Checking assumptions in step 13..\nSBY  4:34:28 [job] engine_0.basecase: ##   0:01:51  Checking assertions in step 13..\nSBY  4:34:49 [job] engine_0.basecase: ##   0:02:12  Checking assumptions in step 14..\nSBY  4:34:49 [job] engine_0.basecase: ##   0:02:13  Checking assertions in step 14..\nSBY  4:35:25 [job] engine_0.basecase: ##   0:02:48  Checking assumptions in step 15..\nSBY  4:35:25 [job] engine_0.basecase: ##   0:02:48  Checking assertions in step 15..\nSBY  4:36:06 [job] engine_0.basecase: ##   0:03:30  Checking assumptions in step 16..\nSBY  4:36:07 [job] engine_0.basecase: ##   0:03:31  Checking assertions in step 16..\nSBY  4:37:06 [job] engine_0.basecase: ##   0:04:30  Checking assumptions in step 17..\nSBY  4:37:07 [job] engine_0.basecase: ##   0:04:30  Checking assertions in step 17..\nSBY  4:37:38 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY  4:37:38 [job] engine_0.basecase: terminating process\nSBY  4:37:38 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY  4:37:38 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:02 (2)\nSBY  4:37:38 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY  4:37:38 [job] summary: engine_0 did not produce any traces\nSBY  4:37:38 [job] DONE (TIMEOUT, rc=8)",
+       "trace_paths": [],
+       "reached_covers": [],
+       "unreached_covers": [],
+       "timeout_source": "sby",
+       "notes": [],
+       "failed_assert_lines": [],
+       "trace_text": null,
+       "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run3/grow/proofs/2027-01-01_04h23m21s_t004_d0_013_78ccae/with/sdram_return_select_fifo_prove_df6aa126/job/logfile.txt"
+      }
+     ]
+    },
+    "without_invariants": null
+   }
+  },
+  "rechecked": true,
+  "recheck_timeout_s": 900,
+  "recheck_wall_s": 1323.01,
+  "new_shapes": [
+   "id == ( ( ( id > N ) ? id [ id [ id - N : N ] ] : { id { N } } ) ^ ( ( id > N ) ? id [ ( id [ id - N : N ] + N ) % id ] : { id { N } } ) ^ ( ( id > N ) ? id [ ( id [ id - N : N ] + N ) % id ] : { id { N } } ) ^ ( ( id > N ) ? id [ ( id [ id - N : N ] + N ) % id ] : { id { N } } ) ^ ( ( id > id ) ? id [ id ] : { id { N } } ) ^ ( ( id > id ) ? id [ id ] : { id { N } } ) )"
+  ],
+  "grew_by": 0.842,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2027-01-01_run3_d1_010",
+  "label": "weak",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 4917,
+   "output": 138
+  },
+  "stop": "ok",
+  "parent_key": "2027-01-01_run3_d0_013",
+  "parent_label": "good",
+  "reason": "The step adds another FIFO on the same data path rather than a distinct hardware function.",
+  "concern": "Checked simultaneous staging reads and writes when full: the oldest word moves into the bank before its staging slot is reused, preserving order without loss.",
+  "stored_data_facts": true,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "Registered-select multiplexer: Routes one of N data inputs to the output using a select code that is captured into a select register on a load strobe, so the routing changes only when the register is updated."
+ ],
+ "parents": [
+  {
+   "id": "2027-01-01_run3_d0_013",
+   "invariants": [
+    "read_sel < ENTRY_COUNT",
+    "write_sel < ENTRY_COUNT",
+    "!full || (write_sel == read_sel)",
+    "occupancy <= ENTRY_COUNT",
+    "occupancy == (full ? ENTRY_COUNT : ((write_sel >= read_sel) ? (write_sel - read_sel) : (ENTRY_COUNT - read_sel + write_sel)))"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2027-01-01_run3_d0_013",
+  "verilog": "module sdram_return_select_fifo #(\n    parameter integer WORD_W  = 32'd64,\n    parameter integer COUNT_W = 32'd64,\n    parameter integer ENTRIES = 32'd2\n) (\n    input  wire                         clk,\n    input  wire                         in_valid,\n    output wire                         in_ready,\n    input  wire [WORD_W-32'd1:32'd0]     in_word,\n    output wire                         out_valid,\n    input  wire                         out_ready,\n    output wire [WORD_W-32'd1:32'd0]     out_word\n);\n    // ENTRIES >= 1; COUNT_W must represent ENTRIES.\n    localparam [COUNT_W-32'd1:32'd0] ZERO = {COUNT_W{1'b0}};\n    localparam [COUNT_W-32'd1:32'd0] ONE =\n        {{(COUNT_W-32'd1){1'b0}}, 1'b1};\n    localparam [COUNT_W-32'd1:32'd0] ENTRY_COUNT = ENTRIES;\n    localparam [COUNT_W-32'd1:32'd0] LAST_SLOT = ENTRY_COUNT - ONE;\n\n    reg [WORD_W-32'd1:32'd0] bank_words [32'd0:ENTRIES-32'd1];\n    reg [COUNT_W-32'd1:32'd0] read_sel;\n    reg [COUNT_W-32'd1:32'd0] write_sel;\n    reg [COUNT_W-32'd1:32'd0] occupancy;\n    reg full;\n    reg window;\n    reg pv;\n\n    wire empty = !full && (read_sel == write_sel);\n    assign in_ready = !full;\n    assign out_valid = !empty;\n\n    wire push = in_valid && in_ready;\n    wire pop = out_valid && out_ready;\n\n    // Registered-select multiplexer over the retained return words.\n    // Its select code is captured only on the read-load strobe.\n    wire read_select_load = pop;\n    wire [COUNT_W-32'd1:32'd0] read_select_code =\n        (read_sel == LAST_SLOT) ? ZERO : (read_sel + ONE);\n    wire [COUNT_W-32'd1:32'd0] write_select_code =\n        (write_sel == LAST_SLOT) ? ZERO : (write_sel + ONE);\n    assign out_word = bank_words[read_sel];\n\n    // Q: first acceptance of a new nonempty interval.\n    // R: consumption of the final word without a replacement.\n    wire scope_open = push && !window;\n    wire scope_close = pop && !push && (occupancy == ONE);\n\n    integer slot;\n    initial begin\n        read_sel = ZERO;\n        write_sel = ZERO;\n        occupancy = ZERO;\n        full = 1'b0;\n        window = 1'b0;\n        pv = 1'b0;\n        for (slot = 32'd0; slot < ENTRIES; slot = slot + 32'd1)\n            bank_words[slot] = {WORD_W{1'b0}};\n    end\n\n    always @(posedge clk) begin\n        if (push) begin\n            bank_words[write_sel] <= in_word;\n            write_sel <= write_select_code;\n        end\n\n        if (read_select_load)\n            read_sel <= read_select_code;\n\n        if (push && !pop) begin\n            occupancy <= occupancy + ONE;\n            full <= (write_select_code == read_sel);\n        end else if (pop && !push) begin\n            occupancy <= occupancy - ONE;\n            full <= 1'b0;\n        end\n\n        if (scope_open)\n            window <= 1'b1;\n        else if (scope_close)\n            window <= 1'b0;\n\n        // Event-gated history validity preserves the all-state idle condition.\n        if (push || pop)\n            pv <= 1'b1;\n    end\n\n    // During each latched window, check the previous cycle's occupancy.\n    always @(posedge clk) begin\n        if (pv && window)\n            assert ($past(occupancy) <= ENTRY_COUNT);\n    end\nendmodule\n"
+ },
+ "closest_logic": [
+  {
+   "id": "2027-01-01_run3_d0_013",
+   "verilog": "module sdram_return_select_fifo #(\n    parameter integer WORD_W  = 32'd64,\n    parameter integer COUNT_W = 32'd64,\n    parameter integer ENTRIES = 32'd2\n) (\n    input  wire                         clk,\n    input  wire                         in_valid,\n    output wire                         in_ready,\n    input  wire [WORD_W-32'd1:32'd0]     in_word,\n    output wire                         out_valid,\n    input  wire                         out_ready,\n    output wire [WORD_W-32'd1:32'd0]     out_word\n);\n    // ENTRIES >= 1; COUNT_W must represent ENTRIES.\n    localparam [COUNT_W-32'd1:32'd0] ZERO = {COUNT_W{1'b0}};\n    localparam [COUNT_W-32'd1:32'd0] ONE =\n        {{(COUNT_W-32'd1){1'b0}}, 1'b1};\n    localparam [COUNT_W-32'd1:32'd0] ENTRY_COUNT = ENTRIES;\n    localparam [COUNT_W-32'd1:32'd0] LAST_SLOT = ENTRY_COUNT - ONE;\n\n    reg [WORD_W-32'd1:32'd0] bank_words [32'd0:ENTRIES-32'd1];\n    reg [COUNT_W-32'd1:32'd0] read_sel;\n    reg [COUNT_W-32'd1:32'd0] write_sel;\n    reg [COUNT_W-32'd1:32'd0] occupancy;\n    reg full;\n    reg window;\n    reg pv;\n\n    wire empty = !full && (read_sel == write_sel);\n    assign in_ready = !full;\n    assign out_valid = !empty;\n\n    wire push = in_valid && in_ready;\n    wire pop = out_valid && out_ready;\n\n    // Registered-select multiplexer over the retained return words.\n    // Its select code is captured only on the read-load strobe.\n    wire read_select_load = pop;\n    wire [COUNT_W-32'd1:32'd0] read_select_code =\n        (read_sel == LAST_SLOT) ? ZERO : (read_sel + ONE);\n    wire [COUNT_W-32'd1:32'd0] write_select_code =\n        (write_sel == LAST_SLOT) ? ZERO : (write_sel + ONE);\n    assign out_word = bank_words[read_sel];\n\n    // Q: first acceptance of a new nonempty interval.\n    // R: consumption of the final word without a replacement.\n    wire scope_open = push && !window;\n    wire scope_close = pop && !push && (occupancy == ONE);\n\n    integer slot;\n    initial begin\n        read_sel = ZERO;\n        write_sel = ZERO;\n        occupancy = ZERO;\n        full = 1'b0;\n        window = 1'b0;\n        pv = 1'b0;\n        for (slot = 32'd0; slot < ENTRIES; slot = slot + 32'd1)\n            bank_words[slot] = {WORD_W{1'b0}};\n    end\n\n    always @(posedge clk) begin\n        if (push) begin\n            bank_words[write_sel] <= in_word;\n            write_sel <= write_select_code;\n        end\n\n        if (read_select_load)\n            read_sel <= read_select_code;\n\n        if (push && !pop) begin\n            occupancy <= occupancy + ONE;\n            full <= (write_select_code == read_sel);\n        end else if (pop && !push) begin\n            occupancy <= occupancy - ONE;\n            full <= 1'b0;\n        end\n\n        if (scope_open)\n            window <= 1'b1;\n        else if (scope_close)\n            window <= 1'b0;\n\n        // Event-gated history validity preserves the all-state idle condition.\n        if (push || pop)\n            pv <= 1'b1;\n    end\n\n    // During each latched window, check the previous cycle's occupancy.\n    always @(posedge clk) begin\n        if (pv && window)\n            assert ($past(occupancy) <= ENTRY_COUNT);\n    end\nendmodule\n",
+   "top_module": "sdram_return_select_fifo"
+  }
+ ]
+}
