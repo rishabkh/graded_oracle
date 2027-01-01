@@ -1,0 +1,472 @@
+{
+ "row": {
+  "id": "2027-01-01_run6_d1_015",
+  "generation": 1,
+  "parent": "2027-01-01_run6_d0_026",
+  "parent2": null,
+  "source_extension_id": "2027-01-01_16h54m08s_t014",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "added": "A five-entry descriptor queue adds word and slot arrays, read and write pointers, and an occupancy counter.",
+  "content_hash": "5992ac6eb3ef31f1f8d3d620901563826db3bf717a20fc6a5559c8592612e1b4",
+  "top_module": "replicated_benchmark_sequencer",
+  "clock": "clk",
+  "antecedents": [
+   "scope_window"
+  ],
+  "sanity_covers": [
+   "scope_window && phase == PH_ARM",
+   "scope_window && start_event && seen_arm",
+   "scope_window && finish_valid && seen_arm && seen_start",
+   "!scope_window && seen_start",
+   "scope_window && phase == PH_ARM && alloc_ptr == 7'd2"
+  ],
+  "verilog": "module sequencer_pending_queue #(\n    parameter integer DEPTH = 5,\n    parameter integer WORD_W = 128,\n    parameter integer SLOT_W = 7,\n    parameter integer PTR_W = (DEPTH > 1) ? $clog2(DEPTH) : 1,\n    parameter integer COUNT_W = $clog2(DEPTH + 1)\n) (\n    input  wire                 clk,\n    input  wire                 i_ce,\n    input  wire                 in_valid,\n    output wire                 in_ready,\n    input  wire [WORD_W-1:0]    in_word,\n    input  wire [SLOT_W-1:0]    in_slot,\n    output wire                 out_valid,\n    input  wire                 out_ready,\n    output wire [WORD_W-1:0]    out_word,\n    output wire [SLOT_W-1:0]    out_slot,\n    output reg  [PTR_W-1:0]     rd_ptr,\n    output reg  [PTR_W-1:0]     wr_ptr,\n    output reg  [COUNT_W-1:0]   used\n);\n    localparam [PTR_W-1:0] LAST_ENTRY = PTR_W'(DEPTH - 1);\n    localparam [COUNT_W-1:0] CAPACITY = COUNT_W'(DEPTH);\n    reg [WORD_W-1:0] words [0:DEPTH-1];\n    reg [SLOT_W-1:0] slots [0:DEPTH-1];\n    wire push;\n    wire pop;\n    wire full;\n    wire empty;\n    assign full = (used == CAPACITY);\n    assign empty = (used == {COUNT_W{1'b0}});\n    assign out_valid = !empty;\n    assign out_word = words[rd_ptr];\n    assign out_slot = slots[rd_ptr];\n    assign pop = i_ce && out_valid && out_ready;\n    assign in_ready = i_ce && (!full || pop);\n    assign push = in_valid && in_ready;\n\n    integer init_slot;\n    initial begin\n        rd_ptr = {PTR_W{1'b0}};\n        wr_ptr = {PTR_W{1'b0}};\n        used = {COUNT_W{1'b0}};\n        for (init_slot = 0; init_slot < DEPTH; init_slot = init_slot + 1) begin\n            words[init_slot] = {WORD_W{1'b0}};\n            slots[init_slot] = {SLOT_W{1'b0}};\n        end\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            if (push) begin\n                words[wr_ptr] <= in_word;\n                slots[wr_ptr] <= in_slot;\n                if (wr_ptr == LAST_ENTRY)\n                    wr_ptr <= {PTR_W{1'b0}};\n                else\n                    wr_ptr <= wr_ptr + {{(PTR_W-1){1'b0}}, 1'b1};\n            end\n            if (pop) begin\n                if (rd_ptr == LAST_ENTRY)\n                    rd_ptr <= {PTR_W{1'b0}};\n                else\n                    rd_ptr <= rd_ptr + {{(PTR_W-1){1'b0}}, 1'b1};\n            end\n            case ({push, pop})\n                2'b10: used <= used + {{(COUNT_W-1){1'b0}}, 1'b1};\n                2'b01: used <= used - {{(COUNT_W-1){1'b0}}, 1'b1};\n                default: used <= used;\n            endcase\n        end\n    end\nendmodule\n\nmodule replicated_benchmark_sequencer #(\n    parameter integer DEPTH = 128,\n    parameter integer WORD_W = 128,\n    parameter integer ADDR_W = (DEPTH > 1) ? $clog2(DEPTH) : 1,\n    parameter integer QUEUE_DEPTH = 5,\n    parameter integer QUEUE_PTR_W = (QUEUE_DEPTH > 1) ? $clog2(QUEUE_DEPTH) : 1,\n    parameter integer QUEUE_COUNT_W = $clog2(QUEUE_DEPTH + 1)\n) (\n    input  wire                  clk,\n    input  wire                  i_ce,\n    input  wire                  job_valid,\n    output wire                  job_ready,\n    input  wire [WORD_W-1:0]     job_word,\n    output wire [ADDR_W-1:0]     job_slot,\n    output wire [QUEUE_COUNT_W-1:0] queued_jobs,\n\n    output wire                  arm_event,\n    output wire [WORD_W-1:0]     arm_word,\n    output wire                  start_event,\n    output wire [WORD_W-1:0]     start_word,\n    output wire                  finish_valid,\n    input  wire                  finish_ready,\n    output wire [WORD_W-1:0]     finish_word,\n\n    input  wire [ADDR_W-1:0]     probe_addr,\n    output wire                  probe_valid,\n    output wire [WORD_W-1:0]     probe_word\n);\n    localparam [1:0] PH_IDLE   = 2'b00;\n    localparam [1:0] PH_ARM    = 2'b01;\n    localparam [1:0] PH_START  = 2'b10;\n    localparam [1:0] PH_FINISH = 2'b11;\n    localparam [ADDR_W-1:0] LAST_SLOT = ADDR_W'(DEPTH - 1);\n\n    // Four physical copies provide independent observation ports.\n    // Every accepted descriptor is broadcast to every copy.\n    (* keep = 1, ram_style = \"block\" *)\n    reg [WORD_W-1:0] replica0 [0:DEPTH-1];\n    (* keep = 1, ram_style = \"block\" *)\n    reg [WORD_W-1:0] replica1 [0:DEPTH-1];\n    (* keep = 1, ram_style = \"block\" *)\n    reg [WORD_W-1:0] replica2 [0:DEPTH-1];\n    (* keep = 1, ram_style = \"block\" *)\n    reg [WORD_W-1:0] replica3 [0:DEPTH-1];\n\n    reg [DEPTH-1:0] entry_valid;\n    reg [ADDR_W-1:0] alloc_ptr;\n    reg [ADDR_W-1:0] active_slot;\n    reg [1:0] phase;\n\n    // Benchmark execution is serialized: at most one descriptor is live.\n    // Storage slots rotate rather than overwriting the live descriptor.\n    reg pending_count;\n    reg scope_window;\n    reg seen_arm;\n    reg seen_start;\n    reg [WORD_W-1:0] arm_ticket;\n    reg [WORD_W-1:0] start_ticket;\n\n    wire accept_job;\n    wire retire_job;\n    wire enqueue_job;\n    wire queue_valid;\n    wire [WORD_W-1:0] queue_word;\n    wire [ADDR_W-1:0] queue_slot;\n    wire [QUEUE_PTR_W-1:0] queue_rd_ptr;\n    wire [QUEUE_PTR_W-1:0] queue_wr_ptr;\n    wire [QUEUE_COUNT_W-1:0] queue_count;\n\n    sequencer_pending_queue #(\n        .DEPTH(QUEUE_DEPTH), .WORD_W(WORD_W), .SLOT_W(ADDR_W),\n        .PTR_W(QUEUE_PTR_W), .COUNT_W(QUEUE_COUNT_W)\n    ) pending_queue (\n        .clk(clk), .i_ce(i_ce),\n        .in_valid(job_valid), .in_ready(job_ready),\n        .in_word(job_word), .in_slot(alloc_ptr),\n        .out_valid(queue_valid), .out_ready(retire_job),\n        .out_word(queue_word), .out_slot(queue_slot),\n        .rd_ptr(queue_rd_ptr), .wr_ptr(queue_wr_ptr),\n        .used(queue_count)\n    );\n\n    assign job_slot = alloc_ptr;\n    assign queued_jobs = queue_count;\n    assign enqueue_job = job_valid && job_ready;\n    assign accept_job = i_ce && (phase == PH_IDLE) && !pending_count &&\n                        queue_valid && (queue_slot <= LAST_SLOT) &&\n                        !entry_valid[queue_slot];\n\n    assign arm_word = replica0[active_slot];\n    assign start_word = replica2[active_slot];\n    assign finish_word = replica3[active_slot];\n\n    assign arm_event = i_ce && (phase == PH_ARM) &&\n                       pending_count && entry_valid[active_slot];\n    assign start_event = i_ce && (phase == PH_START) &&\n                         pending_count && entry_valid[active_slot];\n    assign finish_valid = i_ce && (phase == PH_FINISH) &&\n                          pending_count && entry_valid[active_slot];\n    assign retire_job = finish_valid && finish_ready;\n\n    // Replica 1 serves an independently addressed, combinational probe port.\n    assign probe_valid = (probe_addr <= LAST_SLOT) && entry_valid[probe_addr];\n    assign probe_word = probe_valid ? replica1[probe_addr] : {WORD_W{1'b0}};\n\n    integer init_slot;\n    initial begin\n        entry_valid = {DEPTH{1'b0}};\n        alloc_ptr = {ADDR_W{1'b0}};\n        active_slot = {ADDR_W{1'b0}};\n        phase = PH_IDLE;\n        pending_count = 1'b0;\n        scope_window = 1'b0;\n        seen_arm = 1'b0;\n        seen_start = 1'b0;\n        arm_ticket = {WORD_W{1'b0}};\n        start_ticket = {WORD_W{1'b0}};\n        for (init_slot = 0; init_slot < DEPTH; init_slot = init_slot + 1) begin\n            replica0[init_slot] = {WORD_W{1'b0}};\n            replica1[init_slot] = {WORD_W{1'b0}};\n            replica2[init_slot] = {WORD_W{1'b0}};\n            replica3[init_slot] = {WORD_W{1'b0}};\n        end\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            if (enqueue_job) begin\n                if (alloc_ptr == LAST_SLOT)\n                    alloc_ptr <= {ADDR_W{1'b0}};\n                else\n                    alloc_ptr <= alloc_ptr + {{(ADDR_W-1){1'b0}}, 1'b1};\n            end\n            case (phase)\n                PH_IDLE: begin\n                    if (accept_job) begin\n                        replica0[queue_slot] <= queue_word;\n                        replica1[queue_slot] <= queue_word;\n                        entry_valid[queue_slot] <= 1'b1;\n                        active_slot <= queue_slot;\n                        pending_count <= 1'b1;\n                        phase <= PH_ARM;\n                        // Q: opening a fresh execution window.\n                        scope_window <= 1'b1;\n                        seen_arm <= 1'b0;\n                        seen_start <= 1'b0;\n                        arm_ticket <= {WORD_W{1'b0}};\n                        start_ticket <= {WORD_W{1'b0}};\n                    end\n                end\n                PH_ARM: begin\n                    if (arm_event) begin\n                        replica2[queue_slot] <= queue_word;\n                        replica3[queue_slot] <= queue_word;\n                        seen_arm <= 1'b1;\n                        arm_ticket <= arm_word;\n                    end\n                    phase <= PH_START;\n                end\n                PH_START: begin\n                    if (start_event) begin\n                        seen_start <= 1'b1;\n                        start_ticket <= start_word;\n                    end\n                    phase <= PH_FINISH;\n                end\n                PH_FINISH: begin\n                    // The result appears without waiting for finish_ready.\n                    // Its descriptor remains live until it is consumed.\n                    if (retire_job) begin\n                        entry_valid[active_slot] <= 1'b0;\n                        pending_count <= 1'b0;\n                        phase <= PH_IDLE;\n                        // R: closing this execution window.\n                        scope_window <= 1'b0;\n                    end\n                end\n            endcase\n        end\n    end\n\n    // Within each window, START requires a matching earlier ARM;\n    // FINISH requires matching earlier ARM and START observations.\n    assert property (\n        !scope_window ||\n        ((!start_event ||\n          (seen_arm && arm_ticket == start_word)) &&\n         (!finish_valid ||\n          (seen_arm && seen_start &&\n           arm_ticket == finish_word && start_ticket == finish_word)))\n    );\nendmodule",
+  "property": [
+   "!scope_window ||\n        ((!start_event ||\n          (seen_arm && arm_ticket == start_word)) &&\n         (!finish_valid ||\n          (seen_arm && seen_start &&\n           arm_ticket == finish_word && start_ticket == finish_word)))"
+  ],
+  "invariants": [
+   "replica0[active_slot] == replica1[active_slot]",
+   "phase == PH_ARM || replica1[active_slot] == replica2[active_slot]",
+   "phase == PH_ARM || replica2[active_slot] == replica3[active_slot]",
+   "(phase != PH_START && phase != PH_FINISH) || (seen_arm && arm_ticket == replica0[active_slot])",
+   "phase != PH_FINISH || (seen_start && start_ticket == replica2[active_slot])",
+   "scope_window == (phase != PH_IDLE)",
+   "phase == PH_IDLE || entry_valid[active_slot]",
+   "pending_count == (phase != PH_IDLE)",
+   "active_slot <= LAST_SLOT",
+   "alloc_ptr <= LAST_SLOT",
+   "queue_rd_ptr < QUEUE_DEPTH",
+   "queue_wr_ptr < QUEUE_DEPTH",
+   "queue_count <= QUEUE_DEPTH",
+   "queue_rd_ptr + queue_count == queue_wr_ptr + ((queue_wr_ptr < queue_rd_ptr || queue_count == QUEUE_DEPTH) ? QUEUE_DEPTH : 0)",
+   "phase == PH_IDLE || queue_count != 0",
+   "phase == PH_IDLE || queue_word == replica0[active_slot]",
+   "phase == PH_IDLE || queue_slot == active_slot"
+  ],
+  "metrics": {
+   "state_bits": 33855,
+   "coi_ratio": 0.177,
+   "pdr_wall_s": null,
+   "engine_alone": "not_tried",
+   "without_main_s": 901.9358372899997,
+   "clause_count": 17,
+   "invariant_templates": [
+    "id [ id ] == id [ id ]",
+    "id == id || id [ id ] == id [ id ]",
+    "id == id || id [ id ] == id [ id ]",
+    "( id != id && id != id ) || ( id && id == id [ id ] )",
+    "id != id || ( id && id == id [ id ] )",
+    "id == ( id != id )",
+    "id == id || id [ id ]",
+    "id == ( id != id )",
+    "id <= id",
+    "id <= id",
+    "id < id",
+    "id < id",
+    "id <= id",
+    "id + id == id + ( ( id < id || id == id ) ? id : N )",
+    "id == id || id != N",
+    "id == id || id == id [ id ]",
+    "id == id || id == id"
+   ]
+  }
+ },
+ "record": {
+  "extension_id": "2027-01-01_16h54m08s_t014",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "k": 1,
+  "parent_id": "2027-01-01_run6_d0_026",
+  "parent2_id": null,
+  "batch_task": 14,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "320d7cb037c3",
+  "usage": {
+   "input": 6799,
+   "output": 15580
+  },
+  "new_state": "A five-entry descriptor queue adds word and slot arrays, read and write pointers, and an occupancy counter. Admission captures job_word with alloc_ptr and advances alloc_ptr; dispatch takes active_slot and replicas 0/1 from the retained head, ARM writes replicas 2/3 from that same head, and retirement finally removes it. The queue exports its selected stored word and slot and its pointer/count registers to top-module wires. job_slot reports the admission tag, queued_jobs reports occupancy, and job_ready backpressures admission.",
+  "coupling": "While execution is active, the retained queue head must hold the active slot and its replica-0 descriptor, because that head supplies the deferred writes to replicas 2 and 3.",
+  "induction_gap": "Take phase=PH_ARM, scope_window=pending_count=1, active_slot=alloc_ptr=0, entry_valid[0]=1, seen_arm=seen_start=0, and both tickets zero. Set all four replicas at slot 0 to 128'd1. Let queue_rd_ptr=0, queue_wr_ptr=1, queue_count=1, queue_slot=0, and queue_word=128'd2. With i_ce=0 and job_valid=0 this unreachable state persists indefinitely, including twenty induction steps, while satisfying every parent invariant and the existing property. On an enabled ARM edge, arm_ticket captures 1 while replicas 2 and 3 receive 2. The following START cycle violates the existing property.",
+  "why_parent_insufficient": "All ten parent clauses hold in the stated starting state. They constrain the active replicas, execution observations, and existing pointers, but say nothing about the queued descriptor that now drives the ARM writes. Consequently they neither exclude the mismatching queue head nor preserve replica coherence across ARM.",
+  "patch": "+ module sequencer_pending_queue #(\n+     parameter integer DEPTH = 5,\n+     parameter integer WORD_W = 128,\n+     parameter integer SLOT_W = 7,\n+     parameter integer PTR_W = (DEPTH > 1) ? $clog2(DEPTH) : 1,\n+     parameter integer COUNT_W = $clog2(DEPTH + 1)\n+ ) (\n+     input  wire                 clk,\n+     input  wire                 i_ce,\n+     input  wire                 in_valid,\n+     output wire                 in_ready,\n+     input  wire [WORD_W-1:0]    in_word,\n+     input  wire [SLOT_W-1:0]    in_slot,\n+     output wire                 out_valid,\n+     input  wire                 out_ready,\n+     output wire [WORD_W-1:0]    out_word,\n+     output wire [SLOT_W-1:0]    out_slot,\n+     output reg  [PTR_W-1:0]     rd_ptr,\n+     output reg  [PTR_W-1:0]     wr_ptr,\n+     output reg  [COUNT_W-1:0]   used\n+ );\n+     localparam [PTR_W-1:0] LAST_ENTRY = PTR_W'(DEPTH - 1);\n+     localparam [COUNT_W-1:0] CAPACITY = COUNT_W'(DEPTH);\n+     reg [WORD_W-1:0] words [0:DEPTH-1];\n+     reg [SLOT_W-1:0] slots [0:DEPTH-1];\n+     wire push;\n+     wire pop;\n+     wire full;\n+     wire empty;\n+     assign full = (used == CAPACITY);\n+     assign empty = (used == {COUNT_W{1'b0}});\n+     assign out_valid = !empty;\n+     assign out_word = words[rd_ptr];\n+     assign out_slot = slots[rd_ptr];\n+     assign pop = i_ce && out_valid && out_ready;\n+     assign in_ready = i_ce && (!full || pop);\n+     assign push = in_valid && in_ready;\n+\n+     integer init_slot;\n+     initial begin\n+         rd_ptr = {PTR_W{1'b0}};\n+         wr_ptr = {PTR_W{1'b0}};\n+         used = {COUNT_W{1'b0}};\n+         for (init_slot = 0; init_slot < DEPTH; init_slot = init_slot + 1) begin\n+             words[init_slot] = {WORD_W{1'b0}};\n+             slots[init_slot] = {SLOT_W{1'b0}};\n+         end\n+     end\n+\n+     always @(posedge clk) begin\n+         if (i_ce) begin\n+             if (push) begin\n+                 words[wr_ptr] <= in_word;\n+                 slots[wr_ptr] <= in_slot;\n+                 if (wr_ptr == LAST_ENTRY)\n+                     wr_ptr <= {PTR_W{1'b0}};\n+                 else\n+                     wr_ptr <= wr_ptr + {{(PTR_W-1){1'b0}}, 1'b1};\n+             end\n+             if (pop) begin\n+                 if (rd_ptr == LAST_ENTRY)\n+                     rd_ptr <= {PTR_W{1'b0}};\n+                 else\n+                     rd_ptr <= rd_ptr + {{(PTR_W-1){1'b0}}, 1'b1};\n+             end\n+             case ({push, pop})\n+                 2'b10: used <= used + {{(COUNT_W-1){1'b0}}, 1'b1};\n+                 2'b01: used <= used - {{(COUNT_W-1){1'b0}}, 1'b1};\n+                 default: used <= used;\n+             endcase\n+         end\n+     end\n+ endmodule\n+\n@@ parameter integer WORD_W = 128, @@\n-     parameter integer ADDR_W = (DEPTH > 1) ? $clog2(DEPTH) : 1\n+     parameter integer ADDR_W = (DEPTH > 1) ? $clog2(DEPTH) : 1,\n+     parameter integer QUEUE_DEPTH = 5,\n+     parameter integer QUEUE_PTR_W = (QUEUE_DEPTH > 1) ? $clog2(QUEUE_DEPTH) : 1,\n+     parameter integer QUEUE_COUNT_W = $clog2(QUEUE_DEPTH + 1)\n@@ input  wire [WORD_W-1:0]     job_word, @@\n+     output wire [ADDR_W-1:0]     job_slot,\n+     output wire [QUEUE_COUNT_W-1:0] queued_jobs,\n@@ wire accept_job; @@\n=     wire retire_job;\n+     wire enqueue_job;\n+     wire queue_valid;\n+     wire [WORD_W-1:0] queue_word;\n+     wire [ADDR_W-1:0] queue_slot;\n+     wire [QUEUE_PTR_W-1:0] queue_rd_ptr;\n+     wire [QUEUE_PTR_W-1:0] queue_wr_ptr;\n+     wire [QUEUE_COUNT_W-1:0] queue_count;\n+\n+     sequencer_pending_queue #(\n+         .DEPTH(QUEUE_DEPTH), .WORD_W(WORD_W), .SLOT_W(ADDR_W),\n+         .PTR_W(QUEUE_PTR_W), .COUNT_W(QUEUE_COUNT_W)\n+     ) pending_queue (\n+         .clk(clk), .i_ce(i_ce),\n+         .in_valid(job_valid), .in_ready(job_ready),\n+         .in_word(job_word), .in_slot(alloc_ptr),\n+         .out_valid(queue_valid), .out_ready(retire_job),\n+         .out_word(queue_word), .out_slot(queue_slot),\n+         .rd_ptr(queue_rd_ptr), .wr_ptr(queue_wr_ptr),\n+         .used(queue_count)\n+     );\n-     assign job_ready = i_ce && (phase == PH_IDLE) &&\n-                        !pending_count && !entry_valid[alloc_ptr];\n-     assign accept_job = job_valid && job_ready;\n+     assign job_slot = alloc_ptr;\n+     assign queued_jobs = queue_count;\n+     assign enqueue_job = job_valid && job_ready;\n+     assign accept_job = i_ce && (phase == PH_IDLE) && !pending_count &&\n+                         queue_valid && (queue_slot <= LAST_SLOT) &&\n+                         !entry_valid[queue_slot];\n@@ always @(posedge clk) begin @@\n=         if (i_ce) begin\n+             if (enqueue_job) begin\n+                 if (alloc_ptr == LAST_SLOT)\n+                     alloc_ptr <= {ADDR_W{1'b0}};\n+                 else\n+                     alloc_ptr <= alloc_ptr + {{(ADDR_W-1){1'b0}}, 1'b1};\n+             end\n@@ if (accept_job) begin @@\n-                         replica0[alloc_ptr] <= job_word;\n-                         replica1[alloc_ptr] <= job_word;\n-                         replica2[alloc_ptr] <= job_word;\n-                         replica3[alloc_ptr] <= job_word;\n-                         entry_valid[alloc_ptr] <= 1'b1;\n-                         active_slot <= alloc_ptr;\n-                         if (alloc_ptr == LAST_SLOT)\n-                             alloc_ptr <= {ADDR_W{1'b0}};\n-                         else\n-                             alloc_ptr <= alloc_ptr + {{(ADDR_W-1){1'b0}}, 1'b1};\n+                         replica0[queue_slot] <= queue_word;\n+                         replica1[queue_slot] <= queue_word;\n+                         entry_valid[queue_slot] <= 1'b1;\n+                         active_slot <= queue_slot;\n@@ PH_ARM: begin @@\n=                     if (arm_event) begin\n+                         replica2[queue_slot] <= queue_word;\n+                         replica3[queue_slot] <= queue_word;",
+  "dispositions": [
+   {
+    "reason": "The first two replicas are still written together when execution begins.",
+    "status": "kept",
+    "clause": "replica0[active_slot] == replica1[active_slot]",
+    "replaced_by": []
+   },
+   {
+    "reason": "Replica 2 is now loaded during ARM rather than when the descriptor becomes active.",
+    "status": "superseded",
+    "clause": "replica1[active_slot] == replica2[active_slot]",
+    "replaced_by": [
+     "phase == PH_ARM || replica1[active_slot] == replica2[active_slot]"
+    ]
+   },
+   {
+    "reason": "A newly selected slot may contain unrelated old values until ARM writes replicas 2 and 3 together.",
+    "status": "superseded",
+    "clause": "replica2[active_slot] == replica3[active_slot]",
+    "replaced_by": [
+     "phase == PH_ARM || replica2[active_slot] == replica3[active_slot]"
+    ]
+   },
+   {
+    "reason": "ARM still captures replica 0 before START.",
+    "status": "kept",
+    "clause": "(phase != PH_START && phase != PH_FINISH) || (seen_arm && arm_ticket == replica0[active_slot])",
+    "replaced_by": []
+   },
+   {
+    "reason": "START still captures replica 2 before FINISH.",
+    "status": "kept",
+    "clause": "phase != PH_FINISH || (seen_start && start_ticket == replica2[active_slot])",
+    "replaced_by": []
+   },
+   {
+    "reason": "Execution-window opening and closing are unchanged.",
+    "status": "kept",
+    "clause": "scope_window == (phase != PH_IDLE)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Dispatch marks the selected slot valid and retirement clears it.",
+    "status": "kept",
+    "clause": "phase == PH_IDLE || entry_valid[active_slot]",
+    "replaced_by": []
+   },
+   {
+    "reason": "The execution engine remains serialized.",
+    "status": "kept",
+    "clause": "pending_count == (phase != PH_IDLE)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Dispatch checks the queued slot before selecting it.",
+    "status": "kept",
+    "clause": "active_slot <= LAST_SLOT",
+    "replaced_by": []
+   },
+   {
+    "reason": "Admission advances the allocation pointer with the existing wrap rule.",
+    "status": "kept",
+    "clause": "alloc_ptr <= LAST_SLOT",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "retire_job",
+    "held": "queue_count",
+    "inputs": [
+     {
+      "offer": "i_ce && job_valid",
+      "ready": "job_ready"
+     }
+    ],
+    "flush": "",
+    "name": "queued and executing descriptors"
+   }
+  ],
+  "invariants": [
+   "replica0[active_slot] == replica1[active_slot]",
+   "phase == PH_ARM || replica1[active_slot] == replica2[active_slot]",
+   "phase == PH_ARM || replica2[active_slot] == replica3[active_slot]",
+   "(phase != PH_START && phase != PH_FINISH) || (seen_arm && arm_ticket == replica0[active_slot])",
+   "phase != PH_FINISH || (seen_start && start_ticket == replica2[active_slot])",
+   "scope_window == (phase != PH_IDLE)",
+   "phase == PH_IDLE || entry_valid[active_slot]",
+   "pending_count == (phase != PH_IDLE)",
+   "active_slot <= LAST_SLOT",
+   "alloc_ptr <= LAST_SLOT",
+   "queue_rd_ptr < QUEUE_DEPTH",
+   "queue_wr_ptr < QUEUE_DEPTH",
+   "queue_count <= QUEUE_DEPTH",
+   "queue_rd_ptr + queue_count == queue_wr_ptr + ((queue_wr_ptr < queue_rd_ptr || queue_count == QUEUE_DEPTH) ? QUEUE_DEPTH : 0)",
+   "phase == PH_IDLE || queue_count != 0",
+   "phase == PH_IDLE || queue_word == replica0[active_slot]",
+   "phase == PH_IDLE || queue_slot == active_slot"
+  ],
+  "child_verilog": "module sequencer_pending_queue #(\n    parameter integer DEPTH = 5,\n    parameter integer WORD_W = 128,\n    parameter integer SLOT_W = 7,\n    parameter integer PTR_W = (DEPTH > 1) ? $clog2(DEPTH) : 1,\n    parameter integer COUNT_W = $clog2(DEPTH + 1)\n) (\n    input  wire                 clk,\n    input  wire                 i_ce,\n    input  wire                 in_valid,\n    output wire                 in_ready,\n    input  wire [WORD_W-1:0]    in_word,\n    input  wire [SLOT_W-1:0]    in_slot,\n    output wire                 out_valid,\n    input  wire                 out_ready,\n    output wire [WORD_W-1:0]    out_word,\n    output wire [SLOT_W-1:0]    out_slot,\n    output reg  [PTR_W-1:0]     rd_ptr,\n    output reg  [PTR_W-1:0]     wr_ptr,\n    output reg  [COUNT_W-1:0]   used\n);\n    localparam [PTR_W-1:0] LAST_ENTRY = PTR_W'(DEPTH - 1);\n    localparam [COUNT_W-1:0] CAPACITY = COUNT_W'(DEPTH);\n    reg [WORD_W-1:0] words [0:DEPTH-1];\n    reg [SLOT_W-1:0] slots [0:DEPTH-1];\n    wire push;\n    wire pop;\n    wire full;\n    wire empty;\n    assign full = (used == CAPACITY);\n    assign empty = (used == {COUNT_W{1'b0}});\n    assign out_valid = !empty;\n    assign out_word = words[rd_ptr];\n    assign out_slot = slots[rd_ptr];\n    assign pop = i_ce && out_valid && out_ready;\n    assign in_ready = i_ce && (!full || pop);\n    assign push = in_valid && in_ready;\n\n    integer init_slot;\n    initial begin\n        rd_ptr = {PTR_W{1'b0}};\n        wr_ptr = {PTR_W{1'b0}};\n        used = {COUNT_W{1'b0}};\n        for (init_slot = 0; init_slot < DEPTH; init_slot = init_slot + 1) begin\n            words[init_slot] = {WORD_W{1'b0}};\n            slots[init_slot] = {SLOT_W{1'b0}};\n        end\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            if (push) begin\n                words[wr_ptr] <= in_word;\n                slots[wr_ptr] <= in_slot;\n                if (wr_ptr == LAST_ENTRY)\n                    wr_ptr <= {PTR_W{1'b0}};\n                else\n                    wr_ptr <= wr_ptr + {{(PTR_W-1){1'b0}}, 1'b1};\n            end\n            if (pop) begin\n                if (rd_ptr == LAST_ENTRY)\n                    rd_ptr <= {PTR_W{1'b0}};\n                else\n                    rd_ptr <= rd_ptr + {{(PTR_W-1){1'b0}}, 1'b1};\n            end\n            case ({push, pop})\n                2'b10: used <= used + {{(COUNT_W-1){1'b0}}, 1'b1};\n                2'b01: used <= used - {{(COUNT_W-1){1'b0}}, 1'b1};\n                default: used <= used;\n            endcase\n        end\n    end\nendmodule\n\nmodule replicated_benchmark_sequencer #(\n    parameter integer DEPTH = 128,\n    parameter integer WORD_W = 128,\n    parameter integer ADDR_W = (DEPTH > 1) ? $clog2(DEPTH) : 1,\n    parameter integer QUEUE_DEPTH = 5,\n    parameter integer QUEUE_PTR_W = (QUEUE_DEPTH > 1) ? $clog2(QUEUE_DEPTH) : 1,\n    parameter integer QUEUE_COUNT_W = $clog2(QUEUE_DEPTH + 1)\n) (\n    input  wire                  clk,\n    input  wire                  i_ce,\n    input  wire                  job_valid,\n    output wire                  job_ready,\n    input  wire [WORD_W-1:0]     job_word,\n    output wire [ADDR_W-1:0]     job_slot,\n    output wire [QUEUE_COUNT_W-1:0] queued_jobs,\n\n    output wire                  arm_event,\n    output wire [WORD_W-1:0]     arm_word,\n    output wire                  start_event,\n    output wire [WORD_W-1:0]     start_word,\n    output wire                  finish_valid,\n    input  wire                  finish_ready,\n    output wire [WORD_W-1:0]     finish_word,\n\n    input  wire [ADDR_W-1:0]     probe_addr,\n    output wire                  probe_valid,\n    output wire [WORD_W-1:0]     probe_word\n);\n    localparam [1:0] PH_IDLE   = 2'b00;\n    localparam [1:0] PH_ARM    = 2'b01;\n    localparam [1:0] PH_START  = 2'b10;\n    localparam [1:0] PH_FINISH = 2'b11;\n    localparam [ADDR_W-1:0] LAST_SLOT = ADDR_W'(DEPTH - 1);\n\n    // Four physical copies provide independent observation ports.\n    // Every accepted descriptor is broadcast to every copy.\n    (* keep = 1, ram_style = \"block\" *)\n    reg [WORD_W-1:0] replica0 [0:DEPTH-1];\n    (* keep = 1, ram_style = \"block\" *)\n    reg [WORD_W-1:0] replica1 [0:DEPTH-1];\n    (* keep = 1, ram_style = \"block\" *)\n    reg [WORD_W-1:0] replica2 [0:DEPTH-1];\n    (* keep = 1, ram_style = \"block\" *)\n    reg [WORD_W-1:0] replica3 [0:DEPTH-1];\n\n    reg [DEPTH-1:0] entry_valid;\n    reg [ADDR_W-1:0] alloc_ptr;\n    reg [ADDR_W-1:0] active_slot;\n    reg [1:0] phase;\n\n    // Benchmark execution is serialized: at most one descriptor is live.\n    // Storage slots rotate rather than overwriting the live descriptor.\n    reg pending_count;\n    reg scope_window;\n    reg seen_arm;\n    reg seen_start;\n    reg [WORD_W-1:0] arm_ticket;\n    reg [WORD_W-1:0] start_ticket;\n\n    wire accept_job;\n    wire retire_job;\n    wire enqueue_job;\n    wire queue_valid;\n    wire [WORD_W-1:0] queue_word;\n    wire [ADDR_W-1:0] queue_slot;\n    wire [QUEUE_PTR_W-1:0] queue_rd_ptr;\n    wire [QUEUE_PTR_W-1:0] queue_wr_ptr;\n    wire [QUEUE_COUNT_W-1:0] queue_count;\n\n    sequencer_pending_queue #(\n        .DEPTH(QUEUE_DEPTH), .WORD_W(WORD_W), .SLOT_W(ADDR_W),\n        .PTR_W(QUEUE_PTR_W), .COUNT_W(QUEUE_COUNT_W)\n    ) pending_queue (\n        .clk(clk), .i_ce(i_ce),\n        .in_valid(job_valid), .in_ready(job_ready),\n        .in_word(job_word), .in_slot(alloc_ptr),\n        .out_valid(queue_valid), .out_ready(retire_job),\n        .out_word(queue_word), .out_slot(queue_slot),\n        .rd_ptr(queue_rd_ptr), .wr_ptr(queue_wr_ptr),\n        .used(queue_count)\n    );\n\n    assign job_slot = alloc_ptr;\n    assign queued_jobs = queue_count;\n    assign enqueue_job = job_valid && job_ready;\n    assign accept_job = i_ce && (phase == PH_IDLE) && !pending_count &&\n                        queue_valid && (queue_slot <= LAST_SLOT) &&\n                        !entry_valid[queue_slot];\n\n    assign arm_word = replica0[active_slot];\n    assign start_word = replica2[active_slot];\n    assign finish_word = replica3[active_slot];\n\n    assign arm_event = i_ce && (phase == PH_ARM) &&\n                       pending_count && entry_valid[active_slot];\n    assign start_event = i_ce && (phase == PH_START) &&\n                         pending_count && entry_valid[active_slot];\n    assign finish_valid = i_ce && (phase == PH_FINISH) &&\n                          pending_count && entry_valid[active_slot];\n    assign retire_job = finish_valid && finish_ready;\n\n    // Replica 1 serves an independently addressed, combinational probe port.\n    assign probe_valid = (probe_addr <= LAST_SLOT) && entry_valid[probe_addr];\n    assign probe_word = probe_valid ? replica1[probe_addr] : {WORD_W{1'b0}};\n\n    integer init_slot;\n    initial begin\n        entry_valid = {DEPTH{1'b0}};\n        alloc_ptr = {ADDR_W{1'b0}};\n        active_slot = {ADDR_W{1'b0}};\n        phase = PH_IDLE;\n        pending_count = 1'b0;\n        scope_window = 1'b0;\n        seen_arm = 1'b0;\n        seen_start = 1'b0;\n        arm_ticket = {WORD_W{1'b0}};\n        start_ticket = {WORD_W{1'b0}};\n        for (init_slot = 0; init_slot < DEPTH; init_slot = init_slot + 1) begin\n            replica0[init_slot] = {WORD_W{1'b0}};\n            replica1[init_slot] = {WORD_W{1'b0}};\n            replica2[init_slot] = {WORD_W{1'b0}};\n            replica3[init_slot] = {WORD_W{1'b0}};\n        end\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            if (enqueue_job) begin\n                if (alloc_ptr == LAST_SLOT)\n                    alloc_ptr <= {ADDR_W{1'b0}};\n                else\n                    alloc_ptr <= alloc_ptr + {{(ADDR_W-1){1'b0}}, 1'b1};\n            end\n            case (phase)\n                PH_IDLE: begin\n                    if (accept_job) begin\n                        replica0[queue_slot] <= queue_word;\n                        replica1[queue_slot] <= queue_word;\n                        entry_valid[queue_slot] <= 1'b1;\n                        active_slot <= queue_slot;\n                        pending_count <= 1'b1;\n                        phase <= PH_ARM;\n                        // Q: opening a fresh execution window.\n                        scope_window <= 1'b1;\n                        seen_arm <= 1'b0;\n                        seen_start <= 1'b0;\n                        arm_ticket <= {WORD_W{1'b0}};\n                        start_ticket <= {WORD_W{1'b0}};\n                    end\n                end\n                PH_ARM: begin\n                    if (arm_event) begin\n                        replica2[queue_slot] <= queue_word;\n                        replica3[queue_slot] <= queue_word;\n                        seen_arm <= 1'b1;\n                        arm_ticket <= arm_word;\n                    end\n                    phase <= PH_START;\n                end\n                PH_START: begin\n                    if (start_event) begin\n                        seen_start <= 1'b1;\n                        start_ticket <= start_word;\n                    end\n                    phase <= PH_FINISH;\n                end\n                PH_FINISH: begin\n                    // The result appears without waiting for finish_ready.\n                    // Its descriptor remains live until it is consumed.\n                    if (retire_job) begin\n                        entry_valid[active_slot] <= 1'b0;\n                        pending_count <= 1'b0;\n                        phase <= PH_IDLE;\n                        // R: closing this execution window.\n                        scope_window <= 1'b0;\n                    end\n                end\n            endcase\n        end\n    end\n\n    // Within each window, START requires a matching earlier ARM;\n    // FINISH requires matching earlier ARM and START observations.\n    assert property (\n        !scope_window ||\n        ((!start_event ||\n          (seen_arm && arm_ticket == start_word)) &&\n         (!finish_valid ||\n          (seen_arm && seen_start &&\n           arm_ticket == finish_word && start_ticket == finish_word)))\n    );\nendmodule",
+  "new_inputs": [],
+  "parent_state_bits": 16787,
+  "child_state_bits": 33855,
+  "state_grew": true,
+  "new_identifiers": [
+   "CAPACITY",
+   "COUNT_W",
+   "LAST_ENTRY",
+   "PTR_W",
+   "QUEUE_COUNT_W",
+   "QUEUE_DEPTH",
+   "QUEUE_PTR_W",
+   "SLOT_W",
+   "empty",
+   "enqueue_job",
+   "full",
+   "in_ready",
+   "in_slot",
+   "in_valid",
+   "in_word",
+   "job_slot",
+   "out_ready",
+   "out_slot",
+   "out_valid",
+   "out_word",
+   "pending_queue",
+   "pop",
+   "push",
+   "queue_count",
+   "queue_rd_ptr",
+   "queue_slot",
+   "queue_valid",
+   "queue_word",
+   "queue_wr_ptr",
+   "queued_jobs",
+   "rd_ptr",
+   "sequencer_pending_queue",
+   "slots",
+   "used",
+   "words",
+   "wr_ptr"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2027-01-01_16h54m08s_t014_d0_026_a390b6",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 2.8,
+   "reset": null,
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h54m08s_t014_d0_026_a390b6/nothing_lost/nothing_lost_bmc_4a229240/job"
+  },
+  "freeze_check": {
+   "result": "moves",
+   "moved": 205,
+   "still": 1,
+   "last_move": 1998,
+   "quiet": {
+    "bursts": [
+     1,
+     2,
+     4
+    ],
+    "stuck": false
+   },
+   "channels": [
+    {
+     "name": "finish",
+     "valid": "finish_valid",
+     "ready": "finish_ready",
+     "side": "out"
+    },
+    {
+     "name": "job",
+     "valid": "job_valid",
+     "ready": "job_ready",
+     "side": "in"
+    }
+   ]
+  },
+  "grade_wall_s": 1403.46,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 497.59761407099995,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h54m08s_t014_d0_026_a390b6/recheck/with/replicated_benchmark_sequencer_prove_6ca50f53/job",
+      "log_excerpt": "SBY 17:11:42 [job] engine_0.basecase: ##   0:00:12  Checking assertions in step 5..\nSBY 17:11:53 [job] engine_0.basecase: ##   0:00:23  Checking assumptions in step 6..\nSBY 17:11:53 [job] engine_0.basecase: ##   0:00:23  Checking assertions in step 6..\nSBY 17:12:04 [job] engine_0.basecase: ##   0:00:34  Checking assumptions in step 7..\nSBY 17:12:04 [job] engine_0.basecase: ##   0:00:35  Checking assertions in step 7..\nSBY 17:12:17 [job] engine_0.basecase: ##   0:00:48  Checking assumptions in step 8..\nSBY 17:12:18 [job] engine_0.basecase: ##   0:00:48  Checking assertions in step 8..\nSBY 17:12:42 [job] engine_0.basecase: ##   0:01:12  Checking assumptions in step 9..\nSBY 17:12:44 [job] engine_0.basecase: ##   0:01:14  Checking assertions in step 9..\nSBY 17:13:07 [job] engine_0.basecase: ##   0:01:37  Checking assumptions in step 10..\nSBY 17:13:25 [job] engine_0.basecase: ##   0:01:55  Checking assertions in step 10..\nSBY 17:13:35 [job] engine_0.basecase: ##   0:02:06  Checking assumptions in step 11..\nSBY 17:13:50 [job] engine_0.basecase: ##   0:02:21  Checking assertions in step 11..\nSBY 17:14:02 [job] engine_0.basecase: ##   0:02:32  Checking assumptions in step 12..\nSBY 17:14:25 [job] engine_0.basecase: ##   0:02:55  Checking assertions in step 12..\nSBY 17:14:32 [job] engine_0.basecase: ##   0:03:02  Checking assumptions in step 13..\nSBY 17:14:44 [job] engine_0.basecase: ##   0:03:15  Checking assertions in step 13..\nSBY 17:15:17 [job] engine_0.basecase: ##   0:03:47  Checking assumptions in step 14..\nSBY 17:15:24 [job] engine_0.basecase: ##   0:03:54  Checking assertions in step 14..\nSBY 17:15:50 [job] engine_0.basecase: ##   0:04:21  Checking assumptions in step 15..\nSBY 17:16:11 [job] engine_0.basecase: ##   0:04:41  Checking assertions in step 15..\nSBY 17:16:33 [job] engine_0.basecase: ##   0:05:03  Checking assumptions in step 16..\nSBY 17:16:44 [job] engine_0.basecase: ##   0:05:14  Checking assertions in step 16..\nSBY 17:16:49 [job] engine_0.basecase: ##   0:05:20  Checking assumptions in step 17..\nSBY 17:17:49 [job] engine_0.basecase: ##   0:06:20  waiting for solver (1 minute)\nSBY 17:18:06 [job] engine_0.basecase: ##   0:06:36  Checking assertions in step 17..\nSBY 17:18:11 [job] engine_0.basecase: ##   0:06:41  Checking assumptions in step 18..\nSBY 17:18:28 [job] engine_0.basecase: ##   0:06:58  Checking assertions in step 18..\nSBY 17:18:49 [job] engine_0.basecase: ##   0:07:19  Checking assumptions in step 19..\nSBY 17:19:36 [job] engine_0.basecase: ##   0:08:06  Checking assertions in step 19..\nSBY 17:19:46 [job] engine_0.basecase: ##   0:08:16  Status: passed\nSBY 17:19:46 [job] engine_0.basecase: finished (returncode=0)\nSBY 17:19:46 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 17:19:46 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:08:17 (497)\nSBY 17:19:46 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:07:34 (454)\nSBY 17:19:46 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 17:19:46 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 17:19:46 [job] summary: engine_0 did not produce any traces\nSBY 17:19:46 [job] summary: successful proof by k-induction.\nSBY 17:19:46 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h54m08s_t014_d0_026_a390b6/recheck/with/replicated_benchmark_sequencer_prove_6ca50f53/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 2.212815519999822,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h54m08s_t014_d0_026_a390b6/recheck/with/replicated_benchmark_sequencer_cover_8b91e1cf/job",
+      "log_excerpt": "SBY 17:19:49 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY 17:19:49 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY 17:19:49 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY 17:19:49 [job] engine_0: ##   0:00:00  Reached cover statement in step 4 at replicated_benchmark_sequencer: replicated_benchmark_sequencer.sv:290.5-290.52 (_witness_.check_cover_replicated_benchmark_sequencer_sv_290_727)\nSBY 17:19:49 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY 17:19:49 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY 17:19:49 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY 17:19:49 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY 17:19:49 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY 17:19:49 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY 17:19:49 [job] engine_0: ##   0:00:00  Reached cover statement in step 5 at replicated_benchmark_sequencer: replicated_benchmark_sequencer.sv:291.5-291.67 (_witness_.check_cover_replicated_benchmark_sequencer_sv_291_730)\nSBY 17:19:49 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace3.vcd\nSBY 17:19:49 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace3_tb.v\nSBY 17:19:49 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace3.smtc\nSBY 17:19:49 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace3.yw\nSBY 17:19:49 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY 17:19:49 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY 17:19:49 [job] engine_0: ##   0:00:00  Reached cover statement in step 6 at replicated_benchmark_sequencer: replicated_benchmark_sequencer.sv:292.5-292.40 (_witness_.check_cover_replicated_benchmark_sequencer_sv_292_734)\nSBY 17:19:49 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace4.vcd\nSBY 17:19:49 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace4_tb.v\nSBY 17:19:49 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace4.smtc\nSBY 17:19:49 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace4.yw\nSBY 17:19:49 [job] engine_0: ##   0:00:00  Status: passed\nSBY 17:19:49 [job] engine_0: finished (returncode=0)\nSBY 17:19:49 [job] engine_0: Status returned by engine: pass\nSBY 17:19:49 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:02 (2)\nSBY 17:19:49 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 17:19:49 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY 17:19:49 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 17:19:49 [job] summary:   reached cover statement replicated_benchmark_sequencer._witness_.check_cover_replicated_benchmark_sequencer_sv_288_723 at replicated_benchmark_sequencer.sv:288.5-288.25 step 3\nSBY 17:19:49 [job] summary:   reached cover statement replicated_benchmark_sequencer._witness_.check_cover_replicated_benchmark_sequencer_sv_289_724 at replicated_benchmark_sequencer.sv:289.5-289.44 step 3\nSBY 17:19:49 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 17:19:49 [job] summary:   reached cover statement replicated_benchmark_sequencer._witness_.check_cover_replicated_benchmark_sequencer_sv_293_737 at replicated_benchmark_sequencer.sv:293.5-293.65 step 3\nSBY 17:19:49 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY 17:19:49 [job] summary:   reached cover statement replicated_benchmark_sequencer._witness_.check_cover_replicated_benchmark_sequencer_sv_290_727 at replicated_benchmark_sequencer.sv:290.5-290.52 step 4\nSBY 17:19:49 [job] summary: cover trace: job/engine_0/trace3.vcd\nSBY 17:19:49 [job] summary:   reached cover statement replicated_benchmark_sequencer._witness_.check_cover_replicated_benchmark_sequencer_sv_291_730 at replicated_benchmark_sequencer.sv:291.5-291.67 step 5\nSBY 17:19:49 [job] summary: cover trace: job/engine_0/trace4.vcd\nSBY 17:19:49 [job] summary:   reached cover statement replicated_benchmark_sequencer._witness_.check_cover_replicated_benchmark_sequencer_sv_292_734 at replicated_benchmark_sequencer.sv:292.5-292.40 step 6\nSBY 17:19:49 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h54m08s_t014_d0_026_a390b6/recheck/with/replicated_benchmark_sequencer_cover_8b91e1cf/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h54m08s_t014_d0_026_a390b6/recheck/with/replicated_benchmark_sequencer_cover_8b91e1cf/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h54m08s_t014_d0_026_a390b6/recheck/with/replicated_benchmark_sequencer_cover_8b91e1cf/job/engine_0/trace2.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h54m08s_t014_d0_026_a390b6/recheck/with/replicated_benchmark_sequencer_cover_8b91e1cf/job/engine_0/trace3.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h54m08s_t014_d0_026_a390b6/recheck/with/replicated_benchmark_sequencer_cover_8b91e1cf/job/engine_0/trace4.vcd"
+      ],
+      "reached_covers": [
+       "scope_window",
+       "scope_window && phase == PH_ARM",
+       "scope_window && start_event && seen_arm",
+       "scope_window && finish_valid && seen_arm && seen_start",
+       "!scope_window && seen_start",
+       "scope_window && phase == PH_ARM && alloc_ptr == 7'd2"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    accept_job = 0\n    active_slot = 7'h00\n    alloc_ptr = 7'h00\n    arm_event = 0\n    arm_word = 128'h00000000000000000000000000000000\n    clk = 1\n    enqueue_job = 1\n    entry_valid = 128'h00000000000000000000000000000000\n    finish_ready = 0\n    finish_valid = 0\n    finish_word = 128'h00000000000000000000000000000000\n    i_ce = 1\n    init_slot = 32'h00000080\n    job_ready = 1\n    job_slot = 7'h00\n    job_valid = 1\n    job_word = 128'h00000000000000000000000000000000\n    pending_count = 0\n    clk = 1\n    empty = 1\n    full = 0\n    i_ce = 1\n    in_ready = 1\n    in_slot = 7'h00\n    in_valid = 1\n    in_word = 128'h00000000000000000000000000000000\n    init_slot = 32'h00000005\n    out_ready = 0\n    out_slot = 7'h00\n    out_valid = 0\n    out_word = 128'h00000000000000000000000000000000\n    pop = 0\n    push = 1\n    rd_ptr = 3'h0\n    slots<0> = 7'h00\n    used = 3'h0\n    words<0> = 128'h00000000000000000000000000000000\n    wr_ptr = 3'h0\n    phase = 2'h0\n    probe_addr = 7'h00\n    probe_valid = 0\n    probe_word = 128'h00000000000000000000000000000000\n    queue_count = 3'h0\n    queue_rd_ptr = 3'h0\n    queue_slot = 7'h00\n    queue_valid = 0\n    queue_word = 128'h00000000000000000000000000000000\n    queue_wr_ptr = 3'h0\n    queued_jobs = 3'h0\n    replica0<00> = 128'h00000000000000000000000000000000\n    replica1<00> = 128'h00000000000000000000000000000000\n    replica2<00> = 128'h00000000000000000000000000000000\n    replica3<00> = 128'h00000000000000000000000000000000\n    retire_job = 0\n    scope_window = 0\n    seen_arm = 0\n    seen_start = 0\n    start_event = 0\n    start_word = 128'h00000000000000000000000000000000\n  At cover reached (step 4):\n    accept_job = 0\n    active_slot = 7'h00\n    alloc_ptr = 7'h01\n    arm_event = 0\n    arm_word = 128'h00000000000000000000000000000000\n    clk = 1\n    enqueue_job = 0\n    entry_valid = 128'h00000000000000000000000000000001\n    finish_ready = 0\n    finish_valid = 0\n    finish_word = 128'h00000000000000000000000000000000\n    i_ce = 0\n    init_slot = 32'h00000080\n    job_ready = 0\n    job_slot = 7'h01\n    job_valid = 0\n    job_word = 128'h00000000000000000000000000000000\n    pending_count = 1\n    clk = 1\n    empty = 0\n    full = 0\n    i_ce = 0\n    in_ready = 0\n    in_slot = 7'h01\n    in_valid = 0\n    in_word = 128'h00000000000000000000000000000000\n    init_slot = 32'h00000005\n    out_ready = 0\n    out_slot = 7'h00\n    out_valid = 1\n    out_word = 128'h00000000000000000000000000000000\n    pop = 0\n    push = 0\n    rd_ptr = 3'h0\n    slots<0> = 7'h00\n    used = 3'h1\n    words<0> = 128'h00000000000000000000000000000000\n    wr_ptr = 3'h1\n    phase = 2'h1\n    probe_addr = 7'h00\n    probe_valid = 1\n    probe_word = 128'h00000000000000000000000000000000\n    queue_count = 3'h1\n    queue_rd_ptr = 3'h0\n    queue_slot = 7'h00\n    queue_valid = 1\n    queue_word = 128'h00000000000000000000000000000000\n    queue_wr_ptr = 3'h1\n    queued_jobs = 3'h1\n    replica0<00> = 128'h00000000000000000000000000000000\n    replica1<00> = 128'h00000000000000000000000000000000\n    replica2<00> = 128'h00000000000000000000000000000000\n    replica3<00> = 128'h00000000000000000000000000000000\n    retire_job = 0\n    scope_window = 1\n    seen_arm = 0\n    seen_start = 0\n    start_event = 0\n    start_word = 128'h00000000000000000000000000000000",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h54m08s_t014_d0_026_a390b6/recheck/with/replicated_benchmark_sequencer_cover_8b91e1cf/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 1,
+    "reason": "prove run hit sby timeout (900s)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 901.9358372899997,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h54m08s_t014_d0_026_a390b6/recheck/without/replicated_benchmark_sequencer_prove_adc592de/job",
+      "log_excerpt": "SBY 17:19:53 [job] engine_0.induction: ##   0:00:02  Trying induction in step 4..\nSBY 17:19:53 [job] engine_0.induction: ##   0:00:02  Trying induction in step 3..\nSBY 17:19:53 [job] engine_0.induction: ##   0:00:02  Trying induction in step 2..\nSBY 17:19:54 [job] engine_0.induction: ##   0:00:02  Trying induction in step 1..\nSBY 17:19:54 [job] engine_0.induction: ##   0:00:03  Trying induction in step 0..\nSBY 17:19:54 [job] engine_0.induction: ##   0:00:03  Temporal induction failed!\nSBY 17:19:54 [job] engine_0.induction: ##   0:00:03  Assert failed in replicated_benchmark_sequencer: replicated_benchmark_sequencer.sv:254.8-265.6 (_witness_.check_assert_replicated_benchmark_sequencer_sv_254_635)\nSBY 17:19:54 [job] engine_0.induction: ##   0:00:03  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 17:19:54 [job] engine_0.induction: ##   0:00:03  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 17:19:54 [job] engine_0.induction: ##   0:00:03  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 17:19:55 [job] engine_0.induction: ##   0:00:03  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 17:19:55 [job] engine_0.induction: ##   0:00:03  Status: failed\nSBY 17:19:55 [job] engine_0.induction: finished (returncode=1)\nSBY 17:19:55 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 17:19:55 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 5..\nSBY 17:19:56 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 5..\nSBY 17:20:01 [job] engine_0.basecase: ##   0:00:09  Checking assumptions in step 6..\nSBY 17:20:04 [job] engine_0.basecase: ##   0:00:12  Checking assertions in step 6..\nSBY 17:20:29 [job] engine_0.basecase: ##   0:00:38  Checking assumptions in step 7..\nSBY 17:20:30 [job] engine_0.basecase: ##   0:00:39  Checking assertions in step 7..\nSBY 17:21:28 [job] engine_0.basecase: ##   0:01:37  Checking assumptions in step 8..\nSBY 17:21:33 [job] engine_0.basecase: ##   0:01:41  Checking assertions in step 8..\nSBY 17:22:33 [job] engine_0.basecase: ##   0:02:41  waiting for solver (1 minute)\nSBY 17:23:11 [job] engine_0.basecase: ##   0:03:19  Checking assumptions in step 9..\nSBY 17:23:11 [job] engine_0.basecase: ##   0:03:20  Checking assertions in step 9..\nSBY 17:24:11 [job] engine_0.basecase: ##   0:04:20  waiting for solver (1 minute)\nSBY 17:26:21 [job] engine_0.basecase: ##   0:06:29  Checking assumptions in step 10..\nSBY 17:26:22 [job] engine_0.basecase: ##   0:06:30  Checking assertions in step 10..\nSBY 17:27:22 [job] engine_0.basecase: ##   0:07:30  waiting for solver (1 minute)\nSBY 17:31:13 [job] engine_0.basecase: ##   0:11:21  Checking assumptions in step 11..\nSBY 17:31:21 [job] engine_0.basecase: ##   0:11:30  Checking assertions in step 11..\nSBY 17:32:21 [job] engine_0.basecase: ##   0:12:30  waiting for solver (1 minute)\nSBY 17:34:51 [job] Reached TIMEOUT (900 seconds). Terminating all subprocesses.\nSBY 17:34:51 [job] engine_0.basecase: terminating process\nSBY 17:34:51 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:15:01 (901)\nSBY 17:34:51 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:04 (4)\nSBY 17:34:51 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 17:34:51 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 17:34:51 [job] summary:   failed assertion replicated_benchmark_sequencer._witness_.check_assert_replicated_benchmark_sequencer_sv_254_635 at replicated_benchmark_sequencer.sv:254.8-265.6\nSBY 17:34:51 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h54m08s_t014_d0_026_a390b6/recheck/without/replicated_benchmark_sequencer_prove_adc592de/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": "sby",
+      "notes": [
+       "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       254
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    accept_job = 0\n    active_slot = 7'h00\n    alloc_ptr = 7'h00\n    arm_event = 0\n    arm_ticket = 128'h00000000000000000000000000000000\n    arm_word = 128'h00000000000000000000000000000000\n    clk = 1\n    enqueue_job = 0\n    entry_valid = 128'h00000000000000000000000000000001\n    finish_ready = 0\n    finish_valid = 0\n    finish_word = 128'h80000000000000000000000000000000\n    i_ce = 0\n    init_slot = 32'h00000080\n    job_ready = 0\n    job_slot = 7'h00\n    job_valid = 0\n    job_word = 128'h00000000000000000000000000000000\n    pending_count = 1\n    clk = 1\n    empty = 1\n    full = 0\n    i_ce = 0\n    in_ready = 0\n    in_slot = 7'h00\n    in_valid = 0\n    in_word = 128'h00000000000000000000000000000000\n    init_slot = 32'h00000005\n    out_ready = 0\n    out_slot = 7'h00\n    out_valid = 0\n    out_word = 128'h00000000000000000000000000000000\n    pop = 0\n    push = 0\n    rd_ptr = 3'h0\n    slots<0> = 7'h00\n    slots<4> = 7'bxxxxxxx\n    used = 3'h0\n    words<0> = 128'h00000000000000000000000000000000\n    words<4> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    wr_ptr = 3'h4\n    phase = 2'h3\n    probe_addr = 7'h00\n    probe_valid = 1\n    probe_word = 128'h00000000000000000000000000000000\n    queue_count = 3'h0\n    queue_rd_ptr = 3'h0\n    queue_slot = 7'h00\n    queue_valid = 0\n    queue_word = 128'h00000000000000000000000000000000\n    queue_wr_ptr = 3'h4\n    queued_jobs = 3'h0\n    replica0<00> = 128'h00000000000000000000000000000000\n    replica0<40> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    replica1<00> = 128'h00000000000000000000000000000000\n    replica1<40> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    replica2<00> = 128'h80000000000000000000000000000000\n    replica2<40> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    replica3<00> = 128'h80000000000000000000000000000000\n    replica3<40> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    retire_job = 0\n    scope_window = 1\n    seen_arm = 0\n    seen_start = 0\n    start_event = 0\n    start_ticket = 128'h00000000000000000000000000000000\n    start_word = 128'h80000000000000000000000000000000\n  At failure (step 21):\n    accept_job = 0\n    active_slot = 7'h00\n    alloc_ptr = 7'h00\n    arm_event = 0\n    arm_ticket = 128'h00000000000000000000000000000000\n    arm_word = 128'h00000000000000000000000000000000\n    clk = 1\n    enqueue_job = 0\n    entry_valid = 128'h00000000000000000000000000000001\n    finish_ready = 0\n    finish_valid = 1\n    finish_word = 128'h80000000000000000000000000000000\n    i_ce = 1\n    init_slot = 32'h00000080\n    job_ready = 1\n    job_slot = 7'h00\n    job_valid = 0\n    job_word = 128'h00000000000000000000000000000000\n    pending_count = 1\n    clk = 1\n    empty = 1\n    full = 0\n    i_ce = 1\n    in_ready = 1\n    in_slot = 7'h00\n    in_valid = 0\n    in_word = 128'h00000000000000000000000000000000\n    init_slot = 32'h00000005\n    out_ready = 0\n    out_slot = 7'h00\n    out_valid = 0\n    out_word = 128'h00000000000000000000000000000000\n    pop = 0\n    push = 0\n    rd_ptr = 3'h0\n    slots<0> = 7'h00\n    slots<4> = 7'bxxxxxxx\n    used = 3'h0\n    words<0> = 128'h00000000000000000000000000000000\n    words<4> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    wr_ptr = 3'h4\n    phase = 2'h3\n    probe_addr = 7'h00\n    probe_valid = 1\n    probe_word = 128'h00000000000000000000000000000000\n    queue_count = 3'h0\n    queue_rd_ptr = 3'h0\n    queue_slot = 7'h00\n    queue_valid = 0\n    queue_word = 128'h00000000000000000000000000000000\n    queue_wr_ptr = 3'h4\n    queued_jobs = 3'h0\n    replica0<00> = 128'h00000000000000000000000000000000\n    replica0<40> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    replica1<00> = 128'h00000000000000000000000000000000\n    replica1<40> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    replica2<00> = 128'h80000000000000000000000000000000\n    replica2<40> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    replica3<00> = 128'h80000000000000000000000000000000\n    replica3<40> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    retire_job = 0\n    scope_window = 1\n    seen_arm = 0\n    seen_start = 0\n    start_event = 0\n    start_ticket = 128'h00000000000000000000000000000000\n    start_word = 128'h80000000000000000000000000000000",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h54m08s_t014_d0_026_a390b6/recheck/without/replicated_benchmark_sequencer_prove_adc592de/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "first_result": {
+   "verdict": "NOT_PROVEN",
+   "reason": "with-invariants grade is TIMEOUT, not PROVEN",
+   "grade_wall_s": 302.1,
+   "result": {
+    "verdict": "NecessityVerdict.NOT_PROVEN",
+    "reason": "with-invariants grade is TIMEOUT, not PROVEN",
+    "with_invariants": {
+     "tier": 1,
+     "reason": "prove run hit sby timeout (300s)",
+     "runs": [
+      {
+       "mode": "prove",
+       "rc": 8,
+       "depth": 20,
+       "engine": "smtbmc yices",
+       "duration_s": 302.09775369299996,
+       "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h54m08s_t014_d0_026_a390b6/with/replicated_benchmark_sequencer_prove_65e36713/job",
+       "log_excerpt": "SBY 17:06:29 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 3..\nSBY 17:06:29 [job] engine_0.induction: ##   0:00:02  Temporal induction successful.\nSBY 17:06:29 [job] engine_0.induction: ##   0:00:02  Status: passed\nSBY 17:06:29 [job] engine_0.induction: finished (returncode=0)\nSBY 17:06:29 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY 17:06:29 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 3..\nSBY 17:06:31 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 4..\nSBY 17:06:31 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 4..\nSBY 17:06:37 [job] engine_0.basecase: ##   0:00:10  Checking assumptions in step 5..\nSBY 17:06:38 [job] engine_0.basecase: ##   0:00:10  Checking assertions in step 5..\nSBY 17:06:44 [job] engine_0.basecase: ##   0:00:16  Checking assumptions in step 6..\nSBY 17:06:44 [job] engine_0.basecase: ##   0:00:16  Checking assertions in step 6..\nSBY 17:06:53 [job] engine_0.basecase: ##   0:00:25  Checking assumptions in step 7..\nSBY 17:06:53 [job] engine_0.basecase: ##   0:00:26  Checking assertions in step 7..\nSBY 17:07:04 [job] engine_0.basecase: ##   0:00:36  Checking assumptions in step 8..\nSBY 17:07:04 [job] engine_0.basecase: ##   0:00:36  Checking assertions in step 8..\nSBY 17:07:27 [job] engine_0.basecase: ##   0:01:00  Checking assumptions in step 9..\nSBY 17:07:30 [job] engine_0.basecase: ##   0:01:02  Checking assertions in step 9..\nSBY 17:07:55 [job] engine_0.basecase: ##   0:01:28  Checking assumptions in step 10..\nSBY 17:08:09 [job] engine_0.basecase: ##   0:01:41  Checking assertions in step 10..\nSBY 17:08:16 [job] engine_0.basecase: ##   0:01:48  Checking assumptions in step 11..\nSBY 17:08:27 [job] engine_0.basecase: ##   0:02:00  Checking assertions in step 11..\nSBY 17:08:37 [job] engine_0.basecase: ##   0:02:10  Checking assumptions in step 12..\nSBY 17:08:55 [job] engine_0.basecase: ##   0:02:27  Checking assertions in step 12..\nSBY 17:09:01 [job] engine_0.basecase: ##   0:02:33  Checking assumptions in step 13..\nSBY 17:09:13 [job] engine_0.basecase: ##   0:02:46  Checking assertions in step 13..\nSBY 17:09:44 [job] engine_0.basecase: ##   0:03:16  Checking assumptions in step 14..\nSBY 17:09:49 [job] engine_0.basecase: ##   0:03:21  Checking assertions in step 14..\nSBY 17:10:07 [job] engine_0.basecase: ##   0:03:39  Checking assumptions in step 15..\nSBY 17:10:29 [job] engine_0.basecase: ##   0:04:01  Checking assertions in step 15..\nSBY 17:10:52 [job] engine_0.basecase: ##   0:04:25  Checking assumptions in step 16..\nSBY 17:11:04 [job] engine_0.basecase: ##   0:04:37  Checking assertions in step 16..\nSBY 17:11:11 [job] engine_0.basecase: ##   0:04:43  Checking assumptions in step 17..\nSBY 17:11:28 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY 17:11:28 [job] engine_0.basecase: terminating process\nSBY 17:11:28 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY 17:11:28 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:02 (2)\nSBY 17:11:28 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 17:11:28 [job] summary: engine_0 did not produce any traces\nSBY 17:11:28 [job] DONE (TIMEOUT, rc=8)",
+       "trace_paths": [],
+       "reached_covers": [],
+       "unreached_covers": [],
+       "timeout_source": "sby",
+       "notes": [],
+       "failed_assert_lines": [],
+       "trace_text": null,
+       "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h54m08s_t014_d0_026_a390b6/with/replicated_benchmark_sequencer_prove_65e36713/job/logfile.txt"
+      }
+     ]
+    },
+    "without_invariants": null
+   }
+  },
+  "rechecked": true,
+  "recheck_timeout_s": 900,
+  "recheck_wall_s": 1403.46,
+  "new_shapes": [
+   "id + id == id + ( ( id < id || id == id ) ? id : N )",
+   "id < id",
+   "id == id || id != N",
+   "id == id || id == id",
+   "id == id || id == id [ id ]",
+   "id == id || id [ id ] == id [ id ]"
+  ],
+  "grew_by": 1.017,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.031
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2027-01-01_run6_d1_015",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 7032,
+   "output": 282
+  },
+  "stop": "ok",
+  "parent_key": "2027-01-01_run6_d0_026",
+  "parent_label": "weak",
+  "reason": "The descriptor queue lets jobs wait while the sequencer is busy, with proper backpressure and facts linking queued contents to the active job.",
+  "concern": "Checked full-queue simultaneous enqueue and retirement: the old head is consumed, the new descriptor is retained, and occupancy stays unchanged.",
+  "stored_data_facts": true,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "Replicated register file: Achieves many read ports by keeping several identical copies of the register array, each with a subset of the read ports, all receiving every write."
+ ],
+ "parents": [
+  {
+   "id": "2027-01-01_run6_d0_026",
+   "invariants": [
+    "replica0[active_slot] == replica1[active_slot]",
+    "replica1[active_slot] == replica2[active_slot]",
+    "replica2[active_slot] == replica3[active_slot]",
+    "(phase != PH_START && phase != PH_FINISH) || (seen_arm && arm_ticket == replica0[active_slot])",
+    "phase != PH_FINISH || (seen_start && start_ticket == replica2[active_slot])",
+    "scope_window == (phase != PH_IDLE)",
+    "phase == PH_IDLE || entry_valid[active_slot]",
+    "pending_count == (phase != PH_IDLE)",
+    "active_slot <= LAST_SLOT",
+    "alloc_ptr <= LAST_SLOT"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2027-01-01_run6_d0_026",
+  "verilog": "module replicated_benchmark_sequencer #(\n    parameter integer DEPTH = 128,\n    parameter integer WORD_W = 128,\n    parameter integer ADDR_W = (DEPTH > 1) ? $clog2(DEPTH) : 1\n) (\n    input  wire                  clk,\n    input  wire                  i_ce,\n    input  wire                  job_valid,\n    output wire                  job_ready,\n    input  wire [WORD_W-1:0]     job_word,\n\n    output wire                  arm_event,\n    output wire [WORD_W-1:0]     arm_word,\n    output wire                  start_event,\n    output wire [WORD_W-1:0]     start_word,\n    output wire                  finish_valid,\n    input  wire                  finish_ready,\n    output wire [WORD_W-1:0]     finish_word,\n\n    input  wire [ADDR_W-1:0]     probe_addr,\n    output wire                  probe_valid,\n    output wire [WORD_W-1:0]     probe_word\n);\n    localparam [1:0] PH_IDLE   = 2'b00;\n    localparam [1:0] PH_ARM    = 2'b01;\n    localparam [1:0] PH_START  = 2'b10;\n    localparam [1:0] PH_FINISH = 2'b11;\n    localparam [ADDR_W-1:0] LAST_SLOT = ADDR_W'(DEPTH - 1);\n\n    // Four physical copies provide independent observation ports.\n    // Every accepted descriptor is broadcast to every copy.\n    (* keep = 1, ram_style = \"block\" *)\n    reg [WORD_W-1:0] replica0 [0:DEPTH-1];\n    (* keep = 1, ram_style = \"block\" *)\n    reg [WORD_W-1:0] replica1 [0:DEPTH-1];\n    (* keep = 1, ram_style = \"block\" *)\n    reg [WORD_W-1:0] replica2 [0:DEPTH-1];\n    (* keep = 1, ram_style = \"block\" *)\n    reg [WORD_W-1:0] replica3 [0:DEPTH-1];\n\n    reg [DEPTH-1:0] entry_valid;\n    reg [ADDR_W-1:0] alloc_ptr;\n    reg [ADDR_W-1:0] active_slot;\n    reg [1:0] phase;\n\n    // Benchmark execution is serialized: at most one descriptor is live.\n    // Storage slots rotate rather than overwriting the live descriptor.\n    reg pending_count;\n    reg scope_window;\n    reg seen_arm;\n    reg seen_start;\n    reg [WORD_W-1:0] arm_ticket;\n    reg [WORD_W-1:0] start_ticket;\n\n    wire accept_job;\n    wire retire_job;\n\n    assign job_ready = i_ce && (phase == PH_IDLE) &&\n                       !pending_count && !entry_valid[alloc_ptr];\n    assign accept_job = job_valid && job_ready;\n\n    assign arm_word = replica0[active_slot];\n    assign start_word = replica2[active_slot];\n    assign finish_word = replica3[active_slot];\n\n    assign arm_event = i_ce && (phase == PH_ARM) &&\n                       pending_count && entry_valid[active_slot];\n    assign start_event = i_ce && (phase == PH_START) &&\n                         pending_count && entry_valid[active_slot];\n    assign finish_valid = i_ce && (phase == PH_FINISH) &&\n                          pending_count && entry_valid[active_slot];\n    assign retire_job = finish_valid && finish_ready;\n\n    // Replica 1 serves an independently addressed, combinational probe port.\n    assign probe_valid = (probe_addr <= LAST_SLOT) && entry_valid[probe_addr];\n    assign probe_word = probe_valid ? replica1[probe_addr] : {WORD_W{1'b0}};\n\n    integer init_slot;\n    initial begin\n        entry_valid = {DEPTH{1'b0}};\n        alloc_ptr = {ADDR_W{1'b0}};\n        active_slot = {ADDR_W{1'b0}};\n        phase = PH_IDLE;\n        pending_count = 1'b0;\n        scope_window = 1'b0;\n        seen_arm = 1'b0;\n        seen_start = 1'b0;\n        arm_ticket = {WORD_W{1'b0}};\n        start_ticket = {WORD_W{1'b0}};\n        for (init_slot = 0; init_slot < DEPTH; init_slot = init_slot + 1) begin\n            replica0[init_slot] = {WORD_W{1'b0}};\n            replica1[init_slot] = {WORD_W{1'b0}};\n            replica2[init_slot] = {WORD_W{1'b0}};\n            replica3[init_slot] = {WORD_W{1'b0}};\n        end\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            case (phase)\n                PH_IDLE: begin\n                    if (accept_job) begin\n                        replica0[alloc_ptr] <= job_word;\n                        replica1[alloc_ptr] <= job_word;\n                        replica2[alloc_ptr] <= job_word;\n                        replica3[alloc_ptr] <= job_word;\n                        entry_valid[alloc_ptr] <= 1'b1;\n                        active_slot <= alloc_ptr;\n                        if (alloc_ptr == LAST_SLOT)\n                            alloc_ptr <= {ADDR_W{1'b0}};\n                        else\n                            alloc_ptr <= alloc_ptr + {{(ADDR_W-1){1'b0}}, 1'b1};\n                        pending_count <= 1'b1;\n                        phase <= PH_ARM;\n                        // Q: opening a fresh execution window.\n                        scope_window <= 1'b1;\n                        seen_arm <= 1'b0;\n                        seen_start <= 1'b0;\n                        arm_ticket <= {WORD_W{1'b0}};\n                        start_ticket <= {WORD_W{1'b0}};\n                    end\n                end\n                PH_ARM: begin\n                    if (arm_event) begin\n                        seen_arm <= 1'b1;\n                        arm_ticket <= arm_word;\n                    end\n                    phase <= PH_START;\n                end\n                PH_START: begin\n                    if (start_event) begin\n                        seen_start <= 1'b1;\n                        start_ticket <= start_word;\n                    end\n                    phase <= PH_FINISH;\n                end\n                PH_FINISH: begin\n                    // The result appears without waiting for finish_ready.\n                    // Its descriptor remains live until it is consumed.\n                    if (retire_job) begin\n                        entry_valid[active_slot] <= 1'b0;\n                        pending_count <= 1'b0;\n                        phase <= PH_IDLE;\n                        // R: closing this execution window.\n                        scope_window <= 1'b0;\n                    end\n                end\n            endcase\n        end\n    end\n\n    // Within each window, START requires a matching earlier ARM;\n    // FINISH requires matching earlier ARM and START observations.\n    assert property (\n        !scope_window ||\n        ((!start_event ||\n          (seen_arm && arm_ticket == start_word)) &&\n         (!finish_valid ||\n          (seen_arm && seen_start &&\n           arm_ticket == finish_word && start_ticket == finish_word)))\n    );\nendmodule"
+ },
+ "closest_logic": [
+  {
+   "id": "2027-01-01_run6_d0_026",
+   "verilog": "module replicated_benchmark_sequencer #(\n    parameter integer DEPTH = 128,\n    parameter integer WORD_W = 128,\n    parameter integer ADDR_W = (DEPTH > 1) ? $clog2(DEPTH) : 1\n) (\n    input  wire                  clk,\n    input  wire                  i_ce,\n    input  wire                  job_valid,\n    output wire                  job_ready,\n    input  wire [WORD_W-1:0]     job_word,\n\n    output wire                  arm_event,\n    output wire [WORD_W-1:0]     arm_word,\n    output wire                  start_event,\n    output wire [WORD_W-1:0]     start_word,\n    output wire                  finish_valid,\n    input  wire                  finish_ready,\n    output wire [WORD_W-1:0]     finish_word,\n\n    input  wire [ADDR_W-1:0]     probe_addr,\n    output wire                  probe_valid,\n    output wire [WORD_W-1:0]     probe_word\n);\n    localparam [1:0] PH_IDLE   = 2'b00;\n    localparam [1:0] PH_ARM    = 2'b01;\n    localparam [1:0] PH_START  = 2'b10;\n    localparam [1:0] PH_FINISH = 2'b11;\n    localparam [ADDR_W-1:0] LAST_SLOT = ADDR_W'(DEPTH - 1);\n\n    // Four physical copies provide independent observation ports.\n    // Every accepted descriptor is broadcast to every copy.\n    (* keep = 1, ram_style = \"block\" *)\n    reg [WORD_W-1:0] replica0 [0:DEPTH-1];\n    (* keep = 1, ram_style = \"block\" *)\n    reg [WORD_W-1:0] replica1 [0:DEPTH-1];\n    (* keep = 1, ram_style = \"block\" *)\n    reg [WORD_W-1:0] replica2 [0:DEPTH-1];\n    (* keep = 1, ram_style = \"block\" *)\n    reg [WORD_W-1:0] replica3 [0:DEPTH-1];\n\n    reg [DEPTH-1:0] entry_valid;\n    reg [ADDR_W-1:0] alloc_ptr;\n    reg [ADDR_W-1:0] active_slot;\n    reg [1:0] phase;\n\n    // Benchmark execution is serialized: at most one descriptor is live.\n    // Storage slots rotate rather than overwriting the live descriptor.\n    reg pending_count;\n    reg scope_window;\n    reg seen_arm;\n    reg seen_start;\n    reg [WORD_W-1:0] arm_ticket;\n    reg [WORD_W-1:0] start_ticket;\n\n    wire accept_job;\n    wire retire_job;\n\n    assign job_ready = i_ce && (phase == PH_IDLE) &&\n                       !pending_count && !entry_valid[alloc_ptr];\n    assign accept_job = job_valid && job_ready;\n\n    assign arm_word = replica0[active_slot];\n    assign start_word = replica2[active_slot];\n    assign finish_word = replica3[active_slot];\n\n    assign arm_event = i_ce && (phase == PH_ARM) &&\n                       pending_count && entry_valid[active_slot];\n    assign start_event = i_ce && (phase == PH_START) &&\n                         pending_count && entry_valid[active_slot];\n    assign finish_valid = i_ce && (phase == PH_FINISH) &&\n                          pending_count && entry_valid[active_slot];\n    assign retire_job = finish_valid && finish_ready;\n\n    // Replica 1 serves an independently addressed, combinational probe port.\n    assign probe_valid = (probe_addr <= LAST_SLOT) && entry_valid[probe_addr];\n    assign probe_word = probe_valid ? replica1[probe_addr] : {WORD_W{1'b0}};\n\n    integer init_slot;\n    initial begin\n        entry_valid = {DEPTH{1'b0}};\n        alloc_ptr = {ADDR_W{1'b0}};\n        active_slot = {ADDR_W{1'b0}};\n        phase = PH_IDLE;\n        pending_count = 1'b0;\n        scope_window = 1'b0;\n        seen_arm = 1'b0;\n        seen_start = 1'b0;\n        arm_ticket = {WORD_W{1'b0}};\n        start_ticket = {WORD_W{1'b0}};\n        for (init_slot = 0; init_slot < DEPTH; init_slot = init_slot + 1) begin\n            replica0[init_slot] = {WORD_W{1'b0}};\n            replica1[init_slot] = {WORD_W{1'b0}};\n            replica2[init_slot] = {WORD_W{1'b0}};\n            replica3[init_slot] = {WORD_W{1'b0}};\n        end\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            case (phase)\n                PH_IDLE: begin\n                    if (accept_job) begin\n                        replica0[alloc_ptr] <= job_word;\n                        replica1[alloc_ptr] <= job_word;\n                        replica2[alloc_ptr] <= job_word;\n                        replica3[alloc_ptr] <= job_word;\n                        entry_valid[alloc_ptr] <= 1'b1;\n                        active_slot <= alloc_ptr;\n                        if (alloc_ptr == LAST_SLOT)\n                            alloc_ptr <= {ADDR_W{1'b0}};\n                        else\n                            alloc_ptr <= alloc_ptr + {{(ADDR_W-1){1'b0}}, 1'b1};\n                        pending_count <= 1'b1;\n                        phase <= PH_ARM;\n                        // Q: opening a fresh execution window.\n                        scope_window <= 1'b1;\n                        seen_arm <= 1'b0;\n                        seen_start <= 1'b0;\n                        arm_ticket <= {WORD_W{1'b0}};\n                        start_ticket <= {WORD_W{1'b0}};\n                    end\n                end\n                PH_ARM: begin\n                    if (arm_event) begin\n                        seen_arm <= 1'b1;\n                        arm_ticket <= arm_word;\n                    end\n                    phase <= PH_START;\n                end\n                PH_START: begin\n                    if (start_event) begin\n                        seen_start <= 1'b1;\n                        start_ticket <= start_word;\n                    end\n                    phase <= PH_FINISH;\n                end\n                PH_FINISH: begin\n                    // The result appears without waiting for finish_ready.\n                    // Its descriptor remains live until it is consumed.\n                    if (retire_job) begin\n                        entry_valid[active_slot] <= 1'b0;\n                        pending_count <= 1'b0;\n                        phase <= PH_IDLE;\n                        // R: closing this execution window.\n                        scope_window <= 1'b0;\n                    end\n                end\n            endcase\n        end\n    end\n\n    // Within each window, START requires a matching earlier ARM;\n    // FINISH requires matching earlier ARM and START observations.\n    assert property (\n        !scope_window ||\n        ((!start_event ||\n          (seen_arm && arm_ticket == start_word)) &&\n         (!finish_valid ||\n          (seen_arm && seen_start &&\n           arm_ticket == finish_word && start_ticket == finish_word)))\n    );\nendmodule",
+   "top_module": "replicated_benchmark_sequencer"
+  }
+ ]
+}

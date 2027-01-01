@@ -1,0 +1,476 @@
+{
+ "row": {
+  "id": "2027-01-01_run6_d1_012",
+  "generation": 1,
+  "parent": "2027-01-01_run6_d0_024",
+  "parent2": null,
+  "source_extension_id": "2027-01-01_16h54m08s_t013",
+  "ext_type": "structural",
+  "move": "PEER",
+  "added": "A five-entry peer_fifo, peer_rd, peer_wr and peer_count buffer an independent clk-domain pixel stream. peer_read_pixel and peer_read_valid prefetch its head; peer_present reserves the existing out_pixel/out_valid port until delivery.",
+  "content_hash": "c20fd28ba3de7d971519fd6d2ab736da17d350a6bd68c4e0a57bc59fc8572f4f",
+  "top_module": "forwarded_pixel_buffer",
+  "clock": "clk",
+  "antecedents": [
+   "pv",
+   "window",
+   "present_valid"
+  ],
+  "sanity_covers": [
+   "pv && window && present_valid && out_pixel == 8'h2A",
+   "!window && present_valid && slot == 8'd1",
+   "window && present_valid && slot == 8'd2"
+  ],
+  "verilog": "module forwarded_pixel_buffer #(\n    parameter integer DATA_W = 32'd8,\n    parameter integer INDEX_W = 32'd8,\n    parameter integer DEPTH = 32'd64,\n    parameter integer PEER_DEPTH = 32'd5\n) (\n    input  wire                  clk,\n    input  wire                  sample_clk,\n    input  wire                  rst_n,\n    input  wire                  i_ce,\n    input  wire                  in_valid,\n    input  wire [DATA_W-1:0]     in_pixel,\n    output wire                  in_ready,\n    input  wire                  out_ready,\n    output wire                  out_valid,\n    output reg  [DATA_W-1:0]     out_pixel,\n    input  wire                  window_open,\n    input  wire                  window_close,\n    input  wire                  peer_in_valid,\n    input  wire [DATA_W-1:0]      peer_in_pixel,\n    output wire                  peer_in_ready,\n    output wire                  out_peer\n);\n    localparam [INDEX_W-1:0] LAST_SLOT = DEPTH - 32'd1;\n    localparam [INDEX_W-1:0] SLOT_ONE =\n        {{(INDEX_W-1){1'b0}}, 1'b1};\n    localparam integer CHANNELS = 2;\n    localparam integer PEER_PTR_W = $clog2(PEER_DEPTH);\n    localparam integer PEER_COUNT_W = $clog2(PEER_DEPTH + 1);\n\n    // Rotating dual-clock storage with one transaction in flight.\n    // Every slot is used, but stop-and-wait ownership prevents overwrite.\n    reg [DATA_W-1:0] pixel_store [0:DEPTH-1];\n    reg [INDEX_W-1:0] slot;\n\n    // Forwarded-clock capture registers and earlier-acceptance shadow.\n    reg [DATA_W-1:0] capture_pixel;\n    reg [DATA_W-1:0] capture_history;\n    reg capture_pending;\n    reg request_toggle;\n    (* async_reg = \"true\" *) reg ack_sync1;\n    (* async_reg = \"true\" *) reg ack_sync2;\n\n    // Local-clock synchronizers, RAM read register and presentation stage.\n    (* async_reg = \"true\" *) reg req_sync1;\n    (* async_reg = \"true\" *) reg req_sync2;\n    reg acknowledge;\n    reg [DATA_W-1:0] read_pixel;\n    reg read_valid;\n    reg present_valid;\n    reg window;\n    reg pv;\n    reg [DATA_W-1:0] peer_fifo [0:PEER_DEPTH-1];\n    reg [PEER_PTR_W-1:0] peer_rd, peer_wr;\n    reg [PEER_COUNT_W-1:0] peer_count;\n    reg [DATA_W-1:0] peer_read_pixel;\n    reg peer_read_valid, peer_present;\n    reg [$clog2(CHANNELS)-1:0] output_turn;\n    wire [DATA_W-1:0] peer_head = peer_fifo[peer_rd];\n    wire choose_peer = peer_read_valid && (!read_valid || output_turn);\n    wire peer_push = peer_in_valid && peer_in_ready;\n    wire peer_pop = i_ce && peer_present && out_ready;\n\n    initial begin\n        slot = LAST_SLOT;\n        capture_pixel = {DATA_W{1'b0}};\n        capture_history = {DATA_W{1'b0}};\n        capture_pending = 1'b0;\n        request_toggle = 1'b0;\n        ack_sync1 = 1'b0;\n        ack_sync2 = 1'b0;\n        req_sync1 = 1'b0;\n        req_sync2 = 1'b0;\n        acknowledge = 1'b0;\n        read_pixel = {DATA_W{1'b0}};\n        read_valid = 1'b0;\n        present_valid = 1'b0;\n        out_pixel = {DATA_W{1'b0}};\n        window = 1'b0;\n        pv = 1'b0;\n        peer_rd = {PEER_PTR_W{1'b0}};\n        peer_wr = {PEER_PTR_W{1'b0}};\n        peer_count = {PEER_COUNT_W{1'b0}};\n        peer_read_pixel = {DATA_W{1'b0}};\n        peer_read_valid = 1'b0;\n        peer_present = 1'b0;\n        output_turn = 1'b0;\n    end\n\n    genvar g;\n    generate\n        for (g = 0; g < DEPTH; g = g + 1) begin : initialize_slots\n            initial pixel_store[g] = {DATA_W{1'b0}};\n        end\n        for (g = 0; g < PEER_DEPTH; g = g + 1) begin : initialize_peer_slots\n            initial peer_fifo[g] = {DATA_W{1'b0}};\n        end\n    endgenerate\n\n    // Transfers are qualified by the shared clock enable.\n    assign in_ready = i_ce && !capture_pending &&\n                      (request_toggle == ack_sync2);\n    assign out_valid = i_ce && (present_valid || peer_present);\n    assign peer_in_ready = i_ce && (peer_count < PEER_DEPTH);\n    assign out_peer = peer_present;\n\n    always @(posedge clk)\n        if (pv && peer_present)\n            assert (out_pixel == $past(peer_head));\n\n    always @(posedge sample_clk or negedge rst_n) begin\n        if (!rst_n) begin\n            slot <= LAST_SLOT;\n            capture_pixel <= {DATA_W{1'b0}};\n            capture_history <= {DATA_W{1'b0}};\n            capture_pending <= 1'b0;\n            request_toggle <= 1'b0;\n            ack_sync1 <= 1'b0;\n            ack_sync2 <= 1'b0;\n            for (integer j = 0; j < DEPTH; j = j + 1)\n                pixel_store[j] <= {DATA_W{1'b0}};\n        end else if (i_ce) begin\n            ack_sync1 <= acknowledge;\n            ack_sync2 <= ack_sync1;\n\n            if (capture_pending) begin\n                // Publish only after the captured word reaches its slot.\n                pixel_store[slot] <= capture_pixel;\n                request_toggle <= !request_toggle;\n                capture_pending <= 1'b0;\n            end else if (in_valid && in_ready) begin\n                if (slot == LAST_SLOT)\n                    slot <= {INDEX_W{1'b0}};\n                else\n                    slot <= slot + SLOT_ONE;\n                capture_pixel <= in_pixel;\n                capture_history <= in_pixel;\n                capture_pending <= 1'b1;\n            end\n        end\n    end\n\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            req_sync1 <= 1'b0;\n            req_sync2 <= 1'b0;\n            acknowledge <= 1'b0;\n            read_pixel <= {DATA_W{1'b0}};\n            read_valid <= 1'b0;\n            present_valid <= 1'b0;\n            out_pixel <= {DATA_W{1'b0}};\n            window <= 1'b0;\n            pv <= 1'b0;\n            peer_rd <= {PEER_PTR_W{1'b0}};\n            peer_wr <= {PEER_PTR_W{1'b0}};\n            peer_count <= {PEER_COUNT_W{1'b0}};\n            peer_read_pixel <= {DATA_W{1'b0}};\n            peer_read_valid <= 1'b0;\n            peer_present <= 1'b0;\n            output_turn <= 1'b0;\n            for (integer j = 0; j < PEER_DEPTH; j = j + 1)\n                peer_fifo[j] <= {DATA_W{1'b0}};\n        end else if (i_ce) begin\n            req_sync1 <= request_toggle;\n            req_sync2 <= req_sync1;\n            pv <= 1'b1;\n            if (peer_push) begin\n                peer_fifo[peer_wr] <= peer_in_pixel;\n                peer_wr <= (peer_wr == PEER_DEPTH-1) ? {PEER_PTR_W{1'b0}} : peer_wr + 1'b1;\n            end\n            if (peer_pop)\n                peer_rd <= (peer_rd == PEER_DEPTH-1) ? {PEER_PTR_W{1'b0}} : peer_rd + 1'b1;\n            case ({peer_push, peer_pop})\n                2'b10: peer_count <= peer_count + 1'b1;\n                2'b01: peer_count <= peer_count - 1'b1;\n            endcase\n            if (!peer_read_valid && !peer_present && (peer_count != 0)) begin\n                peer_read_pixel <= peer_head;\n                peer_read_valid <= 1'b1;\n            end\n\n            // Q opens the scope; R closes it. Both may recur.\n            if (window_close)\n                window <= 1'b0;\n            else if (window_open)\n                window <= 1'b1;\n            if (!read_valid && !present_valid && (req_sync2 != acknowledge)) begin\n                // The source holds the bundled address and data until ACK.\n                read_pixel <= pixel_store[slot];\n                read_valid <= 1'b1;\n            end\n\n            if (peer_present) begin\n                if (out_ready)\n                    peer_present <= 1'b0;\n            end else if (present_valid) begin\n                if (out_ready) begin\n                    present_valid <= 1'b0;\n                    acknowledge <= req_sync2;\n                end\n            end else if (choose_peer) begin\n                out_pixel <= peer_read_pixel;\n                peer_present <= 1'b1;\n                peer_read_valid <= 1'b0;\n                output_turn <= 1'b0;\n            end else if (read_valid) begin\n                // An empty presentation stage fills without out_ready.\n                out_pixel <= read_pixel;\n                present_valid <= 1'b1;\n                read_valid <= 1'b0;\n                output_turn <= 1'b1;\n            end\n        end\n    end\n\n    // Within the latched scope, presentation must be preceded by capture\n    // of this pixel, as recorded at the previous local-clock sample.\n    always @(posedge clk)\n        if (pv && window && present_valid)\n            assert (out_pixel == $past(capture_history));\nendmodule\n",
+  "property": [
+   "out_pixel == $past(peer_head)",
+   "out_pixel == $past(capture_history)"
+  ],
+  "invariants": [
+   "slot <= LAST_SLOT",
+   "(3'd0 + (request_toggle ^ req_sync1) + (req_sync1 ^ req_sync2) + (req_sync2 ^ acknowledge) + (acknowledge ^ ack_sync1) + (ack_sync1 ^ ack_sync2)) <= 3'd1",
+   "!capture_pending || (request_toggle == ack_sync2)",
+   "!(read_valid && present_valid) && (!(read_valid || present_valid) || (req_sync2 != acknowledge))",
+   "capture_pixel == capture_history",
+   "capture_pending || (pixel_store[slot] == capture_pixel)",
+   "!(read_valid || present_valid) || (read_pixel == pixel_store[slot])",
+   "!present_valid || (out_pixel == read_pixel)",
+   "peer_rd < PEER_DEPTH && peer_wr < PEER_DEPTH && peer_count <= PEER_DEPTH",
+   "({1'b0, peer_rd} + {1'b0, peer_count}) == ({1'b0, peer_wr} + (((peer_wr < peer_rd) || (peer_count == PEER_DEPTH)) ? PEER_DEPTH : 0))",
+   "!(peer_read_valid && peer_present) && (!(peer_read_valid || peer_present) || (peer_count != 0))",
+   "!(peer_read_valid || peer_present) || (peer_read_pixel == peer_head)",
+   "!(peer_present && present_valid)",
+   "!peer_present || (out_pixel == peer_read_pixel)"
+  ],
+  "metrics": {
+   "state_bits": 631,
+   "coi_ratio": 0.19,
+   "pdr_wall_s": null,
+   "engine_alone": "not_tried",
+   "without_main_s": 302.0776135619999,
+   "clause_count": 14,
+   "invariant_templates": [
+    "id <= id",
+    "( N + ( id ^ id ) + ( id ^ id ) + ( id ^ id ) + ( id ^ id ) + ( id ^ id ) ) <= N",
+    "! id || ( id == id )",
+    "! ( id && id ) && ( ! ( id || id ) || ( id != id ) )",
+    "id == id",
+    "id || ( id [ id ] == id )",
+    "! ( id || id ) || ( id == id [ id ] )",
+    "! id || ( id == id )",
+    "id < id && id < id && id <= id",
+    "( id + id ) == ( id + ( ( ( id < id ) || ( id == id ) ) ? id : N ) )",
+    "! ( id && id ) && ( ! ( id || id ) || ( id != N ) )",
+    "! ( id || id ) || ( id == id )",
+    "! ( id && id )",
+    "! id || ( id == id )"
+   ]
+  }
+ },
+ "record": {
+  "extension_id": "2027-01-01_16h54m08s_t013",
+  "ext_type": "structural",
+  "move": "PEER",
+  "k": 1,
+  "parent_id": "2027-01-01_run6_d0_024",
+  "parent2_id": null,
+  "batch_task": 13,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "320d7cb037c3",
+  "usage": {
+   "input": 6664,
+   "output": 9600
+  },
+  "new_state": "A five-entry peer_fifo, peer_rd, peer_wr and peer_count buffer an independent clk-domain pixel stream. peer_read_pixel and peer_read_valid prefetch its head; peer_present reserves the existing out_pixel/out_valid port until delivery. output_turn implements two-lane round-robin arbitration. Original RAM reads can proceed independently, but original presentation waits while peer_present owns the shared port. out_peer identifies peer output words. The new assertion checks that peer presentation matches the FIFO head sampled at the preceding local-clock edge.",
+  "coupling": "A peer word awaiting or occupying the shared presentation port must retain ownership of the FIFO head, and peer presentation must exclude original-lane presentation while preserving the prefetched word in out_pixel.",
+  "induction_gap": "Use DATA_W=8 and PEER_DEPTH=5. Set slot=LAST_SLOT, capture_pixel=capture_history=pixel_store[slot]=0, all six handshake bits=0, capture_pending=read_valid=present_valid=0, read_pixel=out_pixel=0, and pv=window=1. Set peer_rd=0, peer_wr=1, peer_count=1, peer_fifo[0]=8'h3c, peer_read_pixel=8'ha5, peer_read_valid=1, peer_present=0, and output_turn=1. Every parent invariant holds. Holding i_ce=0 preserves this state indefinitely and both assertions remain inactive, so it survives twenty induction-prefix steps. Then set i_ce=1, peer_in_valid=0 and out_ready=0. Arbitration presents 8'ha5; at the next clk edge the new assertion compares it with the preceding peer_head value 8'h3c and fails. The state is unreachable because a valid peer prefetch must equal the reserved FIFO head.",
+  "why_parent_insufficient": "All eight parent clauses allow the described state: they constrain only original-lane addresses, handshake ownership and data relationships. With read_valid and present_valid clear, their presentation-related obligations are vacuous. None relates peer_read_pixel to peer_head or constrains which data peer arbitration places in out_pixel.",
+  "patch": "@@     parameter integer INDEX_W = 32'd8, @@\n-     parameter integer DEPTH = 32'd64\n+     parameter integer DEPTH = 32'd64,\n+     parameter integer PEER_DEPTH = 32'd5\n@@     input  wire                  window_open, @@\n-     input  wire                  window_close\n+     input  wire                  window_close,\n+     input  wire                  peer_in_valid,\n+     input  wire [DATA_W-1:0]      peer_in_pixel,\n+     output wire                  peer_in_ready,\n+     output wire                  out_peer\n@@         {{(INDEX_W-1){1'b0}}, 1'b1}; @@\n+     localparam integer CHANNELS = 2;\n+     localparam integer PEER_PTR_W = $clog2(PEER_DEPTH);\n+     localparam integer PEER_COUNT_W = $clog2(PEER_DEPTH + 1);\n@@     reg pv; @@\n+     reg [DATA_W-1:0] peer_fifo [0:PEER_DEPTH-1];\n+     reg [PEER_PTR_W-1:0] peer_rd, peer_wr;\n+     reg [PEER_COUNT_W-1:0] peer_count;\n+     reg [DATA_W-1:0] peer_read_pixel;\n+     reg peer_read_valid, peer_present;\n+     reg [$clog2(CHANNELS)-1:0] output_turn;\n+     wire [DATA_W-1:0] peer_head = peer_fifo[peer_rd];\n+     wire choose_peer = peer_read_valid && (!read_valid || output_turn);\n+     wire peer_push = peer_in_valid && peer_in_ready;\n+     wire peer_pop = i_ce && peer_present && out_ready;\n@@         pv = 1'b0; @@\n+         peer_rd = {PEER_PTR_W{1'b0}};\n+         peer_wr = {PEER_PTR_W{1'b0}};\n+         peer_count = {PEER_COUNT_W{1'b0}};\n+         peer_read_pixel = {DATA_W{1'b0}};\n+         peer_read_valid = 1'b0;\n+         peer_present = 1'b0;\n+         output_turn = 1'b0;\n@@             initial pixel_store[g] = {DATA_W{1'b0}}; @@\n=         end\n+         for (g = 0; g < PEER_DEPTH; g = g + 1) begin : initialize_peer_slots\n+             initial peer_fifo[g] = {DATA_W{1'b0}};\n+         end\n@@                       (request_toggle == ack_sync2); @@\n-     assign out_valid = i_ce && present_valid;\n+     assign out_valid = i_ce && (present_valid || peer_present);\n+     assign peer_in_ready = i_ce && (peer_count < PEER_DEPTH);\n+     assign out_peer = peer_present;\n+\n+     always @(posedge clk)\n+         if (pv && peer_present)\n+             assert (out_pixel == $past(peer_head));\n@@     always @(posedge clk or negedge rst_n) begin @@\n=         if (!rst_n) begin\n=             req_sync1 <= 1'b0;\n=             req_sync2 <= 1'b0;\n=             acknowledge <= 1'b0;\n=             read_pixel <= {DATA_W{1'b0}};\n=             read_valid <= 1'b0;\n=             present_valid <= 1'b0;\n=             out_pixel <= {DATA_W{1'b0}};\n=             window <= 1'b0;\n=             pv <= 1'b0;\n+             peer_rd <= {PEER_PTR_W{1'b0}};\n+             peer_wr <= {PEER_PTR_W{1'b0}};\n+             peer_count <= {PEER_COUNT_W{1'b0}};\n+             peer_read_pixel <= {DATA_W{1'b0}};\n+             peer_read_valid <= 1'b0;\n+             peer_present <= 1'b0;\n+             output_turn <= 1'b0;\n+             for (integer j = 0; j < PEER_DEPTH; j = j + 1)\n+                 peer_fifo[j] <= {DATA_W{1'b0}};\n@@             pv <= 1'b1; @@\n+             if (peer_push) begin\n+                 peer_fifo[peer_wr] <= peer_in_pixel;\n+                 peer_wr <= (peer_wr == PEER_DEPTH-1) ? {PEER_PTR_W{1'b0}} : peer_wr + 1'b1;\n+             end\n+             if (peer_pop)\n+                 peer_rd <= (peer_rd == PEER_DEPTH-1) ? {PEER_PTR_W{1'b0}} : peer_rd + 1'b1;\n+             case ({peer_push, peer_pop})\n+                 2'b10: peer_count <= peer_count + 1'b1;\n+                 2'b01: peer_count <= peer_count - 1'b1;\n+             endcase\n+             if (!peer_read_valid && !peer_present && (peer_count != 0)) begin\n+                 peer_read_pixel <= peer_head;\n+                 peer_read_valid <= 1'b1;\n+             end\n@@                 window <= 1'b1; @@\n+             if (!read_valid && !present_valid && (req_sync2 != acknowledge)) begin\n+                 // The source holds the bundled address and data until ACK.\n+                 read_pixel <= pixel_store[slot];\n+                 read_valid <= 1'b1;\n+             end\n-             if (present_valid) begin\n+             if (peer_present) begin\n+                 if (out_ready)\n+                     peer_present <= 1'b0;\n+             end else if (present_valid) begin\n=                 if (out_ready) begin\n=                     present_valid <= 1'b0;\n=                     acknowledge <= req_sync2;\n=                 end\n-             end else if (read_valid) begin\n+             end else if (choose_peer) begin\n+                 out_pixel <= peer_read_pixel;\n+                 peer_present <= 1'b1;\n+                 peer_read_valid <= 1'b0;\n+                 output_turn <= 1'b0;\n+             end else if (read_valid) begin\n=                 // An empty presentation stage fills without out_ready.\n=                 out_pixel <= read_pixel;\n=                 present_valid <= 1'b1;\n=                 read_valid <= 1'b0;\n+                 output_turn <= 1'b1;\n-             end else if (req_sync2 != acknowledge) begin\n-                 // The source holds the bundled address and data until ACK.\n-                 read_pixel <= pixel_store[slot];\n-                 read_valid <= 1'b1;",
+  "dispositions": [
+   {
+    "reason": "The original storage addressing is unchanged.",
+    "status": "kept",
+    "clause": "slot <= LAST_SLOT",
+    "replaced_by": []
+   },
+   {
+    "reason": "Peer arbitration does not change the original clock-domain handshake.",
+    "status": "kept",
+    "clause": "(3'd0 + (request_toggle ^ req_sync1) + (req_sync1 ^ req_sync2) + (req_sync2 ^ acknowledge) + (acknowledge ^ ack_sync1) + (ack_sync1 ^ ack_sync2)) <= 3'd1",
+    "replaced_by": []
+   },
+   {
+    "reason": "Original capture acceptance is unchanged.",
+    "status": "kept",
+    "clause": "!capture_pending || (request_toggle == ack_sync2)",
+    "replaced_by": []
+   },
+   {
+    "reason": "The original read and presentation stages remain exclusive and retain their transaction until delivery.",
+    "status": "kept",
+    "clause": "!(read_valid && present_valid) && (!(read_valid || present_valid) || (req_sync2 != acknowledge))",
+    "replaced_by": []
+   },
+   {
+    "reason": "The peer never writes either original capture register.",
+    "status": "kept",
+    "clause": "capture_pixel == capture_history",
+    "replaced_by": []
+   },
+   {
+    "reason": "The peer does not access pixel_store.",
+    "status": "kept",
+    "clause": "capture_pending || (pixel_store[slot] == capture_pixel)",
+    "replaced_by": []
+   },
+   {
+    "reason": "The original RAM read and its ownership remain unchanged.",
+    "status": "kept",
+    "clause": "!(read_valid || present_valid) || (read_pixel == pixel_store[slot])",
+    "replaced_by": []
+   },
+   {
+    "reason": "Peer presentation cannot overwrite an occupied original presentation stage.",
+    "status": "kept",
+    "clause": "!present_valid || (out_pixel == read_pixel)",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "out_valid && out_ready",
+    "held": "4'd0 + capture_pending + (request_toggle ^ acknowledge) + peer_count",
+    "inputs": [
+     {
+      "offer": "i_ce && in_valid",
+      "ready": "in_ready"
+     },
+     {
+      "offer": "i_ce && peer_in_valid",
+      "ready": "peer_in_ready"
+     }
+    ],
+    "flush": "",
+    "name": "two pixel lanes sharing the presentation port"
+   }
+  ],
+  "invariants": [
+   "slot <= LAST_SLOT",
+   "(3'd0 + (request_toggle ^ req_sync1) + (req_sync1 ^ req_sync2) + (req_sync2 ^ acknowledge) + (acknowledge ^ ack_sync1) + (ack_sync1 ^ ack_sync2)) <= 3'd1",
+   "!capture_pending || (request_toggle == ack_sync2)",
+   "!(read_valid && present_valid) && (!(read_valid || present_valid) || (req_sync2 != acknowledge))",
+   "capture_pixel == capture_history",
+   "capture_pending || (pixel_store[slot] == capture_pixel)",
+   "!(read_valid || present_valid) || (read_pixel == pixel_store[slot])",
+   "!present_valid || (out_pixel == read_pixel)",
+   "peer_rd < PEER_DEPTH && peer_wr < PEER_DEPTH && peer_count <= PEER_DEPTH",
+   "({1'b0, peer_rd} + {1'b0, peer_count}) == ({1'b0, peer_wr} + (((peer_wr < peer_rd) || (peer_count == PEER_DEPTH)) ? PEER_DEPTH : 0))",
+   "!(peer_read_valid && peer_present) && (!(peer_read_valid || peer_present) || (peer_count != 0))",
+   "!(peer_read_valid || peer_present) || (peer_read_pixel == peer_head)",
+   "!(peer_present && present_valid)",
+   "!peer_present || (out_pixel == peer_read_pixel)"
+  ],
+  "child_verilog": "module forwarded_pixel_buffer #(\n    parameter integer DATA_W = 32'd8,\n    parameter integer INDEX_W = 32'd8,\n    parameter integer DEPTH = 32'd64,\n    parameter integer PEER_DEPTH = 32'd5\n) (\n    input  wire                  clk,\n    input  wire                  sample_clk,\n    input  wire                  rst_n,\n    input  wire                  i_ce,\n    input  wire                  in_valid,\n    input  wire [DATA_W-1:0]     in_pixel,\n    output wire                  in_ready,\n    input  wire                  out_ready,\n    output wire                  out_valid,\n    output reg  [DATA_W-1:0]     out_pixel,\n    input  wire                  window_open,\n    input  wire                  window_close,\n    input  wire                  peer_in_valid,\n    input  wire [DATA_W-1:0]      peer_in_pixel,\n    output wire                  peer_in_ready,\n    output wire                  out_peer\n);\n    localparam [INDEX_W-1:0] LAST_SLOT = DEPTH - 32'd1;\n    localparam [INDEX_W-1:0] SLOT_ONE =\n        {{(INDEX_W-1){1'b0}}, 1'b1};\n    localparam integer CHANNELS = 2;\n    localparam integer PEER_PTR_W = $clog2(PEER_DEPTH);\n    localparam integer PEER_COUNT_W = $clog2(PEER_DEPTH + 1);\n\n    // Rotating dual-clock storage with one transaction in flight.\n    // Every slot is used, but stop-and-wait ownership prevents overwrite.\n    reg [DATA_W-1:0] pixel_store [0:DEPTH-1];\n    reg [INDEX_W-1:0] slot;\n\n    // Forwarded-clock capture registers and earlier-acceptance shadow.\n    reg [DATA_W-1:0] capture_pixel;\n    reg [DATA_W-1:0] capture_history;\n    reg capture_pending;\n    reg request_toggle;\n    (* async_reg = \"true\" *) reg ack_sync1;\n    (* async_reg = \"true\" *) reg ack_sync2;\n\n    // Local-clock synchronizers, RAM read register and presentation stage.\n    (* async_reg = \"true\" *) reg req_sync1;\n    (* async_reg = \"true\" *) reg req_sync2;\n    reg acknowledge;\n    reg [DATA_W-1:0] read_pixel;\n    reg read_valid;\n    reg present_valid;\n    reg window;\n    reg pv;\n    reg [DATA_W-1:0] peer_fifo [0:PEER_DEPTH-1];\n    reg [PEER_PTR_W-1:0] peer_rd, peer_wr;\n    reg [PEER_COUNT_W-1:0] peer_count;\n    reg [DATA_W-1:0] peer_read_pixel;\n    reg peer_read_valid, peer_present;\n    reg [$clog2(CHANNELS)-1:0] output_turn;\n    wire [DATA_W-1:0] peer_head = peer_fifo[peer_rd];\n    wire choose_peer = peer_read_valid && (!read_valid || output_turn);\n    wire peer_push = peer_in_valid && peer_in_ready;\n    wire peer_pop = i_ce && peer_present && out_ready;\n\n    initial begin\n        slot = LAST_SLOT;\n        capture_pixel = {DATA_W{1'b0}};\n        capture_history = {DATA_W{1'b0}};\n        capture_pending = 1'b0;\n        request_toggle = 1'b0;\n        ack_sync1 = 1'b0;\n        ack_sync2 = 1'b0;\n        req_sync1 = 1'b0;\n        req_sync2 = 1'b0;\n        acknowledge = 1'b0;\n        read_pixel = {DATA_W{1'b0}};\n        read_valid = 1'b0;\n        present_valid = 1'b0;\n        out_pixel = {DATA_W{1'b0}};\n        window = 1'b0;\n        pv = 1'b0;\n        peer_rd = {PEER_PTR_W{1'b0}};\n        peer_wr = {PEER_PTR_W{1'b0}};\n        peer_count = {PEER_COUNT_W{1'b0}};\n        peer_read_pixel = {DATA_W{1'b0}};\n        peer_read_valid = 1'b0;\n        peer_present = 1'b0;\n        output_turn = 1'b0;\n    end\n\n    genvar g;\n    generate\n        for (g = 0; g < DEPTH; g = g + 1) begin : initialize_slots\n            initial pixel_store[g] = {DATA_W{1'b0}};\n        end\n        for (g = 0; g < PEER_DEPTH; g = g + 1) begin : initialize_peer_slots\n            initial peer_fifo[g] = {DATA_W{1'b0}};\n        end\n    endgenerate\n\n    // Transfers are qualified by the shared clock enable.\n    assign in_ready = i_ce && !capture_pending &&\n                      (request_toggle == ack_sync2);\n    assign out_valid = i_ce && (present_valid || peer_present);\n    assign peer_in_ready = i_ce && (peer_count < PEER_DEPTH);\n    assign out_peer = peer_present;\n\n    always @(posedge clk)\n        if (pv && peer_present)\n            assert (out_pixel == $past(peer_head));\n\n    always @(posedge sample_clk or negedge rst_n) begin\n        if (!rst_n) begin\n            slot <= LAST_SLOT;\n            capture_pixel <= {DATA_W{1'b0}};\n            capture_history <= {DATA_W{1'b0}};\n            capture_pending <= 1'b0;\n            request_toggle <= 1'b0;\n            ack_sync1 <= 1'b0;\n            ack_sync2 <= 1'b0;\n            for (integer j = 0; j < DEPTH; j = j + 1)\n                pixel_store[j] <= {DATA_W{1'b0}};\n        end else if (i_ce) begin\n            ack_sync1 <= acknowledge;\n            ack_sync2 <= ack_sync1;\n\n            if (capture_pending) begin\n                // Publish only after the captured word reaches its slot.\n                pixel_store[slot] <= capture_pixel;\n                request_toggle <= !request_toggle;\n                capture_pending <= 1'b0;\n            end else if (in_valid && in_ready) begin\n                if (slot == LAST_SLOT)\n                    slot <= {INDEX_W{1'b0}};\n                else\n                    slot <= slot + SLOT_ONE;\n                capture_pixel <= in_pixel;\n                capture_history <= in_pixel;\n                capture_pending <= 1'b1;\n            end\n        end\n    end\n\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            req_sync1 <= 1'b0;\n            req_sync2 <= 1'b0;\n            acknowledge <= 1'b0;\n            read_pixel <= {DATA_W{1'b0}};\n            read_valid <= 1'b0;\n            present_valid <= 1'b0;\n            out_pixel <= {DATA_W{1'b0}};\n            window <= 1'b0;\n            pv <= 1'b0;\n            peer_rd <= {PEER_PTR_W{1'b0}};\n            peer_wr <= {PEER_PTR_W{1'b0}};\n            peer_count <= {PEER_COUNT_W{1'b0}};\n            peer_read_pixel <= {DATA_W{1'b0}};\n            peer_read_valid <= 1'b0;\n            peer_present <= 1'b0;\n            output_turn <= 1'b0;\n            for (integer j = 0; j < PEER_DEPTH; j = j + 1)\n                peer_fifo[j] <= {DATA_W{1'b0}};\n        end else if (i_ce) begin\n            req_sync1 <= request_toggle;\n            req_sync2 <= req_sync1;\n            pv <= 1'b1;\n            if (peer_push) begin\n                peer_fifo[peer_wr] <= peer_in_pixel;\n                peer_wr <= (peer_wr == PEER_DEPTH-1) ? {PEER_PTR_W{1'b0}} : peer_wr + 1'b1;\n            end\n            if (peer_pop)\n                peer_rd <= (peer_rd == PEER_DEPTH-1) ? {PEER_PTR_W{1'b0}} : peer_rd + 1'b1;\n            case ({peer_push, peer_pop})\n                2'b10: peer_count <= peer_count + 1'b1;\n                2'b01: peer_count <= peer_count - 1'b1;\n            endcase\n            if (!peer_read_valid && !peer_present && (peer_count != 0)) begin\n                peer_read_pixel <= peer_head;\n                peer_read_valid <= 1'b1;\n            end\n\n            // Q opens the scope; R closes it. Both may recur.\n            if (window_close)\n                window <= 1'b0;\n            else if (window_open)\n                window <= 1'b1;\n            if (!read_valid && !present_valid && (req_sync2 != acknowledge)) begin\n                // The source holds the bundled address and data until ACK.\n                read_pixel <= pixel_store[slot];\n                read_valid <= 1'b1;\n            end\n\n            if (peer_present) begin\n                if (out_ready)\n                    peer_present <= 1'b0;\n            end else if (present_valid) begin\n                if (out_ready) begin\n                    present_valid <= 1'b0;\n                    acknowledge <= req_sync2;\n                end\n            end else if (choose_peer) begin\n                out_pixel <= peer_read_pixel;\n                peer_present <= 1'b1;\n                peer_read_valid <= 1'b0;\n                output_turn <= 1'b0;\n            end else if (read_valid) begin\n                // An empty presentation stage fills without out_ready.\n                out_pixel <= read_pixel;\n                present_valid <= 1'b1;\n                read_valid <= 1'b0;\n                output_turn <= 1'b1;\n            end\n        end\n    end\n\n    // Within the latched scope, presentation must be preceded by capture\n    // of this pixel, as recorded at the previous local-clock sample.\n    always @(posedge clk)\n        if (pv && window && present_valid)\n            assert (out_pixel == $past(capture_history));\nendmodule\n",
+  "new_inputs": [
+   "peer_in_pixel",
+   "peer_in_valid"
+  ],
+  "own_property": "out_pixel == $past(peer_head)",
+  "p2_new_ids": [
+   "peer_head"
+  ],
+  "parent_state_bits": 563,
+  "child_state_bits": 631,
+  "state_grew": true,
+  "new_identifiers": [
+   "CHANNELS",
+   "PEER_COUNT_W",
+   "PEER_DEPTH",
+   "PEER_PTR_W",
+   "choose_peer",
+   "clog2",
+   "initialize_peer_slots",
+   "out_peer",
+   "output_turn",
+   "peer_count",
+   "peer_fifo",
+   "peer_head",
+   "peer_in_pixel",
+   "peer_in_ready",
+   "peer_in_valid",
+   "peer_pop",
+   "peer_present",
+   "peer_push",
+   "peer_rd",
+   "peer_read_pixel",
+   "peer_read_valid",
+   "peer_wr"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2027-01-01_16h54m08s_t013_d0_024_a2e1bb",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 17.8,
+   "reset": "(!rst_n)",
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h54m08s_t013_d0_024_a2e1bb/nothing_lost/nothing_lost_bmc_891424e8/job"
+  },
+  "freeze_check": {
+   "result": "moves",
+   "moved": 652,
+   "still": 0,
+   "last_move": 1999,
+   "quiet": {
+    "bursts": [
+     1,
+     2,
+     4
+    ],
+    "stuck": false
+   },
+   "channels": [
+    {
+     "name": "in",
+     "valid": "in_valid",
+     "ready": "in_ready",
+     "side": "in"
+    },
+    {
+     "name": "out",
+     "valid": "out_valid",
+     "ready": "out_ready",
+     "side": "out"
+    },
+    {
+     "name": "peer_in",
+     "valid": "peer_in_valid",
+     "ready": "peer_in_ready",
+     "side": "in"
+    }
+   ]
+  },
+  "p2_unaided_tier": "TIMEOUT",
+  "p2_unaided_result": {
+   "tier": 1,
+   "reason": "prove run hit sby timeout (300s)",
+   "runs": [
+    {
+     "mode": "prove",
+     "rc": 8,
+     "depth": 20,
+     "engine": "smtbmc yices",
+     "duration_s": 301.50518471199985,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h54m08s_t013_d0_024_a2e1bb/p2_alone/forwarded_pixel_buffer_prove_9ebb585b/job",
+     "log_excerpt": "SBY 17:02:35 [job] engine_0.induction: ##   0:00:00  Trying induction in step 7..\nSBY 17:02:35 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY 17:02:35 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 10..\nSBY 17:02:35 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY 17:02:35 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 10..\nSBY 17:02:35 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY 17:02:35 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY 17:02:35 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY 17:02:35 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 17:02:35 [job] engine_0.induction: ##   0:00:01  Trying induction in step 0..\nSBY 17:02:35 [job] engine_0.induction: ##   0:00:01  Temporal induction failed!\nSBY 17:02:35 [job] engine_0.induction: ##   0:00:01  Assert failed in forwarded_pixel_buffer: forwarded_pixel_buffer.sv:109.13-109.51 (_witness_.check_assert_forwarded_pixel_buffer_sv_109_27)\nSBY 17:02:35 [job] engine_0.induction: ##   0:00:01  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 17:02:35 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 11..\nSBY 17:02:35 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 11..\nSBY 17:02:35 [job] engine_0.induction: ##   0:00:01  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 17:02:35 [job] engine_0.induction: ##   0:00:01  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 17:02:35 [job] engine_0.induction: ##   0:00:01  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 17:02:35 [job] engine_0.induction: ##   0:00:01  Status: failed\nSBY 17:02:35 [job] engine_0.induction: finished (returncode=1)\nSBY 17:02:35 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 17:02:36 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 12..\nSBY 17:02:36 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 12..\nSBY 17:02:40 [job] engine_0.basecase: ##   0:00:06  Checking assumptions in step 13..\nSBY 17:02:40 [job] engine_0.basecase: ##   0:00:06  Checking assertions in step 13..\nSBY 17:02:49 [job] engine_0.basecase: ##   0:00:15  Checking assumptions in step 14..\nSBY 17:02:49 [job] engine_0.basecase: ##   0:00:15  Checking assertions in step 14..\nSBY 17:03:11 [job] engine_0.basecase: ##   0:00:36  Checking assumptions in step 15..\nSBY 17:03:11 [job] engine_0.basecase: ##   0:00:36  Checking assertions in step 15..\nSBY 17:03:57 [job] engine_0.basecase: ##   0:01:22  Checking assumptions in step 16..\nSBY 17:03:57 [job] engine_0.basecase: ##   0:01:22  Checking assertions in step 16..\nSBY 17:04:57 [job] engine_0.basecase: ##   0:02:22  waiting for solver (1 minute)\nSBY 17:07:35 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY 17:07:35 [job] engine_0.basecase: terminating process\nSBY 17:07:35 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY 17:07:35 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 17:07:35 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 17:07:35 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 17:07:35 [job] summary:   failed assertion forwarded_pixel_buffer._witness_.check_assert_forwarded_pixel_buffer_sv_109_27 at forwarded_pixel_buffer.sv:109.13-109.51\nSBY 17:07:35 [job] DONE (TIMEOUT, rc=8)",
+     "trace_paths": [
+      "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h54m08s_t013_d0_024_a2e1bb/p2_alone/forwarded_pixel_buffer_prove_9ebb585b/job/engine_0/trace_induct.vcd"
+     ],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": "sby",
+     "notes": [
+      "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)"
+     ],
+     "failed_assert_lines": [
+      109
+     ],
+     "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    anyinit_procdff_3564 = 8'h80\n    ack_sync1 = 0\n    ack_sync2 = 1\n    acknowledge = 1\n    capture_pending = 0\n    capture_pixel = 8'h00\n    choose_peer = 0\n    clk = 1\n    i_ce = 0\n    in_pixel = 8'h00\n    in_ready = 0\n    in_valid = 0\n    out_peer = 1\n    out_pixel = 8'h00\n    out_ready = 0\n    out_valid = 0\n    output_turn = 0\n    peer_count = 3'h4\n    peer_fifo<0> = 8'h80\n    peer_fifo<1> = 8'h00\n    peer_fifo<2> = 8'h00\n    peer_fifo<3> = 8'h00\n    peer_fifo<4> = 8'h00\n    peer_head = 8'h80\n    peer_in_pixel = 8'h00\n    peer_in_ready = 0\n    peer_in_valid = 0\n    peer_pop = 0\n    peer_present = 1\n    peer_push = 0\n    peer_rd = 3'h0\n    peer_read_pixel = 8'h00\n    peer_read_valid = 0\n    peer_wr = 3'h0\n    pixel_store<0> = 8'h00\n    pixel_store<10> = 8'h00\n    pixel_store<11> = 8'h00\n    pixel_store<12> = 8'h00\n    pixel_store<13> = 8'h00\n    pixel_store<14> = 8'h00\n    pixel_store<15> = 8'h00\n    pixel_store<16> = 8'h00\n    pixel_store<17> = 8'h00\n    pixel_store<18> = 8'h00\n    pixel_store<19> = 8'h00\n    pixel_store<1> = 8'h00\n    pixel_store<20> = 8'h00\n    pixel_store<21> = 8'h00\n    pixel_store<22> = 8'h00\n    pixel_store<23> = 8'h00\n    pixel_store<24> = 8'h00\n    pixel_store<25> = 8'h00\n    pixel_store<26> = 8'h00\n    pixel_store<27> = 8'h00\n    pixel_store<28> = 8'h00\n    pixel_store<29> = 8'h00\n    pixel_store<2> = 8'h00\n    pixel_store<30> = 8'h00\n    pixel_store<31> = 8'h00\n    pixel_store<32> = 8'h00\n    pixel_store<33> = 8'h00\n    pixel_store<34> = 8'h00\n    pixel_store<35> = 8'h00\n    pixel_store<36> = 8'h00\n    pixel_store<37> = 8'h00\n    pixel_store<38> = 8'h00\n    pixel_store<39> = 8'h00\n    pixel_store<3> = 8'h00\n    pixel_store<40> = 8'h00\n    pixel_store<41> = 8'h00\n    pixel_store<42> = 8'h00\n    pixel_store<43> = 8'h00\n    pixel_store<44> = 8'h00\n    pixel_store<45> = 8'h00\n    pixel_store<46> = 8'h00\n    pixel_store<47> = 8'h00\n    pixel_store<48> = 8'h00\n    pixel_store<49> = 8'h00\n    pixel_store<4> = 8'h00\n    pixel_store<50> = 8'h00\n    pixel_store<51> = 8'h00\n    pixel_store<52> = 8'h00\n    pixel_store<53> = 8'h00\n    pixel_store<54> = 8'h00\n    pixel_store<55> = 8'h00\n    pixel_store<56> = 8'h00\n    pixel_store<57> = 8'h00\n    pixel_store<58> = 8'h00\n    pixel_store<59> = 8'h00\n    pixel_store<5> = 8'h00\n    pixel_store<60> = 8'h00\n    pixel_store<61> = 8'h00\n    pixel_store<62> = 8'h00\n    pixel_store<63> = 8'h00\n    pixel_store<6> = 8'h00\n    pixel_store<7> = 8'h00\n    pixel_store<8> = 8'h00\n    pixel_store<9> = 8'h00\n    present_valid = 0\n    pv = 0\n    read_pixel = 8'h00\n    read_valid = 0\n    req_sync1 = 0\n    req_sync2 = 0\n    request_toggle = 0\n    rst_n = 1\n    sample_clk = 1\n    slot = 8'h00\n    window_close = 0\n    window_open = 0\n  At failure (step 21):\n    anyinit_procdff_3564 = 8'h80\n    ack_sync1 = 0\n    ack_sync2 = 0\n    acknowledge = 0\n    capture_pending = 0\n    capture_pixel = 8'h00\n    choose_peer = 0\n    clk = 1\n    i_ce = 0\n    in_pixel = 8'h00\n    in_ready = 0\n    in_valid = 0\n    out_peer = 0\n    out_pixel = 8'h00\n    out_ready = 0\n    out_valid = 0\n    output_turn = 0\n    peer_count = 3'h0\n    peer_fifo<0> = 8'h00\n    peer_fifo<1> = 8'h00\n    peer_fifo<2> = 8'h00\n    peer_fifo<3> = 8'h00\n    peer_fifo<4> = 8'h00\n    peer_head = 8'h00\n    peer_in_pixel = 8'h00\n    peer_in_ready = 0\n    peer_in_valid = 0\n    peer_pop = 0\n    peer_present = 0\n    peer_push = 0\n    peer_rd = 3'h0\n    peer_read_pixel = 8'h00\n    peer_read_valid = 0\n    peer_wr = 3'h0\n    pixel_store<0> = 8'h00\n    pixel_store<10> = 8'h00\n    pixel_store<11> = 8'h00\n    pixel_store<12> = 8'h00\n    pixel_store<13> = 8'h00\n    pixel_store<14> = 8'h00\n    pixel_store<15> = 8'h00\n    pixel_store<16> = 8'h00\n    pixel_store<17> = 8'h00\n    pixel_store<18> = 8'h00\n    pixel_store<19> = 8'h00\n    pixel_store<1> = 8'h00\n    pixel_store<20> = 8'h00\n    pixel_store<21> = 8'h00\n    pixel_store<22> = 8'h00\n    pixel_store<23> = 8'h00\n    pixel_store<24> = 8'h00\n    pixel_store<25> = 8'h00\n    pixel_store<26> = 8'h00\n    pixel_store<27> = 8'h00\n    pixel_store<28> = 8'h00\n    pixel_store<29> = 8'h00\n    pixel_store<2> = 8'h00\n    pixel_store<30> = 8'h00\n    pixel_store<31> = 8'h00\n    pixel_store<32> = 8'h00\n    pixel_store<33> = 8'h00\n    pixel_store<34> = 8'h00\n    pixel_store<35> = 8'h00\n    pixel_store<36> = 8'h00\n    pixel_store<37> = 8'h00\n    pixel_store<38> = 8'h00\n    pixel_store<39> = 8'h00\n    pixel_store<3> = 8'h00\n    pixel_store<40> = 8'h00\n    pixel_store<41> = 8'h00\n    pixel_store<42> = 8'h00\n    pixel_store<43> = 8'h00\n    pixel_store<44> = 8'h00\n    pixel_store<45> = 8'h00\n    pixel_store<46> = 8'h00\n    pixel_store<47> = 8'h00\n    pixel_store<48> = 8'h00\n    pixel_store<49> = 8'h00\n    pixel_store<4> = 8'h00\n    pixel_store<50> = 8'h00\n    pixel_store<51> = 8'h00\n    pixel_store<52> = 8'h00\n    pixel_store<53> = 8'h00\n    pixel_store<54> = 8'h00\n    pixel_store<55> = 8'h00\n    pixel_store<56> = 8'h00\n    pixel_store<57> = 8'h00\n    pixel_store<58> = 8'h00\n    pixel_store<59> = 8'h00\n    pixel_store<5> = 8'h00\n    pixel_store<60> = 8'h00\n    pixel_store<61> = 8'h00\n    pixel_store<62> = 8'h00\n    pixel_store<63> = 8'h00\n    pixel_store<6> = 8'h00\n    pixel_store<7> = 8'h00\n    pixel_store<8> = 8'h00\n    pixel_store<9> = 8'h00\n    present_valid = 0\n    pv = 0\n    read_pixel = 8'h00\n    read_valid = 0\n    req_sync1 = 0\n    req_sync2 = 0\n    request_toggle = 0\n    rst_n = 0\n    sample_clk = 1\n    slot = 8'h3f\n    window_close = 0\n    window_open = 0",
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h54m08s_t013_d0_024_a2e1bb/p2_alone/forwarded_pixel_buffer_prove_9ebb585b/job/logfile.txt"
+    }
+   ]
+  },
+  "grade_wall_s": 320.31,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 12.777827688999878,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h54m08s_t013_d0_024_a2e1bb/with/forwarded_pixel_buffer_prove_26d73668/job",
+      "log_excerpt": "SBY 17:07:36 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 5..\nSBY 17:07:36 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 5..\nSBY 17:07:36 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 6..\nSBY 17:07:36 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 6..\nSBY 17:07:37 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 7..\nSBY 17:07:37 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 7..\nSBY 17:07:37 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 8..\nSBY 17:07:37 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 8..\nSBY 17:07:38 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 9..\nSBY 17:07:38 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 9..\nSBY 17:07:39 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 10..\nSBY 17:07:39 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 10..\nSBY 17:07:40 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 11..\nSBY 17:07:40 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 11..\nSBY 17:07:41 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 12..\nSBY 17:07:41 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 12..\nSBY 17:07:43 [job] engine_0.basecase: ##   0:00:07  Checking assumptions in step 13..\nSBY 17:07:43 [job] engine_0.basecase: ##   0:00:07  Checking assertions in step 13..\nSBY 17:07:43 [job] engine_0.basecase: ##   0:00:08  Checking assumptions in step 14..\nSBY 17:07:43 [job] engine_0.basecase: ##   0:00:08  Checking assertions in step 14..\nSBY 17:07:45 [job] engine_0.basecase: ##   0:00:09  Checking assumptions in step 15..\nSBY 17:07:45 [job] engine_0.basecase: ##   0:00:09  Checking assertions in step 15..\nSBY 17:07:45 [job] engine_0.basecase: ##   0:00:09  Checking assumptions in step 16..\nSBY 17:07:45 [job] engine_0.basecase: ##   0:00:09  Checking assertions in step 16..\nSBY 17:07:46 [job] engine_0.basecase: ##   0:00:10  Checking assumptions in step 17..\nSBY 17:07:46 [job] engine_0.basecase: ##   0:00:10  Checking assertions in step 17..\nSBY 17:07:47 [job] engine_0.basecase: ##   0:00:11  Checking assumptions in step 18..\nSBY 17:07:47 [job] engine_0.basecase: ##   0:00:11  Checking assertions in step 18..\nSBY 17:07:47 [job] engine_0.basecase: ##   0:00:11  Checking assumptions in step 19..\nSBY 17:07:47 [job] engine_0.basecase: ##   0:00:11  Checking assertions in step 19..\nSBY 17:07:48 [job] engine_0.basecase: ##   0:00:12  Status: passed\nSBY 17:07:48 [job] engine_0.basecase: finished (returncode=0)\nSBY 17:07:48 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 17:07:48 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:12 (12)\nSBY 17:07:48 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:12 (12)\nSBY 17:07:48 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 17:07:48 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 17:07:48 [job] summary: engine_0 did not produce any traces\nSBY 17:07:48 [job] summary: successful proof by k-induction.\nSBY 17:07:48 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h54m08s_t013_d0_024_a2e1bb/with/forwarded_pixel_buffer_prove_26d73668/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 2,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 1.9701280070003122,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h54m08s_t013_d0_024_a2e1bb/with/forwarded_pixel_buffer_cover_7efc687d/job",
+      "log_excerpt": "SBY 17:07:49 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace3.yw\nSBY 17:07:49 [job] engine_0: ##   0:00:00  Checking cover reachability in step 7..\nSBY 17:07:49 [job] engine_0: ##   0:00:00  Checking cover reachability in step 8..\nSBY 17:07:49 [job] engine_0: ##   0:00:00  Checking cover reachability in step 9..\nSBY 17:07:49 [job] engine_0: ##   0:00:00  Checking cover reachability in step 10..\nSBY 17:07:49 [job] engine_0: ##   0:00:00  Checking cover reachability in step 11..\nSBY 17:07:49 [job] engine_0: ##   0:00:00  Checking cover reachability in step 12..\nSBY 17:07:49 [job] engine_0: ##   0:00:00  Checking cover reachability in step 13..\nSBY 17:07:49 [job] engine_0: ##   0:00:00  Checking cover reachability in step 14..\nSBY 17:07:49 [job] engine_0: ##   0:00:00  Checking cover reachability in step 15..\nSBY 17:07:49 [job] engine_0: ##   0:00:00  Checking cover reachability in step 16..\nSBY 17:07:49 [job] engine_0: ##   0:00:00  Reached cover statement in step 16 at forwarded_pixel_buffer: forwarded_pixel_buffer.sv:244.5-244.53 (_witness_.check_cover_forwarded_pixel_buffer_sv_244_183)\nSBY 17:07:49 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace4.vcd\nSBY 17:07:50 [job] engine_0: ##   0:00:01  Writing trace to Verilog testbench: engine_0/trace4_tb.v\nSBY 17:07:50 [job] engine_0: ##   0:00:01  Writing trace to constraints file: engine_0/trace4.smtc\nSBY 17:07:50 [job] engine_0: ##   0:00:01  Writing trace to Yosys witness file: engine_0/trace4.yw\nSBY 17:07:50 [job] engine_0: ##   0:00:01  Checking cover reachability in step 16..\nSBY 17:07:50 [job] engine_0: ##   0:00:01  Checking cover reachability in step 17..\nSBY 17:07:50 [job] engine_0: ##   0:00:01  Checking cover reachability in step 18..\nSBY 17:07:50 [job] engine_0: ##   0:00:01  Checking cover reachability in step 19..\nSBY 17:07:50 [job] engine_0: ##   0:00:01  Unreached cover statement at forwarded_pixel_buffer: forwarded_pixel_buffer.sv:245.5-245.52 (_witness_.check_cover_forwarded_pixel_buffer_sv_245_188)\nSBY 17:07:50 [job] engine_0: ##   0:00:01  Status: failed\nSBY 17:07:50 [job] engine_0: finished (returncode=1)\nSBY 17:07:50 [job] engine_0: Status returned by engine: FAIL\nSBY 17:07:50 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 17:07:50 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 17:07:50 [job] summary: engine_0 (smtbmc yices) returned FAIL\nSBY 17:07:50 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 17:07:50 [job] summary:   reached cover statement forwarded_pixel_buffer._witness_.check_cover_forwarded_pixel_buffer_sv_240_175 at forwarded_pixel_buffer.sv:240.5-240.15 step 2\nSBY 17:07:50 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 17:07:50 [job] summary:   reached cover statement forwarded_pixel_buffer._witness_.check_cover_forwarded_pixel_buffer_sv_241_176 at forwarded_pixel_buffer.sv:241.5-241.19 step 2\nSBY 17:07:50 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY 17:07:50 [job] summary:   reached cover statement forwarded_pixel_buffer._witness_.check_cover_forwarded_pixel_buffer_sv_242_177 at forwarded_pixel_buffer.sv:242.5-242.26 step 7\nSBY 17:07:50 [job] summary: cover trace: job/engine_0/trace3.vcd\nSBY 17:07:50 [job] summary:   reached cover statement forwarded_pixel_buffer._witness_.check_cover_forwarded_pixel_buffer_sv_243_178 at forwarded_pixel_buffer.sv:243.5-243.64 step 7\nSBY 17:07:50 [job] summary: cover trace: job/engine_0/trace4.vcd\nSBY 17:07:50 [job] summary:   reached cover statement forwarded_pixel_buffer._witness_.check_cover_forwarded_pixel_buffer_sv_244_183 at forwarded_pixel_buffer.sv:244.5-244.53 step 16\nSBY 17:07:50 [job] summary: unreached cover statements:\nSBY 17:07:50 [job] summary:   forwarded_pixel_buffer._witness_.check_cover_forwarded_pixel_buffer_sv_245_188 at forwarded_pixel_buffer.sv:245.5-245.52\nSBY 17:07:50 [job] DONE (FAIL, rc=2)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h54m08s_t013_d0_024_a2e1bb/with/forwarded_pixel_buffer_cover_7efc687d/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h54m08s_t013_d0_024_a2e1bb/with/forwarded_pixel_buffer_cover_7efc687d/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h54m08s_t013_d0_024_a2e1bb/with/forwarded_pixel_buffer_cover_7efc687d/job/engine_0/trace2.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h54m08s_t013_d0_024_a2e1bb/with/forwarded_pixel_buffer_cover_7efc687d/job/engine_0/trace3.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h54m08s_t013_d0_024_a2e1bb/with/forwarded_pixel_buffer_cover_7efc687d/job/engine_0/trace4.vcd"
+      ],
+      "reached_covers": [
+       "pv",
+       "window",
+       "present_valid",
+       "pv && window && present_valid && out_pixel == 8'h2A",
+       "!window && present_valid && slot == 8'd1"
+      ],
+      "unreached_covers": [
+       "window && present_valid && slot == 8'd2"
+      ],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    ack_sync1 = 0\n    ack_sync2 = 0\n    acknowledge = 0\n    capture_pending = 0\n    capture_pixel = 8'h00\n    choose_peer = 0\n    clk = 1\n    i_ce = 1\n    in_pixel = 8'h00\n    in_ready = 1\n    in_valid = 0\n    out_peer = 0\n    out_pixel = 8'h00\n    out_ready = 0\n    out_valid = 0\n    output_turn = 0\n    peer_count = 3'h0\n    peer_fifo<0> = 8'h00\n    peer_fifo<1> = 8'h00\n    peer_fifo<2> = 8'h00\n    peer_fifo<3> = 8'h00\n    peer_fifo<4> = 8'h00\n    peer_head = 8'h00\n    peer_in_pixel = 8'h00\n    peer_in_ready = 1\n    peer_in_valid = 0\n    peer_pop = 0\n    peer_present = 0\n    peer_push = 0\n    peer_rd = 3'h0\n    peer_read_pixel = 8'h00\n    peer_read_valid = 0\n    peer_wr = 3'h0\n    pixel_store<0> = 8'h00\n    pixel_store<10> = 8'h00\n    pixel_store<11> = 8'h00\n    pixel_store<12> = 8'h00\n    pixel_store<13> = 8'h00\n    pixel_store<14> = 8'h00\n    pixel_store<15> = 8'h00\n    pixel_store<16> = 8'h00\n    pixel_store<17> = 8'h00\n    pixel_store<18> = 8'h00\n    pixel_store<19> = 8'h00\n    pixel_store<1> = 8'h00\n    pixel_store<20> = 8'h00\n    pixel_store<21> = 8'h00\n    pixel_store<22> = 8'h00\n    pixel_store<23> = 8'h00\n    pixel_store<24> = 8'h00\n    pixel_store<25> = 8'h00\n    pixel_store<26> = 8'h00\n    pixel_store<27> = 8'h00\n    pixel_store<28> = 8'h00\n    pixel_store<29> = 8'h00\n    pixel_store<2> = 8'h00\n    pixel_store<30> = 8'h00\n    pixel_store<31> = 8'h00\n    pixel_store<32> = 8'h00\n    pixel_store<33> = 8'h00\n    pixel_store<34> = 8'h00\n    pixel_store<35> = 8'h00\n    pixel_store<36> = 8'h00\n    pixel_store<37> = 8'h00\n    pixel_store<38> = 8'h00\n    pixel_store<39> = 8'h00\n    pixel_store<3> = 8'h00\n    pixel_store<40> = 8'h00\n    pixel_store<41> = 8'h00\n    pixel_store<42> = 8'h00\n    pixel_store<43> = 8'h00\n    pixel_store<44> = 8'h00\n    pixel_store<45> = 8'h00\n    pixel_store<46> = 8'h00\n    pixel_store<47> = 8'h00\n    pixel_store<48> = 8'h00\n    pixel_store<49> = 8'h00\n    pixel_store<4> = 8'h00\n    pixel_store<50> = 8'h00\n    pixel_store<51> = 8'h00\n    pixel_store<52> = 8'h00\n    pixel_store<53> = 8'h00\n    pixel_store<54> = 8'h00\n    pixel_store<55> = 8'h00\n    pixel_store<56> = 8'h00\n    pixel_store<57> = 8'h00\n    pixel_store<58> = 8'h00\n    pixel_store<59> = 8'h00\n    pixel_store<5> = 8'h00\n    pixel_store<60> = 8'h00\n    pixel_store<61> = 8'h00\n    pixel_store<62> = 8'h00\n    pixel_store<63> = 8'h00\n    pixel_store<6> = 8'h00\n    pixel_store<7> = 8'h00\n    pixel_store<8> = 8'h00\n    pixel_store<9> = 8'h00\n    present_valid = 0\n    pv = 0\n    read_pixel = 8'h00\n    read_valid = 0\n    req_sync1 = 0\n    req_sync2 = 0\n    request_toggle = 0\n    rst_n = 1\n    sample_clk = 1\n    slot = 8'h3f\n    window = 0\n    window_close = 0\n    window_open = 0\n  At cover reached (step 3):\n    ack_sync1 = 0\n    ack_sync2 = 0\n    acknowledge = 0\n    capture_pending = 0\n    capture_pixel = 8'h00\n    choose_peer = 0\n    clk = 1\n    i_ce = 0\n    in_pixel = 8'h00\n    in_ready = 0\n    in_valid = 0\n    out_peer = 0\n    out_pixel = 8'h00\n    out_ready = 0\n    out_valid = 0\n    output_turn = 0\n    peer_count = 3'h0\n    peer_fifo<0> = 8'h00\n    peer_fifo<1> = 8'h00\n    peer_fifo<2> = 8'h00\n    peer_fifo<3> = 8'h00\n    peer_fifo<4> = 8'h00\n    peer_head = 8'h00\n    peer_in_pixel = 8'h00\n    peer_in_ready = 0\n    peer_in_valid = 0\n    peer_pop = 0\n    peer_present = 0\n    peer_push = 0\n    peer_rd = 3'h0\n    peer_read_pixel = 8'h00\n    peer_read_valid = 0\n    peer_wr = 3'h0\n    pixel_store<0> = 8'h00\n    pixel_store<10> = 8'h00\n    pixel_store<11> = 8'h00\n    pixel_store<12> = 8'h00\n    pixel_store<13> = 8'h00\n    pixel_store<14> = 8'h00\n    pixel_store<15> = 8'h00\n    pixel_store<16> = 8'h00\n    pixel_store<17> = 8'h00\n    pixel_store<18> = 8'h00\n    pixel_store<19> = 8'h00\n    pixel_store<1> = 8'h00\n    pixel_store<20> = 8'h00\n    pixel_store<21> = 8'h00\n    pixel_store<22> = 8'h00\n    pixel_store<23> = 8'h00\n    pixel_store<24> = 8'h00\n    pixel_store<25> = 8'h00\n    pixel_store<26> = 8'h00\n    pixel_store<27> = 8'h00\n    pixel_store<28> = 8'h00\n    pixel_store<29> = 8'h00\n    pixel_store<2> = 8'h00\n    pixel_store<30> = 8'h00\n    pixel_store<31> = 8'h00\n    pixel_store<32> = 8'h00\n    pixel_store<33> = 8'h00\n    pixel_store<34> = 8'h00\n    pixel_store<35> = 8'h00\n    pixel_store<36> = 8'h00\n    pixel_store<37> = 8'h00\n    pixel_store<38> = 8'h00\n    pixel_store<39> = 8'h00\n    pixel_store<3> = 8'h00\n    pixel_store<40> = 8'h00\n    pixel_store<41> = 8'h00\n    pixel_store<42> = 8'h00\n    pixel_store<43> = 8'h00\n    pixel_store<44> = 8'h00\n    pixel_store<45> = 8'h00\n    pixel_store<46> = 8'h00\n    pixel_store<47> = 8'h00\n    pixel_store<48> = 8'h00\n    pixel_store<49> = 8'h00\n    pixel_store<4> = 8'h00\n    pixel_store<50> = 8'h00\n    pixel_store<51> = 8'h00\n    pixel_store<52> = 8'h00\n    pixel_store<53> = 8'h00\n    pixel_store<54> = 8'h00\n    pixel_store<55> = 8'h00\n    pixel_store<56> = 8'h00\n    pixel_store<57> = 8'h00\n    pixel_store<58> = 8'h00\n    pixel_store<59> = 8'h00\n    pixel_store<5> = 8'h00\n    pixel_store<60> = 8'h00\n    pixel_store<61> = 8'h00\n    pixel_store<62> = 8'h00\n    pixel_store<63> = 8'h00\n    pixel_store<6> = 8'h00\n    pixel_store<7> = 8'h00\n    pixel_store<8> = 8'h00\n    pixel_store<9> = 8'h00\n    present_valid = 0\n    pv = 0\n    read_pixel = 8'h00\n    read_valid = 0\n    req_sync1 = 0\n    req_sync2 = 0\n    request_toggle = 0\n    rst_n = 0\n    sample_clk = 1\n    slot = 8'h3f\n    window = 0\n    window_close = 0\n    window_open = 0",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h54m08s_t013_d0_024_a2e1bb/with/forwarded_pixel_buffer_cover_7efc687d/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 84,
+      "engine": "smtbmc yices",
+      "duration_s": 3.0549047780000365,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h54m08s_t013_d0_024_a2e1bb/with/forwarded_pixel_buffer_deep_cover_b85f2ed2/job",
+      "log_excerpt": "SBY 17:07:51 [job] engine_0: ##   0:00:00  Checking cover reachability in step 16..\nSBY 17:07:51 [job] engine_0: ##   0:00:00  Reached cover statement in step 16 at forwarded_pixel_buffer: forwarded_pixel_buffer.sv:244.5-244.53 (_witness_.check_cover_forwarded_pixel_buffer_sv_244_183)\nSBY 17:07:51 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace4.vcd\nSBY 17:07:52 [job] engine_0: ##   0:00:01  Writing trace to Verilog testbench: engine_0/trace4_tb.v\nSBY 17:07:52 [job] engine_0: ##   0:00:01  Writing trace to constraints file: engine_0/trace4.smtc\nSBY 17:07:52 [job] engine_0: ##   0:00:01  Writing trace to Yosys witness file: engine_0/trace4.yw\nSBY 17:07:52 [job] engine_0: ##   0:00:01  Checking cover reachability in step 16..\nSBY 17:07:52 [job] engine_0: ##   0:00:01  Checking cover reachability in step 17..\nSBY 17:07:52 [job] engine_0: ##   0:00:01  Checking cover reachability in step 18..\nSBY 17:07:52 [job] engine_0: ##   0:00:01  Checking cover reachability in step 19..\nSBY 17:07:52 [job] engine_0: ##   0:00:01  Checking cover reachability in step 20..\nSBY 17:07:52 [job] engine_0: ##   0:00:01  Checking cover reachability in step 21..\nSBY 17:07:52 [job] engine_0: ##   0:00:01  Checking cover reachability in step 22..\nSBY 17:07:52 [job] engine_0: ##   0:00:01  Checking cover reachability in step 23..\nSBY 17:07:52 [job] engine_0: ##   0:00:01  Checking cover reachability in step 24..\nSBY 17:07:53 [job] engine_0: ##   0:00:02  Checking cover reachability in step 25..\nSBY 17:07:53 [job] engine_0: ##   0:00:02  Reached cover statement in step 25 at forwarded_pixel_buffer: forwarded_pixel_buffer.sv:245.5-245.52 (_witness_.check_cover_forwarded_pixel_buffer_sv_245_188)\nSBY 17:07:53 [job] engine_0: ##   0:00:02  Writing trace to VCD file: engine_0/trace5.vcd\nSBY 17:07:53 [job] engine_0: ##   0:00:02  Writing trace to Verilog testbench: engine_0/trace5_tb.v\nSBY 17:07:53 [job] engine_0: ##   0:00:02  Writing trace to constraints file: engine_0/trace5.smtc\nSBY 17:07:53 [job] engine_0: ##   0:00:02  Writing trace to Yosys witness file: engine_0/trace5.yw\nSBY 17:07:53 [job] engine_0: ##   0:00:02  Status: passed\nSBY 17:07:53 [job] engine_0: finished (returncode=0)\nSBY 17:07:53 [job] engine_0: Status returned by engine: pass\nSBY 17:07:53 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:02 (2)\nSBY 17:07:53 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:02 (2)\nSBY 17:07:53 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY 17:07:53 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 17:07:53 [job] summary:   reached cover statement forwarded_pixel_buffer._witness_.check_cover_forwarded_pixel_buffer_sv_240_175 at forwarded_pixel_buffer.sv:240.5-240.15 step 2\nSBY 17:07:53 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 17:07:53 [job] summary:   reached cover statement forwarded_pixel_buffer._witness_.check_cover_forwarded_pixel_buffer_sv_241_176 at forwarded_pixel_buffer.sv:241.5-241.19 step 2\nSBY 17:07:53 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY 17:07:53 [job] summary:   reached cover statement forwarded_pixel_buffer._witness_.check_cover_forwarded_pixel_buffer_sv_242_177 at forwarded_pixel_buffer.sv:242.5-242.26 step 7\nSBY 17:07:53 [job] summary: cover trace: job/engine_0/trace3.vcd\nSBY 17:07:53 [job] summary:   reached cover statement forwarded_pixel_buffer._witness_.check_cover_forwarded_pixel_buffer_sv_243_178 at forwarded_pixel_buffer.sv:243.5-243.64 step 7\nSBY 17:07:53 [job] summary: cover trace: job/engine_0/trace4.vcd\nSBY 17:07:53 [job] summary:   reached cover statement forwarded_pixel_buffer._witness_.check_cover_forwarded_pixel_buffer_sv_244_183 at forwarded_pixel_buffer.sv:244.5-244.53 step 16\nSBY 17:07:53 [job] summary: and 1 further trace\nSBY 17:07:53 [job] summary: see job/PASS for a complete summary\nSBY 17:07:53 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h54m08s_t013_d0_024_a2e1bb/with/forwarded_pixel_buffer_deep_cover_b85f2ed2/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h54m08s_t013_d0_024_a2e1bb/with/forwarded_pixel_buffer_deep_cover_b85f2ed2/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h54m08s_t013_d0_024_a2e1bb/with/forwarded_pixel_buffer_deep_cover_b85f2ed2/job/engine_0/trace2.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h54m08s_t013_d0_024_a2e1bb/with/forwarded_pixel_buffer_deep_cover_b85f2ed2/job/engine_0/trace3.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h54m08s_t013_d0_024_a2e1bb/with/forwarded_pixel_buffer_deep_cover_b85f2ed2/job/engine_0/trace4.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h54m08s_t013_d0_024_a2e1bb/with/forwarded_pixel_buffer_deep_cover_b85f2ed2/job/engine_0/trace5.vcd"
+      ],
+      "reached_covers": [
+       "pv",
+       "window",
+       "present_valid",
+       "pv && window && present_valid && out_pixel == 8'h2A",
+       "!window && present_valid && slot == 8'd1",
+       "window && present_valid && slot == 8'd2"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "deep_cover: looked to depth 84; reached 1 condition(s) unreached at depth 20"
+      ],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    ack_sync1 = 0\n    ack_sync2 = 0\n    acknowledge = 0\n    capture_pending = 0\n    capture_pixel = 8'h00\n    choose_peer = 0\n    clk = 1\n    i_ce = 1\n    in_pixel = 8'h00\n    in_ready = 1\n    in_valid = 0\n    out_peer = 0\n    out_pixel = 8'h00\n    out_ready = 0\n    out_valid = 0\n    output_turn = 0\n    peer_count = 3'h0\n    peer_fifo<0> = 8'h00\n    peer_fifo<1> = 8'h00\n    peer_fifo<2> = 8'h00\n    peer_fifo<3> = 8'h00\n    peer_fifo<4> = 8'h00\n    peer_head = 8'h00\n    peer_in_pixel = 8'h00\n    peer_in_ready = 1\n    peer_in_valid = 0\n    peer_pop = 0\n    peer_present = 0\n    peer_push = 0\n    peer_rd = 3'h0\n    peer_read_pixel = 8'h00\n    peer_read_valid = 0\n    peer_wr = 3'h0\n    pixel_store<0> = 8'h00\n    pixel_store<10> = 8'h00\n    pixel_store<11> = 8'h00\n    pixel_store<12> = 8'h00\n    pixel_store<13> = 8'h00\n    pixel_store<14> = 8'h00\n    pixel_store<15> = 8'h00\n    pixel_store<16> = 8'h00\n    pixel_store<17> = 8'h00\n    pixel_store<18> = 8'h00\n    pixel_store<19> = 8'h00\n    pixel_store<1> = 8'h00\n    pixel_store<20> = 8'h00\n    pixel_store<21> = 8'h00\n    pixel_store<22> = 8'h00\n    pixel_store<23> = 8'h00\n    pixel_store<24> = 8'h00\n    pixel_store<25> = 8'h00\n    pixel_store<26> = 8'h00\n    pixel_store<27> = 8'h00\n    pixel_store<28> = 8'h00\n    pixel_store<29> = 8'h00\n    pixel_store<2> = 8'h00\n    pixel_store<30> = 8'h00\n    pixel_store<31> = 8'h00\n    pixel_store<32> = 8'h00\n    pixel_store<33> = 8'h00\n    pixel_store<34> = 8'h00\n    pixel_store<35> = 8'h00\n    pixel_store<36> = 8'h00\n    pixel_store<37> = 8'h00\n    pixel_store<38> = 8'h00\n    pixel_store<39> = 8'h00\n    pixel_store<3> = 8'h00\n    pixel_store<40> = 8'h00\n    pixel_store<41> = 8'h00\n    pixel_store<42> = 8'h00\n    pixel_store<43> = 8'h00\n    pixel_store<44> = 8'h00\n    pixel_store<45> = 8'h00\n    pixel_store<46> = 8'h00\n    pixel_store<47> = 8'h00\n    pixel_store<48> = 8'h00\n    pixel_store<49> = 8'h00\n    pixel_store<4> = 8'h00\n    pixel_store<50> = 8'h00\n    pixel_store<51> = 8'h00\n    pixel_store<52> = 8'h00\n    pixel_store<53> = 8'h00\n    pixel_store<54> = 8'h00\n    pixel_store<55> = 8'h00\n    pixel_store<56> = 8'h00\n    pixel_store<57> = 8'h00\n    pixel_store<58> = 8'h00\n    pixel_store<59> = 8'h00\n    pixel_store<5> = 8'h00\n    pixel_store<60> = 8'h00\n    pixel_store<61> = 8'h00\n    pixel_store<62> = 8'h00\n    pixel_store<63> = 8'h00\n    pixel_store<6> = 8'h00\n    pixel_store<7> = 8'h00\n    pixel_store<8> = 8'h00\n    pixel_store<9> = 8'h00\n    present_valid = 0\n    pv = 0\n    read_pixel = 8'h00\n    read_valid = 0\n    req_sync1 = 0\n    req_sync2 = 0\n    request_toggle = 0\n    rst_n = 1\n    sample_clk = 1\n    slot = 8'h3f\n    window = 0\n    window_close = 0\n    window_open = 0\n  At cover reached (step 3):\n    ack_sync1 = 0\n    ack_sync2 = 0\n    acknowledge = 0\n    capture_pending = 0\n    capture_pixel = 8'h00\n    choose_peer = 0\n    clk = 1\n    i_ce = 0\n    in_pixel = 8'h00\n    in_ready = 0\n    in_valid = 0\n    out_peer = 0\n    out_pixel = 8'h00\n    out_ready = 0\n    out_valid = 0\n    output_turn = 0\n    peer_count = 3'h0\n    peer_fifo<0> = 8'h00\n    peer_fifo<1> = 8'h00\n    peer_fifo<2> = 8'h00\n    peer_fifo<3> = 8'h00\n    peer_fifo<4> = 8'h00\n    peer_head = 8'h00\n    peer_in_pixel = 8'h00\n    peer_in_ready = 0\n    peer_in_valid = 0\n    peer_pop = 0\n    peer_present = 0\n    peer_push = 0\n    peer_rd = 3'h0\n    peer_read_pixel = 8'h00\n    peer_read_valid = 0\n    peer_wr = 3'h0\n    pixel_store<0> = 8'h00\n    pixel_store<10> = 8'h00\n    pixel_store<11> = 8'h00\n    pixel_store<12> = 8'h00\n    pixel_store<13> = 8'h00\n    pixel_store<14> = 8'h00\n    pixel_store<15> = 8'h00\n    pixel_store<16> = 8'h00\n    pixel_store<17> = 8'h00\n    pixel_store<18> = 8'h00\n    pixel_store<19> = 8'h00\n    pixel_store<1> = 8'h00\n    pixel_store<20> = 8'h00\n    pixel_store<21> = 8'h00\n    pixel_store<22> = 8'h00\n    pixel_store<23> = 8'h00\n    pixel_store<24> = 8'h00\n    pixel_store<25> = 8'h00\n    pixel_store<26> = 8'h00\n    pixel_store<27> = 8'h00\n    pixel_store<28> = 8'h00\n    pixel_store<29> = 8'h00\n    pixel_store<2> = 8'h00\n    pixel_store<30> = 8'h00\n    pixel_store<31> = 8'h00\n    pixel_store<32> = 8'h00\n    pixel_store<33> = 8'h00\n    pixel_store<34> = 8'h00\n    pixel_store<35> = 8'h00\n    pixel_store<36> = 8'h00\n    pixel_store<37> = 8'h00\n    pixel_store<38> = 8'h00\n    pixel_store<39> = 8'h00\n    pixel_store<3> = 8'h00\n    pixel_store<40> = 8'h00\n    pixel_store<41> = 8'h00\n    pixel_store<42> = 8'h00\n    pixel_store<43> = 8'h00\n    pixel_store<44> = 8'h00\n    pixel_store<45> = 8'h00\n    pixel_store<46> = 8'h00\n    pixel_store<47> = 8'h00\n    pixel_store<48> = 8'h00\n    pixel_store<49> = 8'h00\n    pixel_store<4> = 8'h00\n    pixel_store<50> = 8'h00\n    pixel_store<51> = 8'h00\n    pixel_store<52> = 8'h00\n    pixel_store<53> = 8'h00\n    pixel_store<54> = 8'h00\n    pixel_store<55> = 8'h00\n    pixel_store<56> = 8'h00\n    pixel_store<57> = 8'h00\n    pixel_store<58> = 8'h00\n    pixel_store<59> = 8'h00\n    pixel_store<5> = 8'h00\n    pixel_store<60> = 8'h00\n    pixel_store<61> = 8'h00\n    pixel_store<62> = 8'h00\n    pixel_store<63> = 8'h00\n    pixel_store<6> = 8'h00\n    pixel_store<7> = 8'h00\n    pixel_store<8> = 8'h00\n    pixel_store<9> = 8'h00\n    present_valid = 0\n    pv = 0\n    read_pixel = 8'h00\n    read_valid = 0\n    req_sync1 = 0\n    req_sync2 = 0\n    request_toggle = 0\n    rst_n = 0\n    sample_clk = 1\n    slot = 8'h3f\n    window = 0\n    window_close = 0\n    window_open = 0",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h54m08s_t013_d0_024_a2e1bb/with/forwarded_pixel_buffer_deep_cover_b85f2ed2/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 1,
+    "reason": "prove run hit sby timeout (300s)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 302.0776135619999,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h54m08s_t013_d0_024_a2e1bb/without/forwarded_pixel_buffer_prove_8bc25225/job",
+      "log_excerpt": "SBY 17:07:54 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY 17:07:54 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY 17:07:54 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 9..\nSBY 17:07:54 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY 17:07:54 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY 17:07:54 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY 17:07:54 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY 17:07:54 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 17:07:55 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 17:07:55 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 17:07:55 [job] engine_0.induction: ##   0:00:00  Assert failed in forwarded_pixel_buffer: forwarded_pixel_buffer.sv:220.13-220.57 (_witness_.check_assert_forwarded_pixel_buffer_sv_220_89)\nSBY 17:07:55 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 17:07:55 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 10..\nSBY 17:07:55 [job] engine_0.induction: ##   0:00:01  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 17:07:55 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 10..\nSBY 17:07:55 [job] engine_0.induction: ##   0:00:01  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 17:07:55 [job] engine_0.induction: ##   0:00:01  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 17:07:55 [job] engine_0.induction: ##   0:00:01  Status: failed\nSBY 17:07:55 [job] engine_0.induction: finished (returncode=1)\nSBY 17:07:55 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 17:07:56 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 11..\nSBY 17:07:56 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 11..\nSBY 17:08:01 [job] engine_0.basecase: ##   0:00:07  Checking assumptions in step 12..\nSBY 17:08:01 [job] engine_0.basecase: ##   0:00:07  Checking assertions in step 12..\nSBY 17:08:16 [job] engine_0.basecase: ##   0:00:22  Checking assumptions in step 13..\nSBY 17:08:16 [job] engine_0.basecase: ##   0:00:22  Checking assertions in step 13..\nSBY 17:09:16 [job] engine_0.basecase: ##   0:01:22  waiting for solver (1 minute)\nSBY 17:09:23 [job] engine_0.basecase: ##   0:01:29  Checking assumptions in step 14..\nSBY 17:09:23 [job] engine_0.basecase: ##   0:01:29  Checking assertions in step 14..\nSBY 17:10:23 [job] engine_0.basecase: ##   0:02:29  waiting for solver (1 minute)\nSBY 17:12:01 [job] engine_0.basecase: ##   0:04:07  Checking assumptions in step 15..\nSBY 17:12:01 [job] engine_0.basecase: ##   0:04:07  Checking assertions in step 15..\nSBY 17:12:55 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY 17:12:55 [job] engine_0.basecase: terminating process\nSBY 17:12:55 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY 17:12:55 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 17:12:55 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 17:12:55 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 17:12:55 [job] summary:   failed assertion forwarded_pixel_buffer._witness_.check_assert_forwarded_pixel_buffer_sv_220_89 at forwarded_pixel_buffer.sv:220.13-220.57\nSBY 17:12:55 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h54m08s_t013_d0_024_a2e1bb/without/forwarded_pixel_buffer_prove_8bc25225/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": "sby",
+      "notes": [
+       "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       220
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    anyinit_procdff_3070 = 8'h80\n    anyinit_procdff_3571 = 8'h80\n    ack_sync1 = 0\n    ack_sync2 = 1\n    acknowledge = 1\n    capture_history = 8'h80\n    capture_pending = 0\n    capture_pixel = 8'h00\n    choose_peer = 0\n    clk = 1\n    i_ce = 0\n    in_pixel = 8'h00\n    in_ready = 0\n    in_valid = 0\n    out_peer = 0\n    out_pixel = 8'h00\n    out_ready = 0\n    out_valid = 0\n    output_turn = 0\n    peer_count = 3'h4\n    peer_fifo<0> = 8'h80\n    peer_fifo<1> = 8'h00\n    peer_fifo<2> = 8'h00\n    peer_fifo<3> = 8'h00\n    peer_fifo<4> = 8'h00\n    peer_head = 8'h80\n    peer_in_pixel = 8'h00\n    peer_in_ready = 0\n    peer_in_valid = 0\n    peer_pop = 0\n    peer_present = 0\n    peer_push = 0\n    peer_rd = 3'h0\n    peer_read_pixel = 8'h00\n    peer_read_valid = 0\n    peer_wr = 3'h0\n    pixel_store<0> = 8'h00\n    pixel_store<10> = 8'h00\n    pixel_store<11> = 8'h00\n    pixel_store<12> = 8'h00\n    pixel_store<13> = 8'h00\n    pixel_store<14> = 8'h00\n    pixel_store<15> = 8'h00\n    pixel_store<16> = 8'h00\n    pixel_store<17> = 8'h00\n    pixel_store<18> = 8'h00\n    pixel_store<19> = 8'h00\n    pixel_store<1> = 8'h00\n    pixel_store<20> = 8'h00\n    pixel_store<21> = 8'h00\n    pixel_store<22> = 8'h00\n    pixel_store<23> = 8'h00\n    pixel_store<24> = 8'h00\n    pixel_store<25> = 8'h00\n    pixel_store<26> = 8'h00\n    pixel_store<27> = 8'h00\n    pixel_store<28> = 8'h00\n    pixel_store<29> = 8'h00\n    pixel_store<2> = 8'h00\n    pixel_store<30> = 8'h00\n    pixel_store<31> = 8'h00\n    pixel_store<32> = 8'h00\n    pixel_store<33> = 8'h00\n    pixel_store<34> = 8'h00\n    pixel_store<35> = 8'h00\n    pixel_store<36> = 8'h00\n    pixel_store<37> = 8'h00\n    pixel_store<38> = 8'h00\n    pixel_store<39> = 8'h00\n    pixel_store<3> = 8'h00\n    pixel_store<40> = 8'h00\n    pixel_store<41> = 8'h00\n    pixel_store<42> = 8'h00\n    pixel_store<43> = 8'h00\n    pixel_store<44> = 8'h00\n    pixel_store<45> = 8'h00\n    pixel_store<46> = 8'h00\n    pixel_store<47> = 8'h00\n    pixel_store<48> = 8'h00\n    pixel_store<49> = 8'h00\n    pixel_store<4> = 8'h00\n    pixel_store<50> = 8'h00\n    pixel_store<51> = 8'h00\n    pixel_store<52> = 8'h00\n    pixel_store<53> = 8'h00\n    pixel_store<54> = 8'h00\n    pixel_store<55> = 8'h00\n    pixel_store<56> = 8'h00\n    pixel_store<57> = 8'h00\n    pixel_store<58> = 8'h00\n    pixel_store<59> = 8'h00\n    pixel_store<5> = 8'h00\n    pixel_store<60> = 8'h00\n    pixel_store<61> = 8'h00\n    pixel_store<62> = 8'h00\n    pixel_store<63> = 8'h00\n    pixel_store<6> = 8'h00\n    pixel_store<7> = 8'h00\n    pixel_store<8> = 8'h00\n    pixel_store<9> = 8'h00\n    present_valid = 1\n    pv = 1\n    read_pixel = 8'h00\n    read_valid = 0\n    req_sync1 = 0\n    req_sync2 = 0\n    request_toggle = 0\n    rst_n = 1\n    sample_clk = 1\n    slot = 8'h00\n    window = 0\n    window_close = 0\n    window_open = 0\n  At failure (step 21):\n    anyinit_procdff_3070 = 8'h80\n    anyinit_procdff_3571 = 8'h80\n    ack_sync1 = 0\n    ack_sync2 = 0\n    acknowledge = 0\n    capture_history = 8'h00\n    capture_pending = 0\n    capture_pixel = 8'h00\n    choose_peer = 0\n    clk = 1\n    i_ce = 0\n    in_pixel = 8'h00\n    in_ready = 0\n    in_valid = 0\n    out_peer = 0\n    out_pixel = 8'h00\n    out_ready = 0\n    out_valid = 0\n    output_turn = 0\n    peer_count = 3'h0\n    peer_fifo<0> = 8'h00\n    peer_fifo<1> = 8'h00\n    peer_fifo<2> = 8'h00\n    peer_fifo<3> = 8'h00\n    peer_fifo<4> = 8'h00\n    peer_head = 8'h00\n    peer_in_pixel = 8'h00\n    peer_in_ready = 0\n    peer_in_valid = 0\n    peer_pop = 0\n    peer_present = 0\n    peer_push = 0\n    peer_rd = 3'h0\n    peer_read_pixel = 8'h00\n    peer_read_valid = 0\n    peer_wr = 3'h0\n    pixel_store<0> = 8'h00\n    pixel_store<10> = 8'h00\n    pixel_store<11> = 8'h00\n    pixel_store<12> = 8'h00\n    pixel_store<13> = 8'h00\n    pixel_store<14> = 8'h00\n    pixel_store<15> = 8'h00\n    pixel_store<16> = 8'h00\n    pixel_store<17> = 8'h00\n    pixel_store<18> = 8'h00\n    pixel_store<19> = 8'h00\n    pixel_store<1> = 8'h00\n    pixel_store<20> = 8'h00\n    pixel_store<21> = 8'h00\n    pixel_store<22> = 8'h00\n    pixel_store<23> = 8'h00\n    pixel_store<24> = 8'h00\n    pixel_store<25> = 8'h00\n    pixel_store<26> = 8'h00\n    pixel_store<27> = 8'h00\n    pixel_store<28> = 8'h00\n    pixel_store<29> = 8'h00\n    pixel_store<2> = 8'h00\n    pixel_store<30> = 8'h00\n    pixel_store<31> = 8'h00\n    pixel_store<32> = 8'h00\n    pixel_store<33> = 8'h00\n    pixel_store<34> = 8'h00\n    pixel_store<35> = 8'h00\n    pixel_store<36> = 8'h00\n    pixel_store<37> = 8'h00\n    pixel_store<38> = 8'h00\n    pixel_store<39> = 8'h00\n    pixel_store<3> = 8'h00\n    pixel_store<40> = 8'h00\n    pixel_store<41> = 8'h00\n    pixel_store<42> = 8'h00\n    pixel_store<43> = 8'h00\n    pixel_store<44> = 8'h00\n    pixel_store<45> = 8'h00\n    pixel_store<46> = 8'h00\n    pixel_store<47> = 8'h00\n    pixel_store<48> = 8'h00\n    pixel_store<49> = 8'h00\n    pixel_store<4> = 8'h00\n    pixel_store<50> = 8'h00\n    pixel_store<51> = 8'h00\n    pixel_store<52> = 8'h00\n    pixel_store<53> = 8'h00\n    pixel_store<54> = 8'h00\n    pixel_store<55> = 8'h00\n    pixel_store<56> = 8'h00\n    pixel_store<57> = 8'h00\n    pixel_store<58> = 8'h00\n    pixel_store<59> = 8'h00\n    pixel_store<5> = 8'h00\n    pixel_store<60> = 8'h00\n    pixel_store<61> = 8'h00\n    pixel_store<62> = 8'h00\n    pixel_store<63> = 8'h00\n    pixel_store<6> = 8'h00\n    pixel_store<7> = 8'h00\n    pixel_store<8> = 8'h00\n    pixel_store<9> = 8'h00\n    present_valid = 0\n    pv = 0\n    read_pixel = 8'h00\n    read_valid = 0\n    req_sync1 = 0\n    req_sync2 = 0\n    request_toggle = 0\n    rst_n = 0\n    sample_clk = 1\n    slot = 8'h3f\n    window = 0\n    window_close = 0\n    window_open = 0",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h54m08s_t013_d0_024_a2e1bb/without/forwarded_pixel_buffer_prove_8bc25225/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "new_shapes": [
+   "! ( id && id )",
+   "! ( id && id ) && ( ! ( id || id ) || ( id != N ) )",
+   "! ( id || id ) || ( id == id )",
+   "( id + id ) == ( id + ( ( ( id < id ) || ( id == id ) ) ? id : N ) )",
+   "id < id && id < id && id <= id"
+  ],
+  "grew_by": 0.526,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2027-01-01_run6_d1_012",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 6300,
+   "output": 224
+  },
+  "stop": "ok",
+  "parent_key": "2027-01-01_run6_d0_024",
+  "parent_label": "weak",
+  "reason": "The step adds a useful independent input queue with fair sharing of the output and facts linking buffered pixel values to the presented data.",
+  "concern": "Checked that full queues stop acceptance, simultaneous insertion and removal preserve the count, and output presentation does not depend on receiver readiness.",
+  "stored_data_facts": true,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "Source-synchronous input capture: Samples incoming data with a forwarded clock into capture registers and writes them into a small dual-clock buffer read by the local clock, keeping capture flops and buffer slots."
+ ],
+ "parents": [
+  {
+   "id": "2027-01-01_run6_d0_024",
+   "invariants": [
+    "slot <= LAST_SLOT",
+    "(3'd0 + (request_toggle ^ req_sync1) + (req_sync1 ^ req_sync2) + (req_sync2 ^ acknowledge) + (acknowledge ^ ack_sync1) + (ack_sync1 ^ ack_sync2)) <= 3'd1",
+    "!capture_pending || (request_toggle == ack_sync2)",
+    "!(read_valid && present_valid) && (!(read_valid || present_valid) || (req_sync2 != acknowledge))",
+    "capture_pixel == capture_history",
+    "capture_pending || (pixel_store[slot] == capture_pixel)",
+    "!(read_valid || present_valid) || (read_pixel == pixel_store[slot])",
+    "!present_valid || (out_pixel == read_pixel)"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2027-01-01_run6_d0_024",
+  "verilog": "module forwarded_pixel_buffer #(\n    parameter integer DATA_W = 32'd8,\n    parameter integer INDEX_W = 32'd8,\n    parameter integer DEPTH = 32'd64\n) (\n    input  wire                  clk,\n    input  wire                  sample_clk,\n    input  wire                  rst_n,\n    input  wire                  i_ce,\n    input  wire                  in_valid,\n    input  wire [DATA_W-1:0]     in_pixel,\n    output wire                  in_ready,\n    input  wire                  out_ready,\n    output wire                  out_valid,\n    output reg  [DATA_W-1:0]     out_pixel,\n    input  wire                  window_open,\n    input  wire                  window_close\n);\n    localparam [INDEX_W-1:0] LAST_SLOT = DEPTH - 32'd1;\n    localparam [INDEX_W-1:0] SLOT_ONE =\n        {{(INDEX_W-1){1'b0}}, 1'b1};\n\n    // Rotating dual-clock storage with one transaction in flight.\n    // Every slot is used, but stop-and-wait ownership prevents overwrite.\n    reg [DATA_W-1:0] pixel_store [0:DEPTH-1];\n    reg [INDEX_W-1:0] slot;\n\n    // Forwarded-clock capture registers and earlier-acceptance shadow.\n    reg [DATA_W-1:0] capture_pixel;\n    reg [DATA_W-1:0] capture_history;\n    reg capture_pending;\n    reg request_toggle;\n    (* async_reg = \"true\" *) reg ack_sync1;\n    (* async_reg = \"true\" *) reg ack_sync2;\n\n    // Local-clock synchronizers, RAM read register and presentation stage.\n    (* async_reg = \"true\" *) reg req_sync1;\n    (* async_reg = \"true\" *) reg req_sync2;\n    reg acknowledge;\n    reg [DATA_W-1:0] read_pixel;\n    reg read_valid;\n    reg present_valid;\n    reg window;\n    reg pv;\n\n    initial begin\n        slot = LAST_SLOT;\n        capture_pixel = {DATA_W{1'b0}};\n        capture_history = {DATA_W{1'b0}};\n        capture_pending = 1'b0;\n        request_toggle = 1'b0;\n        ack_sync1 = 1'b0;\n        ack_sync2 = 1'b0;\n        req_sync1 = 1'b0;\n        req_sync2 = 1'b0;\n        acknowledge = 1'b0;\n        read_pixel = {DATA_W{1'b0}};\n        read_valid = 1'b0;\n        present_valid = 1'b0;\n        out_pixel = {DATA_W{1'b0}};\n        window = 1'b0;\n        pv = 1'b0;\n    end\n\n    genvar g;\n    generate\n        for (g = 0; g < DEPTH; g = g + 1) begin : initialize_slots\n            initial pixel_store[g] = {DATA_W{1'b0}};\n        end\n    endgenerate\n\n    // Transfers are qualified by the shared clock enable.\n    assign in_ready = i_ce && !capture_pending &&\n                      (request_toggle == ack_sync2);\n    assign out_valid = i_ce && present_valid;\n\n    always @(posedge sample_clk or negedge rst_n) begin\n        if (!rst_n) begin\n            slot <= LAST_SLOT;\n            capture_pixel <= {DATA_W{1'b0}};\n            capture_history <= {DATA_W{1'b0}};\n            capture_pending <= 1'b0;\n            request_toggle <= 1'b0;\n            ack_sync1 <= 1'b0;\n            ack_sync2 <= 1'b0;\n            for (integer j = 0; j < DEPTH; j = j + 1)\n                pixel_store[j] <= {DATA_W{1'b0}};\n        end else if (i_ce) begin\n            ack_sync1 <= acknowledge;\n            ack_sync2 <= ack_sync1;\n\n            if (capture_pending) begin\n                // Publish only after the captured word reaches its slot.\n                pixel_store[slot] <= capture_pixel;\n                request_toggle <= !request_toggle;\n                capture_pending <= 1'b0;\n            end else if (in_valid && in_ready) begin\n                if (slot == LAST_SLOT)\n                    slot <= {INDEX_W{1'b0}};\n                else\n                    slot <= slot + SLOT_ONE;\n                capture_pixel <= in_pixel;\n                capture_history <= in_pixel;\n                capture_pending <= 1'b1;\n            end\n        end\n    end\n\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            req_sync1 <= 1'b0;\n            req_sync2 <= 1'b0;\n            acknowledge <= 1'b0;\n            read_pixel <= {DATA_W{1'b0}};\n            read_valid <= 1'b0;\n            present_valid <= 1'b0;\n            out_pixel <= {DATA_W{1'b0}};\n            window <= 1'b0;\n            pv <= 1'b0;\n        end else if (i_ce) begin\n            req_sync1 <= request_toggle;\n            req_sync2 <= req_sync1;\n            pv <= 1'b1;\n\n            // Q opens the scope; R closes it. Both may recur.\n            if (window_close)\n                window <= 1'b0;\n            else if (window_open)\n                window <= 1'b1;\n\n            if (present_valid) begin\n                if (out_ready) begin\n                    present_valid <= 1'b0;\n                    acknowledge <= req_sync2;\n                end\n            end else if (read_valid) begin\n                // An empty presentation stage fills without out_ready.\n                out_pixel <= read_pixel;\n                present_valid <= 1'b1;\n                read_valid <= 1'b0;\n            end else if (req_sync2 != acknowledge) begin\n                // The source holds the bundled address and data until ACK.\n                read_pixel <= pixel_store[slot];\n                read_valid <= 1'b1;\n            end\n        end\n    end\n\n    // Within the latched scope, presentation must be preceded by capture\n    // of this pixel, as recorded at the previous local-clock sample.\n    always @(posedge clk)\n        if (pv && window && present_valid)\n            assert (out_pixel == $past(capture_history));\nendmodule\n"
+ },
+ "closest_logic": [
+  {
+   "id": "2027-01-01_run6_d0_024",
+   "verilog": "module forwarded_pixel_buffer #(\n    parameter integer DATA_W = 32'd8,\n    parameter integer INDEX_W = 32'd8,\n    parameter integer DEPTH = 32'd64\n) (\n    input  wire                  clk,\n    input  wire                  sample_clk,\n    input  wire                  rst_n,\n    input  wire                  i_ce,\n    input  wire                  in_valid,\n    input  wire [DATA_W-1:0]     in_pixel,\n    output wire                  in_ready,\n    input  wire                  out_ready,\n    output wire                  out_valid,\n    output reg  [DATA_W-1:0]     out_pixel,\n    input  wire                  window_open,\n    input  wire                  window_close\n);\n    localparam [INDEX_W-1:0] LAST_SLOT = DEPTH - 32'd1;\n    localparam [INDEX_W-1:0] SLOT_ONE =\n        {{(INDEX_W-1){1'b0}}, 1'b1};\n\n    // Rotating dual-clock storage with one transaction in flight.\n    // Every slot is used, but stop-and-wait ownership prevents overwrite.\n    reg [DATA_W-1:0] pixel_store [0:DEPTH-1];\n    reg [INDEX_W-1:0] slot;\n\n    // Forwarded-clock capture registers and earlier-acceptance shadow.\n    reg [DATA_W-1:0] capture_pixel;\n    reg [DATA_W-1:0] capture_history;\n    reg capture_pending;\n    reg request_toggle;\n    (* async_reg = \"true\" *) reg ack_sync1;\n    (* async_reg = \"true\" *) reg ack_sync2;\n\n    // Local-clock synchronizers, RAM read register and presentation stage.\n    (* async_reg = \"true\" *) reg req_sync1;\n    (* async_reg = \"true\" *) reg req_sync2;\n    reg acknowledge;\n    reg [DATA_W-1:0] read_pixel;\n    reg read_valid;\n    reg present_valid;\n    reg window;\n    reg pv;\n\n    initial begin\n        slot = LAST_SLOT;\n        capture_pixel = {DATA_W{1'b0}};\n        capture_history = {DATA_W{1'b0}};\n        capture_pending = 1'b0;\n        request_toggle = 1'b0;\n        ack_sync1 = 1'b0;\n        ack_sync2 = 1'b0;\n        req_sync1 = 1'b0;\n        req_sync2 = 1'b0;\n        acknowledge = 1'b0;\n        read_pixel = {DATA_W{1'b0}};\n        read_valid = 1'b0;\n        present_valid = 1'b0;\n        out_pixel = {DATA_W{1'b0}};\n        window = 1'b0;\n        pv = 1'b0;\n    end\n\n    genvar g;\n    generate\n        for (g = 0; g < DEPTH; g = g + 1) begin : initialize_slots\n            initial pixel_store[g] = {DATA_W{1'b0}};\n        end\n    endgenerate\n\n    // Transfers are qualified by the shared clock enable.\n    assign in_ready = i_ce && !capture_pending &&\n                      (request_toggle == ack_sync2);\n    assign out_valid = i_ce && present_valid;\n\n    always @(posedge sample_clk or negedge rst_n) begin\n        if (!rst_n) begin\n            slot <= LAST_SLOT;\n            capture_pixel <= {DATA_W{1'b0}};\n            capture_history <= {DATA_W{1'b0}};\n            capture_pending <= 1'b0;\n            request_toggle <= 1'b0;\n            ack_sync1 <= 1'b0;\n            ack_sync2 <= 1'b0;\n            for (integer j = 0; j < DEPTH; j = j + 1)\n                pixel_store[j] <= {DATA_W{1'b0}};\n        end else if (i_ce) begin\n            ack_sync1 <= acknowledge;\n            ack_sync2 <= ack_sync1;\n\n            if (capture_pending) begin\n                // Publish only after the captured word reaches its slot.\n                pixel_store[slot] <= capture_pixel;\n                request_toggle <= !request_toggle;\n                capture_pending <= 1'b0;\n            end else if (in_valid && in_ready) begin\n                if (slot == LAST_SLOT)\n                    slot <= {INDEX_W{1'b0}};\n                else\n                    slot <= slot + SLOT_ONE;\n                capture_pixel <= in_pixel;\n                capture_history <= in_pixel;\n                capture_pending <= 1'b1;\n            end\n        end\n    end\n\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            req_sync1 <= 1'b0;\n            req_sync2 <= 1'b0;\n            acknowledge <= 1'b0;\n            read_pixel <= {DATA_W{1'b0}};\n            read_valid <= 1'b0;\n            present_valid <= 1'b0;\n            out_pixel <= {DATA_W{1'b0}};\n            window <= 1'b0;\n            pv <= 1'b0;\n        end else if (i_ce) begin\n            req_sync1 <= request_toggle;\n            req_sync2 <= req_sync1;\n            pv <= 1'b1;\n\n            // Q opens the scope; R closes it. Both may recur.\n            if (window_close)\n                window <= 1'b0;\n            else if (window_open)\n                window <= 1'b1;\n\n            if (present_valid) begin\n                if (out_ready) begin\n                    present_valid <= 1'b0;\n                    acknowledge <= req_sync2;\n                end\n            end else if (read_valid) begin\n                // An empty presentation stage fills without out_ready.\n                out_pixel <= read_pixel;\n                present_valid <= 1'b1;\n                read_valid <= 1'b0;\n            end else if (req_sync2 != acknowledge) begin\n                // The source holds the bundled address and data until ACK.\n                read_pixel <= pixel_store[slot];\n                read_valid <= 1'b1;\n            end\n        end\n    end\n\n    // Within the latched scope, presentation must be preceded by capture\n    // of this pixel, as recorded at the previous local-clock sample.\n    always @(posedge clk)\n        if (pv && window && present_valid)\n            assert (out_pixel == $past(capture_history));\nendmodule\n",
+   "top_module": "forwarded_pixel_buffer"
+  }
+ ]
+}

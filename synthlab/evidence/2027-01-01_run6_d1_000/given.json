@@ -1,0 +1,420 @@
+{
+ "row": {
+  "id": "2027-01-01_run6_d1_000",
+  "generation": 1,
+  "parent": "2027-01-01_run6_d0_000",
+  "parent2": null,
+  "source_extension_id": "2027-01-01_15h55m09s_t001",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "added": "A five-entry endpoint queue adds slots, an occupancy counter, a pacing bit, and a last-delivered endpoint register. Its ready signal gates the existing completion/publication branch; active subtraction and queue service remain independent.",
+  "content_hash": "f276c41289d5024504d7e03a06744b73caf76b68346f18cf9c6f93720c991e27",
+  "top_module": "frame_layout_divider",
+  "clock": "clk",
+  "antecedents": [
+   "past_valid && $stable(endpoint_shadow)"
+  ],
+  "sanity_covers": [
+   "past_valid && endpoint_shadow == 16'd5 && o_quotient == 16'd1 && o_remainder == 16'd0",
+   "past_valid && endpoint_shadow == 16'd10 && o_quotient == 16'd2 && o_remainder == 16'd0"
+  ],
+  "verilog": "module frame_endpoint_queue #(\n   parameter integer WORD_W = 16, DEPTH = 5,\n   parameter integer COUNT_W = $clog2(DEPTH+1)\n) (\n   input  wire clk, i_ce, i_valid,\n   input  wire [WORD_W-1:0] i_end,\n   output wire o_ready, o_valid,\n   output wire [WORD_W-1:0] o_end,\n   output reg  [WORD_W-1:0] o_last,\n   output reg  [COUNT_W-1:0] o_count,\n   output wire [DEPTH*WORD_W-1:0] o_slots\n);\n   reg [WORD_W-1:0] slots [0:DEPTH-1];\n   reg phase;\n   integer k;\n   wire pop = i_ce && phase && (o_count != 0);\n   wire push = i_ce && i_valid && o_ready;\n   assign o_ready = (o_count < DEPTH) || pop;\n   assign o_valid = pop;\n   assign o_end = slots[0];\n   genvar g;\n   generate for (g = 0; g < DEPTH; g = g+1) begin : export_slots\n       assign o_slots[g*WORD_W +: WORD_W] = slots[g];\n   end endgenerate\n   initial begin\n       phase = 1'b0;\n       o_last = {WORD_W{1'b0}};\n       o_count = 0;\n       for (k = 0; k < DEPTH; k = k+1) slots[k] = {WORD_W{1'b0}};\n   end\n   always @(posedge clk) begin\n       if (i_ce) begin\n           phase <= !phase;\n           if (pop) begin\n               o_last <= slots[0];\n               for (k = 0; k < DEPTH-1; k = k+1) slots[k] <= slots[k+1];\n           end\n           if (push) slots[o_count - pop] <= i_end;\n           case ({push, pop})\n               2'b10: o_count <= o_count + 1'b1;\n               2'b01: o_count <= o_count - 1'b1;\n               default: o_count <= o_count;\n           endcase\n       end\n   end\nendmodule\n\nmodule frame_layout_divider #(\n    parameter integer WORD_W = 16,\n    parameter [WORD_W-1:0] FRAME_STRIDE = 16'd5,\n    parameter [WORD_W-1:0] SPAN_STEP = 16'd7,\n   parameter [WORD_W-1:0] INITIAL_DIVISOR = 16'd5,\n   parameter integer DESCRIPTOR_DEPTH = 5\n) (\n    input  wire                  clk,\n    input  wire                  i_ce,\n    output wire [WORD_W-1:0]      o_frame_end,\n    output reg  [WORD_W-1:0]      o_quotient,\n   output reg  [WORD_W-1:0]      o_remainder,\n   output wire                  o_descriptor_valid,\n   output wire [WORD_W-1:0]      o_descriptor_end,\n   output wire [WORD_W-1:0]      o_descriptor_last,\n   output wire [$clog2(DESCRIPTOR_DEPTH+1)-1:0] o_descriptor_pending,\n   output wire                  o_completion_ready\n);\n    localparam [WORD_W-1:0] ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] ONE = 16'd1;\n    localparam [WORD_W-1:0] DIV_ZERO_RESULT = {WORD_W{1'b1}};\n\n    // Autonomous layout sweep: there are no incoming requests or handshakes.\n    // Each completed trial immediately launches the next span/divisor trial.\n    // FRAME_STRIDE is a nonzero modular endpoint pitch.\n    reg [WORD_W-1:0] remainder;\n    reg [WORD_W-1:0] divisor;\n    reg [WORD_W-1:0] quotient;\n    reg [WORD_W-1:0] removed;\n    reg [WORD_W-1:0] dividend_shadow;\n    reg [WORD_W-1:0] window_base;\n    reg [WORD_W-1:0] walk_cursor;\n\n    // Captures the earlier trial's reconstructed endpoint when it completes.\n    reg [WORD_W-1:0] endpoint_shadow;\n    reg past_valid;\n\n    wire [WORD_W-1:0] completed_endpoint;\n    wire [WORD_W-1:0] next_dividend;\n    wire [WORD_W-1:0] next_base;\n   wire trial_done = (divisor == ZERO) || (remainder < divisor);\n   wire descriptor_ready;\n   wire [DESCRIPTOR_DEPTH*WORD_W-1:0] descriptor_slots;\n   assign o_completion_ready = i_ce && descriptor_ready;\n   frame_endpoint_queue #(.WORD_W(WORD_W), .DEPTH(DESCRIPTOR_DEPTH))\n   descriptor_queue (\n       .clk(clk), .i_ce(i_ce), .i_valid(trial_done), .i_end(completed_endpoint),\n       .o_ready(descriptor_ready), .o_valid(o_descriptor_valid),\n       .o_end(o_descriptor_end), .o_last(o_descriptor_last),\n       .o_count(o_descriptor_pending), .o_slots(descriptor_slots)\n   );\n\n    assign completed_endpoint = walk_cursor + remainder;\n    assign next_dividend = dividend_shadow + SPAN_STEP;\n    assign next_base = completed_endpoint + FRAME_STRIDE - next_dividend;\n    assign o_frame_end = endpoint_shadow;\n\n    initial begin\n        remainder = FRAME_STRIDE;\n        divisor = INITIAL_DIVISOR;\n        quotient = ZERO;\n        removed = ZERO;\n        dividend_shadow = FRAME_STRIDE;\n        window_base = ZERO;\n        walk_cursor = ZERO;\n        endpoint_shadow = ZERO;\n        o_quotient = ZERO;\n        o_remainder = ZERO;\n        past_valid = 1'b0;\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            past_valid <= 1'b1;\n\n           if (trial_done && descriptor_ready) begin\n                // Zero divisor has a defined sentinel quotient and preserves\n                // the undivided dividend as its remainder.\n                o_quotient <= (divisor == ZERO) ? DIV_ZERO_RESULT : quotient;\n                o_remainder <= remainder;\n                endpoint_shadow <= completed_endpoint;\n\n                // Launch the next autonomous trial. Arithmetic wraps at WORD_W.\n                dividend_shadow <= next_dividend;\n                remainder <= next_dividend;\n                divisor <= divisor + ONE;\n                quotient <= ZERO;\n                removed <= ZERO;\n                window_base <= next_base;\n                walk_cursor <= next_base;\n           end else if (!trial_done) begin\n                // Genuine repeated-subtraction division, one subtraction/tick.\n                remainder <= remainder - divisor;\n                quotient <= quotient + ONE;\n                removed <= removed + divisor;\n                walk_cursor <= walk_cursor + divisor;\n            end\n        end\n    end\n\n    // A published result change requires a newly captured earlier endpoint.\n    always @(posedge clk)\n        if (past_valid && $stable(endpoint_shadow))\n            assert ($stable(o_quotient) && $stable(o_remainder));\n\n   always @(posedge clk)\n       if (past_valid && o_descriptor_valid)\n           assert (o_descriptor_end + (o_descriptor_pending - 1'b1) * FRAME_STRIDE == endpoint_shadow);\nendmodule\n",
+  "property": [
+   "$stable(o_quotient) && $stable(o_remainder)",
+   "o_descriptor_end + (o_descriptor_pending - 1'b1) * FRAME_STRIDE == endpoint_shadow"
+  ],
+  "invariants": [
+   "remainder + removed == dividend_shadow",
+   "walk_cursor == window_base + removed",
+   "window_base + dividend_shadow == endpoint_shadow + FRAME_STRIDE",
+   "o_descriptor_pending <= DESCRIPTOR_DEPTH",
+   "endpoint_shadow == o_descriptor_last + o_descriptor_pending * FRAME_STRIDE",
+   "(o_descriptor_pending == 0) || (o_descriptor_end == o_descriptor_last + FRAME_STRIDE)",
+   "!(o_descriptor_pending > 0 + 1) || (descriptor_slots[(0+1)*WORD_W +: WORD_W] == descriptor_slots[0*WORD_W +: WORD_W] + FRAME_STRIDE)",
+   "!(o_descriptor_pending > 1 + 1) || (descriptor_slots[(1+1)*WORD_W +: WORD_W] == descriptor_slots[1*WORD_W +: WORD_W] + FRAME_STRIDE)",
+   "!(o_descriptor_pending > 2 + 1) || (descriptor_slots[(2+1)*WORD_W +: WORD_W] == descriptor_slots[2*WORD_W +: WORD_W] + FRAME_STRIDE)",
+   "!(o_descriptor_pending > 3 + 1) || (descriptor_slots[(3+1)*WORD_W +: WORD_W] == descriptor_slots[3*WORD_W +: WORD_W] + FRAME_STRIDE)"
+  ],
+  "metrics": {
+   "state_bits": 277,
+   "coi_ratio": 0.179,
+   "pdr_wall_s": 121.54246605899971,
+   "engine_alone": "timed_out",
+   "without_main_s": 23.923329181000554,
+   "clause_count": 10,
+   "invariant_templates": [
+    "id + id == id",
+    "id == id + id",
+    "id + id == id + id",
+    "id <= id",
+    "id == id + id * id",
+    "( id == N ) || ( id == id + id )",
+    "! ( id > N + N ) || ( id [ ( N + N ) * id + : id ] == id [ N * id + : id ] + id )",
+    "! ( id > N + N ) || ( id [ ( N + N ) * id + : id ] == id [ N * id + : id ] + id )",
+    "! ( id > N + N ) || ( id [ ( N + N ) * id + : id ] == id [ N * id + : id ] + id )",
+    "! ( id > N + N ) || ( id [ ( N + N ) * id + : id ] == id [ N * id + : id ] + id )"
+   ]
+  },
+  "invariants_compact": [
+   "remainder + removed == dividend_shadow",
+   "walk_cursor == window_base + removed",
+   "window_base + dividend_shadow == endpoint_shadow + FRAME_STRIDE",
+   "o_descriptor_pending <= DESCRIPTOR_DEPTH",
+   "endpoint_shadow == o_descriptor_last + o_descriptor_pending * FRAME_STRIDE",
+   "(o_descriptor_pending == 0) || (o_descriptor_end == o_descriptor_last + FRAME_STRIDE)",
+   "forall k in 0..3: !(o_descriptor_pending > k + 1) || (descriptor_slots[(k+1)*WORD_W +: WORD_W] == descriptor_slots[k*WORD_W +: WORD_W] + FRAME_STRIDE)"
+  ]
+ },
+ "record": {
+  "extension_id": "2027-01-01_15h55m09s_t001",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "k": 1,
+  "parent_id": "2027-01-01_run6_d0_000",
+  "parent2_id": null,
+  "batch_task": 1,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "320d7cb037c3",
+  "usage": {
+   "input": 5861,
+   "output": 11226
+  },
+  "new_state": "A five-entry endpoint queue adds slots, an occupancy counter, a pacing bit, and a last-delivered endpoint register. Its ready signal gates the existing completion/publication branch; active subtraction and queue service remain independent. The queue reads completed_endpoint, derived from walk_cursor and remainder, and emits one descriptor every other enabled cycle when nonempty. Outputs expose its head, delivery event, occupancy, and last-delivered endpoint. The new top-level assertion checks that the outgoing head is exactly pending-minus-one endpoint pitches behind endpoint_shadow.",
+  "coupling": "The latest captured endpoint must equal the last delivered descriptor endpoint plus one FRAME_STRIDE for every queued descriptor, whose endpoints remain consecutively ordered.",
+  "induction_gap": "At the default parameters, set endpoint_shadow=0, dividend_shadow=remainder=5, divisor=5, and all other original data registers to zero, with past_valid=1. Set o_descriptor_pending=1, o_descriptor_last=0, and descriptor_slots[0 +: WORD_W]=o_descriptor_end=5; unused slots may be zero. Put the pacing bit in its service phase. This satisfies every parent invariant, the occupancy bound, and the queue-only ordering invariants, but violates the producer/queue coupling. With i_ce=0, the entire state can persist indefinitely and both assertion guards remain harmless. When i_ce becomes 1, o_descriptor_valid becomes true and the new assertion immediately requires 5 + 0*5 == 0, which fails.",
+  "why_parent_insufficient": "All three parent clauses hold in the counterexample state: they constrain only the current trial and its captured endpoint. None relates endpoint_shadow to accepted-but-undelivered descriptors. Even the new occupancy bound and queue-order facts permit that state; the mixed producer/queue accounting clause excludes it.",
+  "patch": "+module frame_endpoint_queue #(\n+    parameter integer WORD_W = 16, DEPTH = 5,\n+    parameter integer COUNT_W = $clog2(DEPTH+1)\n+) (\n+    input  wire clk, i_ce, i_valid,\n+    input  wire [WORD_W-1:0] i_end,\n+    output wire o_ready, o_valid,\n+    output wire [WORD_W-1:0] o_end,\n+    output reg  [WORD_W-1:0] o_last,\n+    output reg  [COUNT_W-1:0] o_count,\n+    output wire [DEPTH*WORD_W-1:0] o_slots\n+);\n+    reg [WORD_W-1:0] slots [0:DEPTH-1];\n+    reg phase;\n+    integer k;\n+    wire pop = i_ce && phase && (o_count != 0);\n+    wire push = i_ce && i_valid && o_ready;\n+    assign o_ready = (o_count < DEPTH) || pop;\n+    assign o_valid = pop;\n+    assign o_end = slots[0];\n+    genvar g;\n+    generate for (g = 0; g < DEPTH; g = g+1) begin : export_slots\n+        assign o_slots[g*WORD_W +: WORD_W] = slots[g];\n+    end endgenerate\n+    initial begin\n+        phase = 1'b0;\n+        o_last = {WORD_W{1'b0}};\n+        o_count = 0;\n+        for (k = 0; k < DEPTH; k = k+1) slots[k] = {WORD_W{1'b0}};\n+    end\n+    always @(posedge clk) begin\n+        if (i_ce) begin\n+            phase <= !phase;\n+            if (pop) begin\n+                o_last <= slots[0];\n+                for (k = 0; k < DEPTH-1; k = k+1) slots[k] <= slots[k+1];\n+            end\n+            if (push) slots[o_count - pop] <= i_end;\n+            case ({push, pop})\n+                2'b10: o_count <= o_count + 1'b1;\n+                2'b01: o_count <= o_count - 1'b1;\n+                default: o_count <= o_count;\n+            endcase\n+        end\n+    end\n+endmodule\n+\n@@     parameter [WORD_W-1:0] SPAN_STEP = 16'd7, @@\n-    parameter [WORD_W-1:0] INITIAL_DIVISOR = 16'd5\n+    parameter [WORD_W-1:0] INITIAL_DIVISOR = 16'd5,\n+    parameter integer DESCRIPTOR_DEPTH = 5\n@@     output reg  [WORD_W-1:0]      o_quotient, @@\n-    output reg  [WORD_W-1:0]      o_remainder\n+    output reg  [WORD_W-1:0]      o_remainder,\n+    output wire                  o_descriptor_valid,\n+    output wire [WORD_W-1:0]      o_descriptor_end,\n+    output wire [WORD_W-1:0]      o_descriptor_last,\n+    output wire [$clog2(DESCRIPTOR_DEPTH+1)-1:0] o_descriptor_pending,\n+    output wire                  o_completion_ready\n@@     wire [WORD_W-1:0] next_base; @@\n+    wire trial_done = (divisor == ZERO) || (remainder < divisor);\n+    wire descriptor_ready;\n+    wire [DESCRIPTOR_DEPTH*WORD_W-1:0] descriptor_slots;\n+    assign o_completion_ready = i_ce && descriptor_ready;\n+    frame_endpoint_queue #(.WORD_W(WORD_W), .DEPTH(DESCRIPTOR_DEPTH))\n+    descriptor_queue (\n+        .clk(clk), .i_ce(i_ce), .i_valid(trial_done), .i_end(completed_endpoint),\n+        .o_ready(descriptor_ready), .o_valid(o_descriptor_valid),\n+        .o_end(o_descriptor_end), .o_last(o_descriptor_last),\n+        .o_count(o_descriptor_pending), .o_slots(descriptor_slots)\n+    );\n@@             past_valid <= 1'b1; @@\n-            if ((divisor == ZERO) || (remainder < divisor)) begin\n+            if (trial_done && descriptor_ready) begin\n@@                 walk_cursor <= next_base; @@\n-            end else begin\n+            end else if (!trial_done) begin\n@@             assert ($stable(o_quotient) && $stable(o_remainder)); @@\n+\n+    always @(posedge clk)\n+        if (past_valid && o_descriptor_valid)\n+            assert (o_descriptor_end + (o_descriptor_pending - 1'b1) * FRAME_STRIDE == endpoint_shadow);",
+  "dispositions": [
+   {
+    "reason": "Trial arithmetic is unchanged, including while a completed trial waits for queue space.",
+    "status": "kept",
+    "clause": "remainder + removed == dividend_shadow",
+    "replaced_by": []
+   },
+   {
+    "reason": "The cursor still advances exactly with the amount removed.",
+    "status": "kept",
+    "clause": "walk_cursor == window_base + removed",
+    "replaced_by": []
+   },
+   {
+    "reason": "The endpoint and next trial are still updated together, now only when the descriptor queue accepts the completion.",
+    "status": "kept",
+    "clause": "window_base + dividend_shadow == endpoint_shadow + FRAME_STRIDE",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "o_descriptor_valid",
+    "held": "o_descriptor_pending",
+    "inputs": [
+     {
+      "offer": "trial_done",
+      "ready": "o_completion_ready"
+     }
+    ],
+    "flush": "",
+    "name": "completed trial endpoint descriptors"
+   }
+  ],
+  "invariants": [
+   "remainder + removed == dividend_shadow",
+   "walk_cursor == window_base + removed",
+   "window_base + dividend_shadow == endpoint_shadow + FRAME_STRIDE",
+   "o_descriptor_pending <= DESCRIPTOR_DEPTH",
+   "endpoint_shadow == o_descriptor_last + o_descriptor_pending * FRAME_STRIDE",
+   "(o_descriptor_pending == 0) || (o_descriptor_end == o_descriptor_last + FRAME_STRIDE)",
+   "!(o_descriptor_pending > 0 + 1) || (descriptor_slots[(0+1)*WORD_W +: WORD_W] == descriptor_slots[0*WORD_W +: WORD_W] + FRAME_STRIDE)",
+   "!(o_descriptor_pending > 1 + 1) || (descriptor_slots[(1+1)*WORD_W +: WORD_W] == descriptor_slots[1*WORD_W +: WORD_W] + FRAME_STRIDE)",
+   "!(o_descriptor_pending > 2 + 1) || (descriptor_slots[(2+1)*WORD_W +: WORD_W] == descriptor_slots[2*WORD_W +: WORD_W] + FRAME_STRIDE)",
+   "!(o_descriptor_pending > 3 + 1) || (descriptor_slots[(3+1)*WORD_W +: WORD_W] == descriptor_slots[3*WORD_W +: WORD_W] + FRAME_STRIDE)"
+  ],
+  "invariants_compact": [
+   "remainder + removed == dividend_shadow",
+   "walk_cursor == window_base + removed",
+   "window_base + dividend_shadow == endpoint_shadow + FRAME_STRIDE",
+   "o_descriptor_pending <= DESCRIPTOR_DEPTH",
+   "endpoint_shadow == o_descriptor_last + o_descriptor_pending * FRAME_STRIDE",
+   "(o_descriptor_pending == 0) || (o_descriptor_end == o_descriptor_last + FRAME_STRIDE)",
+   "forall k in 0..3: !(o_descriptor_pending > k + 1) || (descriptor_slots[(k+1)*WORD_W +: WORD_W] == descriptor_slots[k*WORD_W +: WORD_W] + FRAME_STRIDE)"
+  ],
+  "child_verilog": "module frame_endpoint_queue #(\n   parameter integer WORD_W = 16, DEPTH = 5,\n   parameter integer COUNT_W = $clog2(DEPTH+1)\n) (\n   input  wire clk, i_ce, i_valid,\n   input  wire [WORD_W-1:0] i_end,\n   output wire o_ready, o_valid,\n   output wire [WORD_W-1:0] o_end,\n   output reg  [WORD_W-1:0] o_last,\n   output reg  [COUNT_W-1:0] o_count,\n   output wire [DEPTH*WORD_W-1:0] o_slots\n);\n   reg [WORD_W-1:0] slots [0:DEPTH-1];\n   reg phase;\n   integer k;\n   wire pop = i_ce && phase && (o_count != 0);\n   wire push = i_ce && i_valid && o_ready;\n   assign o_ready = (o_count < DEPTH) || pop;\n   assign o_valid = pop;\n   assign o_end = slots[0];\n   genvar g;\n   generate for (g = 0; g < DEPTH; g = g+1) begin : export_slots\n       assign o_slots[g*WORD_W +: WORD_W] = slots[g];\n   end endgenerate\n   initial begin\n       phase = 1'b0;\n       o_last = {WORD_W{1'b0}};\n       o_count = 0;\n       for (k = 0; k < DEPTH; k = k+1) slots[k] = {WORD_W{1'b0}};\n   end\n   always @(posedge clk) begin\n       if (i_ce) begin\n           phase <= !phase;\n           if (pop) begin\n               o_last <= slots[0];\n               for (k = 0; k < DEPTH-1; k = k+1) slots[k] <= slots[k+1];\n           end\n           if (push) slots[o_count - pop] <= i_end;\n           case ({push, pop})\n               2'b10: o_count <= o_count + 1'b1;\n               2'b01: o_count <= o_count - 1'b1;\n               default: o_count <= o_count;\n           endcase\n       end\n   end\nendmodule\n\nmodule frame_layout_divider #(\n    parameter integer WORD_W = 16,\n    parameter [WORD_W-1:0] FRAME_STRIDE = 16'd5,\n    parameter [WORD_W-1:0] SPAN_STEP = 16'd7,\n   parameter [WORD_W-1:0] INITIAL_DIVISOR = 16'd5,\n   parameter integer DESCRIPTOR_DEPTH = 5\n) (\n    input  wire                  clk,\n    input  wire                  i_ce,\n    output wire [WORD_W-1:0]      o_frame_end,\n    output reg  [WORD_W-1:0]      o_quotient,\n   output reg  [WORD_W-1:0]      o_remainder,\n   output wire                  o_descriptor_valid,\n   output wire [WORD_W-1:0]      o_descriptor_end,\n   output wire [WORD_W-1:0]      o_descriptor_last,\n   output wire [$clog2(DESCRIPTOR_DEPTH+1)-1:0] o_descriptor_pending,\n   output wire                  o_completion_ready\n);\n    localparam [WORD_W-1:0] ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] ONE = 16'd1;\n    localparam [WORD_W-1:0] DIV_ZERO_RESULT = {WORD_W{1'b1}};\n\n    // Autonomous layout sweep: there are no incoming requests or handshakes.\n    // Each completed trial immediately launches the next span/divisor trial.\n    // FRAME_STRIDE is a nonzero modular endpoint pitch.\n    reg [WORD_W-1:0] remainder;\n    reg [WORD_W-1:0] divisor;\n    reg [WORD_W-1:0] quotient;\n    reg [WORD_W-1:0] removed;\n    reg [WORD_W-1:0] dividend_shadow;\n    reg [WORD_W-1:0] window_base;\n    reg [WORD_W-1:0] walk_cursor;\n\n    // Captures the earlier trial's reconstructed endpoint when it completes.\n    reg [WORD_W-1:0] endpoint_shadow;\n    reg past_valid;\n\n    wire [WORD_W-1:0] completed_endpoint;\n    wire [WORD_W-1:0] next_dividend;\n    wire [WORD_W-1:0] next_base;\n   wire trial_done = (divisor == ZERO) || (remainder < divisor);\n   wire descriptor_ready;\n   wire [DESCRIPTOR_DEPTH*WORD_W-1:0] descriptor_slots;\n   assign o_completion_ready = i_ce && descriptor_ready;\n   frame_endpoint_queue #(.WORD_W(WORD_W), .DEPTH(DESCRIPTOR_DEPTH))\n   descriptor_queue (\n       .clk(clk), .i_ce(i_ce), .i_valid(trial_done), .i_end(completed_endpoint),\n       .o_ready(descriptor_ready), .o_valid(o_descriptor_valid),\n       .o_end(o_descriptor_end), .o_last(o_descriptor_last),\n       .o_count(o_descriptor_pending), .o_slots(descriptor_slots)\n   );\n\n    assign completed_endpoint = walk_cursor + remainder;\n    assign next_dividend = dividend_shadow + SPAN_STEP;\n    assign next_base = completed_endpoint + FRAME_STRIDE - next_dividend;\n    assign o_frame_end = endpoint_shadow;\n\n    initial begin\n        remainder = FRAME_STRIDE;\n        divisor = INITIAL_DIVISOR;\n        quotient = ZERO;\n        removed = ZERO;\n        dividend_shadow = FRAME_STRIDE;\n        window_base = ZERO;\n        walk_cursor = ZERO;\n        endpoint_shadow = ZERO;\n        o_quotient = ZERO;\n        o_remainder = ZERO;\n        past_valid = 1'b0;\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            past_valid <= 1'b1;\n\n           if (trial_done && descriptor_ready) begin\n                // Zero divisor has a defined sentinel quotient and preserves\n                // the undivided dividend as its remainder.\n                o_quotient <= (divisor == ZERO) ? DIV_ZERO_RESULT : quotient;\n                o_remainder <= remainder;\n                endpoint_shadow <= completed_endpoint;\n\n                // Launch the next autonomous trial. Arithmetic wraps at WORD_W.\n                dividend_shadow <= next_dividend;\n                remainder <= next_dividend;\n                divisor <= divisor + ONE;\n                quotient <= ZERO;\n                removed <= ZERO;\n                window_base <= next_base;\n                walk_cursor <= next_base;\n           end else if (!trial_done) begin\n                // Genuine repeated-subtraction division, one subtraction/tick.\n                remainder <= remainder - divisor;\n                quotient <= quotient + ONE;\n                removed <= removed + divisor;\n                walk_cursor <= walk_cursor + divisor;\n            end\n        end\n    end\n\n    // A published result change requires a newly captured earlier endpoint.\n    always @(posedge clk)\n        if (past_valid && $stable(endpoint_shadow))\n            assert ($stable(o_quotient) && $stable(o_remainder));\n\n   always @(posedge clk)\n       if (past_valid && o_descriptor_valid)\n           assert (o_descriptor_end + (o_descriptor_pending - 1'b1) * FRAME_STRIDE == endpoint_shadow);\nendmodule\n",
+  "new_inputs": [],
+  "own_property": "o_descriptor_end + (o_descriptor_pending - 1'b1) * FRAME_STRIDE == endpoint_shadow",
+  "p2_new_ids": [
+   "endpoint_shadow",
+   "o_descriptor_end",
+   "o_descriptor_pending"
+  ],
+  "parent_state_bits": 177,
+  "child_state_bits": 277,
+  "state_grew": true,
+  "new_identifiers": [
+   "COUNT_W",
+   "DEPTH",
+   "DESCRIPTOR_DEPTH",
+   "clog2",
+   "descriptor_queue",
+   "descriptor_ready",
+   "descriptor_slots",
+   "export_slots",
+   "for",
+   "frame_endpoint_queue",
+   "g",
+   "i_end",
+   "i_valid",
+   "k",
+   "o_completion_ready",
+   "o_count",
+   "o_descriptor_end",
+   "o_descriptor_last",
+   "o_descriptor_pending",
+   "o_descriptor_valid",
+   "o_end",
+   "o_last",
+   "o_ready",
+   "o_slots",
+   "o_valid",
+   "phase",
+   "pop",
+   "push",
+   "slots",
+   "trial_done"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2027-01-01_15h55m09s_t001_d0_000_e65c5f",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 0.6,
+   "reset": null,
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_15h55m09s_t001_d0_000_e65c5f/nothing_lost/nothing_lost_bmc_135bc2b1/job"
+  },
+  "freeze_check": {
+   "result": "not_checked",
+   "why": "no valid/ready pair"
+  },
+  "p2_unaided_tier": "NOT_INDUCTIVE",
+  "p2_unaided_result": {
+   "tier": 4,
+   "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+   "runs": [
+    {
+     "mode": "prove",
+     "rc": 4,
+     "depth": 20,
+     "engine": "smtbmc yices",
+     "duration_s": 10.471682001999397,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_15h55m09s_t001_d0_000_e65c5f/p2_alone/frame_layout_divider_prove_644b75d6/job",
+     "log_excerpt": "SBY 15:58:57 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 10..\nSBY 15:58:57 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 15:58:57 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 15:58:57 [job] engine_0.induction: ##   0:00:00  Assert failed in frame_layout_divider: frame_layout_divider.sv:155.12-155.103 (_witness_.check_assert_frame_layout_divider_sv_155_28)\nSBY 15:58:57 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 15:58:57 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 15:58:57 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 15:58:57 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 10..\nSBY 15:58:57 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 15:58:57 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY 15:58:57 [job] engine_0.induction: finished (returncode=1)\nSBY 15:58:57 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 15:58:57 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 11..\nSBY 15:58:57 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 11..\nSBY 15:58:57 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 12..\nSBY 15:58:57 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 12..\nSBY 15:58:57 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 13..\nSBY 15:58:57 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 13..\nSBY 15:58:58 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 14..\nSBY 15:58:58 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 14..\nSBY 15:58:59 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 15..\nSBY 15:58:59 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 15..\nSBY 15:59:00 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 16..\nSBY 15:59:00 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 16..\nSBY 15:59:01 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 17..\nSBY 15:59:02 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 17..\nSBY 15:59:03 [job] engine_0.basecase: ##   0:00:06  Checking assumptions in step 18..\nSBY 15:59:03 [job] engine_0.basecase: ##   0:00:06  Checking assertions in step 18..\nSBY 15:59:04 [job] engine_0.basecase: ##   0:00:08  Checking assumptions in step 19..\nSBY 15:59:05 [job] engine_0.basecase: ##   0:00:08  Checking assertions in step 19..\nSBY 15:59:07 [job] engine_0.basecase: ##   0:00:10  Status: passed\nSBY 15:59:07 [job] engine_0.basecase: finished (returncode=0)\nSBY 15:59:07 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 15:59:07 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:10 (10)\nSBY 15:59:07 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:10 (10)\nSBY 15:59:07 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 15:59:07 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 15:59:07 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 15:59:07 [job] summary:   failed assertion frame_layout_divider._witness_.check_assert_frame_layout_divider_sv_155_28 at frame_layout_divider.sv:155.12-155.103\nSBY 15:59:07 [job] DONE (UNKNOWN, rc=4)",
+     "trace_paths": [
+      "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_15h55m09s_t001_d0_000_e65c5f/p2_alone/frame_layout_divider_prove_644b75d6/job/engine_0/trace_induct.vcd"
+     ],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": null,
+     "notes": [
+      "vacuity_check: not_applicable (no antecedent)"
+     ],
+     "failed_assert_lines": [
+      155
+     ],
+     "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    clk = 1\n    completed_endpoint = 16'h0000\n    clk = 1\n    i_ce = 0\n    i_end = 16'h0000\n    i_valid = 1\n    o_count = 3'h4\n    o_end = 16'h0000\n    o_last = 16'h0000\n    o_ready = 1\n    o_slots = 80'h40000000000080000000\n    o_valid = 0\n    phase = 1\n    pop = 0\n    push = 0\n    slots<0> = 16'h0000\n    slots<1> = 16'h8000\n    slots<2> = 16'h0000\n    slots<3> = 16'h0000\n    slots<4> = 16'h4000\n    descriptor_ready = 1\n    descriptor_slots = 80'h40000000000080000000\n    dividend_shadow = 16'h0000\n    divisor = 16'h0000\n    endpoint_shadow = 16'h0000\n    i_ce = 0\n    next_base = 16'hfffe\n    next_dividend = 16'h0007\n    o_completion_ready = 0\n    o_descriptor_end = 16'h0000\n    o_descriptor_last = 16'h0000\n    o_descriptor_pending = 3'h4\n    o_descriptor_valid = 0\n    o_frame_end = 16'h0000\n    o_quotient = 16'h0000\n    o_remainder = 16'h0000\n    past_valid = 1\n    quotient = 16'h0000\n    remainder = 16'h0000\n    trial_done = 1\n    walk_cursor = 16'h0000\n  At failure (step 21):\n    clk = 1\n    completed_endpoint = 16'h0005\n    clk = 1\n    i_ce = 0\n    i_end = 16'h0005\n    i_valid = 0\n    o_count = 3'h4\n    o_end = 16'h8000\n    o_last = 16'h0000\n    o_ready = 1\n    o_slots = 80'h40000000000000008000\n    o_valid = 0\n    phase = 0\n    pop = 0\n    push = 0\n    slots<0> = 16'h8000\n    slots<1> = 16'h0000\n    slots<2> = 16'h0000\n    slots<3> = 16'h0000\n    slots<4> = 16'h4000\n    descriptor_ready = 1\n    descriptor_slots = 80'h40000000000000008000\n    dividend_shadow = 16'h0007\n    divisor = 16'h0001\n    endpoint_shadow = 16'h0000\n    i_ce = 0\n    next_base = 16'hfffc\n    next_dividend = 16'h000e\n    o_completion_ready = 0\n    o_descriptor_end = 16'h8000\n    o_descriptor_last = 16'h0000\n    o_descriptor_pending = 3'h4\n    o_descriptor_valid = 0\n    o_frame_end = 16'h0000\n    o_quotient = 16'hffff\n    o_remainder = 16'h0000\n    past_valid = 1\n    quotient = 16'h0000\n    remainder = 16'h0007\n    trial_done = 0\n    walk_cursor = 16'hfffe",
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_15h55m09s_t001_d0_000_e65c5f/p2_alone/frame_layout_divider_prove_644b75d6/job/logfile.txt"
+    },
+    {
+     "mode": "prove",
+     "rc": 8,
+     "depth": 20,
+     "engine": "abc pdr",
+     "duration_s": 121.11997129299925,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_15h55m09s_t001_d0_000_e65c5f/p2_alone/frame_layout_divider_pdr2nd_prove_8d0cf852/job",
+     "log_excerpt": "SBY 16:00:58 [job] engine_0: 4 : 0 2 13627 13584 163                                              4368    46     45.85 sec  T/O =  0  PRV =  0\nSBY 16:00:58 [job] engine_0: 4 : 0 2 13660 13617 163                                              4402    46     46.10 sec  T/O =  0  PRV =  0\nSBY 16:00:59 [job] engine_0: 4 : 0 2 13694 13650 163                                              4435    46     46.35 sec  T/O =  0  PRV =  0\nSBY 16:00:59 [job] engine_0: 4 : 0 2 13727 13684 163                                              4468    46     46.59 sec  T/O =  0  PRV =  0\nSBY 16:00:59 [job] engine_0: 4 : 0 2 13760 13717 163                                              4502    46     46.84 sec  T/O =  0  PRV =  0\nSBY 16:00:59 [job] engine_0: 4 : 0 2 13794 13750 163                                              4535    46     47.07 sec  T/O =  0  PRV =  0\nSBY 16:01:00 [job] engine_0: 4 : 0 2 13827 13784 163                                              4568    46     47.34 sec  T/O =  0  PRV =  0\nSBY 16:01:00 [job] engine_0: 4 : 0 2 13860 13817 163                                              4602    46     47.58 sec  T/O =  0  PRV =  0\nSBY 16:01:00 [job] engine_0: 4 : 0 2 13894 13850 163                                              4635    46     47.82 sec  T/O =  0  PRV =  0\nSBY 16:01:00 [job] engine_0: 4 : 0 2 13927 13884 163                                              4668    46     48.10 sec  T/O =  0  PRV =  0\nSBY 16:01:01 [job] engine_0: 4 : 0 2 13960 13917 163                                              4702    46     48.32 sec  T/O =  0  PRV =  0\nSBY 16:01:01 [job] engine_0: 4 : 0 2 13994 13950 163                                              4735    46     48.56 sec  T/O =  0  PRV =  0\nSBY 16:01:01 [job] engine_0: 4 : 0 2 14027 13984 163                                              4768    46     48.80 sec  T/O =  0  PRV =  0\nSBY 16:01:01 [job] engine_0: 4 : 0 2 14060 14017 163                                              4802    46     49.02 sec  T/O =  0  PRV =  0\nSBY 16:01:02 [job] engine_0: 4 : 0 2 14094 14050 163                                              4835    46     49.36 sec  T/O =  0  PRV =  0\nSBY 16:01:02 [job] engine_0: 4 : 0 2 14127 14084 163                                              4868    46     49.82 sec  T/O =  0  PRV =  0\nSBY 16:01:03 [job] engine_0: 4 : 0 2 14160 14117 163                                              4902    46     50.30 sec  T/O =  0  PRV =  0\nSBY 16:01:03 [job] engine_0: 4 : 0 2 14194 14150 163                                              4935    46     50.77 sec  T/O =  0  PRV =  0\nSBY 16:01:04 [job] engine_0: 4 : 0 2 14227 14184 163                                              4968    46     51.15 sec  T/O =  0  PRV =  0\nSBY 16:01:04 [job] engine_0: 4 : 0 2 14260 14217 163                                              5002    46     51.57 sec  T/O =  0  PRV =  0\nSBY 16:01:04 [job] engine_0: 4 : 0 2 14294 14250 163                                              5035    46     51.82 sec  T/O =  0  PRV =  0\nSBY 16:01:04 [job] engine_0: 4 : 0 2 14327 14284 163                                              5068    46     52.08 sec  T/O =  0  PRV =  0\nSBY 16:01:05 [job] engine_0: 4 : 0 2 14360 14317 163                                              5102    46     52.32 sec  T/O =  0  PRV =  0\nSBY 16:01:05 [job] engine_0: 4 : 0 2 14394 14350 163                                              5135    46     52.56 sec  T/O =  0  PRV =  0\nSBY 16:01:05 [job] engine_0: 4 : 0 2 14427 14384 163                                              5168    46     52.84 sec  T/O =  0  PRV =  0\nSBY 16:01:06 [job] engine_0: 4 : 0 2 14460 14417 163                                              5202    46     53.15 sec  T/O =  0  PRV =  0\nSBY 16:01:06 [job] engine_0: 4 : 0 2 14494 14450 163                                              5235    46     53.43 sec  T/O =  0  PRV =  0\nSBY 16:01:06 [job] engine_0: 4 : 0 2 14527 14484 163                                              5268    46     53.67 sec  T/O =  0  PRV =  0\nSBY 16:01:06 [job] engine_0: 4 : 0 2 14560 14517 163                                              5302    46     53.93 sec  T/O =  0  PRV =  0\nSBY 16:01:07 [job] engine_0: 4 : 0 2 14594 14550 163                                              5335    46     54.21 sec  T/O =  0  PRV =  0\nSBY 16:01:07 [job] engine_0: 4 : 0 2 14627 14584 163                                              5368    46     54.47 sec  T/O =  0  PRV =  0\nSBY 16:01:07 [job] engine_0: 4 : 0 2 14660 14617 163                                              5402    46     54.91 sec  T/O =  0  PRV =  0\nSBY 16:01:08 [job] engine_0: 4 : 0 2 14694 14650 163                                              5435    46     55.39 sec  T/O =  0  PRV =  0\nSBY 16:01:08 [job] Reached TIMEOUT (120 seconds). Terminating all subprocesses.\nSBY 16:01:08 [job] engine_0: terminating process\nSBY 16:01:08 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:02:01 (121)\nSBY 16:01:08 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 16:01:08 [job] summary: engine_0 (abc pdr) did not return a status\nSBY 16:01:08 [job] summary: engine_0 did not produce any traces\nSBY 16:01:08 [job] DONE (TIMEOUT, rc=8)",
+     "trace_paths": [],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": null,
+     "notes": [
+      "pdr_second_opinion: inconclusive (rc=8) - NOT_INDUCTIVE retained; safe error direction is yield, not contamination"
+     ],
+     "failed_assert_lines": [],
+     "trace_text": null,
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_15h55m09s_t001_d0_000_e65c5f/p2_alone/frame_layout_divider_pdr2nd_prove_8d0cf852/job/logfile.txt"
+    }
+   ]
+  },
+  "grade_wall_s": 173.07,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 27.153090560000237,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_15h55m09s_t001_d0_000_e65c5f/with/frame_layout_divider_prove_a46c02ca/job",
+      "log_excerpt": "SBY 16:01:08 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY 16:01:08 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY 16:01:09 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY 16:01:09 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY 16:01:09 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY 16:01:09 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 9..\nSBY 16:01:09 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 10..\nSBY 16:01:10 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 10..\nSBY 16:01:10 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 11..\nSBY 16:01:10 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 11..\nSBY 16:01:10 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 12..\nSBY 16:01:11 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 12..\nSBY 16:01:11 [job] engine_0.induction: ##   0:00:02  Temporal induction successful.\nSBY 16:01:11 [job] engine_0.induction: ##   0:00:02  Status: passed\nSBY 16:01:11 [job] engine_0.induction: finished (returncode=0)\nSBY 16:01:11 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY 16:01:11 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 13..\nSBY 16:01:12 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 13..\nSBY 16:01:12 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 14..\nSBY 16:01:12 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 14..\nSBY 16:01:13 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 15..\nSBY 16:01:14 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 15..\nSBY 16:01:16 [job] engine_0.basecase: ##   0:00:07  Checking assumptions in step 16..\nSBY 16:01:17 [job] engine_0.basecase: ##   0:00:08  Checking assertions in step 16..\nSBY 16:01:18 [job] engine_0.basecase: ##   0:00:10  Checking assumptions in step 17..\nSBY 16:01:19 [job] engine_0.basecase: ##   0:00:10  Checking assertions in step 17..\nSBY 16:01:23 [job] engine_0.basecase: ##   0:00:14  Checking assumptions in step 18..\nSBY 16:01:27 [job] engine_0.basecase: ##   0:00:18  Checking assertions in step 18..\nSBY 16:01:32 [job] engine_0.basecase: ##   0:00:23  Checking assumptions in step 19..\nSBY 16:01:32 [job] engine_0.basecase: ##   0:00:23  Checking assertions in step 19..\nSBY 16:01:35 [job] engine_0.basecase: ##   0:00:26  Status: passed\nSBY 16:01:35 [job] engine_0.basecase: finished (returncode=0)\nSBY 16:01:35 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 16:01:35 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:27 (27)\nSBY 16:01:35 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:28 (28)\nSBY 16:01:35 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 16:01:35 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 16:01:35 [job] summary: engine_0 did not produce any traces\nSBY 16:01:35 [job] summary: successful proof by k-induction.\nSBY 16:01:35 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_15h55m09s_t001_d0_000_e65c5f/with/frame_layout_divider_prove_a46c02ca/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.373421645000235,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_15h55m09s_t001_d0_000_e65c5f/with/frame_layout_divider_cover_74fb76a7/job",
+      "log_excerpt": "SBY 16:01:35 [job] smt2: finished (returncode=0)\nSBY 16:01:35 [job] engine_0: starting process \"cd job; yosys-smtbmc -s yices --presat --unroll -c --noprogress -t 20  --append 0 --dump-vcd engine_0/trace%.vcd --dump-yw engine_0/trace%.yw --dump-vlogtb engine_0/trace%_tb.v --dump-smtc engine_0/trace%.smtc model/design_smt2.smt2\"\nSBY 16:01:35 [job] engine_0: ##   0:00:00  Solver: yices\nSBY 16:01:35 [job] engine_0: ##   0:00:00  Checking cover reachability in step 0..\nSBY 16:01:35 [job] engine_0: ##   0:00:00  Checking cover reachability in step 1..\nSBY 16:01:35 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 16:01:35 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at frame_layout_divider: frame_layout_divider.sv:171.5-171.51 (_witness_.check_cover_frame_layout_divider_sv_171_90)\nSBY 16:01:35 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace0.vcd\nSBY 16:01:35 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace0_tb.v\nSBY 16:01:35 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace0.smtc\nSBY 16:01:35 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace0.yw\nSBY 16:01:35 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 16:01:35 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY 16:01:35 [job] engine_0: ##   0:00:00  Reached cover statement in step 3 at frame_layout_divider: frame_layout_divider.sv:172.5-172.98 (_witness_.check_cover_frame_layout_divider_sv_172_93)\nSBY 16:01:35 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY 16:01:35 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY 16:01:35 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY 16:01:35 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY 16:01:35 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY 16:01:35 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY 16:01:35 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY 16:01:35 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY 16:01:35 [job] engine_0: ##   0:00:00  Reached cover statement in step 6 at frame_layout_divider: frame_layout_divider.sv:173.5-173.99 (_witness_.check_cover_frame_layout_divider_sv_173_100)\nSBY 16:01:35 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY 16:01:35 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY 16:01:35 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY 16:01:35 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY 16:01:35 [job] engine_0: ##   0:00:00  Status: passed\nSBY 16:01:35 [job] engine_0: finished (returncode=0)\nSBY 16:01:35 [job] engine_0: Status returned by engine: pass\nSBY 16:01:35 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 16:01:35 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 16:01:35 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY 16:01:35 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 16:01:35 [job] summary:   reached cover statement frame_layout_divider._witness_.check_cover_frame_layout_divider_sv_171_90 at frame_layout_divider.sv:171.5-171.51 step 2\nSBY 16:01:35 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 16:01:35 [job] summary:   reached cover statement frame_layout_divider._witness_.check_cover_frame_layout_divider_sv_172_93 at frame_layout_divider.sv:172.5-172.98 step 3\nSBY 16:01:35 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY 16:01:35 [job] summary:   reached cover statement frame_layout_divider._witness_.check_cover_frame_layout_divider_sv_173_100 at frame_layout_divider.sv:173.5-173.99 step 6\nSBY 16:01:35 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_15h55m09s_t001_d0_000_e65c5f/with/frame_layout_divider_cover_74fb76a7/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_15h55m09s_t001_d0_000_e65c5f/with/frame_layout_divider_cover_74fb76a7/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_15h55m09s_t001_d0_000_e65c5f/with/frame_layout_divider_cover_74fb76a7/job/engine_0/trace2.vcd"
+      ],
+      "reached_covers": [
+       "past_valid && $stable(endpoint_shadow)",
+       "past_valid && endpoint_shadow == 16'd5 && o_quotient == 16'd1 && o_remainder == 16'd0",
+       "past_valid && endpoint_shadow == 16'd10 && o_quotient == 16'd2 && o_remainder == 16'd0"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    anyinit_procdff_388 = 16'h0000\n    clk = 1\n    completed_endpoint = 16'h0005\n    clk = 1\n    i_ce = 1\n    i_end = 16'h0005\n    i_valid = 0\n    o_count = 3'h0\n    o_end = 16'h0000\n    o_last = 16'h0000\n    o_ready = 1\n    o_slots = 80'h00000000000000000000\n    o_valid = 0\n    phase = 0\n    pop = 0\n    push = 0\n    slots<0> = 16'h0000\n    slots<1> = 16'h0000\n    slots<2> = 16'h0000\n    slots<3> = 16'h0000\n    slots<4> = 16'h0000\n    descriptor_ready = 1\n    descriptor_slots = 80'h00000000000000000000\n    dividend_shadow = 16'h0005\n    divisor = 16'h0005\n    endpoint_shadow = 16'h0000\n    i_ce = 1\n    next_base = 16'hfffe\n    next_dividend = 16'h000c\n    o_completion_ready = 1\n    o_descriptor_end = 16'h0000\n    o_descriptor_last = 16'h0000\n    o_descriptor_pending = 3'h0\n    o_descriptor_valid = 0\n    o_frame_end = 16'h0000\n    o_quotient = 16'h0000\n    o_remainder = 16'h0000\n    past_valid = 0\n    quotient = 16'h0000\n    remainder = 16'h0005\n    trial_done = 0\n    walk_cursor = 16'h0000\n  At cover reached (step 3):\n    anyinit_procdff_388 = 16'h0000\n    clk = 1\n    completed_endpoint = 16'h0005\n    clk = 1\n    i_ce = 0\n    i_end = 16'h0005\n    i_valid = 1\n    o_count = 3'h0\n    o_end = 16'h0000\n    o_last = 16'h0000\n    o_ready = 1\n    o_slots = 80'h00000000000000000000\n    o_valid = 0\n    phase = 1\n    pop = 0\n    push = 0\n    slots<0> = 16'h0000\n    slots<1> = 16'h0000\n    slots<2> = 16'h0000\n    slots<3> = 16'h0000\n    slots<4> = 16'h0000\n    descriptor_ready = 1\n    descriptor_slots = 80'h00000000000000000000\n    dividend_shadow = 16'h0005\n    divisor = 16'h0005\n    endpoint_shadow = 16'h0000\n    i_ce = 0\n    next_base = 16'hfffe\n    next_dividend = 16'h000c\n    o_completion_ready = 0\n    o_descriptor_end = 16'h0000\n    o_descriptor_last = 16'h0000\n    o_descriptor_pending = 3'h0\n    o_descriptor_valid = 0\n    o_frame_end = 16'h0000\n    o_quotient = 16'h0000\n    o_remainder = 16'h0000\n    past_valid = 1\n    quotient = 16'h0001\n    remainder = 16'h0000\n    trial_done = 1\n    walk_cursor = 16'h0005",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_15h55m09s_t001_d0_000_e65c5f/with/frame_layout_divider_cover_74fb76a7/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 4,
+    "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 4,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 23.923329181000554,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_15h55m09s_t001_d0_000_e65c5f/without/frame_layout_divider_prove_376cfc4c/job",
+      "log_excerpt": "SBY 16:01:37 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 13..\nSBY 16:01:37 [job] engine_0.induction: ##   0:00:01  Trying induction in step 6..\nSBY 16:01:37 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 13..\nSBY 16:01:37 [job] engine_0.induction: ##   0:00:01  Trying induction in step 5..\nSBY 16:01:37 [job] engine_0.induction: ##   0:00:01  Trying induction in step 4..\nSBY 16:01:37 [job] engine_0.induction: ##   0:00:01  Trying induction in step 3..\nSBY 16:01:37 [job] engine_0.induction: ##   0:00:01  Trying induction in step 2..\nSBY 16:01:38 [job] engine_0.induction: ##   0:00:01  Trying induction in step 1..\nSBY 16:01:38 [job] engine_0.induction: ##   0:00:01  Trying induction in step 0..\nSBY 16:01:38 [job] engine_0.induction: ##   0:00:01  Temporal induction failed!\nSBY 16:01:38 [job] engine_0.induction: ##   0:00:01  Assert failed in frame_layout_divider: frame_layout_divider.sv:155.12-155.103 (_witness_.check_assert_frame_layout_divider_sv_155_36)\nSBY 16:01:38 [job] engine_0.induction: ##   0:00:01  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 16:01:38 [job] engine_0.induction: ##   0:00:02  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 16:01:38 [job] engine_0.induction: ##   0:00:02  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 16:01:38 [job] engine_0.induction: ##   0:00:02  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 16:01:38 [job] engine_0.induction: ##   0:00:02  Status: failed\nSBY 16:01:38 [job] engine_0.induction: finished (returncode=1)\nSBY 16:01:38 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 16:01:38 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 14..\nSBY 16:01:39 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 14..\nSBY 16:01:39 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 15..\nSBY 16:01:42 [job] engine_0.basecase: ##   0:00:06  Checking assertions in step 15..\nSBY 16:01:43 [job] engine_0.basecase: ##   0:00:07  Checking assumptions in step 16..\nSBY 16:01:44 [job] engine_0.basecase: ##   0:00:08  Checking assertions in step 16..\nSBY 16:01:45 [job] engine_0.basecase: ##   0:00:09  Checking assumptions in step 17..\nSBY 16:01:46 [job] engine_0.basecase: ##   0:00:10  Checking assertions in step 17..\nSBY 16:01:48 [job] engine_0.basecase: ##   0:00:12  Checking assumptions in step 18..\nSBY 16:01:49 [job] engine_0.basecase: ##   0:00:13  Checking assertions in step 18..\nSBY 16:01:53 [job] engine_0.basecase: ##   0:00:17  Checking assumptions in step 19..\nSBY 16:01:56 [job] engine_0.basecase: ##   0:00:19  Checking assertions in step 19..\nSBY 16:01:59 [job] engine_0.basecase: ##   0:00:23  Status: passed\nSBY 16:01:59 [job] engine_0.basecase: finished (returncode=0)\nSBY 16:01:59 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 16:01:59 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:23 (23)\nSBY 16:01:59 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:25 (25)\nSBY 16:01:59 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 16:01:59 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 16:01:59 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 16:01:59 [job] summary:   failed assertion frame_layout_divider._witness_.check_assert_frame_layout_divider_sv_155_36 at frame_layout_divider.sv:155.12-155.103\nSBY 16:01:59 [job] DONE (UNKNOWN, rc=4)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_15h55m09s_t001_d0_000_e65c5f/without/frame_layout_divider_prove_376cfc4c/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "vacuity_check: not_applicable (no antecedent)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       155
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    anyinit_procdff_322 = 16'h0000\n    anyinit_procdff_323 = 16'h0000\n    anyinit_procdff_324 = 16'h0000\n    clk = 1\n    completed_endpoint = 16'h7ad5\n    clk = 1\n    i_ce = 0\n    i_end = 16'h7ad5\n    i_valid = 1\n    o_count = 3'h3\n    o_end = 16'h7ad5\n    o_last = 16'h0000\n    o_ready = 1\n    o_slots = 80'h7a557a557a557a557ad5\n    o_valid = 0\n    phase = 0\n    pop = 0\n    push = 0\n    slots<0> = 16'h7ad5\n    slots<1> = 16'h7a55\n    slots<2> = 16'h7a55\n    slots<3> = 16'h7a55\n    slots<4> = 16'h7a55\n    slots<5> = 16'bxxxxxxxxxxxxxxxx\n    slots<7> = 16'bxxxxxxxxxxxxxxxx\n    descriptor_ready = 1\n    descriptor_slots = 80'h7a557a557a557a557ad5\n    dividend_shadow = 16'h4ffc\n    divisor = 16'h4651\n    endpoint_shadow = 16'h85e3\n    i_ce = 0\n    next_base = 16'h2ad7\n    next_dividend = 16'h5003\n    o_completion_ready = 0\n    o_descriptor_end = 16'h7ad5\n    o_descriptor_last = 16'h0000\n    o_descriptor_pending = 3'h3\n    o_descriptor_valid = 0\n    o_frame_end = 16'h85e3\n    o_quotient = 16'h0200\n    o_remainder = 16'h0da4\n    past_valid = 0\n    quotient = 16'h0200\n    remainder = 16'h0da4\n    trial_done = 1\n    walk_cursor = 16'h6d31\n  At failure (step 21):\n    anyinit_procdff_322 = 16'h7ad5\n    anyinit_procdff_323 = 16'h0200\n    anyinit_procdff_324 = 16'h0da4\n    clk = 1\n    completed_endpoint = 16'h7ada\n    clk = 1\n    i_ce = 0\n    i_end = 16'h7ada\n    i_valid = 1\n    o_count = 3'h3\n    o_end = 16'h7a55\n    o_last = 16'h7ad5\n    o_ready = 1\n    o_slots = 80'h7a557a557ad57a557a55\n    o_valid = 0\n    phase = 0\n    pop = 0\n    push = 0\n    slots<0> = 16'h7a55\n    slots<1> = 16'h7a55\n    slots<2> = 16'h7ad5\n    slots<3> = 16'h7a55\n    slots<4> = 16'h7a55\n    slots<5> = 16'bxxxxxxxxxxxxxxxx\n    slots<7> = 16'bxxxxxxxxxxxxxxxx\n    descriptor_ready = 1\n    descriptor_slots = 80'h7a557a557ad57a557a55\n    dividend_shadow = 16'h5003\n    divisor = 16'h4652\n    endpoint_shadow = 16'h7ad5\n    i_ce = 0\n    next_base = 16'h2ad5\n    next_dividend = 16'h500a\n    o_completion_ready = 0\n    o_descriptor_end = 16'h7a55\n    o_descriptor_last = 16'h7ad5\n    o_descriptor_pending = 3'h3\n    o_descriptor_valid = 0\n    o_frame_end = 16'h7ad5\n    o_quotient = 16'h0200\n    o_remainder = 16'h0da4\n    past_valid = 1\n    quotient = 16'h0001\n    remainder = 16'h09b1\n    trial_done = 1\n    walk_cursor = 16'h7129",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_15h55m09s_t001_d0_000_e65c5f/without/frame_layout_divider_prove_376cfc4c/job/logfile.txt"
+     },
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "abc pdr",
+      "duration_s": 121.54246605899971,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_15h55m09s_t001_d0_000_e65c5f/without/frame_layout_divider_pdr2nd_prove_bb8fda6f/job",
+      "log_excerpt": "SBY 16:03:44 [job] engine_0: 4 : 0 53 11961 12029 5 ~135                                           3435    40     36.49 sec  T/O =  0  PRV =  1\nSBY 16:03:45 [job] engine_0: 4 : 0 53 11994 12063 5 ~135                                           3468    40     36.94 sec  T/O =  0  PRV =  1\nSBY 16:03:45 [job] engine_0: 4 : 0 53 12027 12096 5 ~135                                           3502    40     37.60 sec  T/O =  0  PRV =  1\nSBY 16:03:46 [job] engine_0: 4 : 0 53 12061 12129 5 ~135                                           3535    40     38.08 sec  T/O =  0  PRV =  1\nSBY 16:03:46 [job] engine_0: 4 : 0 53 12094 12163 5 ~135                                           3568    40     38.43 sec  T/O =  0  PRV =  1\nSBY 16:03:47 [job] engine_0: 4 : 0 53 12127 12196 5 ~135                                           3602    40     39.08 sec  T/O =  0  PRV =  1\nSBY 16:03:47 [job] engine_0: 4 : 0 53 12161 12229 5 ~135                                           3635    40     39.61 sec  T/O =  0  PRV =  1\nSBY 16:03:48 [job] engine_0: 4 : 0 53 12194 12263 5 ~135                                           3668    40     40.11 sec  T/O =  0  PRV =  1\nSBY 16:03:49 [job] engine_0: 4 : 0 53 12227 12296 5 ~135                                           3702    40     40.81 sec  T/O =  0  PRV =  1\nSBY 16:03:49 [job] engine_0: 4 : 0 53 12261 12329 5 ~135                                           3735    40     41.39 sec  T/O =  0  PRV =  1\nSBY 16:03:50 [job] engine_0: 4 : 0 53 12294 12363 5 ~135                                           3768    40     41.87 sec  T/O =  0  PRV =  1\nSBY 16:03:50 [job] engine_0: 4 : 0 53 12327 12396 5 ~135                                           3802    40     42.49 sec  T/O =  0  PRV =  1\nSBY 16:03:51 [job] engine_0: 4 : 0 53 12361 12429 5 ~135                                           3835    40     43.09 sec  T/O =  0  PRV =  1\nSBY 16:03:51 [job] engine_0: 4 : 0 53 12394 12463 5 ~135                                           3868    40     43.57 sec  T/O =  0  PRV =  1\nSBY 16:03:52 [job] engine_0: 4 : 0 53 12427 12496 5 ~135                                           3902    40     44.04 sec  T/O =  0  PRV =  1\nSBY 16:03:52 [job] engine_0: 4 : 0 53 12461 12529 5 ~135                                           3935    40     44.49 sec  T/O =  0  PRV =  1\nSBY 16:03:53 [job] engine_0: 4 : 0 53 12494 12563 5 ~135                                           3968    40     45.10 sec  T/O =  0  PRV =  1\nSBY 16:03:53 [job] engine_0: 4 : 0 53 12527 12596 5 ~135                                           4002    40     45.59 sec  T/O =  0  PRV =  1\nSBY 16:03:54 [job] engine_0: 4 : 0 53 12561 12629 5 ~135                                           4035    40     46.03 sec  T/O =  0  PRV =  1\nSBY 16:03:54 [job] engine_0: 4 : 0 53 12594 12663 5 ~135                                           4068    40     46.56 sec  T/O =  0  PRV =  1\nSBY 16:03:55 [job] engine_0: 4 : 0 53 12627 12696 5 ~135                                           4102    40     47.10 sec  T/O =  0  PRV =  1\nSBY 16:03:55 [job] engine_0: 4 : 0 53 12661 12729 5 ~135                                           4135    40     47.64 sec  T/O =  0  PRV =  1\nSBY 16:03:56 [job] engine_0: 4 : 0 53 12694 12763 5 ~135                                           4168    40     48.18 sec  T/O =  0  PRV =  1\nSBY 16:03:56 [job] engine_0: 4 : 0 53 12727 12796 5 ~135                                           4202    40     48.65 sec  T/O =  0  PRV =  1\nSBY 16:03:57 [job] engine_0: 4 : 0 53 12761 12829 5 ~135                                           4235    40     49.18 sec  T/O =  0  PRV =  1\nSBY 16:03:58 [job] engine_0: 4 : 0 53 12794 12863 5 ~135                                           4268    40     49.77 sec  T/O =  0  PRV =  1\nSBY 16:03:58 [job] engine_0: 4 : 0 53 12827 12896 5 ~135                                           4302    40     50.09 sec  T/O =  0  PRV =  1\nSBY 16:03:58 [job] engine_0: 4 : 0 53 12861 12929 5 ~135                                           4335    40     50.46 sec  T/O =  0  PRV =  1\nSBY 16:03:59 [job] engine_0: 4 : 0 53 12894 12963 5 ~135                                           4368    40     50.98 sec  T/O =  0  PRV =  1\nSBY 16:03:59 [job] engine_0: 4 : 0 53 12927 12996 5 ~135                                           4402    40     51.49 sec  T/O =  0  PRV =  1\nSBY 16:04:00 [job] engine_0: 4 : 0 53 12961 13029 5 ~135                                           4435    40     51.96 sec  T/O =  0  PRV =  1\nSBY 16:04:00 [job] engine_0: 4 : 0 53 12994 13063 5 ~135                                           4468    40     52.53 sec  T/O =  0  PRV =  1\nSBY 16:04:01 [job] engine_0: 4 : 0 53 13027 13096 5 ~135                                           4502    40     53.09 sec  T/O =  0  PRV =  1\nSBY 16:04:01 [job] Reached TIMEOUT (120 seconds). Terminating all subprocesses.\nSBY 16:04:01 [job] engine_0: terminating process\nSBY 16:04:01 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:02:01 (121)\nSBY 16:04:01 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 16:04:01 [job] summary: engine_0 (abc pdr) did not return a status\nSBY 16:04:01 [job] summary: engine_0 did not produce any traces\nSBY 16:04:01 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "pdr_second_opinion: inconclusive (rc=8) - NOT_INDUCTIVE retained; safe error direction is yield, not contamination"
+      ],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_15h55m09s_t001_d0_000_e65c5f/without/frame_layout_divider_pdr2nd_prove_bb8fda6f/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "new_shapes": [
+   "! ( id > N + N ) || ( id [ ( N + N ) * id + : id ] == id [ N * id + : id ] + id )",
+   "( id == N ) || ( id == id + id )",
+   "id <= id",
+   "id == id + id * id"
+  ],
+  "grew_by": 0.918,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2027-01-01_run6_d1_000",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 4743,
+   "output": 334
+  },
+  "stop": "ok",
+  "parent_key": "2027-01-01_run6_d0_000",
+  "parent_label": "weak",
+  "reason": "The added queue provides paced endpoint delivery with backpressure, and its helper facts describe the ordering of stored entries.",
+  "concern": "Checked full-queue handling: completion waits unless a pop frees space, and simultaneous push/pop shifts entries and inserts the new endpoint without changing the count.",
+  "stored_data_facts": true,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "Repeated-subtraction divider: Subtracts the divisor from the dividend once per cycle while incrementing a quotient counter, keeping a running-remainder register, divisor register and quotient counter."
+ ],
+ "parents": [
+  {
+   "id": "2027-01-01_run6_d0_000",
+   "invariants": [
+    "remainder + removed == dividend_shadow",
+    "walk_cursor == window_base + removed",
+    "window_base + dividend_shadow == endpoint_shadow + FRAME_STRIDE"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2026-12-31_run4_d1_010",
+  "verilog": "module agu_writeback_trace #(\n    parameter integer WORD_W = 32,\n    parameter integer DEPTH = 6,\n    parameter integer COUNT_W = $clog2(DEPTH+1)\n) (\n    input wire clk, rst_n, in_valid,\n    output wire in_ready,\n    input wire [WORD_W-1:0] in_base, in_addr,\n    output wire out_valid,\n    output wire [WORD_W-1:0] out_delta, out_addr,\n    output reg [COUNT_W-1:0] count,\n    output reg [WORD_W-1:0] replay_base,\n    output wire [DEPTH*WORD_W-1:0] queued_deltas\n);\n    reg [WORD_W-1:0] deltas [0:DEPTH-1];\n    reg cooldown;\n    wire push = in_valid && in_ready;\n    wire pop = out_valid;\n    assign in_ready = count < DEPTH;\n    assign out_valid = (count != 0) && !cooldown;\n    assign out_delta = deltas[0];\n    assign out_addr = replay_base + out_delta;\n    genvar slot;\n    generate for (slot = 0; slot < DEPTH; slot = slot + 1) begin : status\n        assign queued_deltas[slot*WORD_W +: WORD_W] = deltas[slot];\n    end endgenerate\n    integer k;\n    initial begin\n        count = 0;\n        replay_base = {WORD_W{1'b0}};\n        cooldown = 1'b0;\n        for (k = 0; k < DEPTH; k = k + 1)\n            deltas[k] = {WORD_W{1'b0}};\n    end\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            count <= 0;\n            replay_base <= {WORD_W{1'b0}};\n            cooldown <= 1'b0;\n            for (k = 0; k < DEPTH; k = k + 1)\n                deltas[k] <= {WORD_W{1'b0}};\n        end else begin\n            // The trace link requires a quiet clock between reports.\n            cooldown <= pop;\n            case ({push, pop})\n                2'b10: count <= count + 1'b1;\n                2'b01: count <= count - 1'b1;\n            endcase\n            if (pop) begin\n                replay_base <= out_addr;\n                for (k = 0; k < DEPTH-1; k = k + 1)\n                    deltas[k] <= deltas[k+1];\n            end\n            if (push)\n                deltas[count - pop] <= in_addr - in_base;\n        end\n    end\nendmodule\n\nmodule scoped_preindexed_agu #(\n    parameter integer WORD_W = 32,\n    parameter integer ALIGN_LG2 = 2,\n    parameter integer SCALE_W = 2,\n    parameter integer TRACE_DEPTH = 6\n) (\n    input  wire                   clk,\n    input  wire                   rst_n,\n    input  wire                   i_valid,\n    output wire                   o_ready,\n    input  wire [WORD_W-1:0]      i_index,\n    input  wire [SCALE_W-1:0]     i_scale,\n    input  wire [WORD_W-1:0]      i_disp,\n    input  wire                   i_writeback,\n    input  wire                   i_end_scope,\n    output reg                    o_valid,\n    input  wire                   i_ready,\n    output reg  [WORD_W-1:0]      o_addr,\n    output reg                    o_fault,\n    output wire                   o_trace_valid,\n    output wire [WORD_W-1:0]       o_trace_addr, o_trace_delta,\n    output wire [$clog2(TRACE_DEPTH+1)-1:0] o_trace_count\n);\n    localparam [WORD_W-1:0] ZERO_WORD = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] ALIGN_MASK =\n        (WORD_W'(32'd1) << ALIGN_LG2) - WORD_W'(32'd1);\n\n    reg [WORD_W-1:0] base_reg;\n    reg [WORD_W-1:0] cached_base_lane;\n\n    // Acceptance history for the request represented by the output slot.\n    reg [WORD_W-1:0] accepted_addr;\n    reg before_end;\n\n    wire [WORD_W-1:0] scaled_index;\n    wire [WORD_W-1:0] effective_addr;\n    wire [WORD_W-1:0] lane_sum;\n    wire accept;\n\n    wire trace_ready;\n    wire [WORD_W-1:0] trace_replay_base;\n    wire [TRACE_DEPTH*WORD_W-1:0] trace_deltas;\n    agu_writeback_trace #(.WORD_W(WORD_W), .DEPTH(TRACE_DEPTH)) trace_unit (\n        .clk(clk), .rst_n(rst_n), .in_valid(accept && i_writeback),\n        .in_ready(trace_ready), .in_base(base_reg), .in_addr(effective_addr),\n        .out_valid(o_trace_valid), .out_delta(o_trace_delta), .out_addr(o_trace_addr),\n        .count(o_trace_count), .replay_base(trace_replay_base),\n        .queued_deltas(trace_deltas)\n    );\n\n    assign scaled_index = i_index << i_scale;\n    assign effective_addr = base_reg + scaled_index + i_disp;\n\n    // Parallel residue datapath avoids using the full address adder's result\n    // for alignment detection. All address arithmetic wraps at WORD_W bits.\n    assign lane_sum = cached_base_lane\n                    + (scaled_index & ALIGN_MASK)\n                    + (i_disp & ALIGN_MASK);\n\n    // A full slot may be replaced only when its old response is consumed.\n    assign o_ready = (!o_valid || i_ready) && (!i_writeback || trace_ready);\n    assign accept = i_valid && o_ready;\n\n    initial begin\n        base_reg = ZERO_WORD;\n        cached_base_lane = ZERO_WORD;\n        accepted_addr = ZERO_WORD;\n        before_end = 1'b1;\n        o_valid = 1'b0;\n        o_addr = ZERO_WORD;\n        o_fault = 1'b0;\n    end\n\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            base_reg <= ZERO_WORD;\n            cached_base_lane <= ZERO_WORD;\n            accepted_addr <= ZERO_WORD;\n            before_end <= 1'b1;\n            o_valid <= 1'b0;\n            o_addr <= ZERO_WORD;\n            o_fault <= 1'b0;\n        end else begin\n            if (o_valid && i_ready)\n                o_valid <= 1'b0;\n\n            if (accept) begin\n                o_valid <= 1'b1;\n                o_addr <= effective_addr;\n                o_fault <= ((lane_sum & ALIGN_MASK) != ZERO_WORD);\n                accepted_addr <= effective_addr;\n\n                // Pre-indexed writeback supports auto-increment addressing:\n                // the accepted effective address becomes the next base.\n                if (i_writeback) begin\n                    base_reg <= effective_addr;\n                    cached_base_lane <= lane_sum & ALIGN_MASK;\n                end\n\n                // The first accepted end-tagged request closes the scope.\n                // Nothing re-arms it except initialization or reset.\n                if (i_end_scope)\n                    before_end <= 1'b0;\n            end\n        end\n    end\n\n    // Before the closing event, a reported alignment fault must have been\n    // preceded by acceptance of an address with nonzero alignment residue.\n    always @(posedge clk)\n        if (before_end && o_valid && o_fault)\n            assert ((accepted_addr & ALIGN_MASK) != ZERO_WORD);\n\n    always @(posedge clk)\n        if (o_trace_valid && (o_trace_count == 1))\n            assert (o_trace_addr == base_reg);\nendmodule\n"
+ },
+ "closest_logic": [
+  {
+   "id": "2027-01-01_run6_d0_000",
+   "verilog": "module frame_layout_divider #(\n    parameter integer WORD_W = 16,\n    parameter [WORD_W-1:0] FRAME_STRIDE = 16'd5,\n    parameter [WORD_W-1:0] SPAN_STEP = 16'd7,\n    parameter [WORD_W-1:0] INITIAL_DIVISOR = 16'd5\n) (\n    input  wire                  clk,\n    input  wire                  i_ce,\n    output wire [WORD_W-1:0]      o_frame_end,\n    output reg  [WORD_W-1:0]      o_quotient,\n    output reg  [WORD_W-1:0]      o_remainder\n);\n    localparam [WORD_W-1:0] ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] ONE = 16'd1;\n    localparam [WORD_W-1:0] DIV_ZERO_RESULT = {WORD_W{1'b1}};\n\n    // Autonomous layout sweep: there are no incoming requests or handshakes.\n    // Each completed trial immediately launches the next span/divisor trial.\n    // FRAME_STRIDE is a nonzero modular endpoint pitch.\n    reg [WORD_W-1:0] remainder;\n    reg [WORD_W-1:0] divisor;\n    reg [WORD_W-1:0] quotient;\n    reg [WORD_W-1:0] removed;\n    reg [WORD_W-1:0] dividend_shadow;\n    reg [WORD_W-1:0] window_base;\n    reg [WORD_W-1:0] walk_cursor;\n\n    // Captures the earlier trial's reconstructed endpoint when it completes.\n    reg [WORD_W-1:0] endpoint_shadow;\n    reg past_valid;\n\n    wire [WORD_W-1:0] completed_endpoint;\n    wire [WORD_W-1:0] next_dividend;\n    wire [WORD_W-1:0] next_base;\n\n    assign completed_endpoint = walk_cursor + remainder;\n    assign next_dividend = dividend_shadow + SPAN_STEP;\n    assign next_base = completed_endpoint + FRAME_STRIDE - next_dividend;\n    assign o_frame_end = endpoint_shadow;\n\n    initial begin\n        remainder = FRAME_STRIDE;\n        divisor = INITIAL_DIVISOR;\n        quotient = ZERO;\n        removed = ZERO;\n        dividend_shadow = FRAME_STRIDE;\n        window_base = ZERO;\n        walk_cursor = ZERO;\n        endpoint_shadow = ZERO;\n        o_quotient = ZERO;\n        o_remainder = ZERO;\n        past_valid = 1'b0;\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            past_valid <= 1'b1;\n\n            if ((divisor == ZERO) || (remainder < divisor)) begin\n                // Zero divisor has a defined sentinel quotient and preserves\n                // the undivided dividend as its remainder.\n                o_quotient <= (divisor == ZERO) ? DIV_ZERO_RESULT : quotient;\n                o_remainder <= remainder;\n                endpoint_shadow <= completed_endpoint;\n\n                // Launch the next autonomous trial. Arithmetic wraps at WORD_W.\n                dividend_shadow <= next_dividend;\n                remainder <= next_dividend;\n                divisor <= divisor + ONE;\n                quotient <= ZERO;\n                removed <= ZERO;\n                window_base <= next_base;\n                walk_cursor <= next_base;\n            end else begin\n                // Genuine repeated-subtraction division, one subtraction/tick.\n                remainder <= remainder - divisor;\n                quotient <= quotient + ONE;\n                removed <= removed + divisor;\n                walk_cursor <= walk_cursor + divisor;\n            end\n        end\n    end\n\n    // A published result change requires a newly captured earlier endpoint.\n    always @(posedge clk)\n        if (past_valid && $stable(endpoint_shadow))\n            assert ($stable(o_quotient) && $stable(o_remainder));\nendmodule\n",
+   "top_module": "frame_layout_divider"
+  },
+  {
+   "id": "before_2317_2026-12-30_run1_d1_000",
+   "verilog": "module mdio_request_queue #(\n    parameter integer WORD_W = 16,\n    parameter integer DEPTH = 5,\n    parameter integer COUNT_W = $clog2(DEPTH + 1),\n    parameter integer WORK_W = $clog2((DEPTH + 1) * (4 * WORD_W) + 1)\n) (\n    input wire i_clk, i_ce,\n    input wire i_valid, i_take, i_bit_tick,\n    input wire i_read,\n    input wire [WORD_W-1:0] i_hi, i_lo,\n    output wire o_ready,\n    output wire o_read,\n    output wire [WORD_W-1:0] o_hi, o_lo,\n    output reg [COUNT_W-1:0] o_count,\n    output reg [WORK_W-1:0] o_work_bits\n);\n    localparam [WORK_W-1:0] COMMAND_BITS = 4 * WORD_W;\n    reg [WORD_W-1:0] headers [0:DEPTH-1];\n    reg [WORD_W-1:0] payloads [0:DEPTH-1];\n    reg modes [0:DEPTH-1];\n    wire pop = i_ce && i_take && (o_count != 0);\n    wire push = i_valid && o_ready;\n    integer n;\n    assign o_ready = i_ce && ((o_count < DEPTH) || pop);\n    assign o_hi = headers[0];\n    assign o_lo = payloads[0];\n    assign o_read = modes[0];\n    initial begin\n        o_count = 0;\n        o_work_bits = 0;\n        for (n = 0; n < DEPTH; n = n + 1) begin\n            headers[n] = {WORD_W{1'b0}};\n            payloads[n] = {WORD_W{1'b0}};\n            modes[n] = 1'b0;\n        end\n    end\n    always @(posedge i_clk) begin\n        if (i_ce) begin\n            case ({push, pop})\n                2'b10: o_count <= o_count + 1'b1;\n                2'b01: o_count <= o_count - 1'b1;\n                default: begin end\n            endcase\n            if (pop) begin\n                for (n = 0; n < DEPTH-1; n = n + 1) begin\n                    headers[n] <= headers[n+1];\n                    payloads[n] <= payloads[n+1];\n                    modes[n] <= modes[n+1];\n                end\n            end\n            if (push) begin\n                headers[o_count - pop] <= i_hi;\n                payloads[o_count - pop] <= i_lo;\n                modes[o_count - pop] <= i_read;\n            end\n            case ({push, i_bit_tick})\n                2'b10: o_work_bits <= o_work_bits + COMMAND_BITS;\n                2'b01: o_work_bits <= o_work_bits - 1'b1;\n                2'b11: o_work_bits <= o_work_bits + COMMAND_BITS - 1'b1;\n                default: begin end\n            endcase\n        end\n    end\nendmodule\n\nmodule scoped_mdio_master #(\n    parameter integer WORD_W = 16,\n    parameter integer QUEUE_DEPTH = 5\n) (\n    input  wire                  i_clk,\n    input  wire                  i_ce,\n    input  wire                  i_start,\n    input  wire                  i_read,\n    input  wire [4:0]            i_phy_addr,\n    input  wire [4:0]            i_reg_addr,\n    input  wire [WORD_W-1:0]     i_write_data,\n    input  wire                  i_mdio,\n    output wire                  o_busy,\n    output wire                  o_done,\n    output wire                  o_mdc,\n    output wire                  o_mdio,\n    output wire                  o_mdio_oe,\n    output wire [WORD_W-1:0]     o_read_data,\n    output wire [$clog2(QUEUE_DEPTH+1)-1:0] o_queued,\n    output wire [$clog2((QUEUE_DEPTH+1)*(4*WORD_W)+1)-1:0] o_work_bits\n);\n    // Clause 22 uses WORD_W=16. The frame shifter has two word halves.\n    localparam [WORD_W-1:0] ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] ONE = {{(WORD_W-1){1'b0}}, 1'b1};\n    localparam [WORD_W-1:0] DATA_BITS = WORD_W;\n    localparam [WORD_W-1:0] FRAME_BITS = DATA_BITS + DATA_BITS;\n    localparam [WORD_W-1:0] PREAMBLE_BITS = FRAME_BITS;\n    localparam [WORD_W-1:0] TOTAL_BITS = PREAMBLE_BITS + FRAME_BITS;\n    localparam [WORD_W-1:0] TA_FIRST = DATA_BITS + ONE + ONE;\n    localparam [WORD_W-1:0] TA_SECOND = DATA_BITS + ONE;\n\n    reg [WORD_W-1:0] preamble_left;\n    reg [WORD_W-1:0] frame_left;\n    reg [WORD_W-1:0] total_left;\n    reg [WORD_W-1:0] frame_hi;\n    reg [WORD_W-1:0] frame_lo;\n    reg [WORD_W-1:0] read_data;\n    reg read_mode;\n    reg turnaround;\n    reg window;\n    reg mdc;\n    reg done;\n    wire q_read, q_ready;\n    wire [WORD_W-1:0] q_hi, q_lo;\n    wire q_launch = i_ce && !window && (o_queued != 0);\n    wire q_tick = window && mdc;\n\n    mdio_request_queue #(\n        .WORD_W(WORD_W), .DEPTH(QUEUE_DEPTH)\n    ) command_queue (\n        .i_clk(i_clk), .i_ce(i_ce),\n        .i_valid(i_start), .i_take(q_launch), .i_bit_tick(q_tick),\n        .i_read(i_read),\n        .i_hi({2'b01, (i_read ? 2'b10 : 2'b01),\n               i_phy_addr, i_reg_addr, 2'b10}),\n        .i_lo(i_write_data), .o_ready(q_ready),\n        .o_read(q_read), .o_hi(q_hi), .o_lo(q_lo),\n        .o_count(o_queued), .o_work_bits(o_work_bits)\n    );\n\n    initial begin\n        preamble_left = ZERO;\n        frame_left = ZERO;\n        total_left = ZERO;\n        frame_hi = ZERO;\n        frame_lo = ZERO;\n        read_data = ZERO;\n        read_mode = 1'b0;\n        turnaround = 1'b0;\n        window = 1'b0;\n        mdc = 1'b0;\n        done = 1'b0;\n    end\n\n    // Busy applies to command admission; queued transfers run in FIFO order.\n    // Disabled clocks also backpressure the command sender.\n    assign o_busy = !q_ready;\n    assign o_done = done;\n    assign o_mdc = mdc;\n    assign o_read_data = read_data;\n    assign o_mdio = (!window || (preamble_left != ZERO))\n                  ? 1'b1 : frame_hi[WORD_W-1];\n\n    // The global wire-bit budget controls release for read turnaround/data.\n    assign o_mdio_oe = window &&\n                       (!read_mode || (total_left > TA_FIRST));\n\n    always @(posedge i_clk) begin\n        if (i_ce) begin\n            if (!window) begin\n                if (q_launch) begin\n                    // Q: an accepted command opens the transaction window.\n                    window <= 1'b1;\n                    done <= 1'b0;\n                    mdc <= 1'b0;\n                    read_mode <= q_read;\n                    turnaround <= 1'b0;\n                    preamble_left <= PREAMBLE_BITS;\n                    frame_left <= FRAME_BITS;\n                    total_left <= TOTAL_BITS;\n                    frame_hi <= q_hi;\n                    frame_lo <= q_lo;\n                    read_data <= ZERO;\n                end\n            end else if (!mdc) begin\n                // Rising MDC samples PHY read data without further commands.\n                mdc <= 1'b1;\n                if (read_mode && (preamble_left == ZERO) &&\n                    (frame_left <= DATA_BITS) && (frame_left != ZERO))\n                    read_data <= {read_data[WORD_W-2:0], i_mdio};\n            end else begin\n                // Falling MDC advances the serial frame and bit budgets.\n                mdc <= 1'b0;\n                total_left <= total_left - ONE;\n                if (preamble_left != ZERO) begin\n                    preamble_left <= preamble_left - ONE;\n                end else begin\n                    frame_left <= frame_left - ONE;\n                    {frame_hi, frame_lo} <=\n                        {frame_hi[WORD_W-2:0], frame_lo, 1'b0};\n                    turnaround <= read_mode &&\n                        ((frame_left == (TA_FIRST + ONE)) ||\n                         (frame_left == TA_FIRST));\n                    if (frame_left == ONE) begin\n                        // R: completion closes the window; another may open.\n                        window <= 1'b0;\n                        turnaround <= 1'b0;\n                        done <= 1'b1;\n                    end\n                end\n            end\n        end\n    end\n\n    // Absence: read turnaround and master drive never overlap in the window.\n    always @(posedge i_clk)\n        assert (!window || !(turnaround && o_mdio_oe));\n\n    // Reserved wire time must cover the transfer currently on the bus.\n    always @(posedge i_clk)\n        assert (!window || (o_work_bits >= total_left));\nendmodule\n",
+   "top_module": "scoped_mdio_master"
+  }
+ ]
+}

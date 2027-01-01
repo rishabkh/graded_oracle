@@ -1,0 +1,446 @@
+{
+ "row": {
+  "id": "2027-01-01_run6_d1_007",
+  "generation": 1,
+  "parent": "2027-01-01_run6_d0_017",
+  "parent2": null,
+  "source_extension_id": "2027-01-01_16h26m23s_t008",
+  "ext_type": "structural",
+  "move": "PEER",
+  "added": "Extend storage by six peer FIFO entries, retaining one shared write port. Add peer_widx, peer_ridx and peer_used for the independently supplied peer stream; next_lane implements round-robin write arbitration.",
+  "content_hash": "e822072ac5aaf8777f024b99e3b55adc29ec8c1ad817945b359647d363a7f794",
+  "top_module": "placement_update_multicast",
+  "clock": "clk",
+  "antecedents": [
+   "armed",
+   "all_empty"
+  ],
+  "sanity_covers": [
+   "armed && all_empty",
+   "armed && used[0] == 64'd2",
+   "armed && used[0] == 64'd0 && used[1] == 64'd1"
+  ],
+  "verilog": "module placement_update_multicast #(\n    parameter integer DEPTH = 4,\n    parameter integer READERS = 4,\n    parameter integer DATA_W = 64,\n    parameter integer COUNT_W = 64\n) (\n    input  wire                            clk,\n    input  wire                            i_ce,\n    input  wire                            i_write,\n    input  wire [DATA_W-1:0]               i_record,\n    input  wire [READERS-1:0]              i_read,\n    input  wire                            i_peer_write, i_peer_read,\n    input  wire [DATA_W-1:0]                i_peer_record,\n    output wire                            o_full,\n    output wire [READERS-1:0]              o_empty,\n    output wire                            o_peer_ready, o_peer_empty,\n    output wire [DATA_W-1:0]                o_peer_record,\n    output wire [READERS*DATA_W-1:0]       o_records\n);\n    // DEPTH is a power of two, at least two. READERS is at least four.\n    // The default configuration has four 64-bit entries and four consumers.\n    // Pointers are free-running transaction counters; only their low address\n    // bits select storage. Arithmetic on transaction counters is modular.\n    localparam integer ADDR_W = $clog2(DEPTH);\n    localparam [COUNT_W-1:0] CAPACITY = DEPTH;\n    localparam integer CHANNELS = 2, PEER_DEPTH = 6;\n    localparam integer PEER_AW = $clog2(PEER_DEPTH), PEER_CW = $clog2(PEER_DEPTH+1);\n    localparam integer TOTAL_DEPTH = DEPTH + PEER_DEPTH, FREE_W = $clog2(TOTAL_DEPTH+1);\n\n    reg [DATA_W-1:0] storage [0:TOTAL_DEPTH-1];\n    reg [COUNT_W-1:0] wptr;\n    reg [COUNT_W-1:0] rptr [0:READERS-1];\n    reg [COUNT_W-1:0] used [0:READERS-1];\n    reg armed;\n    reg [PEER_AW-1:0] peer_widx, peer_ridx;\n    reg [PEER_CW-1:0] peer_used;\n    reg [$clog2(CHANNELS)-1:0] next_lane;\n    reg [FREE_W-1:0] shared_free;\n    reg [ADDR_W:0] multicast_live, after_read;\n    integer scan;\n\n    wire [READERS-1:0] at_capacity;\n    wire [READERS-1:0] consume;\n    wire capacity_full;\n    wire enqueue;\n    wire all_empty;\n    wire peer_push = i_peer_write && o_peer_ready;\n    wire peer_pop = i_ce && i_peer_read && !o_peer_empty;\n\n    initial begin\n        wptr = 64'd0;\n        armed = 1'b0;\n        peer_widx = 0;\n        peer_ridx = 0;\n        peer_used = 0;\n        next_lane = 0;\n        shared_free = TOTAL_DEPTH;\n    end\n\n    genvar slot;\n    generate\n        for (slot = 0; slot < TOTAL_DEPTH; slot = slot + 1) begin : g_storage_init\n            initial storage[slot] = 64'd0;\n        end\n    endgenerate\n\n    assign capacity_full = |at_capacity;\n    // Request strobes use full/empty status, without a ready/valid protocol.\n    // A disabled cycle refuses writes and leaves every state register alone.\n    assign o_full = !i_ce || capacity_full || (shared_free == 0) || (i_peer_write && (peer_used < PEER_DEPTH) && next_lane);\n    assign enqueue = i_write && !o_full;\n    assign consume = {READERS{i_ce}} & i_read & ~o_empty;\n    assign all_empty = &o_empty;\n    assign o_peer_ready = i_ce && (peer_used < PEER_DEPTH) && (shared_free != 0) && (!i_write || capacity_full || next_lane);\n    assign o_peer_empty = (peer_used == 0);\n    assign o_peer_record = storage[DEPTH + peer_ridx];\n    always @(*) begin\n        multicast_live = 0; after_read = 0;\n        for (scan = 0; scan < READERS; scan = scan + 1) begin\n            if (used[scan] > multicast_live) multicast_live = used[scan];\n            if ((used[scan] - consume[scan]) > after_read)\n                after_read = used[scan] - consume[scan];\n        end\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            if (enqueue || peer_push) begin\n                storage[peer_push ? DEPTH + peer_widx : wptr[ADDR_W-1:0]] <= peer_push ? i_peer_record : i_record;\n                next_lane <= enqueue;\n            end\n            if (peer_push) peer_widx <= (peer_widx == PEER_DEPTH-1) ? 0 : peer_widx + 1'b1;\n            if (peer_pop) peer_ridx <= (peer_ridx == PEER_DEPTH-1) ? 0 : peer_ridx + 1'b1;\n            peer_used <= peer_used + peer_push - peer_pop;\n            shared_free <= shared_free + multicast_live - after_read + peer_pop - enqueue - peer_push;\n            if (enqueue) begin\n                wptr <= wptr + 64'd1;\n                // Q is the first accepted placement-update record.\n                // This scope latch is never cleared.\n                armed <= 1'b1;\n            end\n        end\n    end\n\n    genvar reader;\n    generate\n        for (reader = 0; reader < READERS; reader = reader + 1) begin : g_reader\n            initial begin\n                rptr[reader] = 64'd0;\n                used[reader] = 64'd0;\n            end\n\n            assign o_empty[reader] = (used[reader] == 64'd0);\n            assign at_capacity[reader] = (used[reader] == CAPACITY);\n\n            // A nonempty head is visible without a read request. Each reader\n            // advances independently; a slot is reused only after all readers\n            // have passed it. Output data is meaningful while not empty.\n            assign o_records[reader*DATA_W +: DATA_W] =\n                storage[rptr[reader][ADDR_W-1:0]];\n\n            always @(posedge clk) begin\n                if (i_ce) begin\n                    if (consume[reader])\n                        rptr[reader] <= rptr[reader] + 64'd1;\n\n                    case ({enqueue, consume[reader]})\n                        2'b10: used[reader] <= used[reader] + 64'd1;\n                        2'b01: used[reader] <= used[reader] - 64'd1;\n                        default: used[reader] <= used[reader];\n                    endcase\n                end\n            end\n        end\n    endgenerate\n    always @(posedge clk) begin\n        if (all_empty && o_peer_empty) begin\n            assert (shared_free == TOTAL_DEPTH);\n        end\n    end\n\n    // After Q, a globally drained multicast stream has balanced aggregate\n    // reader progress under either partition of the four checked consumers.\n    // The multicast structural relations are external.\n    always @(posedge clk) begin\n        if (armed && all_empty) begin\n            assert ((rptr[0] + rptr[1]) == (rptr[2] + rptr[3]));\n            assert ((rptr[0] + rptr[2]) == (rptr[1] + rptr[3]));\n        end\n    end\nendmodule",
+  "property": [
+   "shared_free == TOTAL_DEPTH",
+   "(rptr[0] + rptr[1]) == (rptr[2] + rptr[3])",
+   "(rptr[0] + rptr[2]) == (rptr[1] + rptr[3])"
+  ],
+  "invariants": [
+   "used[0] <= CAPACITY",
+   "used[1] <= CAPACITY",
+   "used[2] <= CAPACITY",
+   "used[3] <= CAPACITY",
+   "(rptr[0] + used[0]) == wptr",
+   "(rptr[1] + used[1]) == wptr",
+   "(rptr[2] + used[2]) == wptr",
+   "(rptr[3] + used[3]) == wptr",
+   "peer_widx < PEER_DEPTH",
+   "peer_ridx < PEER_DEPTH",
+   "peer_used <= PEER_DEPTH",
+   "shared_free <= TOTAL_DEPTH",
+   "(used[0] != multicast_live) || ((shared_free + peer_used + used[0]) == TOTAL_DEPTH)",
+   "(used[1] != multicast_live) || ((shared_free + peer_used + used[1]) == TOTAL_DEPTH)",
+   "(used[2] != multicast_live) || ((shared_free + peer_used + used[2]) == TOTAL_DEPTH)",
+   "(used[3] != multicast_live) || ((shared_free + peer_used + used[3]) == TOTAL_DEPTH)"
+  ],
+  "metrics": {
+   "state_bits": 1169,
+   "coi_ratio": 0.212,
+   "pdr_wall_s": null,
+   "engine_alone": "not_tried",
+   "without_main_s": 301.467650497,
+   "clause_count": 16,
+   "invariant_templates": [
+    "id [ N ] <= id",
+    "id [ N ] <= id",
+    "id [ N ] <= id",
+    "id [ N ] <= id",
+    "( id [ N ] + id [ N ] ) == id",
+    "( id [ N ] + id [ N ] ) == id",
+    "( id [ N ] + id [ N ] ) == id",
+    "( id [ N ] + id [ N ] ) == id",
+    "id < id",
+    "id < id",
+    "id <= id",
+    "id <= id",
+    "( id [ N ] != id ) || ( ( id + id + id [ N ] ) == id )",
+    "( id [ N ] != id ) || ( ( id + id + id [ N ] ) == id )",
+    "( id [ N ] != id ) || ( ( id + id + id [ N ] ) == id )",
+    "( id [ N ] != id ) || ( ( id + id + id [ N ] ) == id )"
+   ]
+  },
+  "invariants_compact": [
+   "used[0] <= CAPACITY",
+   "used[1] <= CAPACITY",
+   "used[2] <= CAPACITY",
+   "used[3] <= CAPACITY",
+   "(rptr[0] + used[0]) == wptr",
+   "(rptr[1] + used[1]) == wptr",
+   "(rptr[2] + used[2]) == wptr",
+   "(rptr[3] + used[3]) == wptr",
+   "peer_widx < PEER_DEPTH",
+   "peer_ridx < PEER_DEPTH",
+   "peer_used <= PEER_DEPTH",
+   "shared_free <= TOTAL_DEPTH",
+   "forall k in 0..3: (used[k] != multicast_live) || ((shared_free + peer_used + used[k]) == TOTAL_DEPTH)"
+  ]
+ },
+ "record": {
+  "extension_id": "2027-01-01_16h26m23s_t008",
+  "ext_type": "structural",
+  "move": "PEER",
+  "k": 1,
+  "parent_id": "2027-01-01_run6_d0_017",
+  "parent2_id": null,
+  "batch_task": 8,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "320d7cb037c3",
+  "usage": {
+   "input": 6248,
+   "output": 22115
+  },
+  "new_state": "Extend storage by six peer FIFO entries, retaining one shared write port. Add peer_widx, peer_ridx and peer_used for the independently supplied peer stream; next_lane implements round-robin write arbitration. shared_free tracks credits across both storage banks and gates both admission paths. Peer data, empty and ready outputs expose the new lane; arbitration and credit state are observable through backpressure. Combinational multicast_live and after_read reductions identify when the last multicast reader releases an entry. All new clocked state uses initial values and the existing posedge/i_ce update style. The additional assertion checks that draining both banks returns every shared-storage credit.",
+  "coupling": "Shared free credits plus the largest existing reader backlog plus the peer backlog must equal the total number of entries in the shared storage array.",
+  "induction_gap": "Use the default parameters. Set armed=1, wptr=1, every rptr=1, every used=0, peer_used=1, peer_widx=1, peer_ridx=0, next_lane=0 and shared_free=8. The correct credit count would be 9, so this state is unreachable. With i_ce=0 it persists indefinitely: the existing assertions hold and the new assertion is inactive because the peer FIFO is nonempty. Then set i_ce=1, i_peer_read=1 and both write inputs to zero. One transition empties the peer FIFO and raises shared_free to 9. Both banks are now empty, so the new assertion fails because TOTAL_DEPTH is 10.",
+  "why_parent_insufficient": "All eight parent clauses hold in the proposed induction state: each used value is zero and each rptr equals wptr. Those clauses constrain neither shared_free nor peer_used, so they cannot exclude an incorrect global credit balance. The new pointer and count bounds also admit this state; the mixed credit-conservation invariant is necessary.",
+  "patch": "@@ input  wire [READERS-1:0]              i_read, @@\n+     input  wire                            i_peer_write, i_peer_read,\n+     input  wire [DATA_W-1:0]                i_peer_record,\n@@ output wire [READERS-1:0]              o_empty, @@\n+     output wire                            o_peer_ready, o_peer_empty,\n+     output wire [DATA_W-1:0]                o_peer_record,\n@@ localparam [COUNT_W-1:0] CAPACITY = DEPTH; @@\n+     localparam integer CHANNELS = 2, PEER_DEPTH = 6;\n+     localparam integer PEER_AW = $clog2(PEER_DEPTH), PEER_CW = $clog2(PEER_DEPTH+1);\n+     localparam integer TOTAL_DEPTH = DEPTH + PEER_DEPTH, FREE_W = $clog2(TOTAL_DEPTH+1);\n-     reg [DATA_W-1:0] storage [0:DEPTH-1];\n+     reg [DATA_W-1:0] storage [0:TOTAL_DEPTH-1];\n@@ reg armed; @@\n+     reg [PEER_AW-1:0] peer_widx, peer_ridx;\n+     reg [PEER_CW-1:0] peer_used;\n+     reg [$clog2(CHANNELS)-1:0] next_lane;\n+     reg [FREE_W-1:0] shared_free;\n+     reg [ADDR_W:0] multicast_live, after_read;\n+     integer scan;\n@@ wire all_empty; @@\n+     wire peer_push = i_peer_write && o_peer_ready;\n+     wire peer_pop = i_ce && i_peer_read && !o_peer_empty;\n@@ armed = 1'b0; @@\n+         peer_widx = 0;\n+         peer_ridx = 0;\n+         peer_used = 0;\n+         next_lane = 0;\n+         shared_free = TOTAL_DEPTH;\n@@ generate @@\n-         for (slot = 0; slot < DEPTH; slot = slot + 1) begin : g_storage_init\n+         for (slot = 0; slot < TOTAL_DEPTH; slot = slot + 1) begin : g_storage_init\n@@ // A disabled cycle refuses writes and leaves every state register alone. @@\n-     assign o_full = !i_ce || capacity_full;\n+     assign o_full = !i_ce || capacity_full || (shared_free == 0) || (i_peer_write && (peer_used < PEER_DEPTH) && next_lane);\n@@ assign all_empty = &o_empty; @@\n+     assign o_peer_ready = i_ce && (peer_used < PEER_DEPTH) && (shared_free != 0) && (!i_write || capacity_full || next_lane);\n+     assign o_peer_empty = (peer_used == 0);\n+     assign o_peer_record = storage[DEPTH + peer_ridx];\n+     always @(*) begin\n+         multicast_live = 0; after_read = 0;\n+         for (scan = 0; scan < READERS; scan = scan + 1) begin\n+             if (used[scan] > multicast_live) multicast_live = used[scan];\n+             if ((used[scan] - consume[scan]) > after_read)\n+                 after_read = used[scan] - consume[scan];\n+         end\n+     end\n@@ always @(posedge clk) begin @@\n=         if (i_ce) begin\n+             if (enqueue || peer_push) begin\n+                 storage[peer_push ? DEPTH + peer_widx : wptr[ADDR_W-1:0]] <= peer_push ? i_peer_record : i_record;\n+                 next_lane <= enqueue;\n+             end\n+             if (peer_push) peer_widx <= (peer_widx == PEER_DEPTH-1) ? 0 : peer_widx + 1'b1;\n+             if (peer_pop) peer_ridx <= (peer_ridx == PEER_DEPTH-1) ? 0 : peer_ridx + 1'b1;\n+             peer_used <= peer_used + peer_push - peer_pop;\n+             shared_free <= shared_free + multicast_live - after_read + peer_pop - enqueue - peer_push;\n=             if (enqueue) begin\n-                 storage[wptr[ADDR_W-1:0]] <= i_record;\n@@ endgenerate @@\n+     always @(posedge clk) begin\n+         if (all_empty && o_peer_empty) begin\n+             assert (shared_free == TOTAL_DEPTH);\n+         end\n+     end\n-     // These are the only assertions; the structural relations are external.\n+     // The multicast structural relations are external.",
+  "dispositions": [
+   {
+    "reason": "Arbitration can postpone an existing-lane enqueue but does not change its occupancy update.",
+    "status": "kept",
+    "clause": "used[0] <= CAPACITY",
+    "replaced_by": []
+   },
+   {
+    "reason": "Arbitration can postpone an existing-lane enqueue but does not change its occupancy update.",
+    "status": "kept",
+    "clause": "used[1] <= CAPACITY",
+    "replaced_by": []
+   },
+   {
+    "reason": "Arbitration can postpone an existing-lane enqueue but does not change its occupancy update.",
+    "status": "kept",
+    "clause": "used[2] <= CAPACITY",
+    "replaced_by": []
+   },
+   {
+    "reason": "Arbitration can postpone an existing-lane enqueue but does not change its occupancy update.",
+    "status": "kept",
+    "clause": "used[3] <= CAPACITY",
+    "replaced_by": []
+   },
+   {
+    "reason": "The existing lane's write pointer and reader accounting still advance on the same accepted enqueues.",
+    "status": "kept",
+    "clause": "(rptr[0] + used[0]) == wptr",
+    "replaced_by": []
+   },
+   {
+    "reason": "The existing lane's write pointer and reader accounting still advance on the same accepted enqueues.",
+    "status": "kept",
+    "clause": "(rptr[1] + used[1]) == wptr",
+    "replaced_by": []
+   },
+   {
+    "reason": "The existing lane's write pointer and reader accounting still advance on the same accepted enqueues.",
+    "status": "kept",
+    "clause": "(rptr[2] + used[2]) == wptr",
+    "replaced_by": []
+   },
+   {
+    "reason": "The existing lane's write pointer and reader accounting still advance on the same accepted enqueues.",
+    "status": "kept",
+    "clause": "(rptr[3] + used[3]) == wptr",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "((multicast_live > after_read) ? 2'd1 : 2'd0) + (peer_pop ? 2'd1 : 2'd0)",
+    "held": "{1'b0, multicast_live} + {1'b0, peer_used}",
+    "inputs": [
+     {
+      "offer": "i_ce && i_write",
+      "ready": "!o_full"
+     },
+     {
+      "offer": "i_ce && i_peer_write",
+      "ready": "o_peer_ready"
+     }
+    ],
+    "flush": "",
+    "name": "records occupying shared storage until their final consumer accepts them"
+   }
+  ],
+  "invariants": [
+   "used[0] <= CAPACITY",
+   "used[1] <= CAPACITY",
+   "used[2] <= CAPACITY",
+   "used[3] <= CAPACITY",
+   "(rptr[0] + used[0]) == wptr",
+   "(rptr[1] + used[1]) == wptr",
+   "(rptr[2] + used[2]) == wptr",
+   "(rptr[3] + used[3]) == wptr",
+   "peer_widx < PEER_DEPTH",
+   "peer_ridx < PEER_DEPTH",
+   "peer_used <= PEER_DEPTH",
+   "shared_free <= TOTAL_DEPTH",
+   "(used[0] != multicast_live) || ((shared_free + peer_used + used[0]) == TOTAL_DEPTH)",
+   "(used[1] != multicast_live) || ((shared_free + peer_used + used[1]) == TOTAL_DEPTH)",
+   "(used[2] != multicast_live) || ((shared_free + peer_used + used[2]) == TOTAL_DEPTH)",
+   "(used[3] != multicast_live) || ((shared_free + peer_used + used[3]) == TOTAL_DEPTH)"
+  ],
+  "invariants_compact": [
+   "used[0] <= CAPACITY",
+   "used[1] <= CAPACITY",
+   "used[2] <= CAPACITY",
+   "used[3] <= CAPACITY",
+   "(rptr[0] + used[0]) == wptr",
+   "(rptr[1] + used[1]) == wptr",
+   "(rptr[2] + used[2]) == wptr",
+   "(rptr[3] + used[3]) == wptr",
+   "peer_widx < PEER_DEPTH",
+   "peer_ridx < PEER_DEPTH",
+   "peer_used <= PEER_DEPTH",
+   "shared_free <= TOTAL_DEPTH",
+   "forall k in 0..3: (used[k] != multicast_live) || ((shared_free + peer_used + used[k]) == TOTAL_DEPTH)"
+  ],
+  "child_verilog": "module placement_update_multicast #(\n    parameter integer DEPTH = 4,\n    parameter integer READERS = 4,\n    parameter integer DATA_W = 64,\n    parameter integer COUNT_W = 64\n) (\n    input  wire                            clk,\n    input  wire                            i_ce,\n    input  wire                            i_write,\n    input  wire [DATA_W-1:0]               i_record,\n    input  wire [READERS-1:0]              i_read,\n    input  wire                            i_peer_write, i_peer_read,\n    input  wire [DATA_W-1:0]                i_peer_record,\n    output wire                            o_full,\n    output wire [READERS-1:0]              o_empty,\n    output wire                            o_peer_ready, o_peer_empty,\n    output wire [DATA_W-1:0]                o_peer_record,\n    output wire [READERS*DATA_W-1:0]       o_records\n);\n    // DEPTH is a power of two, at least two. READERS is at least four.\n    // The default configuration has four 64-bit entries and four consumers.\n    // Pointers are free-running transaction counters; only their low address\n    // bits select storage. Arithmetic on transaction counters is modular.\n    localparam integer ADDR_W = $clog2(DEPTH);\n    localparam [COUNT_W-1:0] CAPACITY = DEPTH;\n    localparam integer CHANNELS = 2, PEER_DEPTH = 6;\n    localparam integer PEER_AW = $clog2(PEER_DEPTH), PEER_CW = $clog2(PEER_DEPTH+1);\n    localparam integer TOTAL_DEPTH = DEPTH + PEER_DEPTH, FREE_W = $clog2(TOTAL_DEPTH+1);\n\n    reg [DATA_W-1:0] storage [0:TOTAL_DEPTH-1];\n    reg [COUNT_W-1:0] wptr;\n    reg [COUNT_W-1:0] rptr [0:READERS-1];\n    reg [COUNT_W-1:0] used [0:READERS-1];\n    reg armed;\n    reg [PEER_AW-1:0] peer_widx, peer_ridx;\n    reg [PEER_CW-1:0] peer_used;\n    reg [$clog2(CHANNELS)-1:0] next_lane;\n    reg [FREE_W-1:0] shared_free;\n    reg [ADDR_W:0] multicast_live, after_read;\n    integer scan;\n\n    wire [READERS-1:0] at_capacity;\n    wire [READERS-1:0] consume;\n    wire capacity_full;\n    wire enqueue;\n    wire all_empty;\n    wire peer_push = i_peer_write && o_peer_ready;\n    wire peer_pop = i_ce && i_peer_read && !o_peer_empty;\n\n    initial begin\n        wptr = 64'd0;\n        armed = 1'b0;\n        peer_widx = 0;\n        peer_ridx = 0;\n        peer_used = 0;\n        next_lane = 0;\n        shared_free = TOTAL_DEPTH;\n    end\n\n    genvar slot;\n    generate\n        for (slot = 0; slot < TOTAL_DEPTH; slot = slot + 1) begin : g_storage_init\n            initial storage[slot] = 64'd0;\n        end\n    endgenerate\n\n    assign capacity_full = |at_capacity;\n    // Request strobes use full/empty status, without a ready/valid protocol.\n    // A disabled cycle refuses writes and leaves every state register alone.\n    assign o_full = !i_ce || capacity_full || (shared_free == 0) || (i_peer_write && (peer_used < PEER_DEPTH) && next_lane);\n    assign enqueue = i_write && !o_full;\n    assign consume = {READERS{i_ce}} & i_read & ~o_empty;\n    assign all_empty = &o_empty;\n    assign o_peer_ready = i_ce && (peer_used < PEER_DEPTH) && (shared_free != 0) && (!i_write || capacity_full || next_lane);\n    assign o_peer_empty = (peer_used == 0);\n    assign o_peer_record = storage[DEPTH + peer_ridx];\n    always @(*) begin\n        multicast_live = 0; after_read = 0;\n        for (scan = 0; scan < READERS; scan = scan + 1) begin\n            if (used[scan] > multicast_live) multicast_live = used[scan];\n            if ((used[scan] - consume[scan]) > after_read)\n                after_read = used[scan] - consume[scan];\n        end\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            if (enqueue || peer_push) begin\n                storage[peer_push ? DEPTH + peer_widx : wptr[ADDR_W-1:0]] <= peer_push ? i_peer_record : i_record;\n                next_lane <= enqueue;\n            end\n            if (peer_push) peer_widx <= (peer_widx == PEER_DEPTH-1) ? 0 : peer_widx + 1'b1;\n            if (peer_pop) peer_ridx <= (peer_ridx == PEER_DEPTH-1) ? 0 : peer_ridx + 1'b1;\n            peer_used <= peer_used + peer_push - peer_pop;\n            shared_free <= shared_free + multicast_live - after_read + peer_pop - enqueue - peer_push;\n            if (enqueue) begin\n                wptr <= wptr + 64'd1;\n                // Q is the first accepted placement-update record.\n                // This scope latch is never cleared.\n                armed <= 1'b1;\n            end\n        end\n    end\n\n    genvar reader;\n    generate\n        for (reader = 0; reader < READERS; reader = reader + 1) begin : g_reader\n            initial begin\n                rptr[reader] = 64'd0;\n                used[reader] = 64'd0;\n            end\n\n            assign o_empty[reader] = (used[reader] == 64'd0);\n            assign at_capacity[reader] = (used[reader] == CAPACITY);\n\n            // A nonempty head is visible without a read request. Each reader\n            // advances independently; a slot is reused only after all readers\n            // have passed it. Output data is meaningful while not empty.\n            assign o_records[reader*DATA_W +: DATA_W] =\n                storage[rptr[reader][ADDR_W-1:0]];\n\n            always @(posedge clk) begin\n                if (i_ce) begin\n                    if (consume[reader])\n                        rptr[reader] <= rptr[reader] + 64'd1;\n\n                    case ({enqueue, consume[reader]})\n                        2'b10: used[reader] <= used[reader] + 64'd1;\n                        2'b01: used[reader] <= used[reader] - 64'd1;\n                        default: used[reader] <= used[reader];\n                    endcase\n                end\n            end\n        end\n    endgenerate\n    always @(posedge clk) begin\n        if (all_empty && o_peer_empty) begin\n            assert (shared_free == TOTAL_DEPTH);\n        end\n    end\n\n    // After Q, a globally drained multicast stream has balanced aggregate\n    // reader progress under either partition of the four checked consumers.\n    // The multicast structural relations are external.\n    always @(posedge clk) begin\n        if (armed && all_empty) begin\n            assert ((rptr[0] + rptr[1]) == (rptr[2] + rptr[3]));\n            assert ((rptr[0] + rptr[2]) == (rptr[1] + rptr[3]));\n        end\n    end\nendmodule",
+  "new_inputs": [
+   "i_peer_read",
+   "i_peer_record",
+   "i_peer_write"
+  ],
+  "own_property": "shared_free == TOTAL_DEPTH",
+  "p2_new_ids": [
+   "shared_free"
+  ],
+  "parent_state_bits": 771,
+  "child_state_bits": 1169,
+  "state_grew": true,
+  "new_identifiers": [
+   "CHANNELS",
+   "FREE_W",
+   "PEER_AW",
+   "PEER_CW",
+   "PEER_DEPTH",
+   "TOTAL_DEPTH",
+   "after_read",
+   "i_peer_read",
+   "i_peer_record",
+   "i_peer_write",
+   "multicast_live",
+   "next_lane",
+   "o_peer_empty",
+   "o_peer_ready",
+   "o_peer_record",
+   "peer_pop",
+   "peer_push",
+   "peer_ridx",
+   "peer_used",
+   "peer_widx",
+   "scan",
+   "shared_free"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2027-01-01_16h26m23s_t008_d0_017_dd52ec",
+  "nothing_lost": {
+   "result": "unfinished",
+   "depth": 48,
+   "seconds": 121.4,
+   "reset": null,
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": 16,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h26m23s_t008_d0_017_dd52ec/nothing_lost/nothing_lost_bmc_ceaf6338/job"
+  },
+  "freeze_check": {
+   "result": "not_checked",
+   "why": "no valid/ready pair"
+  },
+  "p2_unaided_tier": "TIMEOUT",
+  "p2_unaided_result": {
+   "tier": 1,
+   "reason": "prove run hit sby timeout (300s)",
+   "runs": [
+    {
+     "mode": "prove",
+     "rc": 8,
+     "depth": 20,
+     "engine": "smtbmc yices",
+     "duration_s": 301.39470551399995,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h26m23s_t008_d0_017_dd52ec/p2_alone/placement_update_multicast_prove_13447559/job",
+     "log_excerpt": "SBY 16:43:51 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY 16:43:51 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY 16:43:51 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY 16:43:51 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY 16:43:51 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY 16:43:51 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 16:43:51 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 16:43:51 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 16:43:51 [job] engine_0.induction: ##   0:00:00  Assert failed in placement_update_multicast: placement_update_multicast.sv:138.13-138.48 (_witness_.check_assert_placement_update_multicast_sv_138_91)\nSBY 16:43:51 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 16:43:51 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY 16:43:51 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY 16:43:51 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 16:43:51 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 16:43:51 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 16:43:51 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY 16:43:51 [job] engine_0.induction: finished (returncode=1)\nSBY 16:43:51 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 16:43:52 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 8..\nSBY 16:43:52 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 8..\nSBY 16:43:55 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 9..\nSBY 16:43:55 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 9..\nSBY 16:44:06 [job] engine_0.basecase: ##   0:00:15  Checking assumptions in step 10..\nSBY 16:44:06 [job] engine_0.basecase: ##   0:00:15  Checking assertions in step 10..\nSBY 16:44:30 [job] engine_0.basecase: ##   0:00:39  Checking assumptions in step 11..\nSBY 16:44:30 [job] engine_0.basecase: ##   0:00:39  Checking assertions in step 11..\nSBY 16:45:25 [job] engine_0.basecase: ##   0:01:34  Checking assumptions in step 12..\nSBY 16:45:25 [job] engine_0.basecase: ##   0:01:34  Checking assertions in step 12..\nSBY 16:46:25 [job] engine_0.basecase: ##   0:02:34  waiting for solver (1 minute)\nSBY 16:47:03 [job] engine_0.basecase: ##   0:03:12  Checking assumptions in step 13..\nSBY 16:47:03 [job] engine_0.basecase: ##   0:03:12  Checking assertions in step 13..\nSBY 16:48:03 [job] engine_0.basecase: ##   0:04:12  waiting for solver (1 minute)\nSBY 16:48:51 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY 16:48:51 [job] engine_0.basecase: terminating process\nSBY 16:48:51 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY 16:48:51 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 16:48:51 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 16:48:51 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 16:48:51 [job] summary:   failed assertion placement_update_multicast._witness_.check_assert_placement_update_multicast_sv_138_91 at placement_update_multicast.sv:138.13-138.48\nSBY 16:48:51 [job] DONE (TIMEOUT, rc=8)",
+     "trace_paths": [
+      "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h26m23s_t008_d0_017_dd52ec/p2_alone/placement_update_multicast_prove_13447559/job/engine_0/trace_induct.vcd"
+     ],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": "sby",
+     "notes": [
+      "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)"
+     ],
+     "failed_assert_lines": [
+      138
+     ],
+     "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    after_read = 3'h1\n    all_empty = 0\n    at_capacity = 4'h0\n    capacity_full = 0\n    clk = 1\n    consume = 4'h0\n    enqueue = 0\n    i_ce = 0\n    i_peer_read = 0\n    i_peer_record = 64'h0000000000000000\n    i_peer_write = 0\n    i_read = 4'h0\n    i_record = 64'h0000000000000000\n    i_write = 0\n    multicast_live = 3'h1\n    next_lane = 0\n    o_empty = 4'h7\n    o_full = 1\n    o_peer_empty = 1\n    o_peer_ready = 0\n    o_peer_record = 64'h0000000000000000\n    o_records = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    peer_pop = 0\n    peer_push = 0\n    peer_ridx = 3'h0\n    peer_used = 3'h0\n    peer_widx = 3'h0\n    rptr<0> = 64'h0000000000000000\n    rptr<1> = 64'h0000000000000000\n    rptr<2> = 64'h0000000000000000\n    rptr<3> = 64'h0000000000000000\n    scan = 32'h00000004\n    shared_free = 4'hf\n    storage<0> = 64'h0000000000000000\n    storage<1> = 64'h0000000000000000\n    storage<4> = 64'h0000000000000000\n    used<0> = 64'h0000000000000000\n    used<1> = 64'h0000000000000000\n    used<2> = 64'h0000000000000000\n    used<3> = 64'h0000000000000001\n    wptr = 64'h0000000000000000\n  At failure (step 21):\n    after_read = 3'h0\n    all_empty = 1\n    at_capacity = 4'h0\n    capacity_full = 0\n    clk = 1\n    consume = 4'h0\n    enqueue = 0\n    i_ce = 0\n    i_peer_read = 0\n    i_peer_record = 64'h0000000000000000\n    i_peer_write = 0\n    i_read = 4'h0\n    i_record = 64'h0000000000000000\n    i_write = 0\n    multicast_live = 3'h0\n    next_lane = 0\n    o_empty = 4'hf\n    o_full = 1\n    o_peer_empty = 1\n    o_peer_ready = 0\n    o_peer_record = 64'h0000000000000000\n    o_records = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    peer_pop = 0\n    peer_push = 0\n    peer_ridx = 3'h0\n    peer_used = 3'h0\n    peer_widx = 3'h0\n    rptr<0> = 64'h0000000000000000\n    rptr<1> = 64'h0000000000000000\n    rptr<2> = 64'h0000000000000000\n    rptr<3> = 64'h0000000000000001\n    scan = 32'h00000004\n    shared_free = 4'h0\n    storage<0> = 64'h0000000000000000\n    storage<1> = 64'h0000000000000000\n    storage<4> = 64'h0000000000000000\n    used<0> = 64'h0000000000000000\n    used<1> = 64'h0000000000000000\n    used<2> = 64'h0000000000000000\n    used<3> = 64'h0000000000000000\n    wptr = 64'h0000000000000000",
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h26m23s_t008_d0_017_dd52ec/p2_alone/placement_update_multicast_prove_13447559/job/logfile.txt"
+    }
+   ]
+  },
+  "grade_wall_s": 311.85,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 9.005088000000114,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h26m23s_t008_d0_017_dd52ec/with/placement_update_multicast_prove_678ad7bd/job",
+      "log_excerpt": "SBY 16:48:53 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY 16:48:53 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY 16:48:53 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 8..\nSBY 16:48:53 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 8..\nSBY 16:48:53 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 9..\nSBY 16:48:53 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 9..\nSBY 16:48:53 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 10..\nSBY 16:48:53 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 10..\nSBY 16:48:54 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 11..\nSBY 16:48:54 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 11..\nSBY 16:48:54 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 12..\nSBY 16:48:54 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 12..\nSBY 16:48:54 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 13..\nSBY 16:48:54 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 13..\nSBY 16:48:54 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 14..\nSBY 16:48:55 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 14..\nSBY 16:48:55 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 15..\nSBY 16:48:55 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 15..\nSBY 16:48:55 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 16..\nSBY 16:48:55 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 16..\nSBY 16:48:56 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 17..\nSBY 16:48:56 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 17..\nSBY 16:48:57 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 18..\nSBY 16:48:57 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 18..\nSBY 16:48:57 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 19..\nSBY 16:48:57 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 19..\nSBY 16:48:58 [job] engine_0.basecase: ##   0:00:05  Status: passed\nSBY 16:48:58 [job] engine_0.basecase: finished (returncode=0)\nSBY 16:48:58 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 16:49:00 [job] engine_0.induction: ##   0:00:08  Temporal induction successful.\nSBY 16:49:00 [job] engine_0.induction: ##   0:00:08  Status: passed\nSBY 16:49:00 [job] engine_0.induction: finished (returncode=0)\nSBY 16:49:00 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY 16:49:00 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:08 (8)\nSBY 16:49:00 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:12 (12)\nSBY 16:49:00 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 16:49:00 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 16:49:00 [job] summary: engine_0 did not produce any traces\nSBY 16:49:00 [job] summary: successful proof by k-induction.\nSBY 16:49:00 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h26m23s_t008_d0_017_dd52ec/with/placement_update_multicast_prove_678ad7bd/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 1.0903473060000124,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h26m23s_t008_d0_017_dd52ec/with/placement_update_multicast_cover_fe5534f1/job",
+      "log_excerpt": "SBY 16:49:01 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY 16:49:01 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY 16:49:01 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY 16:49:01 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY 16:49:01 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 16:49:01 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY 16:49:01 [job] engine_0: ##   0:00:00  Reached cover statement in step 3 at placement_update_multicast: placement_update_multicast.sv:174.5-174.31 (_witness_.check_cover_placement_update_multicast_sv_174_159)\nSBY 16:49:01 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY 16:49:01 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY 16:49:01 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY 16:49:01 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY 16:49:01 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY 16:49:01 [job] engine_0: ##   0:00:00  Reached cover statement in step 3 at placement_update_multicast: placement_update_multicast.sv:176.5-176.58 (_witness_.check_cover_placement_update_multicast_sv_176_164)\nSBY 16:49:01 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace3.vcd\nSBY 16:49:01 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace3_tb.v\nSBY 16:49:01 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace3.smtc\nSBY 16:49:01 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace3.yw\nSBY 16:49:01 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY 16:49:01 [job] engine_0: ##   0:00:00  Reached cover statement in step 3 at placement_update_multicast: placement_update_multicast.sv:175.5-175.38 (_witness_.check_cover_placement_update_multicast_sv_175_161)\nSBY 16:49:01 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace4.vcd\nSBY 16:49:01 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace4_tb.v\nSBY 16:49:01 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace4.smtc\nSBY 16:49:01 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace4.yw\nSBY 16:49:01 [job] engine_0: ##   0:00:00  Status: passed\nSBY 16:49:01 [job] engine_0: finished (returncode=0)\nSBY 16:49:01 [job] engine_0: Status returned by engine: pass\nSBY 16:49:01 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 16:49:01 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 16:49:01 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY 16:49:01 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 16:49:01 [job] summary:   reached cover statement placement_update_multicast._witness_.check_cover_placement_update_multicast_sv_173_158 at placement_update_multicast.sv:173.5-173.22 step 1\nSBY 16:49:01 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 16:49:01 [job] summary:   reached cover statement placement_update_multicast._witness_.check_cover_placement_update_multicast_sv_172_157 at placement_update_multicast.sv:172.5-172.18 step 2\nSBY 16:49:01 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY 16:49:01 [job] summary:   reached cover statement placement_update_multicast._witness_.check_cover_placement_update_multicast_sv_174_159 at placement_update_multicast.sv:174.5-174.31 step 3\nSBY 16:49:01 [job] summary: cover trace: job/engine_0/trace3.vcd\nSBY 16:49:01 [job] summary:   reached cover statement placement_update_multicast._witness_.check_cover_placement_update_multicast_sv_176_164 at placement_update_multicast.sv:176.5-176.58 step 3\nSBY 16:49:01 [job] summary: cover trace: job/engine_0/trace4.vcd\nSBY 16:49:01 [job] summary:   reached cover statement placement_update_multicast._witness_.check_cover_placement_update_multicast_sv_175_161 at placement_update_multicast.sv:175.5-175.38 step 3\nSBY 16:49:01 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h26m23s_t008_d0_017_dd52ec/with/placement_update_multicast_cover_fe5534f1/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h26m23s_t008_d0_017_dd52ec/with/placement_update_multicast_cover_fe5534f1/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h26m23s_t008_d0_017_dd52ec/with/placement_update_multicast_cover_fe5534f1/job/engine_0/trace2.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h26m23s_t008_d0_017_dd52ec/with/placement_update_multicast_cover_fe5534f1/job/engine_0/trace3.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h26m23s_t008_d0_017_dd52ec/with/placement_update_multicast_cover_fe5534f1/job/engine_0/trace4.vcd"
+      ],
+      "reached_covers": [
+       "armed",
+       "all_empty",
+       "armed && all_empty",
+       "armed && used[0] == 64'd2",
+       "armed && used[0] == 64'd0 && used[1] == 64'd1"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    after_read = 3'h0\n    all_empty = 1\n    armed = 0\n    at_capacity = 4'h0\n    capacity_full = 0\n    clk = 1\n    consume = 4'h0\n    enqueue = 0\n    i_ce = 0\n    i_peer_read = 0\n    i_peer_record = 64'h0000000000000000\n    i_peer_write = 0\n    i_read = 4'h0\n    i_record = 64'h0000000000000000\n    i_write = 0\n    multicast_live = 3'h0\n    next_lane = 0\n    o_empty = 4'hf\n    o_full = 1\n    o_peer_empty = 1\n    o_peer_ready = 0\n    o_peer_record = 64'h0000000000000000\n    o_records = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    peer_pop = 0\n    peer_push = 0\n    peer_ridx = 3'h0\n    peer_used = 3'h0\n    peer_widx = 3'h0\n    rptr<0> = 64'h0000000000000000\n    rptr<1> = 64'h0000000000000000\n    rptr<2> = 64'h0000000000000000\n    rptr<3> = 64'h0000000000000000\n    scan = 32'h00000004\n    shared_free = 4'ha\n    storage<0> = 64'h0000000000000000\n    storage<4> = 64'h0000000000000000\n    used<0> = 64'h0000000000000000\n    used<1> = 64'h0000000000000000\n    used<2> = 64'h0000000000000000\n    used<3> = 64'h0000000000000000\n    wptr = 64'h0000000000000000\n  At cover reached (step 2):\n    after_read = 3'h0\n    all_empty = 1\n    armed = 0\n    at_capacity = 4'h0\n    capacity_full = 0\n    clk = 1\n    consume = 4'h0\n    enqueue = 0\n    i_ce = 0\n    i_peer_read = 0\n    i_peer_record = 64'h0000000000000000\n    i_peer_write = 0\n    i_read = 4'h0\n    i_record = 64'h0000000000000000\n    i_write = 0\n    multicast_live = 3'h0\n    next_lane = 0\n    o_empty = 4'hf\n    o_full = 1\n    o_peer_empty = 1\n    o_peer_ready = 0\n    o_peer_record = 64'h0000000000000000\n    o_records = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    peer_pop = 0\n    peer_push = 0\n    peer_ridx = 3'h0\n    peer_used = 3'h0\n    peer_widx = 3'h0\n    rptr<0> = 64'h0000000000000000\n    rptr<1> = 64'h0000000000000000\n    rptr<2> = 64'h0000000000000000\n    rptr<3> = 64'h0000000000000000\n    scan = 32'h00000004\n    shared_free = 4'ha\n    storage<0> = 64'h0000000000000000\n    storage<4> = 64'h0000000000000000\n    used<0> = 64'h0000000000000000\n    used<1> = 64'h0000000000000000\n    used<2> = 64'h0000000000000000\n    used<3> = 64'h0000000000000000\n    wptr = 64'h0000000000000000",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h26m23s_t008_d0_017_dd52ec/with/placement_update_multicast_cover_fe5534f1/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 1,
+    "reason": "prove run hit sby timeout (300s)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 301.467650497,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h26m23s_t008_d0_017_dd52ec/without/placement_update_multicast_prove_4c44101c/job",
+      "log_excerpt": "SBY 16:49:02 [job] engine_0.induction: ##   0:00:00  Trying induction in step 11..\nSBY 16:49:03 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 6..\nSBY 16:49:03 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 6..\nSBY 16:49:03 [job] engine_0.induction: ##   0:00:00  Trying induction in step 10..\nSBY 16:49:03 [job] engine_0.induction: ##   0:00:00  Trying induction in step 9..\nSBY 16:49:03 [job] engine_0.induction: ##   0:00:00  Trying induction in step 8..\nSBY 16:49:03 [job] engine_0.induction: ##   0:00:00  Trying induction in step 7..\nSBY 16:49:03 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY 16:49:03 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY 16:49:03 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY 16:49:03 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY 16:49:03 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY 16:49:03 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 16:49:03 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 16:49:03 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 16:49:03 [job] engine_0.induction: ##   0:00:00  Assert failed in placement_update_multicast: placement_update_multicast.sv:148.13-148.64 (_witness_.check_assert_placement_update_multicast_sv_148_99)\nSBY 16:49:03 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 16:49:03 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY 16:49:03 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY 16:49:03 [job] engine_0.induction: ##   0:00:01  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 16:49:03 [job] engine_0.induction: ##   0:00:01  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 16:49:03 [job] engine_0.induction: ##   0:00:01  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 16:49:03 [job] engine_0.induction: ##   0:00:01  Status: failed\nSBY 16:49:04 [job] engine_0.induction: finished (returncode=1)\nSBY 16:49:04 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 16:49:06 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 8..\nSBY 16:49:06 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 8..\nSBY 16:49:17 [job] engine_0.basecase: ##   0:00:14  Checking assumptions in step 9..\nSBY 16:49:17 [job] engine_0.basecase: ##   0:00:14  Checking assertions in step 9..\nSBY 16:49:52 [job] engine_0.basecase: ##   0:00:49  Checking assumptions in step 10..\nSBY 16:49:52 [job] engine_0.basecase: ##   0:00:49  Checking assertions in step 10..\nSBY 16:50:52 [job] engine_0.basecase: ##   0:01:49  waiting for solver (1 minute)\nSBY 16:54:03 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY 16:54:03 [job] engine_0.basecase: terminating process\nSBY 16:54:03 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY 16:54:03 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 16:54:03 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 16:54:03 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 16:54:03 [job] summary:   failed assertion placement_update_multicast._witness_.check_assert_placement_update_multicast_sv_148_99 at placement_update_multicast.sv:148.13-148.64\nSBY 16:54:03 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h26m23s_t008_d0_017_dd52ec/without/placement_update_multicast_prove_4c44101c/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": "sby",
+      "notes": [
+       "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       148
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    after_read = 3'h1\n    all_empty = 0\n    armed = 1\n    at_capacity = 4'h0\n    capacity_full = 0\n    clk = 1\n    consume = 4'h0\n    enqueue = 0\n    i_ce = 0\n    i_peer_read = 0\n    i_peer_record = 64'h0000000000000000\n    i_peer_write = 0\n    i_read = 4'h0\n    i_record = 64'h0000000000000000\n    i_write = 0\n    multicast_live = 3'h1\n    next_lane = 0\n    o_empty = 4'he\n    o_full = 1\n    o_peer_empty = 0\n    o_peer_ready = 0\n    o_peer_record = 64'h0000000000000000\n    o_records = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    peer_pop = 0\n    peer_push = 0\n    peer_ridx = 3'h0\n    peer_used = 3'h5\n    peer_widx = 3'h0\n    rptr<0> = 64'hffffffffffffffff\n    rptr<1> = 64'hc000000000000000\n    rptr<2> = 64'h0000000000000000\n    rptr<3> = 64'hc000000000000000\n    scan = 32'h00000004\n    shared_free = 4'he\n    storage<0> = 64'h0000000000000000\n    storage<3> = 64'h0000000000000000\n    storage<4> = 64'h0000000000000000\n    storage<5> = 64'h0000000000000000\n    used<0> = 64'h0000000000000001\n    used<1> = 64'h0000000000000000\n    used<2> = 64'h0000000000000000\n    used<3> = 64'h0000000000000000\n    wptr = 64'h0000000000000000\n  At failure (step 21):\n    after_read = 3'h0\n    all_empty = 1\n    armed = 1\n    at_capacity = 4'h0\n    capacity_full = 0\n    clk = 1\n    consume = 4'h0\n    enqueue = 0\n    i_ce = 0\n    i_peer_read = 0\n    i_peer_record = 64'h0000000000000000\n    i_peer_write = 0\n    i_read = 4'h0\n    i_record = 64'h0000000000000000\n    i_write = 0\n    multicast_live = 3'h0\n    next_lane = 0\n    o_empty = 4'hf\n    o_full = 1\n    o_peer_empty = 0\n    o_peer_ready = 0\n    o_peer_record = 64'h0000000000000000\n    o_records = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    peer_pop = 0\n    peer_push = 0\n    peer_ridx = 3'h1\n    peer_used = 3'h4\n    peer_widx = 3'h0\n    rptr<0> = 64'h0000000000000000\n    rptr<1> = 64'hc000000000000000\n    rptr<2> = 64'h0000000000000000\n    rptr<3> = 64'hc000000000000000\n    scan = 32'h00000004\n    shared_free = 4'h0\n    storage<0> = 64'h0000000000000000\n    storage<3> = 64'h0000000000000000\n    storage<4> = 64'h0000000000000000\n    storage<5> = 64'h0000000000000000\n    used<0> = 64'h0000000000000000\n    used<1> = 64'h0000000000000000\n    used<2> = 64'h0000000000000000\n    used<3> = 64'h0000000000000000\n    wptr = 64'h0000000000000000",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h26m23s_t008_d0_017_dd52ec/without/placement_update_multicast_prove_4c44101c/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "new_shapes": [
+   "( id [ N ] != id ) || ( ( id + id + id [ N ] ) == id )",
+   "id < id",
+   "id <= id"
+  ],
+  "grew_by": 0.607,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2027-01-01_run6_d1_007",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 5118,
+   "output": 206
+  },
+  "stop": "ok",
+  "parent_key": "2027-01-01_run6_d0_017",
+  "parent_label": "good",
+  "reason": "The added peer FIFO sensibly shares one write port with the multicast queue, using fair arbitration and meaningful occupancy-accounting facts.",
+  "concern": "Lines 70\u201395 prevent simultaneous writes, backpressure a full destination, and account for concurrent reads without overwriting unread records.",
+  "stored_data_facts": false,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "Multicast multi-reader FIFO: Lets several consumers read the same written stream at their own pace, keeping one write pointer, a per-reader read pointer, and the shared storage array."
+ ],
+ "parents": [
+  {
+   "id": "2027-01-01_run6_d0_017",
+   "invariants": [
+    "used[0] <= CAPACITY",
+    "used[1] <= CAPACITY",
+    "used[2] <= CAPACITY",
+    "used[3] <= CAPACITY",
+    "(rptr[0] + used[0]) == wptr",
+    "(rptr[1] + used[1]) == wptr",
+    "(rptr[2] + used[2]) == wptr",
+    "(rptr[3] + used[3]) == wptr"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2027-01-01_run6_d0_017",
+  "verilog": "module placement_update_multicast #(\n    parameter integer DEPTH = 4,\n    parameter integer READERS = 4,\n    parameter integer DATA_W = 64,\n    parameter integer COUNT_W = 64\n) (\n    input  wire                            clk,\n    input  wire                            i_ce,\n    input  wire                            i_write,\n    input  wire [DATA_W-1:0]               i_record,\n    input  wire [READERS-1:0]              i_read,\n    output wire                            o_full,\n    output wire [READERS-1:0]              o_empty,\n    output wire [READERS*DATA_W-1:0]       o_records\n);\n    // DEPTH is a power of two, at least two. READERS is at least four.\n    // The default configuration has four 64-bit entries and four consumers.\n    // Pointers are free-running transaction counters; only their low address\n    // bits select storage. Arithmetic on transaction counters is modular.\n    localparam integer ADDR_W = $clog2(DEPTH);\n    localparam [COUNT_W-1:0] CAPACITY = DEPTH;\n\n    reg [DATA_W-1:0] storage [0:DEPTH-1];\n    reg [COUNT_W-1:0] wptr;\n    reg [COUNT_W-1:0] rptr [0:READERS-1];\n    reg [COUNT_W-1:0] used [0:READERS-1];\n    reg armed;\n\n    wire [READERS-1:0] at_capacity;\n    wire [READERS-1:0] consume;\n    wire capacity_full;\n    wire enqueue;\n    wire all_empty;\n\n    initial begin\n        wptr = 64'd0;\n        armed = 1'b0;\n    end\n\n    genvar slot;\n    generate\n        for (slot = 0; slot < DEPTH; slot = slot + 1) begin : g_storage_init\n            initial storage[slot] = 64'd0;\n        end\n    endgenerate\n\n    assign capacity_full = |at_capacity;\n    // Request strobes use full/empty status, without a ready/valid protocol.\n    // A disabled cycle refuses writes and leaves every state register alone.\n    assign o_full = !i_ce || capacity_full;\n    assign enqueue = i_write && !o_full;\n    assign consume = {READERS{i_ce}} & i_read & ~o_empty;\n    assign all_empty = &o_empty;\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            if (enqueue) begin\n                storage[wptr[ADDR_W-1:0]] <= i_record;\n                wptr <= wptr + 64'd1;\n                // Q is the first accepted placement-update record.\n                // This scope latch is never cleared.\n                armed <= 1'b1;\n            end\n        end\n    end\n\n    genvar reader;\n    generate\n        for (reader = 0; reader < READERS; reader = reader + 1) begin : g_reader\n            initial begin\n                rptr[reader] = 64'd0;\n                used[reader] = 64'd0;\n            end\n\n            assign o_empty[reader] = (used[reader] == 64'd0);\n            assign at_capacity[reader] = (used[reader] == CAPACITY);\n\n            // A nonempty head is visible without a read request. Each reader\n            // advances independently; a slot is reused only after all readers\n            // have passed it. Output data is meaningful while not empty.\n            assign o_records[reader*DATA_W +: DATA_W] =\n                storage[rptr[reader][ADDR_W-1:0]];\n\n            always @(posedge clk) begin\n                if (i_ce) begin\n                    if (consume[reader])\n                        rptr[reader] <= rptr[reader] + 64'd1;\n\n                    case ({enqueue, consume[reader]})\n                        2'b10: used[reader] <= used[reader] + 64'd1;\n                        2'b01: used[reader] <= used[reader] - 64'd1;\n                        default: used[reader] <= used[reader];\n                    endcase\n                end\n            end\n        end\n    endgenerate\n\n    // After Q, a globally drained multicast stream has balanced aggregate\n    // reader progress under either partition of the four checked consumers.\n    // These are the only assertions; the structural relations are external.\n    always @(posedge clk) begin\n        if (armed && all_empty) begin\n            assert ((rptr[0] + rptr[1]) == (rptr[2] + rptr[3]));\n            assert ((rptr[0] + rptr[2]) == (rptr[1] + rptr[3]));\n        end\n    end\nendmodule"
+ },
+ "closest_logic": [
+  {
+   "id": "2027-01-01_run6_d0_017",
+   "verilog": "module placement_update_multicast #(\n    parameter integer DEPTH = 4,\n    parameter integer READERS = 4,\n    parameter integer DATA_W = 64,\n    parameter integer COUNT_W = 64\n) (\n    input  wire                            clk,\n    input  wire                            i_ce,\n    input  wire                            i_write,\n    input  wire [DATA_W-1:0]               i_record,\n    input  wire [READERS-1:0]              i_read,\n    output wire                            o_full,\n    output wire [READERS-1:0]              o_empty,\n    output wire [READERS*DATA_W-1:0]       o_records\n);\n    // DEPTH is a power of two, at least two. READERS is at least four.\n    // The default configuration has four 64-bit entries and four consumers.\n    // Pointers are free-running transaction counters; only their low address\n    // bits select storage. Arithmetic on transaction counters is modular.\n    localparam integer ADDR_W = $clog2(DEPTH);\n    localparam [COUNT_W-1:0] CAPACITY = DEPTH;\n\n    reg [DATA_W-1:0] storage [0:DEPTH-1];\n    reg [COUNT_W-1:0] wptr;\n    reg [COUNT_W-1:0] rptr [0:READERS-1];\n    reg [COUNT_W-1:0] used [0:READERS-1];\n    reg armed;\n\n    wire [READERS-1:0] at_capacity;\n    wire [READERS-1:0] consume;\n    wire capacity_full;\n    wire enqueue;\n    wire all_empty;\n\n    initial begin\n        wptr = 64'd0;\n        armed = 1'b0;\n    end\n\n    genvar slot;\n    generate\n        for (slot = 0; slot < DEPTH; slot = slot + 1) begin : g_storage_init\n            initial storage[slot] = 64'd0;\n        end\n    endgenerate\n\n    assign capacity_full = |at_capacity;\n    // Request strobes use full/empty status, without a ready/valid protocol.\n    // A disabled cycle refuses writes and leaves every state register alone.\n    assign o_full = !i_ce || capacity_full;\n    assign enqueue = i_write && !o_full;\n    assign consume = {READERS{i_ce}} & i_read & ~o_empty;\n    assign all_empty = &o_empty;\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            if (enqueue) begin\n                storage[wptr[ADDR_W-1:0]] <= i_record;\n                wptr <= wptr + 64'd1;\n                // Q is the first accepted placement-update record.\n                // This scope latch is never cleared.\n                armed <= 1'b1;\n            end\n        end\n    end\n\n    genvar reader;\n    generate\n        for (reader = 0; reader < READERS; reader = reader + 1) begin : g_reader\n            initial begin\n                rptr[reader] = 64'd0;\n                used[reader] = 64'd0;\n            end\n\n            assign o_empty[reader] = (used[reader] == 64'd0);\n            assign at_capacity[reader] = (used[reader] == CAPACITY);\n\n            // A nonempty head is visible without a read request. Each reader\n            // advances independently; a slot is reused only after all readers\n            // have passed it. Output data is meaningful while not empty.\n            assign o_records[reader*DATA_W +: DATA_W] =\n                storage[rptr[reader][ADDR_W-1:0]];\n\n            always @(posedge clk) begin\n                if (i_ce) begin\n                    if (consume[reader])\n                        rptr[reader] <= rptr[reader] + 64'd1;\n\n                    case ({enqueue, consume[reader]})\n                        2'b10: used[reader] <= used[reader] + 64'd1;\n                        2'b01: used[reader] <= used[reader] - 64'd1;\n                        default: used[reader] <= used[reader];\n                    endcase\n                end\n            end\n        end\n    endgenerate\n\n    // After Q, a globally drained multicast stream has balanced aggregate\n    // reader progress under either partition of the four checked consumers.\n    // These are the only assertions; the structural relations are external.\n    always @(posedge clk) begin\n        if (armed && all_empty) begin\n            assert ((rptr[0] + rptr[1]) == (rptr[2] + rptr[3]));\n            assert ((rptr[0] + rptr[2]) == (rptr[1] + rptr[3]));\n        end\n    end\nendmodule",
+   "top_module": "placement_update_multicast"
+  }
+ ]
+}

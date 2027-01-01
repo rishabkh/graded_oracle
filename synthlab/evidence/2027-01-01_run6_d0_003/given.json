@@ -1,0 +1,410 @@
+{
+ "row": {
+  "id": "2027-01-01_run6_d0_003",
+  "generation": 0,
+  "parent": null,
+  "source_run_id": "2027-01-01_14h40m50s",
+  "source_attempt": 6,
+  "prompt_version": "nocap+size-params+plain-facts+no-async-reset-reads+explanation-after-design+senders-told-to-wait+items-delivered-unaided",
+  "readme_id": "bjwanneng/veriflow-cc",
+  "construct": "Snapshot capture synchronizer: On a destination request toggle, freezes a source-domain running value into a snapshot register and returns a completion toggle so the destination can safely read the frozen value.",
+  "style": "state the property as a guarded check: always @(posedge clk) if (guard) assert (expr); where the guard is a real design condition, not a constant",
+  "pattern": "Bounded Existence, at most k: a counter or an occupancy never exceeds a bound SMALLER than its width allows, so the bound is a real fact about reachable states and not a width truism",
+  "scope": "globally: the property applies in every reachable state, with no arming register",
+  "top_module": "snapshot_ticket_bridge",
+  "clock": "clk",
+  "antecedents": [
+   "state == WAIT_ACK || state == RESULT"
+  ],
+  "sanity_covers": [
+   "state == WAIT_ACK && outstanding == ONE",
+   "state == RESULT && outstanding == ONE && delivered_seq == ONE",
+   "state == IDLE && retired_seq == ONE"
+  ],
+  "verilog": "module snapshot_ticket_bridge #(\n    parameter integer WORD_W = 64\n) (\n    input  wire                  clk,\n    input  wire                  i_ce,\n    input  wire                  capture_valid,\n    output wire                  capture_ready,\n    output wire                  result_valid,\n    input  wire                  result_ready,\n    output reg  [WORD_W-1:0]      result_data,\n    output wire [WORD_W-1:0]      result_tag,\n    output reg  [WORD_W-1:0]      outstanding\n);\n\n    localparam logic [WORD_W-1:0] ZERO = {WORD_W{1'b0}};\n    localparam logic [WORD_W-1:0] ONE  = {{(WORD_W-1){1'b0}}, 1'b1};\n\n    typedef enum logic [1:0] {\n        IDLE     = 2'b00,\n        WAIT_ACK = 2'b01,\n        RESULT   = 2'b10\n    } state_t;\n    state_t state;\n\n    reg source_phase;\n    reg [WORD_W-1:0] source_value;\n    reg [WORD_W-1:0] frozen_value;\n\n    reg request_toggle;\n    reg req_meta;\n    reg req_sync;\n    reg completion_toggle;\n    reg done_meta;\n    reg done_sync;\n    reg completion_seen;\n\n    reg [WORD_W-1:0] issued_seq;\n    reg [WORD_W-1:0] captured_seq;\n    reg [WORD_W-1:0] delivered_seq;\n    reg [WORD_W-1:0] retired_seq;\n\n    // Relative to the last destination-observed completion, a single\n    // request advances through these six handshake positions in order.\n    wire [5:0] crossing_frontier = {\n        request_toggle    ^ completion_seen,\n        req_meta          ^ completion_seen,\n        req_sync          ^ completion_seen,\n        completion_toggle ^ completion_seen,\n        done_meta         ^ completion_seen,\n        done_sync         ^ completion_seen\n    };\n\n    // Both interfaces are paused when i_ce is low.\n    assign capture_ready = i_ce && (state == IDLE);\n    assign result_valid  = i_ce && (state == RESULT);\n    assign result_tag    = delivered_seq;\n\n    initial begin\n        state             = IDLE;\n        source_phase      = 1'b0;\n        source_value      = ZERO;\n        frozen_value      = ZERO;\n        request_toggle    = 1'b0;\n        req_meta          = 1'b0;\n        req_sync          = 1'b0;\n        completion_toggle = 1'b0;\n        done_meta         = 1'b0;\n        done_sync         = 1'b0;\n        completion_seen   = 1'b0;\n        issued_seq        = ZERO;\n        captured_seq      = ZERO;\n        delivered_seq     = ZERO;\n        retired_seq       = ZERO;\n        outstanding       = ZERO;\n        result_data       = ZERO;\n    end\n\n    // Multirate reference-clock implementation: the source domain runs\n    // on every second enabled tick. It needs no subsequent request or\n    // receiver activity to finish an accepted capture.\n    always @(posedge clk) begin\n        if (i_ce) begin\n            source_phase <= ~source_phase;\n            if (source_phase) begin\n                source_value <= source_value + ONE;\n                req_meta <= request_toggle;\n                req_sync <= req_meta;\n\n                if (req_sync != completion_toggle) begin\n                    frozen_value <= source_value;\n                    captured_seq <= captured_seq + ONE;\n                    completion_toggle <= req_sync;\n                end\n            end\n        end\n    end\n\n    // Destination side: synchronize completion before reading the\n    // frozen source word and its capture ticket.\n    always @(posedge clk) begin\n        if (i_ce) begin\n            done_meta <= completion_toggle;\n            done_sync <= done_meta;\n\n            case (state)\n                IDLE: begin\n                    if (capture_valid) begin\n                        request_toggle <= ~request_toggle;\n                        issued_seq <= issued_seq + ONE;\n                        outstanding <= (issued_seq + ONE) - retired_seq;\n                        state <= WAIT_ACK;\n                    end\n                end\n\n                WAIT_ACK: begin\n                    if (done_sync == request_toggle) begin\n                        result_data <= frozen_value;\n                        delivered_seq <= captured_seq;\n                        completion_seen <= done_sync;\n                        outstanding <= captured_seq - retired_seq;\n                        state <= RESULT;\n                    end\n                end\n\n                RESULT: begin\n                    if (result_ready) begin\n                        retired_seq <= delivered_seq;\n                        outstanding <= issued_seq - delivered_seq;\n                        state <= IDLE;\n                    end\n                end\n\n                default: state <= IDLE;\n            endcase\n        end\n    end\n\n    always @(posedge clk)\n        if (state == WAIT_ACK || state == RESULT)\n            assert (outstanding <= ONE);\n\nendmodule\n",
+  "property": [
+   "outstanding <= ONE"
+  ],
+  "invariants": [
+   "issued_seq == (captured_seq + ((request_toggle != completion_toggle) ? ONE : ZERO))",
+   "captured_seq == (delivered_seq + ((completion_toggle != completion_seen) ? ONE : ZERO))",
+   "delivered_seq == (retired_seq + ((state == RESULT) ? ONE : ZERO))",
+   "state == IDLE || state == WAIT_ACK || state == RESULT",
+   "(state == WAIT_ACK) == (request_toggle != completion_seen)",
+   "crossing_frontier == 6'b000000 || crossing_frontier == 6'b100000 || crossing_frontier == 6'b110000 || crossing_frontier == 6'b111000 || crossing_frontier == 6'b111100 || crossing_frontier == 6'b111110 || crossing_frontier == 6'b111111",
+   "state != IDLE || outstanding == ZERO"
+  ],
+  "metrics": {
+   "state_bits": 521,
+   "coi_ratio": 0.148,
+   "pdr_wall_s": 121.201422783,
+   "engine_alone": "timed_out",
+   "clause_count": 7,
+   "invariant_templates": [
+    "id == ( id + ( ( id != id ) ? id : id ) )",
+    "id == ( id + ( ( id != id ) ? id : id ) )",
+    "id == ( id + ( ( id == id ) ? id : id ) )",
+    "id == id || id == id || id == id",
+    "( id == id ) == ( id != id )",
+    "id == N || id == N || id == N || id == N || id == N || id == N || id == N",
+    "id != id || id == id"
+   ]
+  },
+  "constructs_file": "kinds_after_0.txt",
+  "scale": "Make the design's counters and data words 64-bit (wider only where a count needs more); if it stores several items, give that storage 16 entries.",
+  "seed_weights": "even",
+  "model": "openai:gpt-6.1-sol",
+  "trait": "named states: name the states of the design's controller with typedef enum, declared inside the module with an explicit width, such as typedef enum logic [1:0] {IDLE, BUSY, DONE} state_t; give the state register an initial value, write the state names, not numbers, in the logic, the property and the invariants, and if the width allows codes no state uses, include an invariant ruling them out, as for any unreachable value.",
+  "parent2": null
+ },
+ "record": {
+  "run_id": "2027-01-01_14h40m50s",
+  "cmd": "pilot",
+  "attempt": 6,
+  "graded": true,
+  "timestamp": "2027-01-01T14:40:50.969276+00:00",
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "served_model": null,
+  "temperature": "n/a: removed from the API on this model; effort + seed rotation are the diversity knobs",
+  "prompt_version": "nocap+size-params+plain-facts+no-async-reset-reads+explanation-after-design+senders-told-to-wait+items-delivered-unaided",
+  "readme_id": "bjwanneng/veriflow-cc",
+  "construct": "Snapshot capture synchronizer: On a destination request toggle, freezes a source-domain running value into a snapshot register and returns a completion toggle so the destination can safely read the frozen value.",
+  "style": "state the property as a guarded check: always @(posedge clk) if (guard) assert (expr); where the guard is a real design condition, not a constant",
+  "pattern": "Bounded Existence, at most k: a counter or an occupancy never exceeds a bound SMALLER than its width allows, so the bound is a real fact about reachable states and not a width truism",
+  "scope": "globally: the property applies in every reachable state, with no arming register",
+  "trait": "named states: name the states of the design's controller with typedef enum, declared inside the module with an explicit width, such as typedef enum logic [1:0] {IDLE, BUSY, DONE} state_t; give the state register an initial value, write the state names, not numbers, in the logic, the property and the invariants, and if the width allows codes no state uses, include an invariant ruling them out, as for any unreachable value.",
+  "exemplar_id": "B_onehot",
+  "seed": 3033829379,
+  "patterns_file": "patterns.txt",
+  "exemplars_file": "exemplars.json",
+  "traits_file": "design_traits.txt",
+  "scales_file": "scales_real_hardware.txt",
+  "question_sha": "21ef7af860b1",
+  "asking": "320d7cb037c3",
+  "constructs_file": "kinds_after_0.txt",
+  "scale": "Make the design's counters and data words 64-bit (wider only where a count needs more); if it stores several items, give that storage 16 entries.",
+  "seed_weights": "even",
+  "repairs_allowed": 2,
+  "mode": "initiate",
+  "usage": {
+   "input": 4229,
+   "output": 9640
+  },
+  "proof_dir": "initiator_proofs/2027-01-01_14h40m50s_a006",
+  "history": [
+   {
+    "verdict": "NECESSARY",
+    "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+    "result": {
+     "verdict": "NecessityVerdict.NECESSARY",
+     "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+     "with_invariants": {
+      "tier": 6,
+      "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+      "runs": [
+       {
+        "mode": "prove",
+        "rc": 0,
+        "depth": 20,
+        "engine": "smtbmc yices",
+        "duration_s": 1.3680254980000086,
+        "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/initiator_proofs/2027-01-01_14h40m50s_a006/r0/with/snapshot_ticket_bridge_prove_b931aa69/job",
+        "log_excerpt": "SBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 9..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 10..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 10..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 11..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 11..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 12..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 12..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 13..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 13..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 14..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 14..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 15..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 15..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 16..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 16..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 17..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 17..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 18..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 18..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 19..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 19..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Status: passed\nSBY 14:46:17 [job] engine_0.basecase: finished (returncode=0)\nSBY 14:46:17 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 14:46:18 [job] engine_0.induction: ##   0:00:01  Temporal induction successful.\nSBY 14:46:18 [job] engine_0.induction: ##   0:00:01  Status: passed\nSBY 14:46:18 [job] engine_0.induction: finished (returncode=0)\nSBY 14:46:18 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY 14:46:18 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 14:46:18 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 14:46:18 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 14:46:18 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 14:46:18 [job] summary: engine_0 did not produce any traces\nSBY 14:46:18 [job] summary: successful proof by k-induction.\nSBY 14:46:18 [job] DONE (PASS, rc=0)",
+        "trace_paths": [],
+        "reached_covers": [],
+        "unreached_covers": [],
+        "timeout_source": null,
+        "notes": [],
+        "failed_assert_lines": [],
+        "trace_text": null,
+        "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/initiator_proofs/2027-01-01_14h40m50s_a006/r0/with/snapshot_ticket_bridge_prove_b931aa69/job/logfile.txt"
+       },
+       {
+        "mode": "cover",
+        "rc": 0,
+        "depth": 20,
+        "engine": "smtbmc yices",
+        "duration_s": 0.3382727910000085,
+        "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/initiator_proofs/2027-01-01_14h40m50s_a006/r0/with/snapshot_ticket_bridge_cover_ea7fd83f/job",
+        "log_excerpt": "SBY 14:46:18 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at snapshot_ticket_bridge: snapshot_ticket_bridge.sv:155.5-155.52 (_witness_.check_cover_snapshot_ticket_bridge_sv_155_79)\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace0.vcd\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace0_tb.v\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace0.smtc\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace0.yw\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Checking cover reachability in step 7..\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Checking cover reachability in step 8..\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Checking cover reachability in step 9..\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Checking cover reachability in step 10..\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Reached cover statement in step 10 at snapshot_ticket_bridge: snapshot_ticket_bridge.sv:156.5-156.74 (_witness_.check_cover_snapshot_ticket_bridge_sv_156_83)\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Checking cover reachability in step 10..\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Checking cover reachability in step 11..\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Reached cover statement in step 11 at snapshot_ticket_bridge: snapshot_ticket_bridge.sv:157.5-157.48 (_witness_.check_cover_snapshot_ticket_bridge_sv_157_89)\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Status: passed\nSBY 14:46:18 [job] engine_0: finished (returncode=0)\nSBY 14:46:18 [job] engine_0: Status returned by engine: pass\nSBY 14:46:18 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 14:46:18 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 14:46:18 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY 14:46:18 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 14:46:18 [job] summary:   reached cover statement snapshot_ticket_bridge._witness_.check_cover_snapshot_ticket_bridge_sv_154_75 at snapshot_ticket_bridge.sv:154.5-154.49 step 2\nSBY 14:46:18 [job] summary:   reached cover statement snapshot_ticket_bridge._witness_.check_cover_snapshot_ticket_bridge_sv_155_79 at snapshot_ticket_bridge.sv:155.5-155.52 step 2\nSBY 14:46:18 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 14:46:18 [job] summary:   reached cover statement snapshot_ticket_bridge._witness_.check_cover_snapshot_ticket_bridge_sv_156_83 at snapshot_ticket_bridge.sv:156.5-156.74 step 10\nSBY 14:46:18 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY 14:46:18 [job] summary:   reached cover statement snapshot_ticket_bridge._witness_.check_cover_snapshot_ticket_bridge_sv_157_89 at snapshot_ticket_bridge.sv:157.5-157.48 step 11\nSBY 14:46:18 [job] DONE (PASS, rc=0)",
+        "trace_paths": [
+         "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/initiator_proofs/2027-01-01_14h40m50s_a006/r0/with/snapshot_ticket_bridge_cover_ea7fd83f/job/engine_0/trace0.vcd",
+         "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/initiator_proofs/2027-01-01_14h40m50s_a006/r0/with/snapshot_ticket_bridge_cover_ea7fd83f/job/engine_0/trace1.vcd",
+         "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/initiator_proofs/2027-01-01_14h40m50s_a006/r0/with/snapshot_ticket_bridge_cover_ea7fd83f/job/engine_0/trace2.vcd"
+        ],
+        "reached_covers": [
+         "state == WAIT_ACK || state == RESULT",
+         "state == WAIT_ACK && outstanding == ONE",
+         "state == RESULT && outstanding == ONE && delivered_seq == ONE",
+         "state == IDLE && retired_seq == ONE"
+        ],
+        "unreached_covers": [],
+        "timeout_source": null,
+        "notes": [],
+        "failed_assert_lines": [],
+        "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    capture_ready = 1\n    capture_valid = 1\n    captured_seq = 64'h0000000000000000\n    clk = 1\n    completion_toggle = 0\n    delivered_seq = 64'h0000000000000000\n    done_meta = 0\n    done_sync = 0\n    frozen_value = 64'h0000000000000000\n    i_ce = 1\n    issued_seq = 64'h0000000000000000\n    outstanding = 64'h0000000000000000\n    req_meta = 0\n    req_sync = 0\n    request_toggle = 0\n    result_data = 64'h0000000000000000\n    result_ready = 0\n    result_tag = 64'h0000000000000000\n    result_valid = 0\n    retired_seq = 64'h0000000000000000\n    source_phase = 0\n    source_value = 64'h0000000000000000\n    state = 2'h0\n  At cover reached (step 3):\n    capture_ready = 0\n    capture_valid = 0\n    captured_seq = 64'h0000000000000000\n    clk = 1\n    completion_toggle = 0\n    delivered_seq = 64'h0000000000000000\n    done_meta = 0\n    done_sync = 0\n    frozen_value = 64'h0000000000000000\n    i_ce = 0\n    issued_seq = 64'h0000000000000001\n    outstanding = 64'h0000000000000001\n    req_meta = 0\n    req_sync = 0\n    request_toggle = 1\n    result_data = 64'h0000000000000000\n    result_ready = 0\n    result_tag = 64'h0000000000000000\n    result_valid = 0\n    retired_seq = 64'h0000000000000000\n    source_phase = 1\n    source_value = 64'h0000000000000000\n    state = 2'h1",
+        "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/initiator_proofs/2027-01-01_14h40m50s_a006/r0/with/snapshot_ticket_bridge_cover_ea7fd83f/job/logfile.txt"
+       }
+      ]
+     },
+     "without_invariants": {
+      "tier": 4,
+      "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+      "runs": [
+       {
+        "mode": "prove",
+        "rc": 4,
+        "depth": 20,
+        "engine": "smtbmc yices",
+        "duration_s": 1.9990075209999532,
+        "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/initiator_proofs/2027-01-01_14h40m50s_a006/r0/without/snapshot_ticket_bridge_prove_4ff4b89a/job",
+        "log_excerpt": "SBY 14:46:18 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 11..\nSBY 14:46:18 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY 14:46:18 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 12..\nSBY 14:46:18 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY 14:46:18 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 12..\nSBY 14:46:18 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 14:46:18 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 14:46:18 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 14:46:18 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 13..\nSBY 14:46:18 [job] engine_0.induction: ##   0:00:00  Assert failed in snapshot_ticket_bridge: snapshot_ticket_bridge.sv:140.13-140.40 (_witness_.check_assert_snapshot_ticket_bridge_sv_140_28)\nSBY 14:46:18 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 14:46:18 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 13..\nSBY 14:46:18 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 14:46:18 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 14:46:18 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 14:46:18 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY 14:46:18 [job] engine_0.induction: finished (returncode=1)\nSBY 14:46:18 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 14:46:18 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 14..\nSBY 14:46:18 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 14..\nSBY 14:46:18 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 15..\nSBY 14:46:18 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 15..\nSBY 14:46:19 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 16..\nSBY 14:46:19 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 16..\nSBY 14:46:19 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 17..\nSBY 14:46:19 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 17..\nSBY 14:46:19 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 18..\nSBY 14:46:19 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 18..\nSBY 14:46:19 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 19..\nSBY 14:46:19 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 19..\nSBY 14:46:20 [job] engine_0.basecase: ##   0:00:01  Status: passed\nSBY 14:46:20 [job] engine_0.basecase: finished (returncode=0)\nSBY 14:46:20 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 14:46:20 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 14:46:20 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 14:46:20 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 14:46:20 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 14:46:20 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 14:46:20 [job] summary:   failed assertion snapshot_ticket_bridge._witness_.check_assert_snapshot_ticket_bridge_sv_140_28 at snapshot_ticket_bridge.sv:140.13-140.40\nSBY 14:46:20 [job] DONE (UNKNOWN, rc=4)",
+        "trace_paths": [
+         "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/initiator_proofs/2027-01-01_14h40m50s_a006/r0/without/snapshot_ticket_bridge_prove_4ff4b89a/job/engine_0/trace_induct.vcd"
+        ],
+        "reached_covers": [],
+        "unreached_covers": [],
+        "timeout_source": null,
+        "notes": [
+         "vacuity_check: not_applicable (no antecedent)",
+         "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+        ],
+        "failed_assert_lines": [
+         140
+        ],
+        "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    capture_ready = 0\n    capture_valid = 0\n    captured_seq = 64'h0000000000000000\n    clk = 1\n    completion_toggle = 1\n    delivered_seq = 64'h0000000000000000\n    done_meta = 0\n    done_sync = 0\n    frozen_value = 64'h0000000000000000\n    i_ce = 0\n    issued_seq = 64'h7fffffffffffffff\n    outstanding = 64'h8000000000000000\n    req_meta = 0\n    req_sync = 0\n    request_toggle = 1\n    result_data = 64'h0000000000000000\n    result_ready = 0\n    result_tag = 64'h0000000000000000\n    result_valid = 0\n    retired_seq = 64'h0000000000000000\n    source_phase = 0\n    source_value = 64'h0000000000000000\n    state = 2'h0\n  At failure (step 21):\n    capture_ready = 0\n    capture_valid = 0\n    captured_seq = 64'h0000000000000000\n    clk = 1\n    completion_toggle = 1\n    delivered_seq = 64'h0000000000000000\n    done_meta = 1\n    done_sync = 0\n    frozen_value = 64'h0000000000000000\n    i_ce = 0\n    issued_seq = 64'h8000000000000000\n    outstanding = 64'h8000000000000000\n    req_meta = 0\n    req_sync = 0\n    request_toggle = 0\n    result_data = 64'h0000000000000000\n    result_ready = 0\n    result_tag = 64'h0000000000000000\n    result_valid = 0\n    retired_seq = 64'h0000000000000000\n    source_phase = 1\n    source_value = 64'h0000000000000000\n    state = 2'h1",
+        "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/initiator_proofs/2027-01-01_14h40m50s_a006/r0/without/snapshot_ticket_bridge_prove_4ff4b89a/job/logfile.txt"
+       },
+       {
+        "mode": "prove",
+        "rc": 8,
+        "depth": 20,
+        "engine": "abc pdr",
+        "duration_s": 121.201422783,
+        "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/initiator_proofs/2027-01-01_14h40m50s_a006/r0/without/snapshot_ticket_bridge_pdr2nd_prove_7dff9ee8/job",
+        "log_excerpt": "SBY 14:48:15 [job] engine_0: 572 : ... 1 1 1 1 2 1 2 2 6 3 4 2 2 3 2 1 2 3 6 16 22 77 16 919 ~346      10   114     47.00 sec  T/O =  0  PRV =  0\nSBY 14:48:15 [job] engine_0: 572 : ... 1 1 1 1 2 1 2 2 6 3 4 2 2 3 2 1 2 3 6 16 25 80 21 955 ~346       9   114     47.06 sec  T/O =  0  PRV =  0\nSBY 14:48:15 [job] engine_0: 572 : ... 1 1 1 1 2 1 2 2 6 3 4 2 2 3 2 1 2 3 6 16 28 85 27 990 ~346       8   114     47.12 sec  T/O =  0  PRV =  0\nSBY 14:48:15 [job] engine_0: 572 : ... 1 1 1 1 2 1 2 2 6 3 4 2 2 3 2 1 2 3 6 16 28 85 27 999 ~346       2   114     47.12 sec  T/O =  0  PRV =  0\nSBY 14:48:15 [job] engine_0: 573 : ... 1 1 1 1 2 1 2 2 6 3 4 2 2 3 2 1 2 3 6 7 9 10 3 15 979 ~346       0   114     47.52 sec  T/O =  0  PRV =  0\nSBY 14:48:16 [job] engine_0: 574 : ... 1 1 1 2 1 2 2 6 3 4 2 2 3 2 1 2 3 6 7 9 9 3 15 73 906 ~346       0   114     47.72 sec  T/O =  0  PRV =  0\nSBY 14:48:16 [job] engine_0: 575 : ... 1 1 2 1 2 2 6 3 4 2 2 3 2 1 2 3 6 7 9 9 3 17 76 18 931 ~346      8   114     47.91 sec  T/O =  0  PRV =  0\nSBY 14:48:16 [job] engine_0: 575 : ... 1 1 2 1 2 2 6 3 4 2 2 3 2 1 2 3 6 7 9 9 3 17 76 19 964 ~346      2   114     47.95 sec  T/O =  0  PRV =  0\nSBY 14:48:16 [job] engine_0: 576 : ... 2 1 2 2 6 3 4 2 2 3 2 1 2 3 6 7 9 9 3 17 14 17 72 906 ~346       7   114     48.35 sec  T/O =  0  PRV =  0\nSBY 14:48:17 [job] engine_0: 577 : ... 1 2 2 6 3 4 2 2 3 2 1 2 3 6 7 9 9 3 17 20 20 78 9 925 ~346       9   114     48.79 sec  T/O =  0  PRV =  0\nSBY 14:48:17 [job] engine_0: 577 : ... 1 2 2 6 3 4 2 2 3 2 1 2 3 6 7 9 9 3 17 20 20 78 9 975 ~346       7   114     48.81 sec  T/O =  0  PRV =  0\nSBY 14:48:17 [job] engine_0: 577 : ... 1 2 2 6 3 4 2 2 3 2 1 2 3 6 7 9 9 3 17 20 20 78 9 984 ~346       2   114     48.82 sec  T/O =  0  PRV =  0\nSBY 14:48:17 [job] engine_0: 578 : ... 2 2 6 3 4 2 2 3 2 1 2 3 6 7 9 9 3 17 20 20 16 7 91 901 ~346      0   114     49.21 sec  T/O =  0  PRV =  0\nSBY 14:48:17 [job] engine_0: 579 : ... 6 3 4 2 2 3 2 1 2 3 6 7 9 9 3 17 20 20 16 7 94 33 908 ~346       6   114     49.41 sec  T/O =  0  PRV =  0\nSBY 14:48:17 [job] engine_0: 579 : ... 6 3 4 2 2 3 2 1 2 3 6 7 9 9 3 17 20 20 16 7 94 49 934 ~346       6   114     49.44 sec  T/O =  0  PRV =  0\nSBY 14:48:17 [job] engine_0: 579 : ... 6 3 4 2 2 3 2 1 2 3 6 7 9 9 3 17 20 20 16 7 94 49 972 ~346       2   114     49.47 sec  T/O =  0  PRV =  0\nSBY 14:48:18 [job] engine_0: 580 : ... 3 4 2 2 3 2 1 2 3 6 7 9 9 3 17 20 20 16 7 31 26 97 904 ~346      0   114     49.89 sec  T/O =  0  PRV =  0\nSBY 14:48:18 [job] engine_0: 581 : ... 2 2 3 2 1 2 3 6 7 9 9 3 17 20 20 16 7 31 27 97 51 882 ~346       6   114     50.14 sec  T/O =  0  PRV =  0\nSBY 14:48:18 [job] engine_0: 581 : ... 2 2 3 2 1 2 3 6 7 9 9 3 17 20 20 16 7 31 27 97 51 921 ~346       6   114     50.18 sec  T/O =  0  PRV =  0\nSBY 14:48:18 [job] engine_0: 581 : ... 2 2 3 2 1 2 3 6 7 9 9 3 17 20 20 16 7 31 27 97 58 953 ~346       3   114     50.21 sec  T/O =  0  PRV =  0\nSBY 14:48:19 [job] engine_0: 582 : ... 3 2 1 2 3 6 7 9 9 3 17 20 20 16 7 32 31 38 35 135 870 ~347       9   114     50.62 sec  T/O =  0  PRV =  0\nSBY 14:48:19 [job] engine_0: 583 : ... 3 2 1 2 3 6 7 9 9 3 17 20 20 16 7 4 30 23 29 57 92 882 ~347      0   114     50.93 sec  T/O =  0  PRV =  0\nSBY 14:48:19 [job] engine_0: 584 : ... 2 3 6 7 9 9 3 17 20 20 16 7 4 30 23 29 57 108 188 715 ~347       5   114     51.30 sec  T/O =  0  PRV =  0\nSBY 14:48:19 [job] engine_0: 584 : ... 2 3 6 7 9 9 3 17 20 20 16 7 4 30 23 29 57 125 199 731 ~347       7   114     51.35 sec  T/O =  0  PRV =  0\nSBY 14:48:19 [job] engine_0: 584 : ... 2 3 6 7 9 9 3 17 20 20 16 7 4 30 23 29 57 125 203 781 ~347       5   114     51.39 sec  T/O =  0  PRV =  0\nSBY 14:48:19 [job] engine_0: 584 : ... 2 3 6 7 9 9 3 17 20 20 16 7 4 30 23 29 57 125 213 826 ~347       4   114     51.42 sec  T/O =  0  PRV =  0\nSBY 14:48:19 [job] engine_0: 584 : ... 2 3 6 7 9 9 3 17 20 20 16 7 4 30 23 29 57 125 213 846 ~347       2   114     51.44 sec  T/O =  0  PRV =  0\nSBY 14:48:20 [job] engine_0: 585 : ... 3 6 7 9 9 3 17 20 20 16 7 5 32 24 29 61 39 56 185 873 ~347      14   114     51.97 sec  T/O =  0  PRV =  0\nSBY 14:48:20 [job] engine_0: 586 : ... 3 6 7 9 9 3 17 20 20 16 7 4 3 2 26 18 25 2 3 114 1025 ~348       0   114     52.31 sec  T/O =  0  PRV =  0\nSBY 14:48:21 [job] engine_0: 587 : ... 6 7 9 9 3 17 20 20 16 7 4 3 2 26 18 25 3 4 64 52 1020 ~348       5   114     52.57 sec  T/O =  0  PRV =  0\nSBY 14:48:21 [job] engine_0: 587 : ... 6 7 9 9 3 17 20 20 16 7 4 3 2 26 18 25 3 4 64 52 1030 ~348       2   114     52.58 sec  T/O =  0  PRV =  0\nSBY 14:48:21 [job] engine_0: 588 : ... 6 7 9 9 3 17 20 20 16 7 4 3 2 26 18 25 2 2 2 51 83 961 ~348      0   114     52.96 sec  T/O =  0  PRV =  0\nSBY 14:48:21 [job] engine_0: 589 : ... 9 9 3 17 20 20 16 7 4 3 2 26 18 25 2 2 2 61 93 36 943 ~348       9   114     53.17 sec  T/O =  0  PRV =  0\nSBY 14:48:21 [job] Reached TIMEOUT (120 seconds). Terminating all subprocesses.\nSBY 14:48:21 [job] engine_0: terminating process\nSBY 14:48:21 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:02:01 (121)\nSBY 14:48:21 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 14:48:21 [job] summary: engine_0 (abc pdr) did not return a status\nSBY 14:48:21 [job] summary: engine_0 did not produce any traces\nSBY 14:48:21 [job] DONE (TIMEOUT, rc=8)",
+        "trace_paths": [],
+        "reached_covers": [],
+        "unreached_covers": [],
+        "timeout_source": null,
+        "notes": [
+         "pdr_second_opinion: inconclusive (rc=8) - NOT_INDUCTIVE retained; safe error direction is yield, not contamination"
+        ],
+        "failed_assert_lines": [],
+        "trace_text": null,
+        "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/initiator_proofs/2027-01-01_14h40m50s_a006/r0/without/snapshot_ticket_bridge_pdr2nd_prove_7dff9ee8/job/logfile.txt"
+       }
+      ]
+     }
+    },
+    "grade_wall_s": 124.97,
+    "freeze_check": {
+     "result": "moves",
+     "moved": 165,
+     "still": 1,
+     "last_move": 1998,
+     "quiet": {
+      "bursts": [
+       1,
+       2,
+       4
+      ],
+      "stuck": false
+     },
+     "channels": [
+      {
+       "name": "capture",
+       "valid": "capture_valid",
+       "ready": "capture_ready",
+       "side": "in"
+      },
+      {
+       "name": "result",
+       "valid": "result_valid",
+       "ready": "result_ready",
+       "side": "out"
+      }
+     ]
+    },
+    "design": "{\"sanity_covers\": [\"state == WAIT_ACK && outstanding == ONE\", \"state == RESULT && outstanding == ONE && delivered_seq == ONE\", \"state == IDLE && retired_seq == ONE\"], \"cti_explanation\": \"In IDLE the property holds because its guard is false, but issued_seq = 1 and captured_seq = 0 violate the first ticket relation while the remaining invariants hold. This state stalls indefinitely with i_ce low; enabling one accepted request changes state to WAIT_ACK and sets outstanding to 2, violating the bound.\", \"cti_state\": [{\"signal\": \"state\", \"value\": \"IDLE\"}, {\"signal\": \"outstanding\", \"value\": \"64'd0\"}, {\"signal\": \"issued_seq\", \"value\": \"64'd1\"}, {\"signal\": \"captured_seq\", \"value\": \"64'd0\"}, {\"signal\": \"delivered_seq\", \"value\": \"64'd0\"}, {\"signal\": \"retired_seq\", \"value\": \"64'd0\"}, {\"signal\": \"request_toggle\", \"value\": \"1'b0\"}, {\"signal\": \"req_meta\", \"value\": \"1'b0\"}, {\"signal\": \"req_sync\", \"value\": \"1'b0\"}, {\"signal\": \"completion_toggle\", \"value\": \"1'b0\"}, {\"signal\": \"done_meta\", \"value\": \"1'b0\"}, {\"signal\": \"done_sync\", \"value\": \"1'b0\"}, {\"signal\": \"completion_seen\", \"value\": \"1'b0\"}, {\"signal\": \"crossing_frontier\", \"value\": \"6'b000000\"}, {\"signal\": \"source_phase\", \"value\": \"1'b0\"}, {\"signal\": \"source_value\", \"value\": \"64'd0\"}, {\"signal\": \"frozen_value\", \"value\": \"64'd0\"}, {\"signal\": \"result_data\", \"value\": \"64'd0\"}], \"antecedents\": [\"state == WAIT_ACK || state == RESULT\"], \"invariants\": [\"issued_seq == (captured_seq + ((request_toggle != completion_toggle) ? ONE : ZERO))\", \"captured_seq == (delivered_seq + ((completion_toggle != completion_seen) ? ONE : ZERO))\", \"delivered_seq == (retired_seq + ((state == RESULT) ? ONE : ZERO))\", \"state == IDLE || state == WAIT_ACK || state == RESULT\", \"(state == WAIT_ACK) == (request_toggle != completion_seen)\", \"crossing_frontier == 6'b000000 || crossing_frontier == 6'b100000 || crossing_frontier == 6'b110000 || crossing_frontier == 6'b111000 || crossing_frontier == 6'b111100 || crossing_frontier == 6'b111110 || crossing_frontier == 6'b111111\", \"state != IDLE || outstanding == ZERO\"], \"top_module\": \"snapshot_ticket_bridge\", \"clock\": \"clk\", \"verilog\": \"module snapshot_ticket_bridge #(\\n    parameter integer WORD_W = 64\\n) (\\n    input  wire                  clk,\\n    input  wire                  i_ce,\\n    input  wire                  capture_valid,\\n    output wire                  capture_ready,\\n    output wire                  result_valid,\\n    input  wire                  result_ready,\\n    output reg  [WORD_W-1:0]      result_data,\\n    output wire [WORD_W-1:0]      result_tag,\\n    output reg  [WORD_W-1:0]      outstanding\\n);\\n\\n    localparam logic [WORD_W-1:0] ZERO = {WORD_W{1'b0}};\\n    localparam logic [WORD_W-1:0] ONE  = {{(WORD_W-1){1'b0}}, 1'b1};\\n\\n    typedef enum logic [1:0] {\\n        IDLE     = 2'b00,\\n        WAIT_ACK = 2'b01,\\n        RESULT   = 2'b10\\n    } state_t;\\n    state_t state;\\n\\n    reg source_phase;\\n    reg [WORD_W-1:0] source_value;\\n    reg [WORD_W-1:0] frozen_value;\\n\\n    reg request_toggle;\\n    reg req_meta;\\n    reg req_sync;\\n    reg completion_toggle;\\n    reg done_meta;\\n    reg done_sync;\\n    reg completion_seen;\\n\\n    reg [WORD_W-1:0] issued_seq;\\n    reg [WORD_W-1:0] captured_seq;\\n    reg [WORD_W-1:0] delivered_seq;\\n    reg [WORD_W-1:0] retired_seq;\\n\\n    // Relative to the last destination-observed completion, a single\\n    // request advances through these six handshake positions in order.\\n    wire [5:0] crossing_frontier = {\\n        request_toggle    ^ completion_seen,\\n        req_meta          ^ completion_seen,\\n        req_sync          ^ completion_seen,\\n        completion_toggle ^ completion_seen,\\n        done_meta         ^ completion_seen,\\n        done_sync         ^ completion_seen\\n    };\\n\\n    // Both interfaces are paused when i_ce is low.\\n    assign capture_ready = i_ce && (state == IDLE);\\n    assign result_valid  = i_ce && (state == RESULT);\\n    assign result_tag    = delivered_seq;\\n\\n    initial begin\\n        state             = IDLE;\\n        source_phase      = 1'b0;\\n        source_value      = ZERO;\\n        frozen_value      = ZERO;\\n        request_toggle    = 1'b0;\\n        req_meta          = 1'b0;\\n        req_sync          = 1'b0;\\n        completion_toggle = 1'b0;\\n        done_meta         = 1'b0;\\n        done_sync         = 1'b0;\\n        completion_seen   = 1'b0;\\n        issued_seq        = ZERO;\\n        captured_seq      = ZERO;\\n        delivered_seq     = ZERO;\\n        retired_seq       = ZERO;\\n        outstanding       = ZERO;\\n        result_data       = ZERO;\\n    end\\n\\n    // Multirate reference-clock implementation: the source domain runs\\n    // on every second enabled tick. It needs no subsequent request or\\n    // receiver activity to finish an accepted capture.\\n    always @(posedge clk) begin\\n        if (i_ce) begin\\n            source_phase <= ~source_phase;\\n            if (source_phase) begin\\n                source_value <= source_value + ONE;\\n                req_meta <= request_toggle;\\n                req_sync <= req_meta;\\n\\n                if (req_sync != completion_toggle) begin\\n                    frozen_value <= source_value;\\n                    captured_seq <= captured_seq + ONE;\\n                    completion_toggle <= req_sync;\\n                end\\n            end\\n        end\\n    end\\n\\n    // Destination side: synchronize completion before reading the\\n    // frozen source word and its capture ticket.\\n    always @(posedge clk) begin\\n        if (i_ce) begin\\n            done_meta <= completion_toggle;\\n            done_sync <= done_meta;\\n\\n            case (state)\\n                IDLE: begin\\n                    if (capture_valid) begin\\n                        request_toggle <= ~request_toggle;\\n                        issued_seq <= issued_seq + ONE;\\n                        outstanding <= (issued_seq + ONE) - retired_seq;\\n                        state <= WAIT_ACK;\\n                    end\\n                end\\n\\n                WAIT_ACK: begin\\n                    if (done_sync == request_toggle) begin\\n                        result_data <= frozen_value;\\n                        delivered_seq <= captured_seq;\\n                        completion_seen <= done_sync;\\n                        outstanding <= captured_seq - retired_seq;\\n                        state <= RESULT;\\n                    end\\n                end\\n\\n                RESULT: begin\\n                    if (result_ready) begin\\n                        retired_seq <= delivered_seq;\\n                        outstanding <= issued_seq - delivered_seq;\\n                        state <= IDLE;\\n                    end\\n                end\\n\\n                default: state <= IDLE;\\n            endcase\\n        end\\n    end\\n\\n    always @(posedge clk)\\n        if (state == WAIT_ACK || state == RESULT)\\n            assert (outstanding <= ONE);\\n\\nendmodule\\n\"}",
+    "call": {
+     "usage": {
+      "input": 4229,
+      "output": 9640
+     },
+     "stop": "ok",
+     "seconds": 196.15,
+     "batch_id": null,
+     "custom_id": null
+    },
+    "proof_dir": "initiator_proofs/2027-01-01_14h40m50s_a006/r0"
+   }
+  ],
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 1.3680254980000086,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/initiator_proofs/2027-01-01_14h40m50s_a006/r0/with/snapshot_ticket_bridge_prove_b931aa69/job",
+      "log_excerpt": "SBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 9..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 10..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 10..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 11..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 11..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 12..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 12..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 13..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 13..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 14..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 14..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 15..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 15..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 16..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 16..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 17..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 17..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 18..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 18..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 19..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 19..\nSBY 14:46:17 [job] engine_0.basecase: ##   0:00:00  Status: passed\nSBY 14:46:17 [job] engine_0.basecase: finished (returncode=0)\nSBY 14:46:17 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 14:46:18 [job] engine_0.induction: ##   0:00:01  Temporal induction successful.\nSBY 14:46:18 [job] engine_0.induction: ##   0:00:01  Status: passed\nSBY 14:46:18 [job] engine_0.induction: finished (returncode=0)\nSBY 14:46:18 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY 14:46:18 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 14:46:18 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 14:46:18 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 14:46:18 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 14:46:18 [job] summary: engine_0 did not produce any traces\nSBY 14:46:18 [job] summary: successful proof by k-induction.\nSBY 14:46:18 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/initiator_proofs/2027-01-01_14h40m50s_a006/r0/with/snapshot_ticket_bridge_prove_b931aa69/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.3382727910000085,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/initiator_proofs/2027-01-01_14h40m50s_a006/r0/with/snapshot_ticket_bridge_cover_ea7fd83f/job",
+      "log_excerpt": "SBY 14:46:18 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at snapshot_ticket_bridge: snapshot_ticket_bridge.sv:155.5-155.52 (_witness_.check_cover_snapshot_ticket_bridge_sv_155_79)\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace0.vcd\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace0_tb.v\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace0.smtc\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace0.yw\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Checking cover reachability in step 7..\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Checking cover reachability in step 8..\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Checking cover reachability in step 9..\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Checking cover reachability in step 10..\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Reached cover statement in step 10 at snapshot_ticket_bridge: snapshot_ticket_bridge.sv:156.5-156.74 (_witness_.check_cover_snapshot_ticket_bridge_sv_156_83)\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Checking cover reachability in step 10..\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Checking cover reachability in step 11..\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Reached cover statement in step 11 at snapshot_ticket_bridge: snapshot_ticket_bridge.sv:157.5-157.48 (_witness_.check_cover_snapshot_ticket_bridge_sv_157_89)\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY 14:46:18 [job] engine_0: ##   0:00:00  Status: passed\nSBY 14:46:18 [job] engine_0: finished (returncode=0)\nSBY 14:46:18 [job] engine_0: Status returned by engine: pass\nSBY 14:46:18 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 14:46:18 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 14:46:18 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY 14:46:18 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 14:46:18 [job] summary:   reached cover statement snapshot_ticket_bridge._witness_.check_cover_snapshot_ticket_bridge_sv_154_75 at snapshot_ticket_bridge.sv:154.5-154.49 step 2\nSBY 14:46:18 [job] summary:   reached cover statement snapshot_ticket_bridge._witness_.check_cover_snapshot_ticket_bridge_sv_155_79 at snapshot_ticket_bridge.sv:155.5-155.52 step 2\nSBY 14:46:18 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 14:46:18 [job] summary:   reached cover statement snapshot_ticket_bridge._witness_.check_cover_snapshot_ticket_bridge_sv_156_83 at snapshot_ticket_bridge.sv:156.5-156.74 step 10\nSBY 14:46:18 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY 14:46:18 [job] summary:   reached cover statement snapshot_ticket_bridge._witness_.check_cover_snapshot_ticket_bridge_sv_157_89 at snapshot_ticket_bridge.sv:157.5-157.48 step 11\nSBY 14:46:18 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/initiator_proofs/2027-01-01_14h40m50s_a006/r0/with/snapshot_ticket_bridge_cover_ea7fd83f/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/initiator_proofs/2027-01-01_14h40m50s_a006/r0/with/snapshot_ticket_bridge_cover_ea7fd83f/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/initiator_proofs/2027-01-01_14h40m50s_a006/r0/with/snapshot_ticket_bridge_cover_ea7fd83f/job/engine_0/trace2.vcd"
+      ],
+      "reached_covers": [
+       "state == WAIT_ACK || state == RESULT",
+       "state == WAIT_ACK && outstanding == ONE",
+       "state == RESULT && outstanding == ONE && delivered_seq == ONE",
+       "state == IDLE && retired_seq == ONE"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    capture_ready = 1\n    capture_valid = 1\n    captured_seq = 64'h0000000000000000\n    clk = 1\n    completion_toggle = 0\n    delivered_seq = 64'h0000000000000000\n    done_meta = 0\n    done_sync = 0\n    frozen_value = 64'h0000000000000000\n    i_ce = 1\n    issued_seq = 64'h0000000000000000\n    outstanding = 64'h0000000000000000\n    req_meta = 0\n    req_sync = 0\n    request_toggle = 0\n    result_data = 64'h0000000000000000\n    result_ready = 0\n    result_tag = 64'h0000000000000000\n    result_valid = 0\n    retired_seq = 64'h0000000000000000\n    source_phase = 0\n    source_value = 64'h0000000000000000\n    state = 2'h0\n  At cover reached (step 3):\n    capture_ready = 0\n    capture_valid = 0\n    captured_seq = 64'h0000000000000000\n    clk = 1\n    completion_toggle = 0\n    delivered_seq = 64'h0000000000000000\n    done_meta = 0\n    done_sync = 0\n    frozen_value = 64'h0000000000000000\n    i_ce = 0\n    issued_seq = 64'h0000000000000001\n    outstanding = 64'h0000000000000001\n    req_meta = 0\n    req_sync = 0\n    request_toggle = 1\n    result_data = 64'h0000000000000000\n    result_ready = 0\n    result_tag = 64'h0000000000000000\n    result_valid = 0\n    retired_seq = 64'h0000000000000000\n    source_phase = 1\n    source_value = 64'h0000000000000000\n    state = 2'h1",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/initiator_proofs/2027-01-01_14h40m50s_a006/r0/with/snapshot_ticket_bridge_cover_ea7fd83f/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 4,
+    "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 4,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 1.9990075209999532,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/initiator_proofs/2027-01-01_14h40m50s_a006/r0/without/snapshot_ticket_bridge_prove_4ff4b89a/job",
+      "log_excerpt": "SBY 14:46:18 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 11..\nSBY 14:46:18 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY 14:46:18 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 12..\nSBY 14:46:18 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY 14:46:18 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 12..\nSBY 14:46:18 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 14:46:18 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 14:46:18 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 14:46:18 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 13..\nSBY 14:46:18 [job] engine_0.induction: ##   0:00:00  Assert failed in snapshot_ticket_bridge: snapshot_ticket_bridge.sv:140.13-140.40 (_witness_.check_assert_snapshot_ticket_bridge_sv_140_28)\nSBY 14:46:18 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 14:46:18 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 13..\nSBY 14:46:18 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 14:46:18 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 14:46:18 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 14:46:18 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY 14:46:18 [job] engine_0.induction: finished (returncode=1)\nSBY 14:46:18 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 14:46:18 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 14..\nSBY 14:46:18 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 14..\nSBY 14:46:18 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 15..\nSBY 14:46:18 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 15..\nSBY 14:46:19 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 16..\nSBY 14:46:19 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 16..\nSBY 14:46:19 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 17..\nSBY 14:46:19 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 17..\nSBY 14:46:19 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 18..\nSBY 14:46:19 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 18..\nSBY 14:46:19 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 19..\nSBY 14:46:19 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 19..\nSBY 14:46:20 [job] engine_0.basecase: ##   0:00:01  Status: passed\nSBY 14:46:20 [job] engine_0.basecase: finished (returncode=0)\nSBY 14:46:20 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 14:46:20 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 14:46:20 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 14:46:20 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 14:46:20 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 14:46:20 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 14:46:20 [job] summary:   failed assertion snapshot_ticket_bridge._witness_.check_assert_snapshot_ticket_bridge_sv_140_28 at snapshot_ticket_bridge.sv:140.13-140.40\nSBY 14:46:20 [job] DONE (UNKNOWN, rc=4)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/initiator_proofs/2027-01-01_14h40m50s_a006/r0/without/snapshot_ticket_bridge_prove_4ff4b89a/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "vacuity_check: not_applicable (no antecedent)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       140
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    capture_ready = 0\n    capture_valid = 0\n    captured_seq = 64'h0000000000000000\n    clk = 1\n    completion_toggle = 1\n    delivered_seq = 64'h0000000000000000\n    done_meta = 0\n    done_sync = 0\n    frozen_value = 64'h0000000000000000\n    i_ce = 0\n    issued_seq = 64'h7fffffffffffffff\n    outstanding = 64'h8000000000000000\n    req_meta = 0\n    req_sync = 0\n    request_toggle = 1\n    result_data = 64'h0000000000000000\n    result_ready = 0\n    result_tag = 64'h0000000000000000\n    result_valid = 0\n    retired_seq = 64'h0000000000000000\n    source_phase = 0\n    source_value = 64'h0000000000000000\n    state = 2'h0\n  At failure (step 21):\n    capture_ready = 0\n    capture_valid = 0\n    captured_seq = 64'h0000000000000000\n    clk = 1\n    completion_toggle = 1\n    delivered_seq = 64'h0000000000000000\n    done_meta = 1\n    done_sync = 0\n    frozen_value = 64'h0000000000000000\n    i_ce = 0\n    issued_seq = 64'h8000000000000000\n    outstanding = 64'h8000000000000000\n    req_meta = 0\n    req_sync = 0\n    request_toggle = 0\n    result_data = 64'h0000000000000000\n    result_ready = 0\n    result_tag = 64'h0000000000000000\n    result_valid = 0\n    retired_seq = 64'h0000000000000000\n    source_phase = 1\n    source_value = 64'h0000000000000000\n    state = 2'h1",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/initiator_proofs/2027-01-01_14h40m50s_a006/r0/without/snapshot_ticket_bridge_prove_4ff4b89a/job/logfile.txt"
+     },
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "abc pdr",
+      "duration_s": 121.201422783,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/initiator_proofs/2027-01-01_14h40m50s_a006/r0/without/snapshot_ticket_bridge_pdr2nd_prove_7dff9ee8/job",
+      "log_excerpt": "SBY 14:48:15 [job] engine_0: 572 : ... 1 1 1 1 2 1 2 2 6 3 4 2 2 3 2 1 2 3 6 16 22 77 16 919 ~346      10   114     47.00 sec  T/O =  0  PRV =  0\nSBY 14:48:15 [job] engine_0: 572 : ... 1 1 1 1 2 1 2 2 6 3 4 2 2 3 2 1 2 3 6 16 25 80 21 955 ~346       9   114     47.06 sec  T/O =  0  PRV =  0\nSBY 14:48:15 [job] engine_0: 572 : ... 1 1 1 1 2 1 2 2 6 3 4 2 2 3 2 1 2 3 6 16 28 85 27 990 ~346       8   114     47.12 sec  T/O =  0  PRV =  0\nSBY 14:48:15 [job] engine_0: 572 : ... 1 1 1 1 2 1 2 2 6 3 4 2 2 3 2 1 2 3 6 16 28 85 27 999 ~346       2   114     47.12 sec  T/O =  0  PRV =  0\nSBY 14:48:15 [job] engine_0: 573 : ... 1 1 1 1 2 1 2 2 6 3 4 2 2 3 2 1 2 3 6 7 9 10 3 15 979 ~346       0   114     47.52 sec  T/O =  0  PRV =  0\nSBY 14:48:16 [job] engine_0: 574 : ... 1 1 1 2 1 2 2 6 3 4 2 2 3 2 1 2 3 6 7 9 9 3 15 73 906 ~346       0   114     47.72 sec  T/O =  0  PRV =  0\nSBY 14:48:16 [job] engine_0: 575 : ... 1 1 2 1 2 2 6 3 4 2 2 3 2 1 2 3 6 7 9 9 3 17 76 18 931 ~346      8   114     47.91 sec  T/O =  0  PRV =  0\nSBY 14:48:16 [job] engine_0: 575 : ... 1 1 2 1 2 2 6 3 4 2 2 3 2 1 2 3 6 7 9 9 3 17 76 19 964 ~346      2   114     47.95 sec  T/O =  0  PRV =  0\nSBY 14:48:16 [job] engine_0: 576 : ... 2 1 2 2 6 3 4 2 2 3 2 1 2 3 6 7 9 9 3 17 14 17 72 906 ~346       7   114     48.35 sec  T/O =  0  PRV =  0\nSBY 14:48:17 [job] engine_0: 577 : ... 1 2 2 6 3 4 2 2 3 2 1 2 3 6 7 9 9 3 17 20 20 78 9 925 ~346       9   114     48.79 sec  T/O =  0  PRV =  0\nSBY 14:48:17 [job] engine_0: 577 : ... 1 2 2 6 3 4 2 2 3 2 1 2 3 6 7 9 9 3 17 20 20 78 9 975 ~346       7   114     48.81 sec  T/O =  0  PRV =  0\nSBY 14:48:17 [job] engine_0: 577 : ... 1 2 2 6 3 4 2 2 3 2 1 2 3 6 7 9 9 3 17 20 20 78 9 984 ~346       2   114     48.82 sec  T/O =  0  PRV =  0\nSBY 14:48:17 [job] engine_0: 578 : ... 2 2 6 3 4 2 2 3 2 1 2 3 6 7 9 9 3 17 20 20 16 7 91 901 ~346      0   114     49.21 sec  T/O =  0  PRV =  0\nSBY 14:48:17 [job] engine_0: 579 : ... 6 3 4 2 2 3 2 1 2 3 6 7 9 9 3 17 20 20 16 7 94 33 908 ~346       6   114     49.41 sec  T/O =  0  PRV =  0\nSBY 14:48:17 [job] engine_0: 579 : ... 6 3 4 2 2 3 2 1 2 3 6 7 9 9 3 17 20 20 16 7 94 49 934 ~346       6   114     49.44 sec  T/O =  0  PRV =  0\nSBY 14:48:17 [job] engine_0: 579 : ... 6 3 4 2 2 3 2 1 2 3 6 7 9 9 3 17 20 20 16 7 94 49 972 ~346       2   114     49.47 sec  T/O =  0  PRV =  0\nSBY 14:48:18 [job] engine_0: 580 : ... 3 4 2 2 3 2 1 2 3 6 7 9 9 3 17 20 20 16 7 31 26 97 904 ~346      0   114     49.89 sec  T/O =  0  PRV =  0\nSBY 14:48:18 [job] engine_0: 581 : ... 2 2 3 2 1 2 3 6 7 9 9 3 17 20 20 16 7 31 27 97 51 882 ~346       6   114     50.14 sec  T/O =  0  PRV =  0\nSBY 14:48:18 [job] engine_0: 581 : ... 2 2 3 2 1 2 3 6 7 9 9 3 17 20 20 16 7 31 27 97 51 921 ~346       6   114     50.18 sec  T/O =  0  PRV =  0\nSBY 14:48:18 [job] engine_0: 581 : ... 2 2 3 2 1 2 3 6 7 9 9 3 17 20 20 16 7 31 27 97 58 953 ~346       3   114     50.21 sec  T/O =  0  PRV =  0\nSBY 14:48:19 [job] engine_0: 582 : ... 3 2 1 2 3 6 7 9 9 3 17 20 20 16 7 32 31 38 35 135 870 ~347       9   114     50.62 sec  T/O =  0  PRV =  0\nSBY 14:48:19 [job] engine_0: 583 : ... 3 2 1 2 3 6 7 9 9 3 17 20 20 16 7 4 30 23 29 57 92 882 ~347      0   114     50.93 sec  T/O =  0  PRV =  0\nSBY 14:48:19 [job] engine_0: 584 : ... 2 3 6 7 9 9 3 17 20 20 16 7 4 30 23 29 57 108 188 715 ~347       5   114     51.30 sec  T/O =  0  PRV =  0\nSBY 14:48:19 [job] engine_0: 584 : ... 2 3 6 7 9 9 3 17 20 20 16 7 4 30 23 29 57 125 199 731 ~347       7   114     51.35 sec  T/O =  0  PRV =  0\nSBY 14:48:19 [job] engine_0: 584 : ... 2 3 6 7 9 9 3 17 20 20 16 7 4 30 23 29 57 125 203 781 ~347       5   114     51.39 sec  T/O =  0  PRV =  0\nSBY 14:48:19 [job] engine_0: 584 : ... 2 3 6 7 9 9 3 17 20 20 16 7 4 30 23 29 57 125 213 826 ~347       4   114     51.42 sec  T/O =  0  PRV =  0\nSBY 14:48:19 [job] engine_0: 584 : ... 2 3 6 7 9 9 3 17 20 20 16 7 4 30 23 29 57 125 213 846 ~347       2   114     51.44 sec  T/O =  0  PRV =  0\nSBY 14:48:20 [job] engine_0: 585 : ... 3 6 7 9 9 3 17 20 20 16 7 5 32 24 29 61 39 56 185 873 ~347      14   114     51.97 sec  T/O =  0  PRV =  0\nSBY 14:48:20 [job] engine_0: 586 : ... 3 6 7 9 9 3 17 20 20 16 7 4 3 2 26 18 25 2 3 114 1025 ~348       0   114     52.31 sec  T/O =  0  PRV =  0\nSBY 14:48:21 [job] engine_0: 587 : ... 6 7 9 9 3 17 20 20 16 7 4 3 2 26 18 25 3 4 64 52 1020 ~348       5   114     52.57 sec  T/O =  0  PRV =  0\nSBY 14:48:21 [job] engine_0: 587 : ... 6 7 9 9 3 17 20 20 16 7 4 3 2 26 18 25 3 4 64 52 1030 ~348       2   114     52.58 sec  T/O =  0  PRV =  0\nSBY 14:48:21 [job] engine_0: 588 : ... 6 7 9 9 3 17 20 20 16 7 4 3 2 26 18 25 2 2 2 51 83 961 ~348      0   114     52.96 sec  T/O =  0  PRV =  0\nSBY 14:48:21 [job] engine_0: 589 : ... 9 9 3 17 20 20 16 7 4 3 2 26 18 25 2 2 2 61 93 36 943 ~348       9   114     53.17 sec  T/O =  0  PRV =  0\nSBY 14:48:21 [job] Reached TIMEOUT (120 seconds). Terminating all subprocesses.\nSBY 14:48:21 [job] engine_0: terminating process\nSBY 14:48:21 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:02:01 (121)\nSBY 14:48:21 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 14:48:21 [job] summary: engine_0 (abc pdr) did not return a status\nSBY 14:48:21 [job] summary: engine_0 did not produce any traces\nSBY 14:48:21 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "pdr_second_opinion: inconclusive (rc=8) - NOT_INDUCTIVE retained; safe error direction is yield, not contamination"
+      ],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/initiator_proofs/2027-01-01_14h40m50s_a006/r0/without/snapshot_ticket_bridge_pdr2nd_prove_7dff9ee8/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "grade_wall_s": 124.97,
+  "repair_attempts": 0,
+  "freeze_check": {
+   "result": "moves",
+   "moved": 165,
+   "still": 1,
+   "last_move": 1998,
+   "quiet": {
+    "bursts": [
+     1,
+     2,
+     4
+    ],
+    "stuck": false
+   },
+   "channels": [
+    {
+     "name": "capture",
+     "valid": "capture_valid",
+     "ready": "capture_ready",
+     "side": "in"
+    },
+    {
+     "name": "result",
+     "valid": "result_valid",
+     "ready": "result_ready",
+     "side": "out"
+    }
+   ]
+  },
+  "raw_json": "{\"sanity_covers\": [\"state == WAIT_ACK && outstanding == ONE\", \"state == RESULT && outstanding == ONE && delivered_seq == ONE\", \"state == IDLE && retired_seq == ONE\"], \"cti_explanation\": \"In IDLE the property holds because its guard is false, but issued_seq = 1 and captured_seq = 0 violate the first ticket relation while the remaining invariants hold. This state stalls indefinitely with i_ce low; enabling one accepted request changes state to WAIT_ACK and sets outstanding to 2, violating the bound.\", \"cti_state\": [{\"signal\": \"state\", \"value\": \"IDLE\"}, {\"signal\": \"outstanding\", \"value\": \"64'd0\"}, {\"signal\": \"issued_seq\", \"value\": \"64'd1\"}, {\"signal\": \"captured_seq\", \"value\": \"64'd0\"}, {\"signal\": \"delivered_seq\", \"value\": \"64'd0\"}, {\"signal\": \"retired_seq\", \"value\": \"64'd0\"}, {\"signal\": \"request_toggle\", \"value\": \"1'b0\"}, {\"signal\": \"req_meta\", \"value\": \"1'b0\"}, {\"signal\": \"req_sync\", \"value\": \"1'b0\"}, {\"signal\": \"completion_toggle\", \"value\": \"1'b0\"}, {\"signal\": \"done_meta\", \"value\": \"1'b0\"}, {\"signal\": \"done_sync\", \"value\": \"1'b0\"}, {\"signal\": \"completion_seen\", \"value\": \"1'b0\"}, {\"signal\": \"crossing_frontier\", \"value\": \"6'b000000\"}, {\"signal\": \"source_phase\", \"value\": \"1'b0\"}, {\"signal\": \"source_value\", \"value\": \"64'd0\"}, {\"signal\": \"frozen_value\", \"value\": \"64'd0\"}, {\"signal\": \"result_data\", \"value\": \"64'd0\"}], \"antecedents\": [\"state == WAIT_ACK || state == RESULT\"], \"invariants\": [\"issued_seq == (captured_seq + ((request_toggle != completion_toggle) ? ONE : ZERO))\", \"captured_seq == (delivered_seq + ((completion_toggle != completion_seen) ? ONE : ZERO))\", \"delivered_seq == (retired_seq + ((state == RESULT) ? ONE : ZERO))\", \"state == IDLE || state == WAIT_ACK || state == RESULT\", \"(state == WAIT_ACK) == (request_toggle != completion_seen)\", \"crossing_frontier == 6'b000000 || crossing_frontier == 6'b100000 || crossing_frontier == 6'b110000 || crossing_frontier == 6'b111000 || crossing_frontier == 6'b111100 || crossing_frontier == 6'b111110 || crossing_frontier == 6'b111111\", \"state != IDLE || outstanding == ZERO\"], \"top_module\": \"snapshot_ticket_bridge\", \"clock\": \"clk\", \"verilog\": \"module snapshot_ticket_bridge #(\\n    parameter integer WORD_W = 64\\n) (\\n    input  wire                  clk,\\n    input  wire                  i_ce,\\n    input  wire                  capture_valid,\\n    output wire                  capture_ready,\\n    output wire                  result_valid,\\n    input  wire                  result_ready,\\n    output reg  [WORD_W-1:0]      result_data,\\n    output wire [WORD_W-1:0]      result_tag,\\n    output reg  [WORD_W-1:0]      outstanding\\n);\\n\\n    localparam logic [WORD_W-1:0] ZERO = {WORD_W{1'b0}};\\n    localparam logic [WORD_W-1:0] ONE  = {{(WORD_W-1){1'b0}}, 1'b1};\\n\\n    typedef enum logic [1:0] {\\n        IDLE     = 2'b00,\\n        WAIT_ACK = 2'b01,\\n        RESULT   = 2'b10\\n    } state_t;\\n    state_t state;\\n\\n    reg source_phase;\\n    reg [WORD_W-1:0] source_value;\\n    reg [WORD_W-1:0] frozen_value;\\n\\n    reg request_toggle;\\n    reg req_meta;\\n    reg req_sync;\\n    reg completion_toggle;\\n    reg done_meta;\\n    reg done_sync;\\n    reg completion_seen;\\n\\n    reg [WORD_W-1:0] issued_seq;\\n    reg [WORD_W-1:0] captured_seq;\\n    reg [WORD_W-1:0] delivered_seq;\\n    reg [WORD_W-1:0] retired_seq;\\n\\n    // Relative to the last destination-observed completion, a single\\n    // request advances through these six handshake positions in order.\\n    wire [5:0] crossing_frontier = {\\n        request_toggle    ^ completion_seen,\\n        req_meta          ^ completion_seen,\\n        req_sync          ^ completion_seen,\\n        completion_toggle ^ completion_seen,\\n        done_meta         ^ completion_seen,\\n        done_sync         ^ completion_seen\\n    };\\n\\n    // Both interfaces are paused when i_ce is low.\\n    assign capture_ready = i_ce && (state == IDLE);\\n    assign result_valid  = i_ce && (state == RESULT);\\n    assign result_tag    = delivered_seq;\\n\\n    initial begin\\n        state             = IDLE;\\n        source_phase      = 1'b0;\\n        source_value      = ZERO;\\n        frozen_value      = ZERO;\\n        request_toggle    = 1'b0;\\n        req_meta          = 1'b0;\\n        req_sync          = 1'b0;\\n        completion_toggle = 1'b0;\\n        done_meta         = 1'b0;\\n        done_sync         = 1'b0;\\n        completion_seen   = 1'b0;\\n        issued_seq        = ZERO;\\n        captured_seq      = ZERO;\\n        delivered_seq     = ZERO;\\n        retired_seq       = ZERO;\\n        outstanding       = ZERO;\\n        result_data       = ZERO;\\n    end\\n\\n    // Multirate reference-clock implementation: the source domain runs\\n    // on every second enabled tick. It needs no subsequent request or\\n    // receiver activity to finish an accepted capture.\\n    always @(posedge clk) begin\\n        if (i_ce) begin\\n            source_phase <= ~source_phase;\\n            if (source_phase) begin\\n                source_value <= source_value + ONE;\\n                req_meta <= request_toggle;\\n                req_sync <= req_meta;\\n\\n                if (req_sync != completion_toggle) begin\\n                    frozen_value <= source_value;\\n                    captured_seq <= captured_seq + ONE;\\n                    completion_toggle <= req_sync;\\n                end\\n            end\\n        end\\n    end\\n\\n    // Destination side: synchronize completion before reading the\\n    // frozen source word and its capture ticket.\\n    always @(posedge clk) begin\\n        if (i_ce) begin\\n            done_meta <= completion_toggle;\\n            done_sync <= done_meta;\\n\\n            case (state)\\n                IDLE: begin\\n                    if (capture_valid) begin\\n                        request_toggle <= ~request_toggle;\\n                        issued_seq <= issued_seq + ONE;\\n                        outstanding <= (issued_seq + ONE) - retired_seq;\\n                        state <= WAIT_ACK;\\n                    end\\n                end\\n\\n                WAIT_ACK: begin\\n                    if (done_sync == request_toggle) begin\\n                        result_data <= frozen_value;\\n                        delivered_seq <= captured_seq;\\n                        completion_seen <= done_sync;\\n                        outstanding <= captured_seq - retired_seq;\\n                        state <= RESULT;\\n                    end\\n                end\\n\\n                RESULT: begin\\n                    if (result_ready) begin\\n                        retired_seq <= delivered_seq;\\n                        outstanding <= issued_seq - delivered_seq;\\n                        state <= IDLE;\\n                    end\\n                end\\n\\n                default: state <= IDLE;\\n            endcase\\n        end\\n    end\\n\\n    always @(posedge clk)\\n        if (state == WAIT_ACK || state == RESULT)\\n            assert (outstanding <= ONE);\\n\\nendmodule\\n\"}"
+ },
+ "label": {
+  "key": "2027-01-01_run6_d0_003",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 2462,
+   "output": 152
+  },
+  "stop": "ok",
+  "reason": "good",
+  "concern": "Requests are blocked until the previous result is consumed, and capture completes without receiver readiness; the source clock is modeled using alternating enabled ticks rather than a separate clock.",
+  "stored_data_facts": false,
+  "parent_key": null
+ },
+ "kinds": [
+  "Snapshot capture synchronizer: On a destination request toggle, freezes a source-domain running value into a snapshot register and returns a completion toggle so the destination can safely read the frozen value."
+ ],
+ "parents": [],
+ "closest": {
+  "id": "before_1868_p0_066",
+  "verilog": "module ctr_block_generator #(\n    parameter integer WORD_W = 64\n) (\n    input  wire                  clk,\n    input  wire                  i_ce,\n    input  wire                  i_open,\n    input  wire                  i_close,\n    input  wire                  i_take,\n    input  wire [WORD_W-1:0]     i_nonce,\n    input  wire [WORD_W-1:0]     i_start_counter,\n    output reg  [WORD_W-1:0]     keystream_buf,\n    output wire                  keystream_valid\n);\n    localparam [WORD_W-1:0] WORD_ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] WORD_ONE = {{(WORD_W-1){1'b0}}, 1'b1};\n\n    typedef enum logic [1:0] {\n        IDLE  = 2'b00,\n        BUILD = 2'b01,\n        READY = 2'b10\n    } state_t;\n\n    state_t state;\n    reg window;\n    reg [WORD_W-1:0] nonce_reg;\n    reg [WORD_W-1:0] counter_reg;\n\n    // Registered counter block, represented as two separate words.\n    reg [WORD_W-1:0] block_nonce;\n    reg [WORD_W-1:0] block_counter;\n\n    assign keystream_valid = window && (state == READY);\n\n    initial begin\n        state         = IDLE;\n        window        = 1'b0;\n        nonce_reg     = WORD_ZERO;\n        counter_reg   = WORD_ZERO;\n        block_nonce   = WORD_ZERO;\n        block_counter = WORD_ZERO;\n        keystream_buf = WORD_ZERO;\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            // Closing ends the scope; a later open starts another session.\n            if (i_close) begin\n                state  <= IDLE;\n                window <= 1'b0;\n            end else begin\n                case (state)\n                    IDLE: begin\n                        if (i_open) begin\n                            nonce_reg     <= i_nonce;\n                            counter_reg   <= i_start_counter;\n                            block_nonce   <= i_nonce;\n                            block_counter <= i_start_counter;\n                            window        <= 1'b1;\n                            state         <= BUILD;\n                        end\n                    end\n                    BUILD: begin\n                        // Lightweight block-to-keystream datapath model;\n                        // this XOR is not intended as a cryptographic cipher.\n                        keystream_buf <= block_nonce ^ block_counter;\n                        state         <= READY;\n                    end\n                    READY: begin\n                        if (i_take) begin\n                            counter_reg   <= counter_reg + WORD_ONE;\n                            block_nonce   <= nonce_reg;\n                            block_counter <= counter_reg + WORD_ONE;\n                            state         <= BUILD;\n                        end\n                    end\n                    default: begin\n                        state  <= IDLE;\n                        window <= 1'b0;\n                    end\n                endcase\n            end\n        end\n    end\n\n    always @(posedge clk)\n        if (window && (state == READY))\n            assert (keystream_buf == (nonce_reg ^ counter_reg));\nendmodule"
+ },
+ "closest_logic": [
+  {
+   "id": "before_0789_c0_124",
+   "verilog": "module delay_pulse_gen (\n    input  wire        clk,\n    input  wire        ce,\n    input  wire        trig,\n    input  wire        wr_cfg,\n    input  wire [31:0] cfg_delay,\n    input  wire [31:0] cfg_width,\n    output wire        pulse,\n    output wire        busy\n);\n    localparam [1:0] IDLE = 2'd0, DLY = 2'd1, WID = 2'd2;\n\n    reg [31:0] delay_reg;\n    reg [31:0] width_reg;\n    reg [31:0] snap_delay;\n    reg [31:0] snap_width;\n    reg [31:0] cnt;\n    reg [1:0]  phase;\n    reg [33:0] since_trig;\n\n    initial begin\n        delay_reg  = 32'd0;\n        width_reg  = 32'd0;\n        snap_delay = 32'd0;\n        snap_width = 32'd0;\n        cnt        = 32'd0;\n        phase      = IDLE;\n        since_trig = 34'd0;\n    end\n\n    always @(posedge clk) begin\n        if (ce) begin\n            if (wr_cfg) begin\n                delay_reg <= cfg_delay;\n                width_reg <= cfg_width;\n            end\n            case (phase)\n                IDLE: begin\n                    if (trig) begin\n                        phase      <= DLY;\n                        cnt        <= 32'd0;\n                        snap_delay <= delay_reg;\n                        snap_width <= width_reg;\n                        since_trig <= 34'd0;\n                    end\n                end\n                DLY: begin\n                    since_trig <= since_trig + 34'd1;\n                    if (cnt == snap_delay) begin\n                        phase <= WID;\n                        cnt   <= 32'd0;\n                    end else begin\n                        cnt <= cnt + 32'd1;\n                    end\n                end\n                WID: begin\n                    since_trig <= since_trig + 34'd1;\n                    if (cnt == snap_width) begin\n                        phase <= IDLE;\n                        cnt   <= 32'd0;\n                    end else begin\n                        cnt <= cnt + 32'd1;\n                    end\n                end\n                default: begin\n                    phase <= IDLE;\n                    cnt   <= 32'd0;\n                end\n            endcase\n        end\n    end\n\n    assign pulse = (phase == WID);\n    assign busy  = (phase != IDLE);\n\n    // Precedence: a pulse now implies the trigger came more than 'delay' cycles earlier\n    always @(posedge clk)\n        if (phase == WID)\n            assert (since_trig > {2'b00, snap_delay});\n\n    // Precedence: a pulse now implies the trigger came no more than delay+width+1 cycles earlier\n    always @(posedge clk)\n        if (phase == WID)\n            assert (since_trig <= {2'b00, snap_delay} + {2'b00, snap_width} + 34'd1);\nendmodule\n",
+   "top_module": "delay_pulse_gen"
+  }
+ ]
+}

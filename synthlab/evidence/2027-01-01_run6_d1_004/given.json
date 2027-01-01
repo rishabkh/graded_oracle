@@ -1,0 +1,424 @@
+{
+ "row": {
+  "id": "2027-01-01_run6_d1_004",
+  "generation": 1,
+  "parent": "2027-01-01_run6_d0_015",
+  "parent2": null,
+  "source_extension_id": "2027-01-01_16h26m23s_t006",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "added": "Add an eight-entry output-prefetch submodule containing DATA_WIDTH-bit payload slots, two-bit step tags, three-bit read/write indexes, and a four-bit occupancy counter. The reserved tag 2'b11 marks an unused slot and supplies head validity.",
+  "content_hash": "1af8cb59378f0ce65ca9a83bbb29fd9ad901302b343ba6026ff611b2bfca3246",
+  "top_module": "report_chain_fifo",
+  "clock": "clk",
+  "antecedents": [
+   "out_valid && (out_step != ARM)"
+  ],
+  "sanity_covers": [
+   "out_valid && (out_step == START) && (egress_state == START)",
+   "out_valid && (out_step == FINISH) && (egress_state == FINISH)"
+  ],
+  "verilog": "module report_prefetch_queue #(\n    parameter integer DEPTH = 32'd8,\n    parameter integer DATA_WIDTH = 32'd16,\n    parameter integer INDEX_WIDTH = $clog2(DEPTH),\n    parameter integer COUNT_WIDTH = $clog2(DEPTH + 32'd1)\n) (\n    input wire clk,\n    input wire in_valid,\n    output wire in_ready,\n    input wire [1:0] in_step,\n    input wire [DATA_WIDTH-1:0] in_word,\n    output wire out_valid,\n    input wire out_ready,\n    output wire [1:0] out_step,\n    output wire [DATA_WIDTH-1:0] out_word,\n    output reg [INDEX_WIDTH-1:0] rd_idx,\n    output reg [INDEX_WIDTH-1:0] wr_idx,\n    output reg [COUNT_WIDTH-1:0] count,\n    output reg [2*DEPTH-1:0] slot_steps\n);\n    localparam [INDEX_WIDTH-1:0] LAST = DEPTH - 32'd1;\n    localparam [COUNT_WIDTH-1:0] CAPACITY = DEPTH;\n    reg [DATA_WIDTH-1:0] payload [0:DEPTH-1];\n    reg [1:0] steps [0:DEPTH-1];\n    wire push = in_valid && in_ready;\n    wire pop = out_valid && out_ready;\n    initial begin\n        rd_idx = {INDEX_WIDTH{1'b0}};\n        wr_idx = {INDEX_WIDTH{1'b0}};\n        count = {COUNT_WIDTH{1'b0}};\n        for (integer k = 32'd0; k < DEPTH; k = k + 32'd1) begin\n            payload[k] = {DATA_WIDTH{1'b0}};\n            steps[k] = 2'b11;\n        end\n    end\n    // The reserved step marks a free slot and supplies head validity.\n    assign in_ready = (count < CAPACITY) && (in_step != 2'b11);\n    assign out_valid = (steps[rd_idx] != 2'b11);\n    assign out_step = steps[rd_idx];\n    assign out_word = payload[rd_idx];\n    always @(*) begin\n        for (integer k = 32'd0; k < DEPTH; k = k + 32'd1)\n            slot_steps[2*k +: 2] = steps[k];\n    end\n    always @(posedge clk) begin\n        if (push) begin\n            payload[wr_idx] <= in_word;\n            steps[wr_idx] <= in_step;\n            wr_idx <= (wr_idx == LAST) ? {INDEX_WIDTH{1'b0}} :\n                                        wr_idx + 1'b1;\n        end\n        if (pop) begin\n            steps[rd_idx] <= 2'b11;\n            rd_idx <= (rd_idx == LAST) ? {INDEX_WIDTH{1'b0}} :\n                                        rd_idx + 1'b1;\n        end\n        case ({push, pop})\n            2'b10: count <= count + 1'b1;\n            2'b01: count <= count - 1'b1;\n            default: begin end\n        endcase\n    end\nendmodule\nmodule report_chain_fifo #(\n    parameter integer DEPTH = 32'd24,\n    parameter integer DATA_WIDTH = 32'd16,\n    parameter integer PREFETCH_DEPTH = 32'd8\n) (\n    input  wire                  clk,\n    input  wire                  in_valid,\n    output wire                  in_ready,\n    input  wire [1:0]            in_step,\n    input  wire [DATA_WIDTH-1:0] in_word,\n    output wire                  out_valid,\n    input  wire                  out_ready,\n    output wire [1:0]            out_step,\n    output wire [DATA_WIDTH-1:0] out_word,\n    output wire                  out_indent,\n    output wire                  full,\n    output wire                  empty,\n    output wire [$clog2(PREFETCH_DEPTH + 32'd1)-1:0] prefetch_level\n);\n    typedef enum logic [1:0] {\n        ARM    = 2'b00,\n        START  = 2'b01,\n        FINISH = 2'b10\n    } state_t;\n\n    // Supported depths satisfy 1 <= DEPTH and 3*DEPTH <= 65535.\n    // Extended cursors wrap at a multiple of both DEPTH and three.\n    // Thus their low logical phase also encodes each queued operation;\n    // only the payload needs storage.\n    localparam integer CURSOR_QUANTUM = 32'd3 * DEPTH;\n    localparam integer PTR_SPAN_INT =\n        (32'd65535 / CURSOR_QUANTUM) * CURSOR_QUANTUM;\n    localparam [15:0] PTR_SPAN = PTR_SPAN_INT;\n    localparam [15:0] PTR_LAST = PTR_SPAN - 16'd1;\n    localparam [15:0] DEPTH_COUNT = DEPTH;\n\n    logic [15:0] wr_ptr;\n    logic [15:0] rd_ptr;\n    logic [15:0] occupancy;\n    logic [DATA_WIDTH-1:0] words [0:DEPTH-1];\n    state_t ingress_state;\n    state_t egress_state;\n    wire prefetch_ready;\n    wire [$clog2(PREFETCH_DEPTH)-1:0] prefetch_rd_idx, prefetch_wr_idx;\n    wire [2*PREFETCH_DEPTH-1:0] prefetch_tags;\n\n    initial begin\n        wr_ptr = 16'd0;\n        rd_ptr = 16'd0;\n        occupancy = 16'd0;\n        ingress_state = ARM;\n        egress_state = ARM;\n        for (integer k = 32'd0; k < DEPTH; k = k + 32'd1)\n            words[k] = {DATA_WIDTH{1'b0}};\n    end\n\n    assign full = (occupancy == DEPTH_COUNT);\n    assign empty = (occupancy == 16'd0) && (prefetch_level == 0);\n\n    // Wrong-phase commands are explicitly refused, not discarded.\n    assign in_ready = !full && (in_step == ingress_state);\n    wire [1:0] fetch_step =\n        ((rd_ptr % 16'd3) == {14'd0, ARM}) ? ARM :\n        ((rd_ptr % 16'd3) == {14'd0, START}) ? START : FINISH;\n    report_prefetch_queue #(.DEPTH(PREFETCH_DEPTH),\n                            .DATA_WIDTH(DATA_WIDTH)) prefetch (\n        .clk(clk), .in_valid(occupancy != 16'd0),\n        .in_ready(prefetch_ready), .in_step(fetch_step),\n        .in_word(words[rd_ptr % DEPTH_COUNT]),\n        .out_valid(out_valid), .out_ready(out_ready),\n        .out_step(out_step), .out_word(out_word),\n        .rd_idx(prefetch_rd_idx), .wr_idx(prefetch_wr_idx),\n        .count(prefetch_level), .slot_steps(prefetch_tags)\n    );\n\n    // START payloads are indented inside the armed report section.\n    assign out_indent = (egress_state == START);\n\n    wire write_fire = in_valid && in_ready;\n    wire read_fire = (occupancy != 16'd0) && prefetch_ready;\n    wire output_fire = out_valid && out_ready;\n\n    always @(posedge clk) begin\n        if (write_fire) begin\n            words[wr_ptr % DEPTH_COUNT] <= in_word;\n            wr_ptr <= (wr_ptr == PTR_LAST) ? 16'd0 :\n                                                     wr_ptr + 16'd1;\n            case (ingress_state)\n                ARM:    ingress_state <= START;\n                START:  ingress_state <= FINISH;\n                FINISH: ingress_state <= ARM;\n                default: ingress_state <= ARM;\n            endcase\n        end\n\n        if (read_fire) begin\n            rd_ptr <= (rd_ptr == PTR_LAST) ? 16'd0 :\n                                                     rd_ptr + 16'd1;\n        end\n        if (output_fire) begin\n\n            // Formatter history advances only after observing the\n            // corresponding operation transfer: arm, start, finish.\n            case (egress_state)\n                ARM: begin\n                    if (out_step == ARM)\n                        egress_state <= START;\n                end\n                START: begin\n                    if (out_step == START)\n                        egress_state <= FINISH;\n                end\n                FINISH: begin\n                    if (out_step == FINISH)\n                        egress_state <= ARM;\n                end\n                default: egress_state <= ARM;\n            endcase\n        end\n\n        case ({write_fire, read_fire})\n            2'b10: occupancy <= occupancy + 16'd1;\n            2'b01: occupancy <= occupancy - 16'd1;\n            default: begin end\n        endcase\n    end\n\n    // A later report step requires the corresponding earlier history.\n    // START requires an observed ARM; FINISH requires ARM then START.\n    always @(posedge clk)\n        if (out_valid && (out_step != ARM))\n            assert (((out_step == START) && (egress_state == START)) ||\n                    ((out_step == FINISH) && (egress_state == FINISH)));\nendmodule\n",
+  "property": [
+   "((out_step == START) && (egress_state == START)) ||\n                    ((out_step == FINISH) && (egress_state == FINISH))"
+  ],
+  "invariants": [
+   "occupancy <= DEPTH_COUNT",
+   "wr_ptr < PTR_SPAN",
+   "rd_ptr < PTR_SPAN",
+   "(ingress_state == ARM) || (ingress_state == START) || (ingress_state == FINISH)",
+   "(egress_state == ARM) || (egress_state == START) || (egress_state == FINISH)",
+   "occupancy == ((wr_ptr >= rd_ptr) ? (wr_ptr - rd_ptr) : ((PTR_SPAN - rd_ptr) + wr_ptr))",
+   "(wr_ptr % 16'd3) == {14'd0, ingress_state}",
+   "((occupancy + prefetch_level + {14'd0, egress_state}) % 16'd3) == {14'd0, ingress_state}",
+   "prefetch_level <= PREFETCH_DEPTH",
+   "prefetch_wr_idx == ((prefetch_rd_idx + prefetch_level) % PREFETCH_DEPTH)",
+   "prefetch_tags[2*0 +: 2] == ((((0 + PREFETCH_DEPTH - prefetch_rd_idx) % PREFETCH_DEPTH) < prefetch_level) ? (({30'd0, egress_state} + ((0 + PREFETCH_DEPTH - prefetch_rd_idx) % PREFETCH_DEPTH)) % 32'd3) : 32'd3)",
+   "prefetch_tags[2*1 +: 2] == ((((1 + PREFETCH_DEPTH - prefetch_rd_idx) % PREFETCH_DEPTH) < prefetch_level) ? (({30'd0, egress_state} + ((1 + PREFETCH_DEPTH - prefetch_rd_idx) % PREFETCH_DEPTH)) % 32'd3) : 32'd3)",
+   "prefetch_tags[2*2 +: 2] == ((((2 + PREFETCH_DEPTH - prefetch_rd_idx) % PREFETCH_DEPTH) < prefetch_level) ? (({30'd0, egress_state} + ((2 + PREFETCH_DEPTH - prefetch_rd_idx) % PREFETCH_DEPTH)) % 32'd3) : 32'd3)",
+   "prefetch_tags[2*3 +: 2] == ((((3 + PREFETCH_DEPTH - prefetch_rd_idx) % PREFETCH_DEPTH) < prefetch_level) ? (({30'd0, egress_state} + ((3 + PREFETCH_DEPTH - prefetch_rd_idx) % PREFETCH_DEPTH)) % 32'd3) : 32'd3)",
+   "prefetch_tags[2*4 +: 2] == ((((4 + PREFETCH_DEPTH - prefetch_rd_idx) % PREFETCH_DEPTH) < prefetch_level) ? (({30'd0, egress_state} + ((4 + PREFETCH_DEPTH - prefetch_rd_idx) % PREFETCH_DEPTH)) % 32'd3) : 32'd3)",
+   "prefetch_tags[2*5 +: 2] == ((((5 + PREFETCH_DEPTH - prefetch_rd_idx) % PREFETCH_DEPTH) < prefetch_level) ? (({30'd0, egress_state} + ((5 + PREFETCH_DEPTH - prefetch_rd_idx) % PREFETCH_DEPTH)) % 32'd3) : 32'd3)",
+   "prefetch_tags[2*6 +: 2] == ((((6 + PREFETCH_DEPTH - prefetch_rd_idx) % PREFETCH_DEPTH) < prefetch_level) ? (({30'd0, egress_state} + ((6 + PREFETCH_DEPTH - prefetch_rd_idx) % PREFETCH_DEPTH)) % 32'd3) : 32'd3)",
+   "prefetch_tags[2*7 +: 2] == ((((7 + PREFETCH_DEPTH - prefetch_rd_idx) % PREFETCH_DEPTH) < prefetch_level) ? (({30'd0, egress_state} + ((7 + PREFETCH_DEPTH - prefetch_rd_idx) % PREFETCH_DEPTH)) % 32'd3) : 32'd3)"
+  ],
+  "metrics": {
+   "state_bits": 590,
+   "coi_ratio": 0.096,
+   "pdr_wall_s": null,
+   "engine_alone": "not_tried",
+   "without_main_s": 301.505844991,
+   "clause_count": 18,
+   "invariant_templates": [
+    "id <= id",
+    "id < id",
+    "id < id",
+    "( id == id ) || ( id == id ) || ( id == id )",
+    "( id == id ) || ( id == id ) || ( id == id )",
+    "id == ( ( id >= id ) ? ( id - id ) : ( ( id - id ) + id ) )",
+    "( id % N ) == id",
+    "( ( id + id + id ) % N ) == id",
+    "id <= id",
+    "id == ( ( id + id ) % id )",
+    "id [ N * N + : N ] == ( ( ( ( N + id - id ) % id ) < id ) ? ( ( id + ( ( N + id - id ) % id ) ) % N ) : N )",
+    "id [ N * N + : N ] == ( ( ( ( N + id - id ) % id ) < id ) ? ( ( id + ( ( N + id - id ) % id ) ) % N ) : N )",
+    "id [ N * N + : N ] == ( ( ( ( N + id - id ) % id ) < id ) ? ( ( id + ( ( N + id - id ) % id ) ) % N ) : N )",
+    "id [ N * N + : N ] == ( ( ( ( N + id - id ) % id ) < id ) ? ( ( id + ( ( N + id - id ) % id ) ) % N ) : N )",
+    "id [ N * N + : N ] == ( ( ( ( N + id - id ) % id ) < id ) ? ( ( id + ( ( N + id - id ) % id ) ) % N ) : N )",
+    "id [ N * N + : N ] == ( ( ( ( N + id - id ) % id ) < id ) ? ( ( id + ( ( N + id - id ) % id ) ) % N ) : N )",
+    "id [ N * N + : N ] == ( ( ( ( N + id - id ) % id ) < id ) ? ( ( id + ( ( N + id - id ) % id ) ) % N ) : N )",
+    "id [ N * N + : N ] == ( ( ( ( N + id - id ) % id ) < id ) ? ( ( id + ( ( N + id - id ) % id ) ) % N ) : N )"
+   ]
+  },
+  "invariants_compact": [
+   "occupancy <= DEPTH_COUNT",
+   "wr_ptr < PTR_SPAN",
+   "rd_ptr < PTR_SPAN",
+   "(ingress_state == ARM) || (ingress_state == START) || (ingress_state == FINISH)",
+   "(egress_state == ARM) || (egress_state == START) || (egress_state == FINISH)",
+   "occupancy == ((wr_ptr >= rd_ptr) ? (wr_ptr - rd_ptr) : ((PTR_SPAN - rd_ptr) + wr_ptr))",
+   "(wr_ptr % 16'd3) == {14'd0, ingress_state}",
+   "((occupancy + prefetch_level + {14'd0, egress_state}) % 16'd3) == {14'd0, ingress_state}",
+   "prefetch_level <= PREFETCH_DEPTH",
+   "prefetch_wr_idx == ((prefetch_rd_idx + prefetch_level) % PREFETCH_DEPTH)",
+   "forall k in 0..7: prefetch_tags[2*k +: 2] == ((((k + PREFETCH_DEPTH - prefetch_rd_idx) % PREFETCH_DEPTH) < prefetch_level) ? (({30'd0, egress_state} + ((k + PREFETCH_DEPTH - prefetch_rd_idx) % PREFETCH_DEPTH)) % 32'd3) : 32'd3)"
+  ]
+ },
+ "record": {
+  "extension_id": "2027-01-01_16h26m23s_t006",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "k": 1,
+  "parent_id": "2027-01-01_run6_d0_015",
+  "parent2_id": null,
+  "batch_task": 6,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "320d7cb037c3",
+  "usage": {
+   "input": 6333,
+   "output": 14077
+  },
+  "new_state": "Add an eight-entry output-prefetch submodule containing DATA_WIDTH-bit payload slots, two-bit step tags, three-bit read/write indexes, and a four-bit occupancy counter. The reserved tag 2'b11 marks an unused slot and supplies head validity. Its ready signal gates the existing read_fire, rd_ptr advancement, and backing occupancy decrement. Its head supplies out_valid, out_step, and out_word; egress_state now advances on external delivery rather than prefetch acceptance. The counter is observable as prefetch_level, and the indexes and flattened tags are exported to top-level wires for facts.",
+  "coupling": "The core occupancy plus prefetch occupancy must bridge ingress_state to egress_state modulo three, and the occupied prefetch slots must contain that same ordered phase sequence beginning at egress_state.",
+  "induction_gap": "Set wr_ptr = rd_ptr = occupancy = 0, ingress_state = egress_state = ARM, prefetch_rd_idx = 0, prefetch_wr_idx = 2, and prefetch_level = 2. Let slot 0 contain ARM, slot 1 contain FINISH, and every other tag be 2'b11; payloads can be zero. Every parent invariant holds. With in_valid = 0 and out_ready = 0, this unreachable state remains unchanged indefinitely and the assertion is vacuous because the head is ARM. Assert out_ready for one transfer: ARM retires and egress_state becomes START, but the next visible step is FINISH. The existing assertion then fails in the following cycle.",
+  "why_parent_insufficient": "All eight parent clauses accept the stated counterexample: they constrain the backing cursors, backing occupancy, and formatter phases, but neither prefetch contents nor prefetch ordering. Previously out_step came directly from rd_ptr; it now comes from a stored tag. The old final phase equation also ceases to hold generally because it omits operations already transferred into prefetch storage.",
+  "patch": "+ module report_prefetch_queue #(\n+     parameter integer DEPTH = 32'd8,\n+     parameter integer DATA_WIDTH = 32'd16,\n+     parameter integer INDEX_WIDTH = $clog2(DEPTH),\n+     parameter integer COUNT_WIDTH = $clog2(DEPTH + 32'd1)\n+ ) (\n+     input wire clk,\n+     input wire in_valid,\n+     output wire in_ready,\n+     input wire [1:0] in_step,\n+     input wire [DATA_WIDTH-1:0] in_word,\n+     output wire out_valid,\n+     input wire out_ready,\n+     output wire [1:0] out_step,\n+     output wire [DATA_WIDTH-1:0] out_word,\n+     output reg [INDEX_WIDTH-1:0] rd_idx,\n+     output reg [INDEX_WIDTH-1:0] wr_idx,\n+     output reg [COUNT_WIDTH-1:0] count,\n+     output reg [2*DEPTH-1:0] slot_steps\n+ );\n+     localparam [INDEX_WIDTH-1:0] LAST = DEPTH - 32'd1;\n+     localparam [COUNT_WIDTH-1:0] CAPACITY = DEPTH;\n+     reg [DATA_WIDTH-1:0] payload [0:DEPTH-1];\n+     reg [1:0] steps [0:DEPTH-1];\n+     wire push = in_valid && in_ready;\n+     wire pop = out_valid && out_ready;\n+     initial begin\n+         rd_idx = {INDEX_WIDTH{1'b0}};\n+         wr_idx = {INDEX_WIDTH{1'b0}};\n+         count = {COUNT_WIDTH{1'b0}};\n+         for (integer k = 32'd0; k < DEPTH; k = k + 32'd1) begin\n+             payload[k] = {DATA_WIDTH{1'b0}};\n+             steps[k] = 2'b11;\n+         end\n+     end\n+     // The reserved step marks a free slot and supplies head validity.\n+     assign in_ready = (count < CAPACITY) && (in_step != 2'b11);\n+     assign out_valid = (steps[rd_idx] != 2'b11);\n+     assign out_step = steps[rd_idx];\n+     assign out_word = payload[rd_idx];\n+     always @(*) begin\n+         for (integer k = 32'd0; k < DEPTH; k = k + 32'd1)\n+             slot_steps[2*k +: 2] = steps[k];\n+     end\n+     always @(posedge clk) begin\n+         if (push) begin\n+             payload[wr_idx] <= in_word;\n+             steps[wr_idx] <= in_step;\n+             wr_idx <= (wr_idx == LAST) ? {INDEX_WIDTH{1'b0}} :\n+                                         wr_idx + 1'b1;\n+         end\n+         if (pop) begin\n+             steps[rd_idx] <= 2'b11;\n+             rd_idx <= (rd_idx == LAST) ? {INDEX_WIDTH{1'b0}} :\n+                                         rd_idx + 1'b1;\n+         end\n+         case ({push, pop})\n+             2'b10: count <= count + 1'b1;\n+             2'b01: count <= count - 1'b1;\n+             default: begin end\n+         endcase\n+     end\n+ endmodule\n@@ module report_chain_fifo #( @@\n=     parameter integer DEPTH = 32'd24,\n-     parameter integer DATA_WIDTH = 32'd16\n+     parameter integer DATA_WIDTH = 32'd16,\n+     parameter integer PREFETCH_DEPTH = 32'd8\n@@     output wire                  full, @@\n-     output wire                  empty\n+     output wire                  empty,\n+     output wire [$clog2(PREFETCH_DEPTH + 32'd1)-1:0] prefetch_level\n@@     state_t egress_state; @@\n+     wire prefetch_ready;\n+     wire [$clog2(PREFETCH_DEPTH)-1:0] prefetch_rd_idx, prefetch_wr_idx;\n+     wire [2*PREFETCH_DEPTH-1:0] prefetch_tags;\n@@     assign full = (occupancy == DEPTH_COUNT); @@\n-     assign empty = (occupancy == 16'd0);\n+     assign empty = (occupancy == 16'd0) && (prefetch_level == 0);\n@@     assign in_ready = !full && (in_step == ingress_state); @@\n-     assign out_valid = !empty;\n-     assign out_word = words[rd_ptr % DEPTH_COUNT];\n-     assign out_step =\n+     wire [1:0] fetch_step =\n=         ((rd_ptr % 16'd3) == {14'd0, ARM}) ? ARM :\n=         ((rd_ptr % 16'd3) == {14'd0, START}) ? START : FINISH;\n+     report_prefetch_queue #(.DEPTH(PREFETCH_DEPTH),\n+                             .DATA_WIDTH(DATA_WIDTH)) prefetch (\n+         .clk(clk), .in_valid(occupancy != 16'd0),\n+         .in_ready(prefetch_ready), .in_step(fetch_step),\n+         .in_word(words[rd_ptr % DEPTH_COUNT]),\n+         .out_valid(out_valid), .out_ready(out_ready),\n+         .out_step(out_step), .out_word(out_word),\n+         .rd_idx(prefetch_rd_idx), .wr_idx(prefetch_wr_idx),\n+         .count(prefetch_level), .slot_steps(prefetch_tags)\n+     );\n@@     wire write_fire = in_valid && in_ready; @@\n-     wire read_fire = out_valid && out_ready;\n+     wire read_fire = (occupancy != 16'd0) && prefetch_ready;\n+     wire output_fire = out_valid && out_ready;\n@@         if (read_fire) begin @@\n=             rd_ptr <= (rd_ptr == PTR_LAST) ? 16'd0 :\n=                                                      rd_ptr + 16'd1;\n+         end\n+         if (output_fire) begin",
+  "dispositions": [
+   {
+    "reason": "The backing FIFO retains its original capacity.",
+    "status": "kept",
+    "clause": "occupancy <= DEPTH_COUNT",
+    "replaced_by": []
+   },
+   {
+    "reason": "The backing FIFO write cursor retains its original wrapping rule.",
+    "status": "kept",
+    "clause": "wr_ptr < PTR_SPAN",
+    "replaced_by": []
+   },
+   {
+    "reason": "Prefetch acceptance changes when the read cursor advances, not its wrapping rule.",
+    "status": "kept",
+    "clause": "rd_ptr < PTR_SPAN",
+    "replaced_by": []
+   },
+   {
+    "reason": "Ingress phase transitions are unchanged.",
+    "status": "kept",
+    "clause": "(ingress_state == ARM) || (ingress_state == START) || (ingress_state == FINISH)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Egress retains the same three formatter states.",
+    "status": "kept",
+    "clause": "(egress_state == ARM) || (egress_state == START) || (egress_state == FINISH)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Core occupancy still counts writes minus transfers out of the backing FIFO.",
+    "status": "kept",
+    "clause": "occupancy == ((wr_ptr >= rd_ptr) ? (wr_ptr - rd_ptr) : ((PTR_SPAN - rd_ptr) + wr_ptr))",
+    "replaced_by": []
+   },
+   {
+    "reason": "External acceptance still advances the write cursor and ingress phase together.",
+    "status": "kept",
+    "clause": "(wr_ptr % 16'd3) == {14'd0, ingress_state}",
+    "replaced_by": []
+   },
+   {
+    "reason": "Operations prefetched out of the backing FIFO remain outstanding until their external transfers.",
+    "status": "superseded",
+    "clause": "((occupancy + {14'd0, egress_state}) % 16'd3) == {14'd0, ingress_state}",
+    "replaced_by": [
+     "((occupancy + prefetch_level + {14'd0, egress_state}) % 16'd3) == {14'd0, ingress_state}"
+    ]
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "out_valid && out_ready",
+    "held": "occupancy + prefetch_level",
+    "inputs": [
+     {
+      "offer": "in_valid",
+      "ready": "in_ready"
+     }
+    ],
+    "flush": "",
+    "name": "reports through backing FIFO and output prefetch"
+   }
+  ],
+  "invariants": [
+   "occupancy <= DEPTH_COUNT",
+   "wr_ptr < PTR_SPAN",
+   "rd_ptr < PTR_SPAN",
+   "(ingress_state == ARM) || (ingress_state == START) || (ingress_state == FINISH)",
+   "(egress_state == ARM) || (egress_state == START) || (egress_state == FINISH)",
+   "occupancy == ((wr_ptr >= rd_ptr) ? (wr_ptr - rd_ptr) : ((PTR_SPAN - rd_ptr) + wr_ptr))",
+   "(wr_ptr % 16'd3) == {14'd0, ingress_state}",
+   "((occupancy + prefetch_level + {14'd0, egress_state}) % 16'd3) == {14'd0, ingress_state}",
+   "prefetch_level <= PREFETCH_DEPTH",
+   "prefetch_wr_idx == ((prefetch_rd_idx + prefetch_level) % PREFETCH_DEPTH)",
+   "prefetch_tags[2*0 +: 2] == ((((0 + PREFETCH_DEPTH - prefetch_rd_idx) % PREFETCH_DEPTH) < prefetch_level) ? (({30'd0, egress_state} + ((0 + PREFETCH_DEPTH - prefetch_rd_idx) % PREFETCH_DEPTH)) % 32'd3) : 32'd3)",
+   "prefetch_tags[2*1 +: 2] == ((((1 + PREFETCH_DEPTH - prefetch_rd_idx) % PREFETCH_DEPTH) < prefetch_level) ? (({30'd0, egress_state} + ((1 + PREFETCH_DEPTH - prefetch_rd_idx) % PREFETCH_DEPTH)) % 32'd3) : 32'd3)",
+   "prefetch_tags[2*2 +: 2] == ((((2 + PREFETCH_DEPTH - prefetch_rd_idx) % PREFETCH_DEPTH) < prefetch_level) ? (({30'd0, egress_state} + ((2 + PREFETCH_DEPTH - prefetch_rd_idx) % PREFETCH_DEPTH)) % 32'd3) : 32'd3)",
+   "prefetch_tags[2*3 +: 2] == ((((3 + PREFETCH_DEPTH - prefetch_rd_idx) % PREFETCH_DEPTH) < prefetch_level) ? (({30'd0, egress_state} + ((3 + PREFETCH_DEPTH - prefetch_rd_idx) % PREFETCH_DEPTH)) % 32'd3) : 32'd3)",
+   "prefetch_tags[2*4 +: 2] == ((((4 + PREFETCH_DEPTH - prefetch_rd_idx) % PREFETCH_DEPTH) < prefetch_level) ? (({30'd0, egress_state} + ((4 + PREFETCH_DEPTH - prefetch_rd_idx) % PREFETCH_DEPTH)) % 32'd3) : 32'd3)",
+   "prefetch_tags[2*5 +: 2] == ((((5 + PREFETCH_DEPTH - prefetch_rd_idx) % PREFETCH_DEPTH) < prefetch_level) ? (({30'd0, egress_state} + ((5 + PREFETCH_DEPTH - prefetch_rd_idx) % PREFETCH_DEPTH)) % 32'd3) : 32'd3)",
+   "prefetch_tags[2*6 +: 2] == ((((6 + PREFETCH_DEPTH - prefetch_rd_idx) % PREFETCH_DEPTH) < prefetch_level) ? (({30'd0, egress_state} + ((6 + PREFETCH_DEPTH - prefetch_rd_idx) % PREFETCH_DEPTH)) % 32'd3) : 32'd3)",
+   "prefetch_tags[2*7 +: 2] == ((((7 + PREFETCH_DEPTH - prefetch_rd_idx) % PREFETCH_DEPTH) < prefetch_level) ? (({30'd0, egress_state} + ((7 + PREFETCH_DEPTH - prefetch_rd_idx) % PREFETCH_DEPTH)) % 32'd3) : 32'd3)"
+  ],
+  "invariants_compact": [
+   "occupancy <= DEPTH_COUNT",
+   "wr_ptr < PTR_SPAN",
+   "rd_ptr < PTR_SPAN",
+   "(ingress_state == ARM) || (ingress_state == START) || (ingress_state == FINISH)",
+   "(egress_state == ARM) || (egress_state == START) || (egress_state == FINISH)",
+   "occupancy == ((wr_ptr >= rd_ptr) ? (wr_ptr - rd_ptr) : ((PTR_SPAN - rd_ptr) + wr_ptr))",
+   "(wr_ptr % 16'd3) == {14'd0, ingress_state}",
+   "((occupancy + prefetch_level + {14'd0, egress_state}) % 16'd3) == {14'd0, ingress_state}",
+   "prefetch_level <= PREFETCH_DEPTH",
+   "prefetch_wr_idx == ((prefetch_rd_idx + prefetch_level) % PREFETCH_DEPTH)",
+   "forall k in 0..7: prefetch_tags[2*k +: 2] == ((((k + PREFETCH_DEPTH - prefetch_rd_idx) % PREFETCH_DEPTH) < prefetch_level) ? (({30'd0, egress_state} + ((k + PREFETCH_DEPTH - prefetch_rd_idx) % PREFETCH_DEPTH)) % 32'd3) : 32'd3)"
+  ],
+  "child_verilog": "module report_prefetch_queue #(\n    parameter integer DEPTH = 32'd8,\n    parameter integer DATA_WIDTH = 32'd16,\n    parameter integer INDEX_WIDTH = $clog2(DEPTH),\n    parameter integer COUNT_WIDTH = $clog2(DEPTH + 32'd1)\n) (\n    input wire clk,\n    input wire in_valid,\n    output wire in_ready,\n    input wire [1:0] in_step,\n    input wire [DATA_WIDTH-1:0] in_word,\n    output wire out_valid,\n    input wire out_ready,\n    output wire [1:0] out_step,\n    output wire [DATA_WIDTH-1:0] out_word,\n    output reg [INDEX_WIDTH-1:0] rd_idx,\n    output reg [INDEX_WIDTH-1:0] wr_idx,\n    output reg [COUNT_WIDTH-1:0] count,\n    output reg [2*DEPTH-1:0] slot_steps\n);\n    localparam [INDEX_WIDTH-1:0] LAST = DEPTH - 32'd1;\n    localparam [COUNT_WIDTH-1:0] CAPACITY = DEPTH;\n    reg [DATA_WIDTH-1:0] payload [0:DEPTH-1];\n    reg [1:0] steps [0:DEPTH-1];\n    wire push = in_valid && in_ready;\n    wire pop = out_valid && out_ready;\n    initial begin\n        rd_idx = {INDEX_WIDTH{1'b0}};\n        wr_idx = {INDEX_WIDTH{1'b0}};\n        count = {COUNT_WIDTH{1'b0}};\n        for (integer k = 32'd0; k < DEPTH; k = k + 32'd1) begin\n            payload[k] = {DATA_WIDTH{1'b0}};\n            steps[k] = 2'b11;\n        end\n    end\n    // The reserved step marks a free slot and supplies head validity.\n    assign in_ready = (count < CAPACITY) && (in_step != 2'b11);\n    assign out_valid = (steps[rd_idx] != 2'b11);\n    assign out_step = steps[rd_idx];\n    assign out_word = payload[rd_idx];\n    always @(*) begin\n        for (integer k = 32'd0; k < DEPTH; k = k + 32'd1)\n            slot_steps[2*k +: 2] = steps[k];\n    end\n    always @(posedge clk) begin\n        if (push) begin\n            payload[wr_idx] <= in_word;\n            steps[wr_idx] <= in_step;\n            wr_idx <= (wr_idx == LAST) ? {INDEX_WIDTH{1'b0}} :\n                                        wr_idx + 1'b1;\n        end\n        if (pop) begin\n            steps[rd_idx] <= 2'b11;\n            rd_idx <= (rd_idx == LAST) ? {INDEX_WIDTH{1'b0}} :\n                                        rd_idx + 1'b1;\n        end\n        case ({push, pop})\n            2'b10: count <= count + 1'b1;\n            2'b01: count <= count - 1'b1;\n            default: begin end\n        endcase\n    end\nendmodule\nmodule report_chain_fifo #(\n    parameter integer DEPTH = 32'd24,\n    parameter integer DATA_WIDTH = 32'd16,\n    parameter integer PREFETCH_DEPTH = 32'd8\n) (\n    input  wire                  clk,\n    input  wire                  in_valid,\n    output wire                  in_ready,\n    input  wire [1:0]            in_step,\n    input  wire [DATA_WIDTH-1:0] in_word,\n    output wire                  out_valid,\n    input  wire                  out_ready,\n    output wire [1:0]            out_step,\n    output wire [DATA_WIDTH-1:0] out_word,\n    output wire                  out_indent,\n    output wire                  full,\n    output wire                  empty,\n    output wire [$clog2(PREFETCH_DEPTH + 32'd1)-1:0] prefetch_level\n);\n    typedef enum logic [1:0] {\n        ARM    = 2'b00,\n        START  = 2'b01,\n        FINISH = 2'b10\n    } state_t;\n\n    // Supported depths satisfy 1 <= DEPTH and 3*DEPTH <= 65535.\n    // Extended cursors wrap at a multiple of both DEPTH and three.\n    // Thus their low logical phase also encodes each queued operation;\n    // only the payload needs storage.\n    localparam integer CURSOR_QUANTUM = 32'd3 * DEPTH;\n    localparam integer PTR_SPAN_INT =\n        (32'd65535 / CURSOR_QUANTUM) * CURSOR_QUANTUM;\n    localparam [15:0] PTR_SPAN = PTR_SPAN_INT;\n    localparam [15:0] PTR_LAST = PTR_SPAN - 16'd1;\n    localparam [15:0] DEPTH_COUNT = DEPTH;\n\n    logic [15:0] wr_ptr;\n    logic [15:0] rd_ptr;\n    logic [15:0] occupancy;\n    logic [DATA_WIDTH-1:0] words [0:DEPTH-1];\n    state_t ingress_state;\n    state_t egress_state;\n    wire prefetch_ready;\n    wire [$clog2(PREFETCH_DEPTH)-1:0] prefetch_rd_idx, prefetch_wr_idx;\n    wire [2*PREFETCH_DEPTH-1:0] prefetch_tags;\n\n    initial begin\n        wr_ptr = 16'd0;\n        rd_ptr = 16'd0;\n        occupancy = 16'd0;\n        ingress_state = ARM;\n        egress_state = ARM;\n        for (integer k = 32'd0; k < DEPTH; k = k + 32'd1)\n            words[k] = {DATA_WIDTH{1'b0}};\n    end\n\n    assign full = (occupancy == DEPTH_COUNT);\n    assign empty = (occupancy == 16'd0) && (prefetch_level == 0);\n\n    // Wrong-phase commands are explicitly refused, not discarded.\n    assign in_ready = !full && (in_step == ingress_state);\n    wire [1:0] fetch_step =\n        ((rd_ptr % 16'd3) == {14'd0, ARM}) ? ARM :\n        ((rd_ptr % 16'd3) == {14'd0, START}) ? START : FINISH;\n    report_prefetch_queue #(.DEPTH(PREFETCH_DEPTH),\n                            .DATA_WIDTH(DATA_WIDTH)) prefetch (\n        .clk(clk), .in_valid(occupancy != 16'd0),\n        .in_ready(prefetch_ready), .in_step(fetch_step),\n        .in_word(words[rd_ptr % DEPTH_COUNT]),\n        .out_valid(out_valid), .out_ready(out_ready),\n        .out_step(out_step), .out_word(out_word),\n        .rd_idx(prefetch_rd_idx), .wr_idx(prefetch_wr_idx),\n        .count(prefetch_level), .slot_steps(prefetch_tags)\n    );\n\n    // START payloads are indented inside the armed report section.\n    assign out_indent = (egress_state == START);\n\n    wire write_fire = in_valid && in_ready;\n    wire read_fire = (occupancy != 16'd0) && prefetch_ready;\n    wire output_fire = out_valid && out_ready;\n\n    always @(posedge clk) begin\n        if (write_fire) begin\n            words[wr_ptr % DEPTH_COUNT] <= in_word;\n            wr_ptr <= (wr_ptr == PTR_LAST) ? 16'd0 :\n                                                     wr_ptr + 16'd1;\n            case (ingress_state)\n                ARM:    ingress_state <= START;\n                START:  ingress_state <= FINISH;\n                FINISH: ingress_state <= ARM;\n                default: ingress_state <= ARM;\n            endcase\n        end\n\n        if (read_fire) begin\n            rd_ptr <= (rd_ptr == PTR_LAST) ? 16'd0 :\n                                                     rd_ptr + 16'd1;\n        end\n        if (output_fire) begin\n\n            // Formatter history advances only after observing the\n            // corresponding operation transfer: arm, start, finish.\n            case (egress_state)\n                ARM: begin\n                    if (out_step == ARM)\n                        egress_state <= START;\n                end\n                START: begin\n                    if (out_step == START)\n                        egress_state <= FINISH;\n                end\n                FINISH: begin\n                    if (out_step == FINISH)\n                        egress_state <= ARM;\n                end\n                default: egress_state <= ARM;\n            endcase\n        end\n\n        case ({write_fire, read_fire})\n            2'b10: occupancy <= occupancy + 16'd1;\n            2'b01: occupancy <= occupancy - 16'd1;\n            default: begin end\n        endcase\n    end\n\n    // A later report step requires the corresponding earlier history.\n    // START requires an observed ARM; FINISH requires ARM then START.\n    always @(posedge clk)\n        if (out_valid && (out_step != ARM))\n            assert (((out_step == START) && (egress_state == START)) ||\n                    ((out_step == FINISH) && (egress_state == FINISH)));\nendmodule\n",
+  "new_inputs": [],
+  "parent_state_bits": 436,
+  "child_state_bits": 590,
+  "state_grew": true,
+  "new_identifiers": [
+   "CAPACITY",
+   "COUNT_WIDTH",
+   "INDEX_WIDTH",
+   "LAST",
+   "PREFETCH_DEPTH",
+   "clog2",
+   "count",
+   "fetch_step",
+   "output_fire",
+   "payload",
+   "pop",
+   "prefetch",
+   "prefetch_level",
+   "prefetch_rd_idx",
+   "prefetch_ready",
+   "prefetch_tags",
+   "prefetch_wr_idx",
+   "push",
+   "rd_idx",
+   "report_prefetch_queue",
+   "slot_steps",
+   "steps",
+   "wr_idx"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2027-01-01_16h26m23s_t006_d0_015_f33aeb",
+  "nothing_lost": {
+   "result": "unfinished",
+   "depth": 48,
+   "seconds": 121.2,
+   "reset": null,
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": 27,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h26m23s_t006_d0_015_f33aeb/nothing_lost/nothing_lost_bmc_b6091268/job"
+  },
+  "freeze_check": {
+   "result": "moves",
+   "moved": 0,
+   "still": 0,
+   "last_move": 6,
+   "quiet": {
+    "bursts": [
+     1,
+     2,
+     4
+    ],
+    "stuck": false
+   },
+   "channels": [
+    {
+     "name": "in",
+     "valid": "in_valid",
+     "ready": "in_ready",
+     "side": "in"
+    },
+    {
+     "name": "out",
+     "valid": "out_valid",
+     "ready": "out_ready",
+     "side": "out"
+    }
+   ]
+  },
+  "grade_wall_s": 367.25,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 64.96964891100004,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h26m23s_t006_d0_015_f33aeb/with/report_chain_fifo_prove_e7ea3dec/job",
+      "log_excerpt": "SBY 16:37:32 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY 16:37:32 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY 16:37:32 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 8..\nSBY 16:37:33 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 8..\nSBY 16:37:34 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 9..\nSBY 16:37:34 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 9..\nSBY 16:37:36 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 10..\nSBY 16:37:36 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 10..\nSBY 16:37:40 [job] engine_0.basecase: ##   0:00:08  Checking assumptions in step 11..\nSBY 16:37:40 [job] engine_0.basecase: ##   0:00:08  Checking assertions in step 11..\nSBY 16:37:41 [job] engine_0.induction: ##   0:00:09  Temporal induction successful.\nSBY 16:37:41 [job] engine_0.induction: ##   0:00:09  Status: passed\nSBY 16:37:41 [job] engine_0.induction: finished (returncode=0)\nSBY 16:37:41 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY 16:37:43 [job] engine_0.basecase: ##   0:00:12  Checking assumptions in step 12..\nSBY 16:37:44 [job] engine_0.basecase: ##   0:00:12  Checking assertions in step 12..\nSBY 16:37:49 [job] engine_0.basecase: ##   0:00:17  Checking assumptions in step 13..\nSBY 16:37:49 [job] engine_0.basecase: ##   0:00:17  Checking assertions in step 13..\nSBY 16:37:54 [job] engine_0.basecase: ##   0:00:22  Checking assumptions in step 14..\nSBY 16:37:54 [job] engine_0.basecase: ##   0:00:23  Checking assertions in step 14..\nSBY 16:38:00 [job] engine_0.basecase: ##   0:00:28  Checking assumptions in step 15..\nSBY 16:38:00 [job] engine_0.basecase: ##   0:00:28  Checking assertions in step 15..\nSBY 16:38:07 [job] engine_0.basecase: ##   0:00:35  Checking assumptions in step 16..\nSBY 16:38:07 [job] engine_0.basecase: ##   0:00:36  Checking assertions in step 16..\nSBY 16:38:13 [job] engine_0.basecase: ##   0:00:42  Checking assumptions in step 17..\nSBY 16:38:14 [job] engine_0.basecase: ##   0:00:43  Checking assertions in step 17..\nSBY 16:38:21 [job] engine_0.basecase: ##   0:00:49  Checking assumptions in step 18..\nSBY 16:38:21 [job] engine_0.basecase: ##   0:00:49  Checking assertions in step 18..\nSBY 16:38:28 [job] engine_0.basecase: ##   0:00:57  Checking assumptions in step 19..\nSBY 16:38:30 [job] engine_0.basecase: ##   0:00:58  Checking assertions in step 19..\nSBY 16:38:35 [job] engine_0.basecase: ##   0:01:04  Status: passed\nSBY 16:38:35 [job] engine_0.basecase: finished (returncode=0)\nSBY 16:38:35 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 16:38:35 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:01:04 (64)\nSBY 16:38:35 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:59 (59)\nSBY 16:38:35 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 16:38:35 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 16:38:35 [job] summary: engine_0 did not produce any traces\nSBY 16:38:35 [job] summary: successful proof by k-induction.\nSBY 16:38:35 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h26m23s_t006_d0_015_f33aeb/with/report_chain_fifo_prove_e7ea3dec/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.6112342430000126,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h26m23s_t006_d0_015_f33aeb/with/report_chain_fifo_cover_6245faad/job",
+      "log_excerpt": "SBY 16:38:36 [job] Copy '/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h26m23s_t006_d0_015_f33aeb/with/report_chain_fifo_cover_6245faad/report_chain_fifo.sv' to '/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h26m23s_t006_d0_015_f33aeb/with/report_chain_fifo_cover_6245faad/job/src/report_chain_fifo.sv'.\nSBY 16:38:36 [job] engine_0: smtbmc yices\nSBY 16:38:36 [job] base: starting process \"cd job/src; yosys -ql ../model/design.log ../model/design.ys\"\nSBY 16:38:36 [job] base: finished (returncode=0)\nSBY 16:38:36 [job] prep: starting process \"cd job/model; yosys -ql design_prep.log design_prep.ys\"\nSBY 16:38:36 [job] prep: finished (returncode=0)\nSBY 16:38:36 [job] smt2: starting process \"cd job/model; yosys -ql design_smt2.log design_smt2.ys\"\nSBY 16:38:36 [job] smt2: finished (returncode=0)\nSBY 16:38:36 [job] engine_0: starting process \"cd job; yosys-smtbmc -s yices --presat --unroll -c --noprogress -t 20  --append 0 --dump-vcd engine_0/trace%.vcd --dump-yw engine_0/trace%.yw --dump-vlogtb engine_0/trace%_tb.v --dump-smtc engine_0/trace%.smtc model/design_smt2.smt2\"\nSBY 16:38:36 [job] engine_0: ##   0:00:00  Solver: yices\nSBY 16:38:36 [job] engine_0: ##   0:00:00  Checking cover reachability in step 0..\nSBY 16:38:36 [job] engine_0: ##   0:00:00  Checking cover reachability in step 1..\nSBY 16:38:36 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 16:38:36 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY 16:38:36 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY 16:38:36 [job] engine_0: ##   0:00:00  Reached cover statement in step 4 at report_chain_fifo: report_chain_fifo.sv:220.5-220.43 (_witness_.check_cover_report_chain_fifo_sv_220_560)\nSBY 16:38:36 [job] engine_0: ##   0:00:00  Reached cover statement in step 4 at report_chain_fifo: report_chain_fifo.sv:221.5-221.72 (_witness_.check_cover_report_chain_fifo_sv_221_563)\nSBY 16:38:36 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace0.vcd\nSBY 16:38:36 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace0_tb.v\nSBY 16:38:36 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace0.smtc\nSBY 16:38:36 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace0.yw\nSBY 16:38:36 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY 16:38:36 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY 16:38:36 [job] engine_0: ##   0:00:00  Reached cover statement in step 5 at report_chain_fifo: report_chain_fifo.sv:222.5-222.74 (_witness_.check_cover_report_chain_fifo_sv_222_568)\nSBY 16:38:36 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY 16:38:36 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY 16:38:36 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY 16:38:36 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY 16:38:36 [job] engine_0: ##   0:00:00  Status: passed\nSBY 16:38:36 [job] engine_0: finished (returncode=0)\nSBY 16:38:36 [job] engine_0: Status returned by engine: pass\nSBY 16:38:36 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 16:38:36 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 16:38:36 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY 16:38:36 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 16:38:36 [job] summary:   reached cover statement report_chain_fifo._witness_.check_cover_report_chain_fifo_sv_220_560 at report_chain_fifo.sv:220.5-220.43 step 4\nSBY 16:38:36 [job] summary:   reached cover statement report_chain_fifo._witness_.check_cover_report_chain_fifo_sv_221_563 at report_chain_fifo.sv:221.5-221.72 step 4\nSBY 16:38:36 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 16:38:36 [job] summary:   reached cover statement report_chain_fifo._witness_.check_cover_report_chain_fifo_sv_222_568 at report_chain_fifo.sv:222.5-222.74 step 5\nSBY 16:38:36 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h26m23s_t006_d0_015_f33aeb/with/report_chain_fifo_cover_6245faad/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h26m23s_t006_d0_015_f33aeb/with/report_chain_fifo_cover_6245faad/job/engine_0/trace1.vcd"
+      ],
+      "reached_covers": [
+       "out_valid && (out_step != ARM)",
+       "out_valid && (out_step == START) && (egress_state == START)",
+       "out_valid && (out_step == FINISH) && (egress_state == FINISH)"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    clk = 1\n    egress_state = 2'h0\n    empty = 1\n    fetch_step = 2'h0\n    full = 0\n    in_ready = 1\n    in_step = 2'h0\n    in_valid = 1\n    in_word = 16'h0000\n    ingress_state = 2'h0\n    occupancy = 16'h0000\n    out_indent = 0\n    out_ready = 0\n    out_step = 2'h3\n    out_valid = 0\n    out_word = 16'h0000\n    output_fire = 0\n    clk = 1\n    count = 4'h0\n    in_ready = 1\n    in_step = 2'h0\n    in_valid = 0\n    in_word = 16'h0000\n    out_ready = 0\n    out_step = 2'h3\n    out_valid = 0\n    out_word = 16'h0000\n    payload<0> = 16'h0000\n    payload<1> = 16'h0000\n    pop = 0\n    push = 0\n    rd_idx = 3'h0\n    slot_steps = 16'hffff\n    steps<0> = 2'h3\n    steps<1> = 2'h3\n    steps<2> = 2'h3\n    steps<3> = 2'h3\n    steps<4> = 2'h3\n    steps<5> = 2'h3\n    steps<6> = 2'h3\n    steps<7> = 2'h3\n    wr_idx = 3'h0\n    prefetch_level = 4'h0\n    prefetch_rd_idx = 3'h0\n    prefetch_ready = 1\n    prefetch_tags = 16'hffff\n    prefetch_wr_idx = 3'h0\n    rd_ptr = 16'h0000\n    read_fire = 0\n    words<00> = 16'h0000\n    words<01> = 16'h0000\n    words<02> = 16'h0000\n    wr_ptr = 16'h0000\n    write_fire = 1\n  At cover reached (step 5):\n    clk = 1\n    egress_state = 2'h1\n    empty = 0\n    fetch_step = 2'h2\n    full = 0\n    in_ready = 0\n    in_step = 2'h0\n    in_valid = 0\n    in_word = 16'h0000\n    ingress_state = 2'h2\n    occupancy = 16'h0000\n    out_indent = 1\n    out_ready = 0\n    out_step = 2'h1\n    out_valid = 1\n    out_word = 16'h0000\n    output_fire = 0\n    clk = 1\n    count = 4'h1\n    in_ready = 1\n    in_step = 2'h2\n    in_valid = 0\n    in_word = 16'h0000\n    out_ready = 0\n    out_step = 2'h1\n    out_valid = 1\n    out_word = 16'h0000\n    payload<0> = 16'h0000\n    payload<1> = 16'h0000\n    pop = 0\n    push = 0\n    rd_idx = 3'h1\n    slot_steps = 16'hfff7\n    steps<0> = 2'h3\n    steps<1> = 2'h1\n    steps<2> = 2'h3\n    steps<3> = 2'h3\n    steps<4> = 2'h3\n    steps<5> = 2'h3\n    steps<6> = 2'h3\n    steps<7> = 2'h3\n    wr_idx = 3'h2\n    prefetch_level = 4'h1\n    prefetch_rd_idx = 3'h1\n    prefetch_ready = 1\n    prefetch_tags = 16'hfff7\n    prefetch_wr_idx = 3'h2\n    rd_ptr = 16'h0002\n    read_fire = 0\n    words<00> = 16'h0000\n    words<01> = 16'h0000\n    words<02> = 16'h0000\n    wr_ptr = 16'h0002\n    write_fire = 0",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h26m23s_t006_d0_015_f33aeb/with/report_chain_fifo_cover_6245faad/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 1,
+    "reason": "prove run hit sby timeout (300s)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 301.505844991,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h26m23s_t006_d0_015_f33aeb/without/report_chain_fifo_prove_50938197/job",
+      "log_excerpt": "SBY 16:38:37 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 5..\nSBY 16:38:37 [job] engine_0.induction: ##   0:00:00  Trying induction in step 8..\nSBY 16:38:37 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 6..\nSBY 16:38:37 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 6..\nSBY 16:38:37 [job] engine_0.induction: ##   0:00:00  Trying induction in step 7..\nSBY 16:38:37 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY 16:38:37 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY 16:38:37 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY 16:38:37 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY 16:38:37 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY 16:38:37 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY 16:38:37 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY 16:38:37 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 16:38:37 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 16:38:37 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 16:38:37 [job] engine_0.induction: ##   0:00:00  Assert failed in report_chain_fifo: report_chain_fifo.sv:195.13-196.72 (_witness_.check_assert_report_chain_fifo_sv_195_297)\nSBY 16:38:37 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 16:38:37 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY 16:38:37 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY 16:38:37 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 16:38:37 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 16:38:37 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 16:38:37 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY 16:38:37 [job] engine_0.induction: finished (returncode=1)\nSBY 16:38:37 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 16:38:38 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 9..\nSBY 16:38:38 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 9..\nSBY 16:38:44 [job] engine_0.basecase: ##   0:00:07  Checking assumptions in step 10..\nSBY 16:38:44 [job] engine_0.basecase: ##   0:00:07  Checking assertions in step 10..\nSBY 16:39:24 [job] engine_0.basecase: ##   0:00:47  Checking assumptions in step 11..\nSBY 16:39:24 [job] engine_0.basecase: ##   0:00:47  Checking assertions in step 11..\nSBY 16:40:24 [job] engine_0.basecase: ##   0:01:47  waiting for solver (1 minute)\nSBY 16:43:38 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY 16:43:38 [job] engine_0.basecase: terminating process\nSBY 16:43:38 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY 16:43:38 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 16:43:38 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 16:43:38 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 16:43:38 [job] summary:   failed assertion report_chain_fifo._witness_.check_assert_report_chain_fifo_sv_195_297 at report_chain_fifo.sv:195.13-196.72\nSBY 16:43:38 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h26m23s_t006_d0_015_f33aeb/without/report_chain_fifo_prove_50938197/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": "sby",
+      "notes": [
+       "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       195
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    clk = 1\n    egress_state = 2'h1\n    empty = 0\n    fetch_step = 2'h1\n    full = 0\n    in_ready = 0\n    in_step = 2'h0\n    in_valid = 0\n    in_word = 16'h0000\n    ingress_state = 2'h2\n    occupancy = 16'h8000\n    out_indent = 1\n    out_ready = 0\n    out_step = 2'h1\n    out_valid = 1\n    out_word = 16'h0000\n    output_fire = 0\n    clk = 1\n    count = 4'h8\n    in_ready = 0\n    in_step = 2'h1\n    in_valid = 1\n    in_word = 16'h0000\n    out_ready = 0\n    out_step = 2'h1\n    out_valid = 1\n    out_word = 16'h0000\n    payload<0> = 16'bxxxxxxxxxxxxxxxx\n    payload<1> = 16'bxxxxxxxxxxxxxxxx\n    payload<2> = 16'bxxxxxxxxxxxxxxxx\n    payload<4> = 16'h0000\n    payload<5> = 16'h0000\n    pop = 0\n    push = 0\n    rd_idx = 3'h4\n    slot_steps = 16'h5543\n    steps<0> = 2'h3\n    steps<1> = 2'h0\n    steps<2> = 2'h0\n    steps<3> = 2'h1\n    steps<4> = 2'h1\n    steps<5> = 2'h1\n    steps<6> = 2'h1\n    steps<7> = 2'h1\n    wr_idx = 3'h0\n    prefetch_level = 4'h8\n    prefetch_rd_idx = 3'h4\n    prefetch_ready = 0\n    prefetch_tags = 16'h5543\n    prefetch_wr_idx = 3'h0\n    rd_ptr = 16'hbff5\n    read_fire = 0\n    words<00> = 16'bxxxxxxxxxxxxxxxx\n    words<0d> = 16'h0000\n    words<0e> = 16'h0000\n    wr_ptr = 16'h0000\n    write_fire = 0\n  At failure (step 21):\n    clk = 1\n    egress_state = 2'h2\n    empty = 0\n    fetch_step = 2'h2\n    full = 0\n    in_ready = 0\n    in_step = 2'h0\n    in_valid = 0\n    in_word = 16'h0000\n    ingress_state = 2'h2\n    occupancy = 16'h7fff\n    out_indent = 0\n    out_ready = 0\n    out_step = 2'h1\n    out_valid = 1\n    out_word = 16'h0000\n    output_fire = 0\n    clk = 1\n    count = 4'h8\n    in_ready = 0\n    in_step = 2'h2\n    in_valid = 1\n    in_word = 16'h0000\n    out_ready = 0\n    out_step = 2'h1\n    out_valid = 1\n    out_word = 16'h0000\n    payload<0> = 16'h0000\n    payload<1> = 16'bxxxxxxxxxxxxxxxx\n    payload<2> = 16'bxxxxxxxxxxxxxxxx\n    payload<4> = 16'h0000\n    payload<5> = 16'h0000\n    pop = 0\n    push = 0\n    rd_idx = 3'h5\n    slot_steps = 16'h5741\n    steps<0> = 2'h1\n    steps<1> = 2'h0\n    steps<2> = 2'h0\n    steps<3> = 2'h1\n    steps<4> = 2'h3\n    steps<5> = 2'h1\n    steps<6> = 2'h1\n    steps<7> = 2'h1\n    wr_idx = 3'h1\n    prefetch_level = 4'h8\n    prefetch_rd_idx = 3'h5\n    prefetch_ready = 0\n    prefetch_tags = 16'h5741\n    prefetch_wr_idx = 3'h1\n    rd_ptr = 16'hbff6\n    read_fire = 0\n    words<00> = 16'bxxxxxxxxxxxxxxxx\n    words<0d> = 16'h0000\n    words<0e> = 16'h0000\n    wr_ptr = 16'h0000\n    write_fire = 0",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_16h26m23s_t006_d0_015_f33aeb/without/report_chain_fifo_prove_50938197/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "new_shapes": [
+   "( ( id + id + id ) % N ) == id",
+   "id == ( ( id + id ) % id )",
+   "id [ N * N + : N ] == ( ( ( ( N + id - id ) % id ) < id ) ? ( ( id + ( ( N + id - id ) % id ) ) % N ) : N )"
+  ],
+  "grew_by": 0.79,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2027-01-01_run6_d1_004",
+  "label": "weak",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 6159,
+   "output": 156
+  },
+  "stop": "ok",
+  "parent_key": "2027-01-01_run6_d0_015",
+  "parent_label": "good",
+  "reason": "The step adds another buffer on the existing FIFO path rather than a distinct hardware function, despite meaningful facts about stored step tags.",
+  "concern": "Backpressure and simultaneous transfers are handled safely: a full prefetch queue refuses writes, and output validity does not depend on receiver readiness.",
+  "stored_data_facts": true,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "a FIFO with separate write and read pointers plus an occupancy counter; full and empty are derived, and occupancy always equals the pointer difference: a FIFO with separate write and read pointers plus an occupancy counter; full and empty are derived, and occupancy always equals the pointer difference"
+ ],
+ "parents": [
+  {
+   "id": "2027-01-01_run6_d0_015",
+   "invariants": [
+    "occupancy <= DEPTH_COUNT",
+    "wr_ptr < PTR_SPAN",
+    "rd_ptr < PTR_SPAN",
+    "(ingress_state == ARM) || (ingress_state == START) || (ingress_state == FINISH)",
+    "(egress_state == ARM) || (egress_state == START) || (egress_state == FINISH)",
+    "occupancy == ((wr_ptr >= rd_ptr) ? (wr_ptr - rd_ptr) : ((PTR_SPAN - rd_ptr) + wr_ptr))",
+    "(wr_ptr % 16'd3) == {14'd0, ingress_state}",
+    "((occupancy + {14'd0, egress_state}) % 16'd3) == {14'd0, ingress_state}"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2027-01-01_run6_d0_015",
+  "verilog": "module report_chain_fifo #(\n    parameter integer DEPTH = 32'd24,\n    parameter integer DATA_WIDTH = 32'd16\n) (\n    input  wire                  clk,\n    input  wire                  in_valid,\n    output wire                  in_ready,\n    input  wire [1:0]            in_step,\n    input  wire [DATA_WIDTH-1:0] in_word,\n    output wire                  out_valid,\n    input  wire                  out_ready,\n    output wire [1:0]            out_step,\n    output wire [DATA_WIDTH-1:0] out_word,\n    output wire                  out_indent,\n    output wire                  full,\n    output wire                  empty\n);\n    typedef enum logic [1:0] {\n        ARM    = 2'b00,\n        START  = 2'b01,\n        FINISH = 2'b10\n    } state_t;\n\n    // Supported depths satisfy 1 <= DEPTH and 3*DEPTH <= 65535.\n    // Extended cursors wrap at a multiple of both DEPTH and three.\n    // Thus their low logical phase also encodes each queued operation;\n    // only the payload needs storage.\n    localparam integer CURSOR_QUANTUM = 32'd3 * DEPTH;\n    localparam integer PTR_SPAN_INT =\n        (32'd65535 / CURSOR_QUANTUM) * CURSOR_QUANTUM;\n    localparam [15:0] PTR_SPAN = PTR_SPAN_INT;\n    localparam [15:0] PTR_LAST = PTR_SPAN - 16'd1;\n    localparam [15:0] DEPTH_COUNT = DEPTH;\n\n    logic [15:0] wr_ptr;\n    logic [15:0] rd_ptr;\n    logic [15:0] occupancy;\n    logic [DATA_WIDTH-1:0] words [0:DEPTH-1];\n    state_t ingress_state;\n    state_t egress_state;\n\n    initial begin\n        wr_ptr = 16'd0;\n        rd_ptr = 16'd0;\n        occupancy = 16'd0;\n        ingress_state = ARM;\n        egress_state = ARM;\n        for (integer k = 32'd0; k < DEPTH; k = k + 32'd1)\n            words[k] = {DATA_WIDTH{1'b0}};\n    end\n\n    assign full = (occupancy == DEPTH_COUNT);\n    assign empty = (occupancy == 16'd0);\n\n    // Wrong-phase commands are explicitly refused, not discarded.\n    assign in_ready = !full && (in_step == ingress_state);\n    assign out_valid = !empty;\n    assign out_word = words[rd_ptr % DEPTH_COUNT];\n    assign out_step =\n        ((rd_ptr % 16'd3) == {14'd0, ARM}) ? ARM :\n        ((rd_ptr % 16'd3) == {14'd0, START}) ? START : FINISH;\n\n    // START payloads are indented inside the armed report section.\n    assign out_indent = (egress_state == START);\n\n    wire write_fire = in_valid && in_ready;\n    wire read_fire = out_valid && out_ready;\n\n    always @(posedge clk) begin\n        if (write_fire) begin\n            words[wr_ptr % DEPTH_COUNT] <= in_word;\n            wr_ptr <= (wr_ptr == PTR_LAST) ? 16'd0 :\n                                                     wr_ptr + 16'd1;\n            case (ingress_state)\n                ARM:    ingress_state <= START;\n                START:  ingress_state <= FINISH;\n                FINISH: ingress_state <= ARM;\n                default: ingress_state <= ARM;\n            endcase\n        end\n\n        if (read_fire) begin\n            rd_ptr <= (rd_ptr == PTR_LAST) ? 16'd0 :\n                                                     rd_ptr + 16'd1;\n\n            // Formatter history advances only after observing the\n            // corresponding operation transfer: arm, start, finish.\n            case (egress_state)\n                ARM: begin\n                    if (out_step == ARM)\n                        egress_state <= START;\n                end\n                START: begin\n                    if (out_step == START)\n                        egress_state <= FINISH;\n                end\n                FINISH: begin\n                    if (out_step == FINISH)\n                        egress_state <= ARM;\n                end\n                default: egress_state <= ARM;\n            endcase\n        end\n\n        case ({write_fire, read_fire})\n            2'b10: occupancy <= occupancy + 16'd1;\n            2'b01: occupancy <= occupancy - 16'd1;\n            default: begin end\n        endcase\n    end\n\n    // A later report step requires the corresponding earlier history.\n    // START requires an observed ARM; FINISH requires ARM then START.\n    always @(posedge clk)\n        if (out_valid && (out_step != ARM))\n            assert (((out_step == START) && (egress_state == START)) ||\n                    ((out_step == FINISH) && (egress_state == FINISH)));\nendmodule\n"
+ },
+ "closest_logic": [
+  {
+   "id": "2027-01-01_run6_d0_015",
+   "verilog": "module report_chain_fifo #(\n    parameter integer DEPTH = 32'd24,\n    parameter integer DATA_WIDTH = 32'd16\n) (\n    input  wire                  clk,\n    input  wire                  in_valid,\n    output wire                  in_ready,\n    input  wire [1:0]            in_step,\n    input  wire [DATA_WIDTH-1:0] in_word,\n    output wire                  out_valid,\n    input  wire                  out_ready,\n    output wire [1:0]            out_step,\n    output wire [DATA_WIDTH-1:0] out_word,\n    output wire                  out_indent,\n    output wire                  full,\n    output wire                  empty\n);\n    typedef enum logic [1:0] {\n        ARM    = 2'b00,\n        START  = 2'b01,\n        FINISH = 2'b10\n    } state_t;\n\n    // Supported depths satisfy 1 <= DEPTH and 3*DEPTH <= 65535.\n    // Extended cursors wrap at a multiple of both DEPTH and three.\n    // Thus their low logical phase also encodes each queued operation;\n    // only the payload needs storage.\n    localparam integer CURSOR_QUANTUM = 32'd3 * DEPTH;\n    localparam integer PTR_SPAN_INT =\n        (32'd65535 / CURSOR_QUANTUM) * CURSOR_QUANTUM;\n    localparam [15:0] PTR_SPAN = PTR_SPAN_INT;\n    localparam [15:0] PTR_LAST = PTR_SPAN - 16'd1;\n    localparam [15:0] DEPTH_COUNT = DEPTH;\n\n    logic [15:0] wr_ptr;\n    logic [15:0] rd_ptr;\n    logic [15:0] occupancy;\n    logic [DATA_WIDTH-1:0] words [0:DEPTH-1];\n    state_t ingress_state;\n    state_t egress_state;\n\n    initial begin\n        wr_ptr = 16'd0;\n        rd_ptr = 16'd0;\n        occupancy = 16'd0;\n        ingress_state = ARM;\n        egress_state = ARM;\n        for (integer k = 32'd0; k < DEPTH; k = k + 32'd1)\n            words[k] = {DATA_WIDTH{1'b0}};\n    end\n\n    assign full = (occupancy == DEPTH_COUNT);\n    assign empty = (occupancy == 16'd0);\n\n    // Wrong-phase commands are explicitly refused, not discarded.\n    assign in_ready = !full && (in_step == ingress_state);\n    assign out_valid = !empty;\n    assign out_word = words[rd_ptr % DEPTH_COUNT];\n    assign out_step =\n        ((rd_ptr % 16'd3) == {14'd0, ARM}) ? ARM :\n        ((rd_ptr % 16'd3) == {14'd0, START}) ? START : FINISH;\n\n    // START payloads are indented inside the armed report section.\n    assign out_indent = (egress_state == START);\n\n    wire write_fire = in_valid && in_ready;\n    wire read_fire = out_valid && out_ready;\n\n    always @(posedge clk) begin\n        if (write_fire) begin\n            words[wr_ptr % DEPTH_COUNT] <= in_word;\n            wr_ptr <= (wr_ptr == PTR_LAST) ? 16'd0 :\n                                                     wr_ptr + 16'd1;\n            case (ingress_state)\n                ARM:    ingress_state <= START;\n                START:  ingress_state <= FINISH;\n                FINISH: ingress_state <= ARM;\n                default: ingress_state <= ARM;\n            endcase\n        end\n\n        if (read_fire) begin\n            rd_ptr <= (rd_ptr == PTR_LAST) ? 16'd0 :\n                                                     rd_ptr + 16'd1;\n\n            // Formatter history advances only after observing the\n            // corresponding operation transfer: arm, start, finish.\n            case (egress_state)\n                ARM: begin\n                    if (out_step == ARM)\n                        egress_state <= START;\n                end\n                START: begin\n                    if (out_step == START)\n                        egress_state <= FINISH;\n                end\n                FINISH: begin\n                    if (out_step == FINISH)\n                        egress_state <= ARM;\n                end\n                default: egress_state <= ARM;\n            endcase\n        end\n\n        case ({write_fire, read_fire})\n            2'b10: occupancy <= occupancy + 16'd1;\n            2'b01: occupancy <= occupancy - 16'd1;\n            default: begin end\n        endcase\n    end\n\n    // A later report step requires the corresponding earlier history.\n    // START requires an observed ARM; FINISH requires ARM then START.\n    always @(posedge clk)\n        if (out_valid && (out_step != ARM))\n            assert (((out_step == START) && (egress_state == START)) ||\n                    ((out_step == FINISH) && (egress_state == FINISH)));\nendmodule\n",
+   "top_module": "report_chain_fifo"
+  }
+ ]
+}

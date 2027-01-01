@@ -1,0 +1,467 @@
+{
+ "row": {
+  "id": "2027-01-01_run6_d2_000",
+  "generation": 2,
+  "parent": "2027-01-01_run6_d1_006",
+  "parent2": null,
+  "source_extension_id": "2027-01-01_17h12m59s_t018",
+  "ext_type": "structural",
+  "move": "PEER",
+  "added": "Add a six-entry FIFO for independently supplied, nonallocating physical-register repair writes. repair_q_tag and repair_q_data supply the existing phys_value write port; repair_head, repair_tail and repair_count select and retain accepted work and control repair_ready.",
+  "content_hash": "064ef85549b89cd191a8376041c3a8065f518c3b53c95b1db6322d54b8f90eb4",
+  "top_module": "unified_prf_deadline",
+  "clock": "clk",
+  "antecedents": [
+   "before_first_retire && outstanding"
+  ],
+  "sanity_covers": [
+   "before_first_retire && outstanding && (countdown == 16'd2)",
+   "before_first_retire && outstanding && ready_bits[dest_tag] && (countdown == 16'd1)",
+   "!before_first_retire && ready_bits[6'd0] && !committed_bits[6'd0] && ready_bits[6'd1] && committed_bits[6'd1]"
+  ],
+  "verilog": "module unified_prf_deadline #(\n    parameter integer ENTRIES = 64,\n    parameter integer TAG_W = $clog2(ENTRIES),\nparameter integer PEER_DEPTH = 7,\nparameter integer REPAIR_DEPTH = 6\n) (\n    input  wire                 clk,\n    input  wire                 ce,\n\n    input  wire                 req_valid,\n    output wire                 req_ready,\n    input  wire [TAG_W-1:0]     req_tag,\n    input  wire [15:0]          req_data,\n    input  wire [15:0]          req_limit,\n    input  wire                 req_retire,\n    input  wire                 peer_valid,\n    output wire                 peer_ready,\n    input  wire [TAG_W-1:0]      peer_tag,\n    input  wire [15:0]           peer_data,\ninput  wire                 repair_valid,\noutput wire                 repair_ready,\ninput  wire [TAG_W-1:0]      repair_tag,\ninput  wire [15:0]           repair_data,\noutput wire                 repair_done,\noutput wire [TAG_W-1:0]      repair_done_tag,\noutput wire [15:0]           repair_done_data,\n\n    output wire                 ack_valid,\n    output wire [TAG_W-1:0]     ack_tag,\n    output wire [15:0]          ack_data,\n    output wire                 ack_retire,\n    output wire                 ack_lane,\n\n    input  wire [TAG_W-1:0]     src0_tag,\n    output wire [15:0]          src0_data,\n    output wire                 src0_ready,\n    output wire                 src0_committed,\n    input  wire [TAG_W-1:0]     src1_tag,\n    output wire [15:0]          src1_data,\n    output wire                 src1_ready,\n    output wire                 src1_committed\n);\n    localparam integer CHANNELS = 2;\n    localparam integer PEER_PTR_W = $clog2(PEER_DEPTH);\n    localparam integer PEER_COUNT_W = $clog2(PEER_DEPTH + 1);\n    localparam integer INFLIGHT_W = $clog2(PEER_DEPTH + 2);\nlocalparam integer WRITE_CHANNELS = 2;\nlocalparam integer REPAIR_PTR_W = $clog2(REPAIR_DEPTH);\nlocalparam integer REPAIR_COUNT_W = $clog2(REPAIR_DEPTH + 1);\n\n    // Power-of-two physical register count. Explicit destination reuse is a\n    // new write command, not an additional queued request for the old value.\n    reg [15:0] phys_value [0:ENTRIES-1];\n    reg [ENTRIES-1:0] ready_bits;\n    reg [ENTRIES-1:0] committed_bits;\n\n    // Completion scoreboard and the independently carried producer tag.\n    reg outstanding;\n    reg [TAG_W-1:0] dest_tag;\n    reg [TAG_W-1:0] producer_tag;\n    reg [15:0] producer_value;\n    reg retire_on_ack;\n\n    // The command directly loads completion_limit. The producer walks toward\n    // that modular cursor position while the watchdog counts down separately.\n    // A zero limit means one enabled service cycle, starting at cursor FFFF.\n    reg [15:0] completion_limit;\n    reg [15:0] producer_cursor;\n    reg [15:0] countdown;\n\n    // Scope ends permanently at the first retiring acknowledgement.\n    reg before_first_retire;\n    reg [TAG_W-1:0] peer_q_tag [0:PEER_DEPTH-1];\n    reg [15:0] peer_q_data [0:PEER_DEPTH-1];\n    reg [PEER_PTR_W-1:0] peer_head, peer_tail;\n    reg [PEER_COUNT_W-1:0] peer_count;\n    reg [INFLIGHT_W-1:0] inflight;\n    reg [$clog2(CHANNELS)-1:0] turn;\n\n// Nonallocating repair writes share the producer's physical write port.\nreg [TAG_W-1:0] repair_q_tag [0:REPAIR_DEPTH-1];\nreg [15:0] repair_q_data [0:REPAIR_DEPTH-1];\nreg [REPAIR_PTR_W-1:0] repair_head, repair_tail;\nreg [REPAIR_COUNT_W-1:0] repair_count;\nreg [REPAIR_DEPTH-1:0] repair_blocked;\nreg [$clog2(WRITE_CHANNELS)-1:0] write_turn;\nwire take_repair, repair_grant, main_port_request;\n\n    wire take_req, take_peer, peer_grant;\nassign req_ready = ce && !outstanding && !peer_grant && !repair_grant;\n    assign take_req = req_valid && req_ready;\n    assign peer_grant = (peer_count != 0) &&\n                        ((turn != 0) || !(outstanding || req_valid));\n    assign peer_ready = ce && (inflight < PEER_DEPTH);\n    assign take_peer = peer_valid && peer_ready;\n\nassign main_port_request = !peer_grant && (outstanding || req_valid);\nassign repair_grant = (repair_count != 0) && !repair_blocked[repair_head] &&\n                      ((write_turn != 0) || !main_port_request);\nassign repair_ready = ce && (repair_count < REPAIR_DEPTH);\nassign take_repair = repair_valid && repair_ready;\nassign repair_done = ce && repair_grant;\nassign repair_done_tag = repair_q_tag[repair_head];\nassign repair_done_data = repair_q_data[repair_head];\n\n    // The completion observation port has an always-ready sink. Each accepted\n    // command produces one acknowledgement; no further request is required.\nassign ack_valid = ce && (peer_grant ||\n                   (!repair_grant && outstanding && ready_bits[dest_tag]));\n    assign ack_tag = peer_grant ? peer_q_tag[peer_head] : dest_tag;\n    assign ack_data = peer_grant ? peer_q_data[peer_head] : phys_value[dest_tag];\n    assign ack_retire = !peer_grant && retire_on_ack;\n    assign ack_lane = peer_grant;\n\n    // Two independent operand-read/wakeup ports share the unified value array.\n    assign src0_data = phys_value[src0_tag];\n    assign src0_ready = ready_bits[src0_tag];\n    assign src0_committed = ready_bits[src0_tag] && committed_bits[src0_tag];\n    assign src1_data = phys_value[src1_tag];\n    assign src1_ready = ready_bits[src1_tag];\n    assign src1_committed = ready_bits[src1_tag] && committed_bits[src1_tag];\n\n    integer init_idx;\ninteger repair_idx;\n    initial begin\n        ready_bits = {ENTRIES{1'b0}};\n        committed_bits = {ENTRIES{1'b0}};\n        outstanding = 1'b0;\n        dest_tag = {TAG_W{1'b0}};\n        producer_tag = {TAG_W{1'b0}};\n        producer_value = 16'd0;\n        retire_on_ack = 1'b0;\n        completion_limit = 16'd0;\n        producer_cursor = 16'd0;\n        countdown = 16'd0;\n        before_first_retire = 1'b1;\n        peer_head = {PEER_PTR_W{1'b0}};\n        peer_tail = {PEER_PTR_W{1'b0}};\n        peer_count = {PEER_COUNT_W{1'b0}};\n        inflight = {INFLIGHT_W{1'b0}};\n        turn = 1'b0;\nrepair_head = {REPAIR_PTR_W{1'b0}};\nrepair_tail = {REPAIR_PTR_W{1'b0}};\nrepair_count = {REPAIR_COUNT_W{1'b0}};\nrepair_blocked = {REPAIR_DEPTH{1'b0}};\nwrite_turn = 1'b0;\n        for (init_idx = 0; init_idx < ENTRIES; init_idx = init_idx + 1)\n            phys_value[init_idx] = 16'd0;\n        for (init_idx = 0; init_idx < PEER_DEPTH; init_idx = init_idx + 1) begin\n            peer_q_tag[init_idx] = {TAG_W{1'b0}};\n            peer_q_data[init_idx] = 16'd0;\n        end\nfor (repair_idx = 0; repair_idx < REPAIR_DEPTH; repair_idx = repair_idx + 1) begin\n    repair_q_tag[repair_idx] = {TAG_W{1'b0}};\n    repair_q_data[repair_idx] = 16'd0;\nend\n    end\n\n    // ce is the global service clock enable: low freezes every state element.\n    // Latency and the watchdog bound are measured in enabled service cycles.\n    always @(posedge clk) begin\n        if (ce) begin\n            inflight <= inflight + take_req + take_peer - ack_valid;\n            peer_count <= peer_count + take_peer - peer_grant;\n            if (peer_grant || outstanding || take_req) turn <= !peer_grant;\n            if (take_peer) begin\n                peer_q_tag[peer_tail] <= peer_tag;\n                peer_q_data[peer_tail] <= peer_data;\n                peer_tail <= (peer_tail == PEER_DEPTH-1) ? 0 : peer_tail + 1'b1;\n            end\n            if (peer_grant)\n                peer_head <= (peer_head == PEER_DEPTH-1) ? 0 : peer_head + 1'b1;\n        end\n    end\n\nalways @(posedge clk) begin\n    if (ce) begin\n        repair_count <= repair_count + take_repair - repair_grant;\n        if (repair_grant || main_port_request)\n            write_turn <= !repair_grant;\n        if (repair_grant)\n            repair_head <= (repair_head == REPAIR_DEPTH-1) ? 0 : repair_head + 1'b1;\n        // Decode producer dependencies at launch, outside head arbitration.\n        for (repair_idx = 0; repair_idx < REPAIR_DEPTH; repair_idx = repair_idx + 1) begin\n            if (take_req)\n                repair_blocked[repair_idx] <= (repair_q_tag[repair_idx] == req_tag);\n            else if (ack_valid && !peer_grant)\n                repair_blocked[repair_idx] <= 1'b0;\n        end\n        if (take_repair) begin\n            repair_q_tag[repair_tail] <= repair_tag;\n            repair_q_data[repair_tail] <= repair_data;\n            repair_tail <= (repair_tail == REPAIR_DEPTH-1) ? 0 : repair_tail + 1'b1;\n            repair_blocked[repair_tail] <= take_req ?\n                (repair_tag == req_tag) :\n                (outstanding && !(ack_valid && !peer_grant) &&\n                 (repair_tag == dest_tag));\n        end\n    end\nend\n\n    always @(posedge clk) begin\nif (ce && repair_grant) begin\n    phys_value[repair_q_tag[repair_head]] <= repair_q_data[repair_head];\nend else if (ce && !peer_grant) begin\n            if (outstanding) begin\n                countdown <= countdown - 16'd1;\n                producer_cursor <= producer_cursor + 16'd1;\n\n                // Wakeup observes the destination's physical ready bit.\n                if (ready_bits[dest_tag]) begin\n                    outstanding <= 1'b0;\n                    if (retire_on_ack) begin\n                        committed_bits[dest_tag] <= 1'b1;\n                        before_first_retire <= 1'b0;\n                    end\n                end else if ((producer_cursor + 16'd2) == completion_limit) begin\n                    // Write the result one service cycle before its deadline.\n                    phys_value[producer_tag] <= producer_value;\n                    ready_bits[producer_tag] <= 1'b1;\n                end\n            end else if (take_req) begin\n                outstanding <= 1'b1;\n                dest_tag <= req_tag;\n                producer_tag <= req_tag;\n                producer_value <= req_data;\n                retire_on_ack <= req_retire;\n                completion_limit <= req_limit;\n                committed_bits[req_tag] <= 1'b0;\n\n                if (req_limit == 16'd0) begin\n                    producer_cursor <= 16'hffff;\n                    countdown <= 16'd1;\n                end else begin\n                    producer_cursor <= 16'd0;\n                    countdown <= req_limit;\n                end\n\n                // Minimum-latency commands write at launch. Other commands\n                // reserve an unready physical destination until writeback.\n                if (req_limit <= 16'd1) begin\n                    phys_value[req_tag] <= req_data;\n                    ready_bits[req_tag] <= 1'b1;\n                end else begin\n                    ready_bits[req_tag] <= 1'b0;\n                end\n            end\n        end\n    end\n\n    always @(posedge clk)\n        assert (!before_first_retire || !outstanding || (countdown != 16'd0));\n\n    always @(posedge clk)\n        assert (!ack_valid || (inflight != 0));\n\nalways @(posedge clk)\n    assert (!repair_done || !outstanding ||\n            (repair_q_tag[repair_head] != producer_tag));\n\nendmodule\n",
+  "property": [
+   "!before_first_retire || !outstanding || (countdown != 16'd0)",
+   "!ack_valid || (inflight != 0)",
+   "!repair_done || !outstanding ||\n            (repair_q_tag[repair_head] != producer_tag)"
+  ],
+  "invariants": [
+   "!outstanding || (countdown == (completion_limit - producer_cursor))",
+   "!outstanding || (dest_tag == producer_tag)",
+   "!outstanding || ((producer_cursor + 16'd1) != completion_limit) || ready_bits[producer_tag]",
+   "peer_head < PEER_DEPTH",
+   "peer_tail < PEER_DEPTH",
+   "inflight <= (PEER_DEPTH + 1)",
+   "inflight == (peer_count + outstanding)",
+   "repair_head < REPAIR_DEPTH",
+   "repair_tail < REPAIR_DEPTH",
+   "repair_count <= REPAIR_DEPTH",
+   "repair_blocked[0] == (outstanding && (repair_q_tag[0] == dest_tag))",
+   "repair_blocked[1] == (outstanding && (repair_q_tag[1] == dest_tag))",
+   "repair_blocked[2] == (outstanding && (repair_q_tag[2] == dest_tag))",
+   "repair_blocked[3] == (outstanding && (repair_q_tag[3] == dest_tag))",
+   "repair_blocked[4] == (outstanding && (repair_q_tag[4] == dest_tag))",
+   "repair_blocked[5] == (outstanding && (repair_q_tag[5] == dest_tag))"
+  ],
+  "metrics": {
+   "state_bits": 1541,
+   "coi_ratio": 0.211,
+   "pdr_wall_s": null,
+   "engine_alone": "not_tried",
+   "without_main_s": 301.2959497739994,
+   "clause_count": 16,
+   "invariant_templates": [
+    "! id || ( id == ( id - id ) )",
+    "! id || ( id == id )",
+    "! id || ( ( id + N ) != id ) || id [ id ]",
+    "id < id",
+    "id < id",
+    "id <= ( id + N )",
+    "id == ( id + id )",
+    "id < id",
+    "id < id",
+    "id <= id",
+    "id [ N ] == ( id && ( id [ N ] == id ) )",
+    "id [ N ] == ( id && ( id [ N ] == id ) )",
+    "id [ N ] == ( id && ( id [ N ] == id ) )",
+    "id [ N ] == ( id && ( id [ N ] == id ) )",
+    "id [ N ] == ( id && ( id [ N ] == id ) )",
+    "id [ N ] == ( id && ( id [ N ] == id ) )"
+   ]
+  },
+  "invariants_compact": [
+   "!outstanding || (countdown == (completion_limit - producer_cursor))",
+   "!outstanding || (dest_tag == producer_tag)",
+   "!outstanding || ((producer_cursor + 16'd1) != completion_limit) || ready_bits[producer_tag]",
+   "peer_head < PEER_DEPTH",
+   "peer_tail < PEER_DEPTH",
+   "inflight <= (PEER_DEPTH + 1)",
+   "inflight == (peer_count + outstanding)",
+   "repair_head < REPAIR_DEPTH",
+   "repair_tail < REPAIR_DEPTH",
+   "repair_count <= REPAIR_DEPTH",
+   "forall k in 0..5: repair_blocked[k] == (outstanding && (repair_q_tag[k] == dest_tag))"
+  ]
+ },
+ "record": {
+  "extension_id": "2027-01-01_17h12m59s_t018",
+  "ext_type": "structural",
+  "move": "PEER",
+  "k": 1,
+  "parent_id": "2027-01-01_run6_d1_006",
+  "parent2_id": null,
+  "batch_task": 18,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "320d7cb037c3",
+  "usage": {
+   "input": 7355,
+   "output": 15003
+  },
+  "new_state": "Add a six-entry FIFO for independently supplied, nonallocating physical-register repair writes. repair_q_tag and repair_q_data supply the existing phys_value write port; repair_head, repair_tail and repair_count select and retain accepted work and control repair_ready. Per-slot repair_blocked bits cache destination interlocks, keeping tag comparison out of head arbitration. write_turn round-robins the write port between eligible repairs and the original producer. A repair grant pauses original producer service, request acceptance and primary acknowledgement, but does not stop the existing peer FIFO. Repairs preserve readiness and commitment metadata and report completion through repair_done, repair_done_tag and repair_done_data. The new assertion states that a committing repair never targets an outstanding producer's tag.",
+  "coupling": "Each cached repair_blocked bit must equal whether its queued tag matches the outstanding producer's destination, so the write-port arbiter cannot grant a conflicting repair.",
+  "induction_gap": "Choose outstanding=1, before_first_retire=1, dest_tag=producer_tag=5, completion_limit=2, producer_cursor=0, countdown=2, ready_bits=0, peer_count=0, peer_head=peer_tail=0, inflight=1 and turn=0. Set repair_count=1, repair_head=0, repair_tail=1, repair_q_tag[0]=5, repair_blocked=0 and write_turn=1; other repair tags may differ from 5. Hold req_valid=peer_valid=repair_valid=0. With ce=0 this state is frozen indefinitely and every assertion holds, so it survives a twenty-step disabled prefix. When ce becomes 1, repair_grant and repair_done become true while the repair head still equals producer_tag and outstanding remains true. The new shared-port safety assertion fails at that edge. This state is unreachable because slot zero's cached dependency must be set while that producer is outstanding.",
+  "why_parent_insufficient": "All seven parent clauses admit the witness: the original countdown/tag relations hold, both peer pointers are in range, and inflight equals peer_count plus outstanding. None constrains repair_blocked or connects a repair FIFO tag to the active destination. Consequently, they cannot exclude an incorrectly unblocked repair of the active producer's register, even with both original assertions holding throughout the induction prefix.",
+  "patch": "@@ parameter integer TAG_W = $clog2(ENTRIES), @@\n- parameter integer PEER_DEPTH = 7\n+ parameter integer PEER_DEPTH = 7,\n+ parameter integer REPAIR_DEPTH = 6\n@@ input  wire [15:0]           peer_data, @@\n+ input  wire                 repair_valid,\n+ output wire                 repair_ready,\n+ input  wire [TAG_W-1:0]      repair_tag,\n+ input  wire [15:0]           repair_data,\n+ output wire                 repair_done,\n+ output wire [TAG_W-1:0]      repair_done_tag,\n+ output wire [15:0]           repair_done_data,\n@@ localparam integer INFLIGHT_W = $clog2(PEER_DEPTH + 2); @@\n+ localparam integer WRITE_CHANNELS = 2;\n+ localparam integer REPAIR_PTR_W = $clog2(REPAIR_DEPTH);\n+ localparam integer REPAIR_COUNT_W = $clog2(REPAIR_DEPTH + 1);\n@@ reg [$clog2(CHANNELS)-1:0] turn; @@\n+\n+ // Nonallocating repair writes share the producer's physical write port.\n+ reg [TAG_W-1:0] repair_q_tag [0:REPAIR_DEPTH-1];\n+ reg [15:0] repair_q_data [0:REPAIR_DEPTH-1];\n+ reg [REPAIR_PTR_W-1:0] repair_head, repair_tail;\n+ reg [REPAIR_COUNT_W-1:0] repair_count;\n+ reg [REPAIR_DEPTH-1:0] repair_blocked;\n+ reg [$clog2(WRITE_CHANNELS)-1:0] write_turn;\n+ wire take_repair, repair_grant, main_port_request;\n@@ wire take_req, take_peer, peer_grant; @@\n- assign req_ready = ce && !outstanding && !peer_grant;\n+ assign req_ready = ce && !outstanding && !peer_grant && !repair_grant;\n@@ assign take_peer = peer_valid && peer_ready; @@\n+\n+ assign main_port_request = !peer_grant && (outstanding || req_valid);\n+ assign repair_grant = (repair_count != 0) && !repair_blocked[repair_head] &&\n+                       ((write_turn != 0) || !main_port_request);\n+ assign repair_ready = ce && (repair_count < REPAIR_DEPTH);\n+ assign take_repair = repair_valid && repair_ready;\n+ assign repair_done = ce && repair_grant;\n+ assign repair_done_tag = repair_q_tag[repair_head];\n+ assign repair_done_data = repair_q_data[repair_head];\n@@ // command produces one acknowledgement; no further request is required. @@\n- assign ack_valid = ce && (peer_grant || (outstanding && ready_bits[dest_tag]));\n+ assign ack_valid = ce && (peer_grant ||\n+                    (!repair_grant && outstanding && ready_bits[dest_tag]));\n@@ integer init_idx; @@\n+ integer repair_idx;\n@@ turn = 1'b0; @@\n+ repair_head = {REPAIR_PTR_W{1'b0}};\n+ repair_tail = {REPAIR_PTR_W{1'b0}};\n+ repair_count = {REPAIR_COUNT_W{1'b0}};\n+ repair_blocked = {REPAIR_DEPTH{1'b0}};\n+ write_turn = 1'b0;\n@@ peer_q_data[init_idx] = 16'd0; @@\n= end\n+ for (repair_idx = 0; repair_idx < REPAIR_DEPTH; repair_idx = repair_idx + 1) begin\n+     repair_q_tag[repair_idx] = {TAG_W{1'b0}};\n+     repair_q_data[repair_idx] = 16'd0;\n+ end\n@@ peer_head <= (peer_head == PEER_DEPTH-1) ? 0 : peer_head + 1'b1; @@\n= end\n= end\n+\n+ always @(posedge clk) begin\n+     if (ce) begin\n+         repair_count <= repair_count + take_repair - repair_grant;\n+         if (repair_grant || main_port_request)\n+             write_turn <= !repair_grant;\n+         if (repair_grant)\n+             repair_head <= (repair_head == REPAIR_DEPTH-1) ? 0 : repair_head + 1'b1;\n+         // Decode producer dependencies at launch, outside head arbitration.\n+         for (repair_idx = 0; repair_idx < REPAIR_DEPTH; repair_idx = repair_idx + 1) begin\n+             if (take_req)\n+                 repair_blocked[repair_idx] <= (repair_q_tag[repair_idx] == req_tag);\n+             else if (ack_valid && !peer_grant)\n+                 repair_blocked[repair_idx] <= 1'b0;\n+         end\n+         if (take_repair) begin\n+             repair_q_tag[repair_tail] <= repair_tag;\n+             repair_q_data[repair_tail] <= repair_data;\n+             repair_tail <= (repair_tail == REPAIR_DEPTH-1) ? 0 : repair_tail + 1'b1;\n+             repair_blocked[repair_tail] <= take_req ?\n+                 (repair_tag == req_tag) :\n+                 (outstanding && !(ack_valid && !peer_grant) &&\n+                  (repair_tag == dest_tag));\n+         end\n+     end\n+ end\n= always @(posedge clk) begin\n- if (ce && !peer_grant) begin\n+ if (ce && repair_grant) begin\n+     phys_value[repair_q_tag[repair_head]] <= repair_q_data[repair_head];\n+ end else if (ce && !peer_grant) begin\n@@ assert (!ack_valid || (inflight != 0)); @@\n+\n+ always @(posedge clk)\n+     assert (!repair_done || !outstanding ||\n+             (repair_q_tag[repair_head] != producer_tag));",
+  "dispositions": [
+   {
+    "reason": "The producer cursor and countdown pause together whenever the repair lane owns the write port.",
+    "status": "kept",
+    "clause": "!outstanding || (countdown == (completion_limit - producer_cursor))",
+    "replaced_by": []
+   },
+   {
+    "reason": "Repair commands never modify either producer tag register.",
+    "status": "kept",
+    "clause": "!outstanding || (dest_tag == producer_tag)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Repair service pauses the producer and never clears physical ready bits.",
+    "status": "kept",
+    "clause": "!outstanding || ((producer_cursor + 16'd1) != completion_limit) || ready_bits[producer_tag]",
+    "replaced_by": []
+   },
+   {
+    "reason": "The existing peer FIFO is unchanged.",
+    "status": "kept",
+    "clause": "peer_head < PEER_DEPTH",
+    "replaced_by": []
+   },
+   {
+    "reason": "The existing peer FIFO is unchanged.",
+    "status": "kept",
+    "clause": "peer_tail < PEER_DEPTH",
+    "replaced_by": []
+   },
+   {
+    "reason": "Repair commands use separate admission capacity and do not enter the existing completion-credit domain.",
+    "status": "kept",
+    "clause": "inflight <= (PEER_DEPTH + 1)",
+    "replaced_by": []
+   },
+   {
+    "reason": "A repair grant suppresses primary acknowledgement and primary state advancement together; existing peer acknowledgements remain independent.",
+    "status": "kept",
+    "clause": "inflight == (peer_count + outstanding)",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "{1'b0, (ack_valid && !ack_lane)} + repair_done",
+    "held": "{1'b0, repair_count} + outstanding",
+    "inputs": [
+     {
+      "offer": "ce && req_valid",
+      "ready": "req_ready"
+     },
+     {
+      "offer": "ce && repair_valid",
+      "ready": "repair_ready"
+     }
+    ],
+    "flush": "",
+    "name": "producer and repair commands sharing the physical write port"
+   },
+   {
+    "delivered": "ack_valid && ack_lane",
+    "held": "peer_count",
+    "inputs": [
+     {
+      "offer": "ce && peer_valid",
+      "ready": "peer_ready"
+     }
+    ],
+    "flush": "",
+    "name": "independent peer completions"
+   }
+  ],
+  "invariants": [
+   "!outstanding || (countdown == (completion_limit - producer_cursor))",
+   "!outstanding || (dest_tag == producer_tag)",
+   "!outstanding || ((producer_cursor + 16'd1) != completion_limit) || ready_bits[producer_tag]",
+   "peer_head < PEER_DEPTH",
+   "peer_tail < PEER_DEPTH",
+   "inflight <= (PEER_DEPTH + 1)",
+   "inflight == (peer_count + outstanding)",
+   "repair_head < REPAIR_DEPTH",
+   "repair_tail < REPAIR_DEPTH",
+   "repair_count <= REPAIR_DEPTH",
+   "repair_blocked[0] == (outstanding && (repair_q_tag[0] == dest_tag))",
+   "repair_blocked[1] == (outstanding && (repair_q_tag[1] == dest_tag))",
+   "repair_blocked[2] == (outstanding && (repair_q_tag[2] == dest_tag))",
+   "repair_blocked[3] == (outstanding && (repair_q_tag[3] == dest_tag))",
+   "repair_blocked[4] == (outstanding && (repair_q_tag[4] == dest_tag))",
+   "repair_blocked[5] == (outstanding && (repair_q_tag[5] == dest_tag))"
+  ],
+  "invariants_compact": [
+   "!outstanding || (countdown == (completion_limit - producer_cursor))",
+   "!outstanding || (dest_tag == producer_tag)",
+   "!outstanding || ((producer_cursor + 16'd1) != completion_limit) || ready_bits[producer_tag]",
+   "peer_head < PEER_DEPTH",
+   "peer_tail < PEER_DEPTH",
+   "inflight <= (PEER_DEPTH + 1)",
+   "inflight == (peer_count + outstanding)",
+   "repair_head < REPAIR_DEPTH",
+   "repair_tail < REPAIR_DEPTH",
+   "repair_count <= REPAIR_DEPTH",
+   "forall k in 0..5: repair_blocked[k] == (outstanding && (repair_q_tag[k] == dest_tag))"
+  ],
+  "child_verilog": "module unified_prf_deadline #(\n    parameter integer ENTRIES = 64,\n    parameter integer TAG_W = $clog2(ENTRIES),\nparameter integer PEER_DEPTH = 7,\nparameter integer REPAIR_DEPTH = 6\n) (\n    input  wire                 clk,\n    input  wire                 ce,\n\n    input  wire                 req_valid,\n    output wire                 req_ready,\n    input  wire [TAG_W-1:0]     req_tag,\n    input  wire [15:0]          req_data,\n    input  wire [15:0]          req_limit,\n    input  wire                 req_retire,\n    input  wire                 peer_valid,\n    output wire                 peer_ready,\n    input  wire [TAG_W-1:0]      peer_tag,\n    input  wire [15:0]           peer_data,\ninput  wire                 repair_valid,\noutput wire                 repair_ready,\ninput  wire [TAG_W-1:0]      repair_tag,\ninput  wire [15:0]           repair_data,\noutput wire                 repair_done,\noutput wire [TAG_W-1:0]      repair_done_tag,\noutput wire [15:0]           repair_done_data,\n\n    output wire                 ack_valid,\n    output wire [TAG_W-1:0]     ack_tag,\n    output wire [15:0]          ack_data,\n    output wire                 ack_retire,\n    output wire                 ack_lane,\n\n    input  wire [TAG_W-1:0]     src0_tag,\n    output wire [15:0]          src0_data,\n    output wire                 src0_ready,\n    output wire                 src0_committed,\n    input  wire [TAG_W-1:0]     src1_tag,\n    output wire [15:0]          src1_data,\n    output wire                 src1_ready,\n    output wire                 src1_committed\n);\n    localparam integer CHANNELS = 2;\n    localparam integer PEER_PTR_W = $clog2(PEER_DEPTH);\n    localparam integer PEER_COUNT_W = $clog2(PEER_DEPTH + 1);\n    localparam integer INFLIGHT_W = $clog2(PEER_DEPTH + 2);\nlocalparam integer WRITE_CHANNELS = 2;\nlocalparam integer REPAIR_PTR_W = $clog2(REPAIR_DEPTH);\nlocalparam integer REPAIR_COUNT_W = $clog2(REPAIR_DEPTH + 1);\n\n    // Power-of-two physical register count. Explicit destination reuse is a\n    // new write command, not an additional queued request for the old value.\n    reg [15:0] phys_value [0:ENTRIES-1];\n    reg [ENTRIES-1:0] ready_bits;\n    reg [ENTRIES-1:0] committed_bits;\n\n    // Completion scoreboard and the independently carried producer tag.\n    reg outstanding;\n    reg [TAG_W-1:0] dest_tag;\n    reg [TAG_W-1:0] producer_tag;\n    reg [15:0] producer_value;\n    reg retire_on_ack;\n\n    // The command directly loads completion_limit. The producer walks toward\n    // that modular cursor position while the watchdog counts down separately.\n    // A zero limit means one enabled service cycle, starting at cursor FFFF.\n    reg [15:0] completion_limit;\n    reg [15:0] producer_cursor;\n    reg [15:0] countdown;\n\n    // Scope ends permanently at the first retiring acknowledgement.\n    reg before_first_retire;\n    reg [TAG_W-1:0] peer_q_tag [0:PEER_DEPTH-1];\n    reg [15:0] peer_q_data [0:PEER_DEPTH-1];\n    reg [PEER_PTR_W-1:0] peer_head, peer_tail;\n    reg [PEER_COUNT_W-1:0] peer_count;\n    reg [INFLIGHT_W-1:0] inflight;\n    reg [$clog2(CHANNELS)-1:0] turn;\n\n// Nonallocating repair writes share the producer's physical write port.\nreg [TAG_W-1:0] repair_q_tag [0:REPAIR_DEPTH-1];\nreg [15:0] repair_q_data [0:REPAIR_DEPTH-1];\nreg [REPAIR_PTR_W-1:0] repair_head, repair_tail;\nreg [REPAIR_COUNT_W-1:0] repair_count;\nreg [REPAIR_DEPTH-1:0] repair_blocked;\nreg [$clog2(WRITE_CHANNELS)-1:0] write_turn;\nwire take_repair, repair_grant, main_port_request;\n\n    wire take_req, take_peer, peer_grant;\nassign req_ready = ce && !outstanding && !peer_grant && !repair_grant;\n    assign take_req = req_valid && req_ready;\n    assign peer_grant = (peer_count != 0) &&\n                        ((turn != 0) || !(outstanding || req_valid));\n    assign peer_ready = ce && (inflight < PEER_DEPTH);\n    assign take_peer = peer_valid && peer_ready;\n\nassign main_port_request = !peer_grant && (outstanding || req_valid);\nassign repair_grant = (repair_count != 0) && !repair_blocked[repair_head] &&\n                      ((write_turn != 0) || !main_port_request);\nassign repair_ready = ce && (repair_count < REPAIR_DEPTH);\nassign take_repair = repair_valid && repair_ready;\nassign repair_done = ce && repair_grant;\nassign repair_done_tag = repair_q_tag[repair_head];\nassign repair_done_data = repair_q_data[repair_head];\n\n    // The completion observation port has an always-ready sink. Each accepted\n    // command produces one acknowledgement; no further request is required.\nassign ack_valid = ce && (peer_grant ||\n                   (!repair_grant && outstanding && ready_bits[dest_tag]));\n    assign ack_tag = peer_grant ? peer_q_tag[peer_head] : dest_tag;\n    assign ack_data = peer_grant ? peer_q_data[peer_head] : phys_value[dest_tag];\n    assign ack_retire = !peer_grant && retire_on_ack;\n    assign ack_lane = peer_grant;\n\n    // Two independent operand-read/wakeup ports share the unified value array.\n    assign src0_data = phys_value[src0_tag];\n    assign src0_ready = ready_bits[src0_tag];\n    assign src0_committed = ready_bits[src0_tag] && committed_bits[src0_tag];\n    assign src1_data = phys_value[src1_tag];\n    assign src1_ready = ready_bits[src1_tag];\n    assign src1_committed = ready_bits[src1_tag] && committed_bits[src1_tag];\n\n    integer init_idx;\ninteger repair_idx;\n    initial begin\n        ready_bits = {ENTRIES{1'b0}};\n        committed_bits = {ENTRIES{1'b0}};\n        outstanding = 1'b0;\n        dest_tag = {TAG_W{1'b0}};\n        producer_tag = {TAG_W{1'b0}};\n        producer_value = 16'd0;\n        retire_on_ack = 1'b0;\n        completion_limit = 16'd0;\n        producer_cursor = 16'd0;\n        countdown = 16'd0;\n        before_first_retire = 1'b1;\n        peer_head = {PEER_PTR_W{1'b0}};\n        peer_tail = {PEER_PTR_W{1'b0}};\n        peer_count = {PEER_COUNT_W{1'b0}};\n        inflight = {INFLIGHT_W{1'b0}};\n        turn = 1'b0;\nrepair_head = {REPAIR_PTR_W{1'b0}};\nrepair_tail = {REPAIR_PTR_W{1'b0}};\nrepair_count = {REPAIR_COUNT_W{1'b0}};\nrepair_blocked = {REPAIR_DEPTH{1'b0}};\nwrite_turn = 1'b0;\n        for (init_idx = 0; init_idx < ENTRIES; init_idx = init_idx + 1)\n            phys_value[init_idx] = 16'd0;\n        for (init_idx = 0; init_idx < PEER_DEPTH; init_idx = init_idx + 1) begin\n            peer_q_tag[init_idx] = {TAG_W{1'b0}};\n            peer_q_data[init_idx] = 16'd0;\n        end\nfor (repair_idx = 0; repair_idx < REPAIR_DEPTH; repair_idx = repair_idx + 1) begin\n    repair_q_tag[repair_idx] = {TAG_W{1'b0}};\n    repair_q_data[repair_idx] = 16'd0;\nend\n    end\n\n    // ce is the global service clock enable: low freezes every state element.\n    // Latency and the watchdog bound are measured in enabled service cycles.\n    always @(posedge clk) begin\n        if (ce) begin\n            inflight <= inflight + take_req + take_peer - ack_valid;\n            peer_count <= peer_count + take_peer - peer_grant;\n            if (peer_grant || outstanding || take_req) turn <= !peer_grant;\n            if (take_peer) begin\n                peer_q_tag[peer_tail] <= peer_tag;\n                peer_q_data[peer_tail] <= peer_data;\n                peer_tail <= (peer_tail == PEER_DEPTH-1) ? 0 : peer_tail + 1'b1;\n            end\n            if (peer_grant)\n                peer_head <= (peer_head == PEER_DEPTH-1) ? 0 : peer_head + 1'b1;\n        end\n    end\n\nalways @(posedge clk) begin\n    if (ce) begin\n        repair_count <= repair_count + take_repair - repair_grant;\n        if (repair_grant || main_port_request)\n            write_turn <= !repair_grant;\n        if (repair_grant)\n            repair_head <= (repair_head == REPAIR_DEPTH-1) ? 0 : repair_head + 1'b1;\n        // Decode producer dependencies at launch, outside head arbitration.\n        for (repair_idx = 0; repair_idx < REPAIR_DEPTH; repair_idx = repair_idx + 1) begin\n            if (take_req)\n                repair_blocked[repair_idx] <= (repair_q_tag[repair_idx] == req_tag);\n            else if (ack_valid && !peer_grant)\n                repair_blocked[repair_idx] <= 1'b0;\n        end\n        if (take_repair) begin\n            repair_q_tag[repair_tail] <= repair_tag;\n            repair_q_data[repair_tail] <= repair_data;\n            repair_tail <= (repair_tail == REPAIR_DEPTH-1) ? 0 : repair_tail + 1'b1;\n            repair_blocked[repair_tail] <= take_req ?\n                (repair_tag == req_tag) :\n                (outstanding && !(ack_valid && !peer_grant) &&\n                 (repair_tag == dest_tag));\n        end\n    end\nend\n\n    always @(posedge clk) begin\nif (ce && repair_grant) begin\n    phys_value[repair_q_tag[repair_head]] <= repair_q_data[repair_head];\nend else if (ce && !peer_grant) begin\n            if (outstanding) begin\n                countdown <= countdown - 16'd1;\n                producer_cursor <= producer_cursor + 16'd1;\n\n                // Wakeup observes the destination's physical ready bit.\n                if (ready_bits[dest_tag]) begin\n                    outstanding <= 1'b0;\n                    if (retire_on_ack) begin\n                        committed_bits[dest_tag] <= 1'b1;\n                        before_first_retire <= 1'b0;\n                    end\n                end else if ((producer_cursor + 16'd2) == completion_limit) begin\n                    // Write the result one service cycle before its deadline.\n                    phys_value[producer_tag] <= producer_value;\n                    ready_bits[producer_tag] <= 1'b1;\n                end\n            end else if (take_req) begin\n                outstanding <= 1'b1;\n                dest_tag <= req_tag;\n                producer_tag <= req_tag;\n                producer_value <= req_data;\n                retire_on_ack <= req_retire;\n                completion_limit <= req_limit;\n                committed_bits[req_tag] <= 1'b0;\n\n                if (req_limit == 16'd0) begin\n                    producer_cursor <= 16'hffff;\n                    countdown <= 16'd1;\n                end else begin\n                    producer_cursor <= 16'd0;\n                    countdown <= req_limit;\n                end\n\n                // Minimum-latency commands write at launch. Other commands\n                // reserve an unready physical destination until writeback.\n                if (req_limit <= 16'd1) begin\n                    phys_value[req_tag] <= req_data;\n                    ready_bits[req_tag] <= 1'b1;\n                end else begin\n                    ready_bits[req_tag] <= 1'b0;\n                end\n            end\n        end\n    end\n\n    always @(posedge clk)\n        assert (!before_first_retire || !outstanding || (countdown != 16'd0));\n\n    always @(posedge clk)\n        assert (!ack_valid || (inflight != 0));\n\nalways @(posedge clk)\n    assert (!repair_done || !outstanding ||\n            (repair_q_tag[repair_head] != producer_tag));\n\nendmodule\n",
+  "new_inputs": [
+   "repair_data",
+   "repair_tag",
+   "repair_valid"
+  ],
+  "own_property": "!repair_done || !outstanding ||\n            (repair_q_tag[repair_head] != producer_tag)",
+  "p2_new_ids": [
+   "producer_tag",
+   "repair_done",
+   "repair_head",
+   "repair_q_tag"
+  ],
+  "parent_state_bits": 1393,
+  "child_state_bits": 1541,
+  "state_grew": true,
+  "new_identifiers": [
+   "REPAIR_COUNT_W",
+   "REPAIR_DEPTH",
+   "REPAIR_PTR_W",
+   "WRITE_CHANNELS",
+   "main_port_request",
+   "repair_blocked",
+   "repair_count",
+   "repair_data",
+   "repair_done",
+   "repair_done_data",
+   "repair_done_tag",
+   "repair_grant",
+   "repair_head",
+   "repair_idx",
+   "repair_q_data",
+   "repair_q_tag",
+   "repair_ready",
+   "repair_tag",
+   "repair_tail",
+   "repair_valid",
+   "take_repair",
+   "write_turn"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2027-01-01_17h12m59s_t018_d1_006_0d69ba",
+  "nothing_lost": {
+   "result": "error",
+   "depth": 48,
+   "seconds": 2.1,
+   "reset": null,
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": "SBY 17:23:48 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 17:23:48 [job] summary: engine_0 (smtbmc yices) did not return a status\nSBY 17:23:48 [job] summary: engine_0 did not produce any traces\nSBY 17:23:48 [job] summary: engine_1 (abc bmc3) did not return a status\nSBY 17:23:48 [job] summary: engine_1 did not produce any traces\nSBY 17:23:48 [job] DONE (ERROR, rc=16)",
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_17h12m59s_t018_d1_006_0d69ba/nothing_lost/nothing_lost_bmc_b9847402/job"
+  },
+  "freeze_check": {
+   "result": "moves",
+   "moved": 629,
+   "still": 0,
+   "last_move": 1999,
+   "channels": [
+    {
+     "name": "peer",
+     "valid": "peer_valid",
+     "ready": "peer_ready",
+     "side": "in"
+    },
+    {
+     "name": "repair",
+     "valid": "repair_valid",
+     "ready": "repair_ready",
+     "side": "in"
+    },
+    {
+     "name": "req",
+     "valid": "req_valid",
+     "ready": "req_ready",
+     "side": "in"
+    }
+   ]
+  },
+  "p2_unaided_tier": "TIMEOUT",
+  "p2_unaided_result": {
+   "tier": 1,
+   "reason": "prove run hit sby timeout (300s)",
+   "runs": [
+    {
+     "mode": "prove",
+     "rc": 8,
+     "depth": 20,
+     "engine": "smtbmc yices",
+     "duration_s": 301.84255699799996,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_17h12m59s_t018_d1_006_0d69ba/p2_alone/unified_prf_deadline_prove_31902775/job",
+     "log_excerpt": "SBY 17:23:51 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY 17:23:51 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY 17:23:51 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 17:23:51 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 17:23:51 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 17:23:51 [job] engine_0.induction: ##   0:00:00  Assert failed in unified_prf_deadline: unified_prf_deadline.sv:258.5-259.57 (_witness_.check_assert_unified_prf_deadline_sv_258_417)\nSBY 17:23:51 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 17:23:51 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY 17:23:51 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY 17:23:51 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 17:23:51 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 17:23:51 [job] engine_0.induction: ##   0:00:01  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 17:23:51 [job] engine_0.induction: ##   0:00:01  Status: failed\nSBY 17:23:51 [job] engine_0.induction: finished (returncode=1)\nSBY 17:23:51 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 17:23:52 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 8..\nSBY 17:23:52 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 8..\nSBY 17:23:54 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 9..\nSBY 17:23:54 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 9..\nSBY 17:23:58 [job] engine_0.basecase: ##   0:00:08  Checking assumptions in step 10..\nSBY 17:23:58 [job] engine_0.basecase: ##   0:00:08  Checking assertions in step 10..\nSBY 17:24:09 [job] engine_0.basecase: ##   0:00:18  Checking assumptions in step 11..\nSBY 17:24:09 [job] engine_0.basecase: ##   0:00:18  Checking assertions in step 11..\nSBY 17:24:39 [job] engine_0.basecase: ##   0:00:49  Checking assumptions in step 12..\nSBY 17:24:39 [job] engine_0.basecase: ##   0:00:49  Checking assertions in step 12..\nSBY 17:25:39 [job] engine_0.basecase: ##   0:01:49  waiting for solver (1 minute)\nSBY 17:25:44 [job] engine_0.basecase: ##   0:01:54  Checking assumptions in step 13..\nSBY 17:25:44 [job] engine_0.basecase: ##   0:01:54  Checking assertions in step 13..\nSBY 17:26:44 [job] engine_0.basecase: ##   0:02:54  waiting for solver (1 minute)\nSBY 17:27:05 [job] engine_0.basecase: ##   0:03:15  Checking assumptions in step 14..\nSBY 17:27:05 [job] engine_0.basecase: ##   0:03:15  Checking assertions in step 14..\nSBY 17:28:05 [job] engine_0.basecase: ##   0:04:15  waiting for solver (1 minute)\nSBY 17:28:51 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY 17:28:51 [job] engine_0.basecase: terminating process\nSBY 17:28:51 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY 17:28:51 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 17:28:51 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 17:28:51 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 17:28:51 [job] summary:   failed assertion unified_prf_deadline._witness_.check_assert_unified_prf_deadline_sv_258_417 at unified_prf_deadline.sv:258.5-259.57\nSBY 17:28:51 [job] DONE (TIMEOUT, rc=8)",
+     "trace_paths": [
+      "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_17h12m59s_t018_d1_006_0d69ba/p2_alone/unified_prf_deadline_prove_31902775/job/engine_0/trace_induct.vcd"
+     ],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": "sby",
+     "notes": [
+      "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)"
+     ],
+     "failed_assert_lines": [
+      258
+     ],
+     "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    ack_data = 16'h0000\n    ack_lane = 0\n    ack_retire = 0\n    ack_tag = 6'h00\n    ack_valid = 0\n    ce = 0\n    clk = 1\n    committed_bits = 64'h0000000000000000\n    completion_limit = 16'h0000\n    dest_tag = 6'h00\n    inflight = 4'h0\n    init_idx = 32'h00000007\n    main_port_request = 1\n    outstanding = 1\n    peer_count = 3'h4\n    peer_data = 16'h0000\n    peer_grant = 0\n    peer_head = 3'h0\n    peer_q_data<0> = 16'h0000\n    peer_q_tag<0> = 6'h00\n    peer_ready = 0\n    peer_tag = 6'h00\n    peer_tail = 3'h0\n    peer_valid = 0\n    phys_value<00> = 16'h0000\n    producer_cursor = 16'h0000\n    producer_tag = 6'h00\n    producer_value = 16'h0000\n    ready_bits = 64'h0000000000000000\n    repair_blocked = 6'h00\n    repair_count = 3'h4\n    repair_data = 16'h0000\n    repair_done = 0\n    repair_done_data = 16'h0000\n    repair_done_tag = 6'h00\n    repair_grant = 1\n    repair_head = 3'h0\n    repair_q_data<0> = 16'h0000\n    repair_q_data<1> = 16'h0000\n    repair_q_tag<0> = 6'h00\n    repair_q_tag<1> = 6'h00\n    repair_q_tag<2> = 6'h00\n    repair_q_tag<3> = 6'h00\n    repair_q_tag<4> = 6'h00\n    repair_q_tag<5> = 6'h00\n    repair_ready = 0\n    repair_tag = 6'h20\n    repair_tail = 3'h0\n    repair_valid = 0\n    req_data = 16'h0000\n    req_limit = 16'h0000\n    req_ready = 0\n    req_retire = 0\n    req_tag = 6'h00\n    req_valid = 0\n    retire_on_ack = 0\n    src0_committed = 0\n    src0_data = 16'h0000\n    src0_ready = 0\n    src0_tag = 6'h00\n    src1_committed = 0\n    src1_data = 16'h0000\n    src1_ready = 0\n    src1_tag = 6'h00\n    take_peer = 0\n    take_repair = 0\n    take_req = 0\n    turn = 0\n    write_turn = 1\n  At failure (step 21):\n    ack_data = 16'h0000\n    ack_lane = 1\n    ack_retire = 0\n    ack_tag = 6'h00\n    ack_valid = 0\n    ce = 0\n    clk = 1\n    committed_bits = 64'h0000000000000000\n    completion_limit = 16'h0000\n    dest_tag = 6'h00\n    inflight = 4'h0\n    init_idx = 32'h00000007\n    main_port_request = 0\n    outstanding = 1\n    peer_count = 3'h4\n    peer_data = 16'h0000\n    peer_grant = 1\n    peer_head = 3'h0\n    peer_q_data<0> = 16'h0000\n    peer_q_tag<0> = 6'h00\n    peer_ready = 0\n    peer_tag = 6'h00\n    peer_tail = 3'h0\n    peer_valid = 0\n    phys_value<00> = 16'h0000\n    producer_cursor = 16'h0000\n    producer_tag = 6'h00\n    producer_value = 16'h0000\n    ready_bits = 64'h0000000000000000\n    repair_blocked = 6'h00\n    repair_count = 3'h3\n    repair_data = 16'h0000\n    repair_done = 0\n    repair_done_data = 16'h0000\n    repair_done_tag = 6'h00\n    repair_grant = 1\n    repair_head = 3'h1\n    repair_q_data<0> = 16'h0000\n    repair_q_data<1> = 16'h0000\n    repair_q_tag<0> = 6'h00\n    repair_q_tag<1> = 6'h00\n    repair_q_tag<2> = 6'h00\n    repair_q_tag<3> = 6'h00\n    repair_q_tag<4> = 6'h00\n    repair_q_tag<5> = 6'h00\n    repair_ready = 0\n    repair_tag = 6'h00\n    repair_tail = 3'h0\n    repair_valid = 0\n    req_data = 16'h0000\n    req_limit = 16'h0000\n    req_ready = 0\n    req_retire = 0\n    req_tag = 6'h00\n    req_valid = 0\n    retire_on_ack = 0\n    src0_committed = 0\n    src0_data = 16'h0000\n    src0_ready = 0\n    src0_tag = 6'h00\n    src1_committed = 0\n    src1_data = 16'h0000\n    src1_ready = 0\n    src1_tag = 6'h00\n    take_peer = 0\n    take_repair = 0\n    take_req = 0\n    turn = 1\n    write_turn = 0",
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_17h12m59s_t018_d1_006_0d69ba/p2_alone/unified_prf_deadline_prove_31902775/job/logfile.txt"
+    }
+   ]
+  },
+  "grade_wall_s": 322.1,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 18.50699194100025,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_17h12m59s_t018_d1_006_0d69ba/with/unified_prf_deadline_prove_a11b3b4f/job",
+      "log_excerpt": "SBY 17:28:54 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 5..\nSBY 17:28:54 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 5..\nSBY 17:28:55 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 6..\nSBY 17:28:55 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 6..\nSBY 17:28:58 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 7..\nSBY 17:28:58 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 7..\nSBY 17:28:59 [job] engine_0.basecase: ##   0:00:06  Checking assumptions in step 8..\nSBY 17:28:59 [job] engine_0.basecase: ##   0:00:06  Checking assertions in step 8..\nSBY 17:28:59 [job] engine_0.basecase: ##   0:00:07  Checking assumptions in step 9..\nSBY 17:28:59 [job] engine_0.basecase: ##   0:00:07  Checking assertions in step 9..\nSBY 17:29:00 [job] engine_0.basecase: ##   0:00:07  Checking assumptions in step 10..\nSBY 17:29:00 [job] engine_0.basecase: ##   0:00:07  Checking assertions in step 10..\nSBY 17:29:01 [job] engine_0.basecase: ##   0:00:08  Checking assumptions in step 11..\nSBY 17:29:01 [job] engine_0.basecase: ##   0:00:08  Checking assertions in step 11..\nSBY 17:29:01 [job] engine_0.basecase: ##   0:00:09  Checking assumptions in step 12..\nSBY 17:29:02 [job] engine_0.basecase: ##   0:00:09  Checking assertions in step 12..\nSBY 17:29:02 [job] engine_0.basecase: ##   0:00:10  Checking assumptions in step 13..\nSBY 17:29:02 [job] engine_0.basecase: ##   0:00:10  Checking assertions in step 13..\nSBY 17:29:03 [job] engine_0.basecase: ##   0:00:11  Checking assumptions in step 14..\nSBY 17:29:03 [job] engine_0.basecase: ##   0:00:11  Checking assertions in step 14..\nSBY 17:29:04 [job] engine_0.basecase: ##   0:00:12  Checking assumptions in step 15..\nSBY 17:29:04 [job] engine_0.basecase: ##   0:00:12  Checking assertions in step 15..\nSBY 17:29:05 [job] engine_0.basecase: ##   0:00:13  Checking assumptions in step 16..\nSBY 17:29:06 [job] engine_0.basecase: ##   0:00:13  Checking assertions in step 16..\nSBY 17:29:07 [job] engine_0.basecase: ##   0:00:14  Checking assumptions in step 17..\nSBY 17:29:07 [job] engine_0.basecase: ##   0:00:14  Checking assertions in step 17..\nSBY 17:29:08 [job] engine_0.basecase: ##   0:00:15  Checking assumptions in step 18..\nSBY 17:29:08 [job] engine_0.basecase: ##   0:00:15  Checking assertions in step 18..\nSBY 17:29:09 [job] engine_0.basecase: ##   0:00:16  Checking assumptions in step 19..\nSBY 17:29:09 [job] engine_0.basecase: ##   0:00:16  Checking assertions in step 19..\nSBY 17:29:10 [job] engine_0.basecase: ##   0:00:17  Status: passed\nSBY 17:29:10 [job] engine_0.basecase: finished (returncode=0)\nSBY 17:29:10 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 17:29:10 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:18 (18)\nSBY 17:29:10 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:15 (15)\nSBY 17:29:10 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 17:29:10 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 17:29:10 [job] summary: engine_0 did not produce any traces\nSBY 17:29:10 [job] summary: successful proof by k-induction.\nSBY 17:29:10 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_17h12m59s_t018_d1_006_0d69ba/with/unified_prf_deadline_prove_a11b3b4f/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 1.736839811000209,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_17h12m59s_t018_d1_006_0d69ba/with/unified_prf_deadline_cover_830e5e84/job",
+      "log_excerpt": "SBY 17:29:11 [job] smt2: finished (returncode=0)\nSBY 17:29:11 [job] engine_0: starting process \"cd job; yosys-smtbmc -s yices --presat --unroll -c --noprogress -t 20  --append 0 --dump-vcd engine_0/trace%.vcd --dump-yw engine_0/trace%.yw --dump-vlogtb engine_0/trace%_tb.v --dump-smtc engine_0/trace%.smtc model/design_smt2.smt2\"\nSBY 17:29:11 [job] engine_0: ##   0:00:00  Solver: yices\nSBY 17:29:11 [job] engine_0: ##   0:00:00  Checking cover reachability in step 0..\nSBY 17:29:11 [job] engine_0: ##   0:00:00  Checking cover reachability in step 1..\nSBY 17:29:11 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 17:29:11 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at unified_prf_deadline: unified_prf_deadline.sv:282.5-282.47 (_witness_.check_cover_unified_prf_deadline_sv_282_490)\nSBY 17:29:11 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at unified_prf_deadline: unified_prf_deadline.sv:284.5-284.95 (_witness_.check_cover_unified_prf_deadline_sv_284_496)\nSBY 17:29:11 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace0.vcd\nSBY 17:29:11 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace0_tb.v\nSBY 17:29:11 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace0.smtc\nSBY 17:29:11 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace0.yw\nSBY 17:29:11 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 17:29:11 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at unified_prf_deadline: unified_prf_deadline.sv:283.5-283.71 (_witness_.check_cover_unified_prf_deadline_sv_283_492)\nSBY 17:29:11 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY 17:29:11 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY 17:29:11 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY 17:29:11 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY 17:29:11 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 17:29:11 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY 17:29:11 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY 17:29:12 [job] engine_0: ##   0:00:00  Reached cover statement in step 4 at unified_prf_deadline: unified_prf_deadline.sv:285.5-285.122 (_witness_.check_cover_unified_prf_deadline_sv_285_502)\nSBY 17:29:12 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY 17:29:12 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY 17:29:12 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY 17:29:12 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY 17:29:12 [job] engine_0: ##   0:00:00  Status: passed\nSBY 17:29:12 [job] engine_0: finished (returncode=0)\nSBY 17:29:12 [job] engine_0: Status returned by engine: pass\nSBY 17:29:12 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 17:29:12 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 17:29:12 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY 17:29:12 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 17:29:12 [job] summary:   reached cover statement unified_prf_deadline._witness_.check_cover_unified_prf_deadline_sv_282_490 at unified_prf_deadline.sv:282.5-282.47 step 2\nSBY 17:29:12 [job] summary:   reached cover statement unified_prf_deadline._witness_.check_cover_unified_prf_deadline_sv_284_496 at unified_prf_deadline.sv:284.5-284.95 step 2\nSBY 17:29:12 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 17:29:12 [job] summary:   reached cover statement unified_prf_deadline._witness_.check_cover_unified_prf_deadline_sv_283_492 at unified_prf_deadline.sv:283.5-283.71 step 2\nSBY 17:29:12 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY 17:29:12 [job] summary:   reached cover statement unified_prf_deadline._witness_.check_cover_unified_prf_deadline_sv_285_502 at unified_prf_deadline.sv:285.5-285.122 step 4\nSBY 17:29:12 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_17h12m59s_t018_d1_006_0d69ba/with/unified_prf_deadline_cover_830e5e84/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_17h12m59s_t018_d1_006_0d69ba/with/unified_prf_deadline_cover_830e5e84/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_17h12m59s_t018_d1_006_0d69ba/with/unified_prf_deadline_cover_830e5e84/job/engine_0/trace2.vcd"
+      ],
+      "reached_covers": [
+       "before_first_retire && outstanding",
+       "before_first_retire && outstanding && (countdown == 16'd2)",
+       "before_first_retire && outstanding && ready_bits[dest_tag] && (countdown == 16'd1)",
+       "!before_first_retire && ready_bits[6'd0] && !committed_bits[6'd0] && ready_bits[6'd1] && committed_bits[6'd1]"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    ack_data = 16'h0000\n    ack_lane = 0\n    ack_retire = 0\n    ack_tag = 6'h00\n    ack_valid = 0\n    before_first_retire = 1\n    ce = 1\n    clk = 1\n    committed_bits = 64'h0000000000000000\n    completion_limit = 16'h0000\n    countdown = 16'h0000\n    dest_tag = 6'h00\n    inflight = 4'h0\n    init_idx = 32'h00000007\n    main_port_request = 1\n    outstanding = 0\n    peer_count = 3'h0\n    peer_data = 16'h0000\n    peer_grant = 0\n    peer_head = 3'h0\n    peer_q_data<0> = 16'h0000\n    peer_q_tag<0> = 6'h00\n    peer_ready = 1\n    peer_tag = 6'h00\n    peer_tail = 3'h0\n    peer_valid = 0\n    phys_value<00> = 16'h0000\n    phys_value<3f> = 16'h0000\n    producer_cursor = 16'h0000\n    producer_tag = 6'h00\n    producer_value = 16'h0000\n    ready_bits = 64'h0000000000000000\n    repair_blocked = 6'h00\n    repair_count = 3'h0\n    repair_data = 16'h0000\n    repair_done = 0\n    repair_done_data = 16'h0000\n    repair_done_tag = 6'h00\n    repair_grant = 0\n    repair_head = 3'h0\n    repair_q_data<0> = 16'h0000\n    repair_q_tag<0> = 6'h00\n    repair_q_tag<1> = 6'h00\n    repair_q_tag<2> = 6'h00\n    repair_q_tag<3> = 6'h00\n    repair_q_tag<4> = 6'h00\n    repair_q_tag<5> = 6'h00\n    repair_ready = 1\n    repair_tag = 6'h00\n    repair_tail = 3'h0\n    repair_valid = 0\n    req_data = 16'h0000\n    req_limit = 16'h0000\n    req_ready = 1\n    req_retire = 0\n    req_tag = 6'h3f\n    req_valid = 1\n    retire_on_ack = 0\n    src0_committed = 0\n    src0_data = 16'h0000\n    src0_ready = 0\n    src0_tag = 6'h00\n    src1_committed = 0\n    src1_data = 16'h0000\n    src1_ready = 0\n    src1_tag = 6'h00\n    take_peer = 0\n    take_repair = 0\n    take_req = 1\n    turn = 0\n    write_turn = 0\n  At cover reached (step 3):\n    ack_data = 16'h0000\n    ack_lane = 0\n    ack_retire = 0\n    ack_tag = 6'h3f\n    ack_valid = 0\n    before_first_retire = 1\n    ce = 0\n    clk = 1\n    committed_bits = 64'h0000000000000000\n    completion_limit = 16'h0000\n    countdown = 16'h0001\n    dest_tag = 6'h3f\n    inflight = 4'h1\n    init_idx = 32'h00000007\n    main_port_request = 1\n    outstanding = 1\n    peer_count = 3'h0\n    peer_data = 16'h0000\n    peer_grant = 0\n    peer_head = 3'h0\n    peer_q_data<0> = 16'h0000\n    peer_q_tag<0> = 6'h00\n    peer_ready = 0\n    peer_tag = 6'h00\n    peer_tail = 3'h0\n    peer_valid = 0\n    phys_value<00> = 16'h0000\n    phys_value<3f> = 16'h0000\n    producer_cursor = 16'hffff\n    producer_tag = 6'h3f\n    producer_value = 16'h0000\n    ready_bits = 64'h8000000000000000\n    repair_blocked = 6'h00\n    repair_count = 3'h0\n    repair_data = 16'h0000\n    repair_done = 0\n    repair_done_data = 16'h0000\n    repair_done_tag = 6'h00\n    repair_grant = 0\n    repair_head = 3'h0\n    repair_q_data<0> = 16'h0000\n    repair_q_tag<0> = 6'h00\n    repair_q_tag<1> = 6'h00\n    repair_q_tag<2> = 6'h00\n    repair_q_tag<3> = 6'h00\n    repair_q_tag<4> = 6'h00\n    repair_q_tag<5> = 6'h00\n    repair_ready = 0\n    repair_tag = 6'h00\n    repair_tail = 3'h0\n    repair_valid = 0\n    req_data = 16'h0000\n    req_limit = 16'h0000\n    req_ready = 0\n    req_retire = 0\n    req_tag = 6'h00\n    req_valid = 0\n    retire_on_ack = 0\n    src0_committed = 0\n    src0_data = 16'h0000\n    src0_ready = 0\n    src0_tag = 6'h00\n    src1_committed = 0\n    src1_data = 16'h0000\n    src1_ready = 0\n    src1_tag = 6'h00\n    take_peer = 0\n    take_repair = 0\n    take_req = 0\n    turn = 1\n    write_turn = 1",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_17h12m59s_t018_d1_006_0d69ba/with/unified_prf_deadline_cover_830e5e84/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 1,
+    "reason": "prove run hit sby timeout (300s)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 301.2959497739994,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_17h12m59s_t018_d1_006_0d69ba/without/unified_prf_deadline_prove_da976810/job",
+      "log_excerpt": "SBY 17:29:14 [job] engine_0.induction: ##   0:00:00  Trying induction in step 8..\nSBY 17:29:14 [job] engine_0.induction: ##   0:00:01  Trying induction in step 7..\nSBY 17:29:14 [job] engine_0.induction: ##   0:00:01  Trying induction in step 6..\nSBY 17:29:14 [job] engine_0.induction: ##   0:00:01  Trying induction in step 5..\nSBY 17:29:14 [job] engine_0.induction: ##   0:00:01  Trying induction in step 4..\nSBY 17:29:14 [job] engine_0.induction: ##   0:00:01  Trying induction in step 3..\nSBY 17:29:14 [job] engine_0.induction: ##   0:00:01  Trying induction in step 2..\nSBY 17:29:14 [job] engine_0.induction: ##   0:00:01  Trying induction in step 1..\nSBY 17:29:14 [job] engine_0.induction: ##   0:00:01  Trying induction in step 0..\nSBY 17:29:14 [job] engine_0.induction: ##   0:00:01  Temporal induction failed!\nSBY 17:29:14 [job] engine_0.induction: ##   0:00:01  Assert failed in unified_prf_deadline: unified_prf_deadline.sv:258.5-259.57 (_witness_.check_assert_unified_prf_deadline_sv_258_427)\nSBY 17:29:14 [job] engine_0.induction: ##   0:00:01  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 17:29:14 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 6..\nSBY 17:29:14 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 6..\nSBY 17:29:14 [job] engine_0.induction: ##   0:00:01  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 17:29:14 [job] engine_0.induction: ##   0:00:01  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 17:29:14 [job] engine_0.induction: ##   0:00:01  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 17:29:14 [job] engine_0.induction: ##   0:00:01  Status: failed\nSBY 17:29:14 [job] engine_0.induction: finished (returncode=1)\nSBY 17:29:14 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 17:29:16 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 7..\nSBY 17:29:16 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 7..\nSBY 17:29:22 [job] engine_0.basecase: ##   0:00:09  Checking assumptions in step 8..\nSBY 17:29:22 [job] engine_0.basecase: ##   0:00:09  Checking assertions in step 8..\nSBY 17:29:37 [job] engine_0.basecase: ##   0:00:24  Checking assumptions in step 9..\nSBY 17:29:37 [job] engine_0.basecase: ##   0:00:24  Checking assertions in step 9..\nSBY 17:30:12 [job] engine_0.basecase: ##   0:00:59  Checking assumptions in step 10..\nSBY 17:30:13 [job] engine_0.basecase: ##   0:00:59  Checking assertions in step 10..\nSBY 17:31:13 [job] engine_0.basecase: ##   0:01:59  waiting for solver (1 minute)\nSBY 17:32:08 [job] engine_0.basecase: ##   0:02:55  Checking assumptions in step 11..\nSBY 17:32:08 [job] engine_0.basecase: ##   0:02:55  Checking assertions in step 11..\nSBY 17:33:08 [job] engine_0.basecase: ##   0:03:55  waiting for solver (1 minute)\nSBY 17:34:13 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY 17:34:13 [job] engine_0.basecase: terminating process\nSBY 17:34:13 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY 17:34:13 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 17:34:13 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 17:34:13 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 17:34:13 [job] summary:   failed assertion unified_prf_deadline._witness_.check_assert_unified_prf_deadline_sv_258_427 at unified_prf_deadline.sv:258.5-259.57\nSBY 17:34:13 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_17h12m59s_t018_d1_006_0d69ba/without/unified_prf_deadline_prove_da976810/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": "sby",
+      "notes": [
+       "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       258
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    ack_data = 16'h0000\n    ack_lane = 0\n    ack_retire = 0\n    ack_tag = 6'h00\n    ack_valid = 0\n    before_first_retire = 0\n    ce = 0\n    clk = 1\n    committed_bits = 64'h0000000000000000\n    completion_limit = 16'h0000\n    countdown = 16'h8000\n    dest_tag = 6'h00\n    inflight = 4'h8\n    init_idx = 32'h00000007\n    main_port_request = 1\n    outstanding = 1\n    peer_count = 3'h4\n    peer_data = 16'h0000\n    peer_grant = 0\n    peer_head = 3'h0\n    peer_q_data<0> = 16'h0000\n    peer_q_tag<0> = 6'h00\n    peer_ready = 0\n    peer_tag = 6'h00\n    peer_tail = 3'h0\n    peer_valid = 0\n    phys_value<00> = 16'h0000\n    producer_cursor = 16'h0000\n    producer_tag = 6'h00\n    producer_value = 16'h0000\n    ready_bits = 64'h0000000000000000\n    repair_blocked = 6'h00\n    repair_count = 3'h4\n    repair_data = 16'h0000\n    repair_done = 0\n    repair_done_data = 16'h0000\n    repair_done_tag = 6'h00\n    repair_grant = 1\n    repair_head = 3'h0\n    repair_q_data<0> = 16'h0000\n    repair_q_data<1> = 16'h0000\n    repair_q_tag<0> = 6'h00\n    repair_q_tag<1> = 6'h00\n    repair_q_tag<2> = 6'h00\n    repair_q_tag<3> = 6'h00\n    repair_q_tag<4> = 6'h00\n    repair_q_tag<5> = 6'h00\n    repair_ready = 0\n    repair_tag = 6'h20\n    repair_tail = 3'h0\n    repair_valid = 0\n    req_data = 16'h0000\n    req_limit = 16'h0000\n    req_ready = 0\n    req_retire = 0\n    req_tag = 6'h00\n    req_valid = 0\n    retire_on_ack = 0\n    src0_committed = 0\n    src0_data = 16'h0000\n    src0_ready = 0\n    src0_tag = 6'h00\n    src1_committed = 0\n    src1_data = 16'h0000\n    src1_ready = 0\n    src1_tag = 6'h00\n    take_peer = 0\n    take_repair = 0\n    take_req = 0\n    turn = 0\n    write_turn = 1\n  At failure (step 21):\n    ack_data = 16'h0000\n    ack_lane = 1\n    ack_retire = 0\n    ack_tag = 6'h00\n    ack_valid = 0\n    before_first_retire = 0\n    ce = 0\n    clk = 1\n    committed_bits = 64'h0000000000000000\n    completion_limit = 16'h0000\n    countdown = 16'h8000\n    dest_tag = 6'h00\n    inflight = 4'h8\n    init_idx = 32'h00000007\n    main_port_request = 0\n    outstanding = 1\n    peer_count = 3'h4\n    peer_data = 16'h0000\n    peer_grant = 1\n    peer_head = 3'h0\n    peer_q_data<0> = 16'h0000\n    peer_q_tag<0> = 6'h00\n    peer_ready = 0\n    peer_tag = 6'h00\n    peer_tail = 3'h0\n    peer_valid = 0\n    phys_value<00> = 16'h0000\n    producer_cursor = 16'h0000\n    producer_tag = 6'h00\n    producer_value = 16'h0000\n    ready_bits = 64'h0000000000000000\n    repair_blocked = 6'h00\n    repair_count = 3'h3\n    repair_data = 16'h0000\n    repair_done = 0\n    repair_done_data = 16'h0000\n    repair_done_tag = 6'h00\n    repair_grant = 1\n    repair_head = 3'h1\n    repair_q_data<0> = 16'h0000\n    repair_q_data<1> = 16'h0000\n    repair_q_tag<0> = 6'h00\n    repair_q_tag<1> = 6'h00\n    repair_q_tag<2> = 6'h00\n    repair_q_tag<3> = 6'h00\n    repair_q_tag<4> = 6'h00\n    repair_q_tag<5> = 6'h00\n    repair_ready = 0\n    repair_tag = 6'h00\n    repair_tail = 3'h0\n    repair_valid = 0\n    req_data = 16'h0000\n    req_limit = 16'h0000\n    req_ready = 0\n    req_retire = 0\n    req_tag = 6'h00\n    req_valid = 0\n    retire_on_ack = 0\n    src0_committed = 0\n    src0_data = 16'h0000\n    src0_ready = 0\n    src0_tag = 6'h00\n    src1_committed = 0\n    src1_data = 16'h0000\n    src1_ready = 0\n    src1_tag = 6'h00\n    take_peer = 0\n    take_repair = 0\n    take_req = 0\n    turn = 1\n    write_turn = 0",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run6/grow/proofs/2027-01-01_17h12m59s_t018_d1_006_0d69ba/without/unified_prf_deadline_prove_da976810/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "new_shapes": [
+   "id <= id",
+   "id [ N ] == ( id && ( id [ N ] == id ) )"
+  ],
+  "grew_by": 0.419,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2027-01-01_run6_d2_000",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 7769,
+   "output": 400
+  },
+  "stop": "ok",
+  "parent_key": "2027-01-01_run6_d1_006",
+  "parent_label": "good",
+  "reason": "The repair FIFO buffers independent writes with backpressure and uses stored-tag dependency checks and fair arbitration to protect active results.",
+  "concern": "Checked simultaneous queue insertion/removal and overlapping peer/repair grants: counts remain consistent, and a blocked repair does not prevent the producer from completing.",
+  "stored_data_facts": true,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "Unified physical register file: Holds all speculative and committed values of an out-of-order core in a large multi-ported array indexed by physical tag, along with a per-entry ready bit read by the wakeup logic."
+ ],
+ "parents": [
+  {
+   "id": "2027-01-01_run6_d1_006",
+   "invariants": [
+    "!outstanding || (countdown == (completion_limit - producer_cursor))",
+    "!outstanding || (dest_tag == producer_tag)",
+    "!outstanding || ((producer_cursor + 16'd1) != completion_limit) || ready_bits[producer_tag]",
+    "peer_head < PEER_DEPTH",
+    "peer_tail < PEER_DEPTH",
+    "inflight <= (PEER_DEPTH + 1)",
+    "inflight == (peer_count + outstanding)"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2027-01-01_run6_d1_006",
+  "verilog": "module unified_prf_deadline #(\n    parameter integer ENTRIES = 64,\n    parameter integer TAG_W = $clog2(ENTRIES),\n    parameter integer PEER_DEPTH = 7\n) (\n    input  wire                 clk,\n    input  wire                 ce,\n\n    input  wire                 req_valid,\n    output wire                 req_ready,\n    input  wire [TAG_W-1:0]     req_tag,\n    input  wire [15:0]          req_data,\n    input  wire [15:0]          req_limit,\n    input  wire                 req_retire,\n    input  wire                 peer_valid,\n    output wire                 peer_ready,\n    input  wire [TAG_W-1:0]      peer_tag,\n    input  wire [15:0]           peer_data,\n\n    output wire                 ack_valid,\n    output wire [TAG_W-1:0]     ack_tag,\n    output wire [15:0]          ack_data,\n    output wire                 ack_retire,\n    output wire                 ack_lane,\n\n    input  wire [TAG_W-1:0]     src0_tag,\n    output wire [15:0]          src0_data,\n    output wire                 src0_ready,\n    output wire                 src0_committed,\n    input  wire [TAG_W-1:0]     src1_tag,\n    output wire [15:0]          src1_data,\n    output wire                 src1_ready,\n    output wire                 src1_committed\n);\n    localparam integer CHANNELS = 2;\n    localparam integer PEER_PTR_W = $clog2(PEER_DEPTH);\n    localparam integer PEER_COUNT_W = $clog2(PEER_DEPTH + 1);\n    localparam integer INFLIGHT_W = $clog2(PEER_DEPTH + 2);\n\n    // Power-of-two physical register count. Explicit destination reuse is a\n    // new write command, not an additional queued request for the old value.\n    reg [15:0] phys_value [0:ENTRIES-1];\n    reg [ENTRIES-1:0] ready_bits;\n    reg [ENTRIES-1:0] committed_bits;\n\n    // Completion scoreboard and the independently carried producer tag.\n    reg outstanding;\n    reg [TAG_W-1:0] dest_tag;\n    reg [TAG_W-1:0] producer_tag;\n    reg [15:0] producer_value;\n    reg retire_on_ack;\n\n    // The command directly loads completion_limit. The producer walks toward\n    // that modular cursor position while the watchdog counts down separately.\n    // A zero limit means one enabled service cycle, starting at cursor FFFF.\n    reg [15:0] completion_limit;\n    reg [15:0] producer_cursor;\n    reg [15:0] countdown;\n\n    // Scope ends permanently at the first retiring acknowledgement.\n    reg before_first_retire;\n    reg [TAG_W-1:0] peer_q_tag [0:PEER_DEPTH-1];\n    reg [15:0] peer_q_data [0:PEER_DEPTH-1];\n    reg [PEER_PTR_W-1:0] peer_head, peer_tail;\n    reg [PEER_COUNT_W-1:0] peer_count;\n    reg [INFLIGHT_W-1:0] inflight;\n    reg [$clog2(CHANNELS)-1:0] turn;\n\n    wire take_req, take_peer, peer_grant;\n    assign req_ready = ce && !outstanding && !peer_grant;\n    assign take_req = req_valid && req_ready;\n    assign peer_grant = (peer_count != 0) &&\n                        ((turn != 0) || !(outstanding || req_valid));\n    assign peer_ready = ce && (inflight < PEER_DEPTH);\n    assign take_peer = peer_valid && peer_ready;\n\n    // The completion observation port has an always-ready sink. Each accepted\n    // command produces one acknowledgement; no further request is required.\n    assign ack_valid = ce && (peer_grant || (outstanding && ready_bits[dest_tag]));\n    assign ack_tag = peer_grant ? peer_q_tag[peer_head] : dest_tag;\n    assign ack_data = peer_grant ? peer_q_data[peer_head] : phys_value[dest_tag];\n    assign ack_retire = !peer_grant && retire_on_ack;\n    assign ack_lane = peer_grant;\n\n    // Two independent operand-read/wakeup ports share the unified value array.\n    assign src0_data = phys_value[src0_tag];\n    assign src0_ready = ready_bits[src0_tag];\n    assign src0_committed = ready_bits[src0_tag] && committed_bits[src0_tag];\n    assign src1_data = phys_value[src1_tag];\n    assign src1_ready = ready_bits[src1_tag];\n    assign src1_committed = ready_bits[src1_tag] && committed_bits[src1_tag];\n\n    integer init_idx;\n    initial begin\n        ready_bits = {ENTRIES{1'b0}};\n        committed_bits = {ENTRIES{1'b0}};\n        outstanding = 1'b0;\n        dest_tag = {TAG_W{1'b0}};\n        producer_tag = {TAG_W{1'b0}};\n        producer_value = 16'd0;\n        retire_on_ack = 1'b0;\n        completion_limit = 16'd0;\n        producer_cursor = 16'd0;\n        countdown = 16'd0;\n        before_first_retire = 1'b1;\n        peer_head = {PEER_PTR_W{1'b0}};\n        peer_tail = {PEER_PTR_W{1'b0}};\n        peer_count = {PEER_COUNT_W{1'b0}};\n        inflight = {INFLIGHT_W{1'b0}};\n        turn = 1'b0;\n        for (init_idx = 0; init_idx < ENTRIES; init_idx = init_idx + 1)\n            phys_value[init_idx] = 16'd0;\n        for (init_idx = 0; init_idx < PEER_DEPTH; init_idx = init_idx + 1) begin\n            peer_q_tag[init_idx] = {TAG_W{1'b0}};\n            peer_q_data[init_idx] = 16'd0;\n        end\n    end\n\n    // ce is the global service clock enable: low freezes every state element.\n    // Latency and the watchdog bound are measured in enabled service cycles.\n    always @(posedge clk) begin\n        if (ce) begin\n            inflight <= inflight + take_req + take_peer - ack_valid;\n            peer_count <= peer_count + take_peer - peer_grant;\n            if (peer_grant || outstanding || take_req) turn <= !peer_grant;\n            if (take_peer) begin\n                peer_q_tag[peer_tail] <= peer_tag;\n                peer_q_data[peer_tail] <= peer_data;\n                peer_tail <= (peer_tail == PEER_DEPTH-1) ? 0 : peer_tail + 1'b1;\n            end\n            if (peer_grant)\n                peer_head <= (peer_head == PEER_DEPTH-1) ? 0 : peer_head + 1'b1;\n        end\n    end\n\n    always @(posedge clk) begin\n        if (ce && !peer_grant) begin\n            if (outstanding) begin\n                countdown <= countdown - 16'd1;\n                producer_cursor <= producer_cursor + 16'd1;\n\n                // Wakeup observes the destination's physical ready bit.\n                if (ready_bits[dest_tag]) begin\n                    outstanding <= 1'b0;\n                    if (retire_on_ack) begin\n                        committed_bits[dest_tag] <= 1'b1;\n                        before_first_retire <= 1'b0;\n                    end\n                end else if ((producer_cursor + 16'd2) == completion_limit) begin\n                    // Write the result one service cycle before its deadline.\n                    phys_value[producer_tag] <= producer_value;\n                    ready_bits[producer_tag] <= 1'b1;\n                end\n            end else if (take_req) begin\n                outstanding <= 1'b1;\n                dest_tag <= req_tag;\n                producer_tag <= req_tag;\n                producer_value <= req_data;\n                retire_on_ack <= req_retire;\n                completion_limit <= req_limit;\n                committed_bits[req_tag] <= 1'b0;\n\n                if (req_limit == 16'd0) begin\n                    producer_cursor <= 16'hffff;\n                    countdown <= 16'd1;\n                end else begin\n                    producer_cursor <= 16'd0;\n                    countdown <= req_limit;\n                end\n\n                // Minimum-latency commands write at launch. Other commands\n                // reserve an unready physical destination until writeback.\n                if (req_limit <= 16'd1) begin\n                    phys_value[req_tag] <= req_data;\n                    ready_bits[req_tag] <= 1'b1;\n                end else begin\n                    ready_bits[req_tag] <= 1'b0;\n                end\n            end\n        end\n    end\n\n    always @(posedge clk)\n        assert (!before_first_retire || !outstanding || (countdown != 16'd0));\n\n    always @(posedge clk)\n        assert (!ack_valid || (inflight != 0));\n\nendmodule\n"
+ },
+ "closest_logic": [
+  {
+   "id": "2027-01-01_run6_d1_006",
+   "verilog": "module unified_prf_deadline #(\n    parameter integer ENTRIES = 64,\n    parameter integer TAG_W = $clog2(ENTRIES),\n    parameter integer PEER_DEPTH = 7\n) (\n    input  wire                 clk,\n    input  wire                 ce,\n\n    input  wire                 req_valid,\n    output wire                 req_ready,\n    input  wire [TAG_W-1:0]     req_tag,\n    input  wire [15:0]          req_data,\n    input  wire [15:0]          req_limit,\n    input  wire                 req_retire,\n    input  wire                 peer_valid,\n    output wire                 peer_ready,\n    input  wire [TAG_W-1:0]      peer_tag,\n    input  wire [15:0]           peer_data,\n\n    output wire                 ack_valid,\n    output wire [TAG_W-1:0]     ack_tag,\n    output wire [15:0]          ack_data,\n    output wire                 ack_retire,\n    output wire                 ack_lane,\n\n    input  wire [TAG_W-1:0]     src0_tag,\n    output wire [15:0]          src0_data,\n    output wire                 src0_ready,\n    output wire                 src0_committed,\n    input  wire [TAG_W-1:0]     src1_tag,\n    output wire [15:0]          src1_data,\n    output wire                 src1_ready,\n    output wire                 src1_committed\n);\n    localparam integer CHANNELS = 2;\n    localparam integer PEER_PTR_W = $clog2(PEER_DEPTH);\n    localparam integer PEER_COUNT_W = $clog2(PEER_DEPTH + 1);\n    localparam integer INFLIGHT_W = $clog2(PEER_DEPTH + 2);\n\n    // Power-of-two physical register count. Explicit destination reuse is a\n    // new write command, not an additional queued request for the old value.\n    reg [15:0] phys_value [0:ENTRIES-1];\n    reg [ENTRIES-1:0] ready_bits;\n    reg [ENTRIES-1:0] committed_bits;\n\n    // Completion scoreboard and the independently carried producer tag.\n    reg outstanding;\n    reg [TAG_W-1:0] dest_tag;\n    reg [TAG_W-1:0] producer_tag;\n    reg [15:0] producer_value;\n    reg retire_on_ack;\n\n    // The command directly loads completion_limit. The producer walks toward\n    // that modular cursor position while the watchdog counts down separately.\n    // A zero limit means one enabled service cycle, starting at cursor FFFF.\n    reg [15:0] completion_limit;\n    reg [15:0] producer_cursor;\n    reg [15:0] countdown;\n\n    // Scope ends permanently at the first retiring acknowledgement.\n    reg before_first_retire;\n    reg [TAG_W-1:0] peer_q_tag [0:PEER_DEPTH-1];\n    reg [15:0] peer_q_data [0:PEER_DEPTH-1];\n    reg [PEER_PTR_W-1:0] peer_head, peer_tail;\n    reg [PEER_COUNT_W-1:0] peer_count;\n    reg [INFLIGHT_W-1:0] inflight;\n    reg [$clog2(CHANNELS)-1:0] turn;\n\n    wire take_req, take_peer, peer_grant;\n    assign req_ready = ce && !outstanding && !peer_grant;\n    assign take_req = req_valid && req_ready;\n    assign peer_grant = (peer_count != 0) &&\n                        ((turn != 0) || !(outstanding || req_valid));\n    assign peer_ready = ce && (inflight < PEER_DEPTH);\n    assign take_peer = peer_valid && peer_ready;\n\n    // The completion observation port has an always-ready sink. Each accepted\n    // command produces one acknowledgement; no further request is required.\n    assign ack_valid = ce && (peer_grant || (outstanding && ready_bits[dest_tag]));\n    assign ack_tag = peer_grant ? peer_q_tag[peer_head] : dest_tag;\n    assign ack_data = peer_grant ? peer_q_data[peer_head] : phys_value[dest_tag];\n    assign ack_retire = !peer_grant && retire_on_ack;\n    assign ack_lane = peer_grant;\n\n    // Two independent operand-read/wakeup ports share the unified value array.\n    assign src0_data = phys_value[src0_tag];\n    assign src0_ready = ready_bits[src0_tag];\n    assign src0_committed = ready_bits[src0_tag] && committed_bits[src0_tag];\n    assign src1_data = phys_value[src1_tag];\n    assign src1_ready = ready_bits[src1_tag];\n    assign src1_committed = ready_bits[src1_tag] && committed_bits[src1_tag];\n\n    integer init_idx;\n    initial begin\n        ready_bits = {ENTRIES{1'b0}};\n        committed_bits = {ENTRIES{1'b0}};\n        outstanding = 1'b0;\n        dest_tag = {TAG_W{1'b0}};\n        producer_tag = {TAG_W{1'b0}};\n        producer_value = 16'd0;\n        retire_on_ack = 1'b0;\n        completion_limit = 16'd0;\n        producer_cursor = 16'd0;\n        countdown = 16'd0;\n        before_first_retire = 1'b1;\n        peer_head = {PEER_PTR_W{1'b0}};\n        peer_tail = {PEER_PTR_W{1'b0}};\n        peer_count = {PEER_COUNT_W{1'b0}};\n        inflight = {INFLIGHT_W{1'b0}};\n        turn = 1'b0;\n        for (init_idx = 0; init_idx < ENTRIES; init_idx = init_idx + 1)\n            phys_value[init_idx] = 16'd0;\n        for (init_idx = 0; init_idx < PEER_DEPTH; init_idx = init_idx + 1) begin\n            peer_q_tag[init_idx] = {TAG_W{1'b0}};\n            peer_q_data[init_idx] = 16'd0;\n        end\n    end\n\n    // ce is the global service clock enable: low freezes every state element.\n    // Latency and the watchdog bound are measured in enabled service cycles.\n    always @(posedge clk) begin\n        if (ce) begin\n            inflight <= inflight + take_req + take_peer - ack_valid;\n            peer_count <= peer_count + take_peer - peer_grant;\n            if (peer_grant || outstanding || take_req) turn <= !peer_grant;\n            if (take_peer) begin\n                peer_q_tag[peer_tail] <= peer_tag;\n                peer_q_data[peer_tail] <= peer_data;\n                peer_tail <= (peer_tail == PEER_DEPTH-1) ? 0 : peer_tail + 1'b1;\n            end\n            if (peer_grant)\n                peer_head <= (peer_head == PEER_DEPTH-1) ? 0 : peer_head + 1'b1;\n        end\n    end\n\n    always @(posedge clk) begin\n        if (ce && !peer_grant) begin\n            if (outstanding) begin\n                countdown <= countdown - 16'd1;\n                producer_cursor <= producer_cursor + 16'd1;\n\n                // Wakeup observes the destination's physical ready bit.\n                if (ready_bits[dest_tag]) begin\n                    outstanding <= 1'b0;\n                    if (retire_on_ack) begin\n                        committed_bits[dest_tag] <= 1'b1;\n                        before_first_retire <= 1'b0;\n                    end\n                end else if ((producer_cursor + 16'd2) == completion_limit) begin\n                    // Write the result one service cycle before its deadline.\n                    phys_value[producer_tag] <= producer_value;\n                    ready_bits[producer_tag] <= 1'b1;\n                end\n            end else if (take_req) begin\n                outstanding <= 1'b1;\n                dest_tag <= req_tag;\n                producer_tag <= req_tag;\n                producer_value <= req_data;\n                retire_on_ack <= req_retire;\n                completion_limit <= req_limit;\n                committed_bits[req_tag] <= 1'b0;\n\n                if (req_limit == 16'd0) begin\n                    producer_cursor <= 16'hffff;\n                    countdown <= 16'd1;\n                end else begin\n                    producer_cursor <= 16'd0;\n                    countdown <= req_limit;\n                end\n\n                // Minimum-latency commands write at launch. Other commands\n                // reserve an unready physical destination until writeback.\n                if (req_limit <= 16'd1) begin\n                    phys_value[req_tag] <= req_data;\n                    ready_bits[req_tag] <= 1'b1;\n                end else begin\n                    ready_bits[req_tag] <= 1'b0;\n                end\n            end\n        end\n    end\n\n    always @(posedge clk)\n        assert (!before_first_retire || !outstanding || (countdown != 16'd0));\n\n    always @(posedge clk)\n        assert (!ack_valid || (inflight != 0));\n\nendmodule\n",
+   "top_module": "unified_prf_deadline"
+  }
+ ]
+}
