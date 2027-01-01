@@ -538,3 +538,65 @@ entries are in the branch `synthlab-first-three-runs`.
   stands, and the best version is still the starting setup. Whether a change that more than
   doubles HARD should fall for this is for you to say.
 - For the time: making the batch took 2 hours 33 minutes and scoring 27 minutes.
+
+## 2027-01-01_run3
+- Changed: first try of `show-hard-designs`, now on a batch big enough to judge: 3 HARD
+  starts take the place of the initiator's worked examples, and the extender sees 2 HARD
+  grown designs.
+- Before: the starting setup, its three batches together (176 tries): 13.6% hard, 73.3%
+  kept, variety 100%.
+- After: 64 tries (32 starts, 32 steps): 18.8% hard (12), 76.6% kept (49), variety 100%. Of
+  the starts 4 of 32 came out HARD (before: 5 of 88), of the extender's steps 8 of 32
+  (before: 19 of 88).
+- Kept: needs its second batch. It cleared the first of the two, but only just: HARD is up
+  by 5.1 points. At the old share 64 tries would have given about 9 HARD, so 12 can be luck.
+- Memory designs: `status` can't say the memory share, of the HARD or of the kept designs:
+  "not known yet", as run6 of 2026-12-31 explained. What is known: the HARD ones began as 10
+  kinds, the biggest family is storage blocks (33%), and at most 2 grew from one start; the
+  kept ones began as 30 kinds, 37% of them storage blocks, at most 3 from one start. Asked to
+  be about a memory: 31 tried, 24 kept, 9 hard. By what the design really holds: with an
+  array 11 hard of 39 kept, without one 1 of 10.
+- Why designs failed: 15 of the 64 tries were not kept, and of the 49 kept ones 37 are not
+  HARD.
+  - 18 kept designs needed fewer than 3 of their facts, all of them starts: 18 of the 30 kept
+    starts (before: 46 of 73). That is 60% against 63%, so the examples again did little for
+    what the change is aimed at, as in run4 of 2026-12-31. The run opened three. In each the
+    property compares a register with another record of the same event, and most of what is
+    stored plays no part. d0_001 (2241 bits) keeps its count of stored words twice, and the
+    property is the upper limit on that count. In d0_018 (16754 bits, a table of 128 rules)
+    the property says the key in the answer is the masked header, and no fact is about the
+    table. In d0_024 (a cache) it says the tag in the answer is the address asked for. They
+    came with 4 facts each, and need 1, 2 and 2.
+  - 10 were solved by pdr: 3 starts and 7 steps. The run opened three. In each the property
+    rests on a few values, however wide the data. d0_013 has 64-bit pointers, but its queue
+    has 2 places. d1_011 adds a queue of 128-bit words, but the words that matter are copies
+    of 8 constants. d1_013 adds a queue of 128-bit words, but its new property is about two
+    owner bits beside them, and no fact is about the words. d1_015 (17698 bits) kept the
+    property of its parent d0_018 word for word.
+  - 6 were labeled "wrong", and the run read the reason for each. Two starts (d0_005, d0_021)
+    always serve the same side first and can shut the other out forever. In d0_004, a
+    start, a result is lost while the design is paused. In two steps (d1_003, d1_005) the
+    added queue goes on working during a pause, and in d1_012 it holds back answers that the
+    parent gave.
+  - Of the last 3, two starts (d0_014, d0_023) stand still, and d2_000 got no answer in the
+    search for a run that changes an output.
+  - Of the 15 not kept 2 are starts and 13 are steps. 7 ran out of time in their own proof
+    (2 starts, 5 steps), 11% of the tries (before: 15%). The other 8 are all steps: 3 second
+    lanes in a row on d0_015 whose new property read no register the old ones did not, 2
+    with an invalid stream rule, and one each that gets stuck, keeps a second copy of a
+    register, or made the prover stop with an error.
+  - By kind of step: a memory 6 hard of 15 tried, a sub-unit 2 of 13, a second lane 0 of 4
+    (none was kept). Of the 8 HARD steps 5 grew from starts that needed too few facts, 1 from
+    one that pdr had solved, and 2 from HARD starts.
+- Spent: $9.81, $0.15 per try, of the $11.69 it could spend. All 124 calls to GPT were
+  answered.
+- Next: the second batch of `show-hard-designs`. No new change was written, since 4 or more
+  are waiting. The idea to write first when there is room is for the starts, which still
+  mostly need too few facts: the property must not compare two records of one event; it must
+  tie what comes out to words that went in several steps earlier and were moved or changed
+  on the way. Another, for the steps: the added part must stop when its parent is paused
+  (aimed at d1_003 and d1_005).
+- For the time: making the batch took 3 hours 55 minutes and scoring 24 minutes. The machine
+  was restarted at about 04:21 UTC, in the middle of the steps. `make_batch.sh` went on where
+  it had stopped. Only the proofs that were running had to start again, which is part of
+  why this took longer than in run2.
