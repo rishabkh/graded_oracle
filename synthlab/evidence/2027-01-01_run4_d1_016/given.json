@@ -1,0 +1,1228 @@
+{
+ "row": {
+  "id": "2027-01-01_run4_d1_016",
+  "generation": 1,
+  "parent": "2027-01-01_run4_d0_005",
+  "parent2": null,
+  "source_extension_id": "2027-01-01_08h40m52s_t025",
+  "ext_type": "structural",
+  "move": "PEER",
+  "added": "Add a four-request fixed-point rescaling lane. Its peer_value_queue and peer_factor_queue hold two 8-bit operands per request; peer_rd, peer_wr and peer_count manage those requests.",
+  "content_hash": "ee28d555c4c839fcfd6832e0a84237f8f53a0f52afc97c2e7f98cef08aefc7e5",
+  "top_module": "activation_reciprocal_queue",
+  "clock": "clk",
+  "antecedents": [
+   "past_valid",
+   "armed",
+   "$stable(armed)"
+  ],
+  "sanity_covers": [
+   "armed && busy && (iteration == 8'd1)",
+   "armed && result_pending && !busy",
+   "armed && busy && (denominator == 8'd64) && (factor == 8'd64)"
+  ],
+  "verilog": "module activation_reciprocal_queue #(\n    parameter integer DEPTH = 64,\n    parameter [7:0] ITERATIONS = 8'd8\n) (\n    input  wire       clk,\n    input  wire       ce,\n    input  wire       in_valid,\n    output wire       in_ready,\n    input  wire [7:0] in_scale,\n    output wire       out_valid,\n    input  wire       out_ready,\n    output wire [7:0] out_gain,\n    input  wire       peer_in_valid,\n    output wire       peer_in_ready,\n    input  wire [7:0] peer_in_value,\n    input  wire [7:0] peer_in_factor,\n    output wire       peer_out_valid,\n    input  wire       peer_out_ready,\n    output wire [7:0] peer_out_value\n);\n    localparam [7:0] ONE = 8'd64;\n    localparam [7:0] TWO = 8'd128;\n    localparam [7:0] DEPTH_COUNT = DEPTH;\n    localparam [8:0] DEPTH_EXT = DEPTH;\n    localparam integer CHANNELS = 2;\n    localparam integer PEER_DEPTH = 4;\n    localparam integer LANE_W = $clog2(CHANNELS);\n    localparam integer PEER_PTR_W = $clog2(PEER_DEPTH);\n    localparam integer PEER_COUNT_W = $clog2(PEER_DEPTH + 1);\n\n    // Normalized Q2.6 denominators waiting for the reciprocal engine.\n    reg [7:0] denom_queue [0:DEPTH-1];\n    reg [7:0] rd_ptr;\n    reg [7:0] wr_ptr;\n    reg [7:0] fifo_count;\n\n    reg [7:0] numerator;\n    reg [7:0] denominator;\n    reg [7:0] factor;\n    reg [7:0] iteration;\n    reg [7:0] result;\n    reg busy;\n    reg result_pending;\n    reg armed;\n    reg past_valid;\n    reg [7:0] peer_value_queue [0:PEER_DEPTH-1];\n    reg [7:0] peer_factor_queue [0:PEER_DEPTH-1];\n    reg [PEER_PTR_W-1:0] peer_rd, peer_wr;\n    reg [PEER_COUNT_W-1:0] peer_count;\n    reg [7:0] peer_result;\n    reg peer_pending;\n    reg [LANE_W-1:0] mul_turn;\n\n    initial begin\n        rd_ptr = 8'd0;\n        wr_ptr = 8'd0;\n        fifo_count = 8'd0;\n        numerator = ONE;\n        denominator = ONE;\n        factor = ONE;\n        iteration = 8'd0;\n        result = 8'd0;\n        busy = 1'b0;\n        result_pending = 1'b0;\n        armed = 1'b0;\n        past_valid = 1'b0;\n        peer_rd = {PEER_PTR_W{1'b0}};\n        peer_wr = {PEER_PTR_W{1'b0}};\n        peer_count = {PEER_COUNT_W{1'b0}};\n        peer_result = 8'd0;\n        peer_pending = 1'b0;\n        mul_turn = 1'b1;\n    end\n\n    genvar g;\n    generate\n        for (g = 0; g < DEPTH; g = g + 1) begin : init_queue\n            initial denom_queue[g] = ONE;\n        end\n        for (g = 0; g < PEER_DEPTH; g = g + 1) begin : init_peer_queue\n            initial peer_value_queue[g] = 8'd0;\n            initial peer_factor_queue[g] = 8'd0;\n        end\n    endgenerate\n\n    // Handshakes count only on enabled cycles.\n    assign in_ready = ce && (fifo_count < DEPTH_COUNT);\n    assign out_valid = ce && result_pending;\n    assign out_gain = result;\n    assign peer_in_ready = ce && (peer_count < PEER_DEPTH);\n    assign peer_out_valid = ce && peer_pending;\n    assign peer_out_value = peer_result;\n\n    wire enqueue = in_valid && in_ready;\n    wire launch = !busy && !result_pending && (fifo_count != 8'd0);\n    wire [7:0] normalized_scale = ONE | (in_scale & 8'd63);\n\n    // The multiplier and retirement path share the numerator register.\n    wire multiply_grant = busy && (denominator != ONE)\n                              && (iteration < ITERATIONS);\n    wire retire_grant = busy && ((factor == ONE)\n                              || (iteration == ITERATIONS));\n    wire port_collision = multiply_grant && retire_grant;\n    wire peer_push = peer_in_valid && peer_in_ready;\n    wire peer_room = !peer_pending || peer_out_ready;\n    wire peer_request = (peer_count != 0) && peer_room;\n    wire choose_peer = peer_request && (!multiply_grant || mul_turn);\n    wire peer_grant = ce && choose_peer;\n    wire [7:0] mul_a = choose_peer ? peer_value_queue[peer_rd] : numerator;\n    wire [7:0] mul_b = choose_peer ? peer_factor_queue[peer_rd] : factor;\n\n    // Goldschmidt division: N advances as N*F, D as D*F.\n    // The factor has its own recurrence F' = 2 - (2-F)*F.\n    wire [7:0] factor_complement = TWO - factor;\n    wire [15:0] numerator_product = mul_a * mul_b;\n    wire [15:0] denominator_product = denominator * factor;\n    wire [15:0] factor_product = factor_complement * factor;\n    wire [7:0] next_numerator =\n        (numerator_product + 16'd32) >> 8'd6;\n    wire [7:0] next_denominator =\n        (denominator_product + 16'd32) >> 8'd6;\n    wire [7:0] next_factor =\n        TWO - ((factor_product + 16'd32) >> 8'd6);\n\n    always @(posedge clk) begin\n        if (ce) begin\n            past_valid <= 1'b1;\n\n            if (peer_push) begin\n                peer_value_queue[peer_wr] <= peer_in_value;\n                peer_factor_queue[peer_wr] <= peer_in_factor;\n                peer_wr <= (peer_wr == PEER_DEPTH - 1) ? {PEER_PTR_W{1'b0}} : peer_wr + 1'b1;\n            end\n            if (peer_grant)\n                peer_rd <= (peer_rd == PEER_DEPTH - 1) ? {PEER_PTR_W{1'b0}} : peer_rd + 1'b1;\n            case ({peer_push, peer_grant})\n                2'b10: peer_count <= peer_count + 1'b1;\n                2'b01: peer_count <= peer_count - 1'b1;\n            endcase\n            if (peer_pending && peer_out_ready)\n                peer_pending <= 1'b0;\n            if (peer_grant) begin\n                peer_result <= next_numerator;\n                peer_pending <= 1'b1;\n            end\n            // Retain a losing primary request's turn until it is served.\n            if (multiply_grant)\n                mul_turn <= !choose_peer;\n\n            if (enqueue) begin\n                denom_queue[wr_ptr] <= normalized_scale;\n                if (wr_ptr == DEPTH_COUNT - 8'd1)\n                    wr_ptr <= 8'd0;\n                else\n                    wr_ptr <= wr_ptr + 8'd1;\n            end\n\n            // Launch is autonomous; no subsequent input is needed.\n            if (launch) begin\n                numerator <= ONE;\n                denominator <= denom_queue[rd_ptr];\n                factor <= TWO - denom_queue[rd_ptr];\n                iteration <= 8'd0;\n                busy <= 1'b1;\n                armed <= 1'b1;\n                if (rd_ptr == DEPTH_COUNT - 8'd1)\n                    rd_ptr <= 8'd0;\n                else\n                    rd_ptr <= rd_ptr + 8'd1;\n            end\n\n            case ({enqueue, launch})\n                2'b10: fifo_count <= fifo_count + 8'd1;\n                2'b01: fifo_count <= fifo_count - 8'd1;\n                default: fifo_count <= fifo_count;\n            endcase\n\n            if (result_pending && out_ready)\n                result_pending <= 1'b0;\n\n            if (multiply_grant && !choose_peer) begin\n                numerator <= next_numerator;\n                denominator <= next_denominator;\n                factor <= next_factor;\n                iteration <= iteration + 8'd1;\n            end\n\n            if (retire_grant) begin\n                result <= numerator;\n                result_pending <= 1'b1;\n                busy <= 1'b0;\n            end\n        end\n    end\n\n    // After the first launch, an unchanged scope arm requires the\n    // shared-register ownership collision indication to stay low and stable.\n    always @(posedge clk) begin\n        if (past_valid && armed && $stable(armed))\n            assert (!port_collision && $stable(port_collision));\n    end\n    always @(posedge clk) begin\n        if (past_valid && ce)\n            assert (!((mul_turn == 1'b0) && retire_grant) && (peer_count <= PEER_DEPTH));\n    end\nendmodule\n",
+  "property": [
+   "!port_collision && $stable(port_collision)",
+   "!((mul_turn == 1'b0) && retire_grant) && (peer_count <= PEER_DEPTH)"
+  ],
+  "invariants": [
+   "({1'b0, denominator} + {1'b0, factor}) == 9'd128",
+   "(denominator >= 8'd1) && (denominator <= 8'd127)",
+   "(factor >= 8'd1) && (factor <= 8'd127)",
+   "numerator <= denominator",
+   "iteration <= ITERATIONS",
+   "result <= 8'd127",
+   "!(busy && result_pending)",
+   "!armed || past_valid",
+   "fifo_count <= DEPTH_COUNT",
+   "rd_ptr < DEPTH_COUNT",
+   "wr_ptr < DEPTH_COUNT",
+   "({1'b0, rd_ptr} + {1'b0, fifo_count}) == ({1'b0, wr_ptr} + (((wr_ptr < rd_ptr) || (fifo_count == DEPTH_COUNT)) ? DEPTH_EXT : 9'd0))",
+   "{denom_queue[2*0][7:6], denom_queue[2*0+1][7:6]} == 4'b0101",
+   "{denom_queue[2*1][7:6], denom_queue[2*1+1][7:6]} == 4'b0101",
+   "{denom_queue[2*2][7:6], denom_queue[2*2+1][7:6]} == 4'b0101",
+   "{denom_queue[2*3][7:6], denom_queue[2*3+1][7:6]} == 4'b0101",
+   "{denom_queue[2*4][7:6], denom_queue[2*4+1][7:6]} == 4'b0101",
+   "{denom_queue[2*5][7:6], denom_queue[2*5+1][7:6]} == 4'b0101",
+   "{denom_queue[2*6][7:6], denom_queue[2*6+1][7:6]} == 4'b0101",
+   "{denom_queue[2*7][7:6], denom_queue[2*7+1][7:6]} == 4'b0101",
+   "{denom_queue[2*8][7:6], denom_queue[2*8+1][7:6]} == 4'b0101",
+   "{denom_queue[2*9][7:6], denom_queue[2*9+1][7:6]} == 4'b0101",
+   "{denom_queue[2*10][7:6], denom_queue[2*10+1][7:6]} == 4'b0101",
+   "{denom_queue[2*11][7:6], denom_queue[2*11+1][7:6]} == 4'b0101",
+   "{denom_queue[2*12][7:6], denom_queue[2*12+1][7:6]} == 4'b0101",
+   "{denom_queue[2*13][7:6], denom_queue[2*13+1][7:6]} == 4'b0101",
+   "{denom_queue[2*14][7:6], denom_queue[2*14+1][7:6]} == 4'b0101",
+   "{denom_queue[2*15][7:6], denom_queue[2*15+1][7:6]} == 4'b0101",
+   "{denom_queue[2*16][7:6], denom_queue[2*16+1][7:6]} == 4'b0101",
+   "{denom_queue[2*17][7:6], denom_queue[2*17+1][7:6]} == 4'b0101",
+   "{denom_queue[2*18][7:6], denom_queue[2*18+1][7:6]} == 4'b0101",
+   "{denom_queue[2*19][7:6], denom_queue[2*19+1][7:6]} == 4'b0101",
+   "{denom_queue[2*20][7:6], denom_queue[2*20+1][7:6]} == 4'b0101",
+   "{denom_queue[2*21][7:6], denom_queue[2*21+1][7:6]} == 4'b0101",
+   "{denom_queue[2*22][7:6], denom_queue[2*22+1][7:6]} == 4'b0101",
+   "{denom_queue[2*23][7:6], denom_queue[2*23+1][7:6]} == 4'b0101",
+   "{denom_queue[2*24][7:6], denom_queue[2*24+1][7:6]} == 4'b0101",
+   "{denom_queue[2*25][7:6], denom_queue[2*25+1][7:6]} == 4'b0101",
+   "{denom_queue[2*26][7:6], denom_queue[2*26+1][7:6]} == 4'b0101",
+   "{denom_queue[2*27][7:6], denom_queue[2*27+1][7:6]} == 4'b0101",
+   "{denom_queue[2*28][7:6], denom_queue[2*28+1][7:6]} == 4'b0101",
+   "{denom_queue[2*29][7:6], denom_queue[2*29+1][7:6]} == 4'b0101",
+   "{denom_queue[2*30][7:6], denom_queue[2*30+1][7:6]} == 4'b0101",
+   "{denom_queue[2*31][7:6], denom_queue[2*31+1][7:6]} == 4'b0101",
+   "(mul_turn == 1'b1) || (busy && (denominator != ONE) && (iteration < ITERATIONS))",
+   "peer_count <= PEER_DEPTH"
+  ],
+  "metrics": {
+   "state_bits": 663,
+   "coi_ratio": 0.218,
+   "pdr_wall_s": 121.51882119400034,
+   "engine_alone": "timed_out",
+   "without_main_s": 105.02100058900032,
+   "clause_count": 46,
+   "invariant_templates": [
+    "( id + id ) == N",
+    "( id >= N ) && ( id <= N )",
+    "( id >= N ) && ( id <= N )",
+    "id <= id",
+    "id <= id",
+    "id <= N",
+    "! ( id && id )",
+    "! id || id",
+    "id <= id",
+    "id < id",
+    "id < id",
+    "( id + id ) == ( id + ( ( ( id < id ) || ( id == id ) ) ? id : N ) )",
+    "{ id [ N * N ] [ N : N ] , id [ N * N + N ] [ N : N ] } == N",
+    "{ id [ N * N ] [ N : N ] , id [ N * N + N ] [ N : N ] } == N",
+    "{ id [ N * N ] [ N : N ] , id [ N * N + N ] [ N : N ] } == N",
+    "{ id [ N * N ] [ N : N ] , id [ N * N + N ] [ N : N ] } == N",
+    "{ id [ N * N ] [ N : N ] , id [ N * N + N ] [ N : N ] } == N",
+    "{ id [ N * N ] [ N : N ] , id [ N * N + N ] [ N : N ] } == N",
+    "{ id [ N * N ] [ N : N ] , id [ N * N + N ] [ N : N ] } == N",
+    "{ id [ N * N ] [ N : N ] , id [ N * N + N ] [ N : N ] } == N",
+    "{ id [ N * N ] [ N : N ] , id [ N * N + N ] [ N : N ] } == N",
+    "{ id [ N * N ] [ N : N ] , id [ N * N + N ] [ N : N ] } == N",
+    "{ id [ N * N ] [ N : N ] , id [ N * N + N ] [ N : N ] } == N",
+    "{ id [ N * N ] [ N : N ] , id [ N * N + N ] [ N : N ] } == N",
+    "{ id [ N * N ] [ N : N ] , id [ N * N + N ] [ N : N ] } == N",
+    "{ id [ N * N ] [ N : N ] , id [ N * N + N ] [ N : N ] } == N",
+    "{ id [ N * N ] [ N : N ] , id [ N * N + N ] [ N : N ] } == N",
+    "{ id [ N * N ] [ N : N ] , id [ N * N + N ] [ N : N ] } == N",
+    "{ id [ N * N ] [ N : N ] , id [ N * N + N ] [ N : N ] } == N",
+    "{ id [ N * N ] [ N : N ] , id [ N * N + N ] [ N : N ] } == N",
+    "{ id [ N * N ] [ N : N ] , id [ N * N + N ] [ N : N ] } == N",
+    "{ id [ N * N ] [ N : N ] , id [ N * N + N ] [ N : N ] } == N",
+    "{ id [ N * N ] [ N : N ] , id [ N * N + N ] [ N : N ] } == N",
+    "{ id [ N * N ] [ N : N ] , id [ N * N + N ] [ N : N ] } == N",
+    "{ id [ N * N ] [ N : N ] , id [ N * N + N ] [ N : N ] } == N",
+    "{ id [ N * N ] [ N : N ] , id [ N * N + N ] [ N : N ] } == N",
+    "{ id [ N * N ] [ N : N ] , id [ N * N + N ] [ N : N ] } == N",
+    "{ id [ N * N ] [ N : N ] , id [ N * N + N ] [ N : N ] } == N",
+    "{ id [ N * N ] [ N : N ] , id [ N * N + N ] [ N : N ] } == N",
+    "{ id [ N * N ] [ N : N ] , id [ N * N + N ] [ N : N ] } == N",
+    "{ id [ N * N ] [ N : N ] , id [ N * N + N ] [ N : N ] } == N",
+    "{ id [ N * N ] [ N : N ] , id [ N * N + N ] [ N : N ] } == N",
+    "{ id [ N * N ] [ N : N ] , id [ N * N + N ] [ N : N ] } == N",
+    "{ id [ N * N ] [ N : N ] , id [ N * N + N ] [ N : N ] } == N",
+    "( id == N ) || ( id && ( id != id ) && ( id < id ) )",
+    "id <= id"
+   ]
+  },
+  "invariants_compact": [
+   "({1'b0, denominator} + {1'b0, factor}) == 9'd128",
+   "(denominator >= 8'd1) && (denominator <= 8'd127)",
+   "(factor >= 8'd1) && (factor <= 8'd127)",
+   "numerator <= denominator",
+   "iteration <= ITERATIONS",
+   "result <= 8'd127",
+   "!(busy && result_pending)",
+   "!armed || past_valid",
+   "fifo_count <= DEPTH_COUNT",
+   "rd_ptr < DEPTH_COUNT",
+   "wr_ptr < DEPTH_COUNT",
+   "({1'b0, rd_ptr} + {1'b0, fifo_count}) == ({1'b0, wr_ptr} + (((wr_ptr < rd_ptr) || (fifo_count == DEPTH_COUNT)) ? DEPTH_EXT : 9'd0))",
+   "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101",
+   "(mul_turn == 1'b1) || (busy && (denominator != ONE) && (iteration < ITERATIONS))",
+   "peer_count <= PEER_DEPTH"
+  ]
+ },
+ "record": {
+  "extension_id": "2027-01-01_08h40m52s_t025",
+  "ext_type": "structural",
+  "move": "PEER",
+  "k": 1,
+  "parent_id": "2027-01-01_run4_d0_005",
+  "parent2_id": null,
+  "batch_task": 25,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "42afabd74e0c",
+  "usage": {
+   "input": 7690,
+   "output": 22819
+  },
+  "new_state": "Add a four-request fixed-point rescaling lane. Its peer_value_queue and peer_factor_queue hold two 8-bit operands per request; peer_rd, peer_wr and peer_count manage those requests. peer_result and peer_pending hold its completed result until its own receiver accepts it. The lane shares the existing numerator multiplier, including its rounding and 8-bit result format, rather than the reciprocal FIFO or state machine. mul_turn implements round-robin contention: zero reserves the next multiplication for an original-lane request that just lost; one favors the peer. Only original-lane multiplier updates are stalled by a peer grant. With no peer request, original-lane behavior is unchanged. The new assertion checks that a reserved original-lane multiplication cannot coincide with retirement and that the peer queue does not overflow.",
+  "coupling": "When mul_turn reserves the next contested multiplication for the original lane, that lane must still be busy with a nonterminal denominator and an iteration below ITERATIONS.",
+  "induction_gap": "At the default parameters, take mul_turn=0, busy=1, denominator=64, factor=64, numerator=64, iteration=0, result=0, result_pending=0, armed=1 and past_valid=1. Set fifo_count=rd_ptr=wr_ptr=0 and every denom_queue entry to 64. Set peer_count=peer_rd=peer_wr=0, peer_pending=0, peer_result=0 and both peer operand arrays to zero. All parent invariants hold. With ce=0 and input valids low, this state persists indefinitely, including twenty induction steps; the original assertion holds and the new assertion is disabled. On a cycle with ce=1, retire_grant is true while mul_turn still reserves the multiplier for the original lane, so the new assertion fails immediately. This is unreachable: mul_turn becomes zero only when a live original multiplication loses to the peer, and the stalled original state cannot become terminal before receiving its reserved multiplication.",
+  "why_parent_insufficient": "Every parent clause permits the example state: denominator plus factor is 128, both operands are in range, numerator equals denominator, iteration is within its limit, the original FIFO is empty and normalized, and busy excludes result_pending. None relates mul_turn to the original engine. The old assertion also holds because multiply_grant and port_collision are false. Consequently the parent conjunction cannot exclude an outstanding arbiter reservation attached to an already-terminal original operation. It also contains no bound on the new peer_count.",
+  "patch": "@@     input  wire       out_ready, @@\n-     output wire [7:0] out_gain\n+     output wire [7:0] out_gain,\n+     input  wire       peer_in_valid,\n+     output wire       peer_in_ready,\n+     input  wire [7:0] peer_in_value,\n+     input  wire [7:0] peer_in_factor,\n+     output wire       peer_out_valid,\n+     input  wire       peer_out_ready,\n+     output wire [7:0] peer_out_value\n@@     localparam [8:0] DEPTH_EXT = DEPTH; @@\n+     localparam integer CHANNELS = 2;\n+     localparam integer PEER_DEPTH = 4;\n+     localparam integer LANE_W = $clog2(CHANNELS);\n+     localparam integer PEER_PTR_W = $clog2(PEER_DEPTH);\n+     localparam integer PEER_COUNT_W = $clog2(PEER_DEPTH + 1);\n@@     reg past_valid; @@\n+     reg [7:0] peer_value_queue [0:PEER_DEPTH-1];\n+     reg [7:0] peer_factor_queue [0:PEER_DEPTH-1];\n+     reg [PEER_PTR_W-1:0] peer_rd, peer_wr;\n+     reg [PEER_COUNT_W-1:0] peer_count;\n+     reg [7:0] peer_result;\n+     reg peer_pending;\n+     reg [LANE_W-1:0] mul_turn;\n@@         past_valid = 1'b0; @@\n+         peer_rd = {PEER_PTR_W{1'b0}};\n+         peer_wr = {PEER_PTR_W{1'b0}};\n+         peer_count = {PEER_COUNT_W{1'b0}};\n+         peer_result = 8'd0;\n+         peer_pending = 1'b0;\n+         mul_turn = 1'b1;\n@@             initial denom_queue[g] = ONE; @@\n=         end\n+         for (g = 0; g < PEER_DEPTH; g = g + 1) begin : init_peer_queue\n+             initial peer_value_queue[g] = 8'd0;\n+             initial peer_factor_queue[g] = 8'd0;\n+         end\n@@     assign out_gain = result; @@\n+     assign peer_in_ready = ce && (peer_count < PEER_DEPTH);\n+     assign peer_out_valid = ce && peer_pending;\n+     assign peer_out_value = peer_result;\n@@     wire port_collision = multiply_grant && retire_grant; @@\n+     wire peer_push = peer_in_valid && peer_in_ready;\n+     wire peer_room = !peer_pending || peer_out_ready;\n+     wire peer_request = (peer_count != 0) && peer_room;\n+     wire choose_peer = peer_request && (!multiply_grant || mul_turn);\n+     wire peer_grant = ce && choose_peer;\n+     wire [7:0] mul_a = choose_peer ? peer_value_queue[peer_rd] : numerator;\n+     wire [7:0] mul_b = choose_peer ? peer_factor_queue[peer_rd] : factor;\n@@     wire [7:0] factor_complement = TWO - factor; @@\n-     wire [15:0] numerator_product = numerator * factor;\n+     wire [15:0] numerator_product = mul_a * mul_b;\n@@             past_valid <= 1'b1; @@\n+\n+             if (peer_push) begin\n+                 peer_value_queue[peer_wr] <= peer_in_value;\n+                 peer_factor_queue[peer_wr] <= peer_in_factor;\n+                 peer_wr <= (peer_wr == PEER_DEPTH - 1) ? {PEER_PTR_W{1'b0}} : peer_wr + 1'b1;\n+             end\n+             if (peer_grant)\n+                 peer_rd <= (peer_rd == PEER_DEPTH - 1) ? {PEER_PTR_W{1'b0}} : peer_rd + 1'b1;\n+             case ({peer_push, peer_grant})\n+                 2'b10: peer_count <= peer_count + 1'b1;\n+                 2'b01: peer_count <= peer_count - 1'b1;\n+             endcase\n+             if (peer_pending && peer_out_ready)\n+                 peer_pending <= 1'b0;\n+             if (peer_grant) begin\n+                 peer_result <= next_numerator;\n+                 peer_pending <= 1'b1;\n+             end\n+             // Retain a losing primary request's turn until it is served.\n+             if (multiply_grant)\n+                 mul_turn <= !choose_peer;\n@@             if (result_pending && out_ready) @@\n=                 result_pending <= 1'b0;\n-             if (multiply_grant) begin\n+             if (multiply_grant && !choose_peer) begin\n@@             assert (!port_collision && $stable(port_collision)); @@\n=     end\n+     always @(posedge clk) begin\n+         if (past_valid && ce)\n+             assert (!((mul_turn == 1'b0) && retire_grant) && (peer_count <= PEER_DEPTH));\n+     end",
+  "dispositions": [
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "({1'b0, denominator} + {1'b0, factor}) == 9'd128",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "(denominator >= 8'd1) && (denominator <= 8'd127)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "(factor >= 8'd1) && (factor <= 8'd127)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "numerator <= denominator",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "iteration <= ITERATIONS",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "result <= 8'd127",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "!(busy && result_pending)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "!armed || past_valid",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "fifo_count <= DEPTH_COUNT",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "rd_ptr < DEPTH_COUNT",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "wr_ptr < DEPTH_COUNT",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "({1'b0, rd_ptr} + {1'b0, fifo_count}) == ({1'b0, wr_ptr} + (((wr_ptr < rd_ptr) || (fifo_count == DEPTH_COUNT)) ? DEPTH_EXT : 9'd0))",
+    "replaced_by": []
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[0][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[1][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[2][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[3][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[4][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[5][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[6][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[7][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[8][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[9][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[10][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[11][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[12][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[13][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[14][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[15][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[16][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[17][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[18][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[19][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[20][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[21][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[22][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[23][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[24][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[25][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[26][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[27][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[28][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[29][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[30][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[31][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[32][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[33][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[34][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[35][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[36][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[37][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[38][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[39][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[40][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[41][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[42][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[43][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[44][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[45][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[46][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[47][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[48][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[49][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[50][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[51][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[52][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[53][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[54][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[55][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[56][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[57][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[58][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[59][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[60][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[61][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[62][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   },
+   {
+    "reason": "Packed normalization includes this entry and its neighbor.",
+    "status": "superseded",
+    "clause": "denom_queue[63][7:6] == 2'b01",
+    "replaced_by": [
+     "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101"
+    ]
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "{1'b0, (out_valid && out_ready)} + {1'b0, (peer_out_valid && peer_out_ready)}",
+    "held": "{1'b0, fifo_count} + {8'd0, busy} + {8'd0, result_pending} + {6'd0, peer_count} + {8'd0, peer_pending}",
+    "inputs": [
+     {
+      "offer": "ce && in_valid",
+      "ready": "in_ready"
+     },
+     {
+      "offer": "ce && peer_in_valid",
+      "ready": "peer_in_ready"
+     }
+    ],
+    "flush": "",
+    "name": "reciprocal and rescaling requests sharing the numerator multiplier"
+   }
+  ],
+  "invariants": [
+   "({1'b0, denominator} + {1'b0, factor}) == 9'd128",
+   "(denominator >= 8'd1) && (denominator <= 8'd127)",
+   "(factor >= 8'd1) && (factor <= 8'd127)",
+   "numerator <= denominator",
+   "iteration <= ITERATIONS",
+   "result <= 8'd127",
+   "!(busy && result_pending)",
+   "!armed || past_valid",
+   "fifo_count <= DEPTH_COUNT",
+   "rd_ptr < DEPTH_COUNT",
+   "wr_ptr < DEPTH_COUNT",
+   "({1'b0, rd_ptr} + {1'b0, fifo_count}) == ({1'b0, wr_ptr} + (((wr_ptr < rd_ptr) || (fifo_count == DEPTH_COUNT)) ? DEPTH_EXT : 9'd0))",
+   "{denom_queue[2*0][7:6], denom_queue[2*0+1][7:6]} == 4'b0101",
+   "{denom_queue[2*1][7:6], denom_queue[2*1+1][7:6]} == 4'b0101",
+   "{denom_queue[2*2][7:6], denom_queue[2*2+1][7:6]} == 4'b0101",
+   "{denom_queue[2*3][7:6], denom_queue[2*3+1][7:6]} == 4'b0101",
+   "{denom_queue[2*4][7:6], denom_queue[2*4+1][7:6]} == 4'b0101",
+   "{denom_queue[2*5][7:6], denom_queue[2*5+1][7:6]} == 4'b0101",
+   "{denom_queue[2*6][7:6], denom_queue[2*6+1][7:6]} == 4'b0101",
+   "{denom_queue[2*7][7:6], denom_queue[2*7+1][7:6]} == 4'b0101",
+   "{denom_queue[2*8][7:6], denom_queue[2*8+1][7:6]} == 4'b0101",
+   "{denom_queue[2*9][7:6], denom_queue[2*9+1][7:6]} == 4'b0101",
+   "{denom_queue[2*10][7:6], denom_queue[2*10+1][7:6]} == 4'b0101",
+   "{denom_queue[2*11][7:6], denom_queue[2*11+1][7:6]} == 4'b0101",
+   "{denom_queue[2*12][7:6], denom_queue[2*12+1][7:6]} == 4'b0101",
+   "{denom_queue[2*13][7:6], denom_queue[2*13+1][7:6]} == 4'b0101",
+   "{denom_queue[2*14][7:6], denom_queue[2*14+1][7:6]} == 4'b0101",
+   "{denom_queue[2*15][7:6], denom_queue[2*15+1][7:6]} == 4'b0101",
+   "{denom_queue[2*16][7:6], denom_queue[2*16+1][7:6]} == 4'b0101",
+   "{denom_queue[2*17][7:6], denom_queue[2*17+1][7:6]} == 4'b0101",
+   "{denom_queue[2*18][7:6], denom_queue[2*18+1][7:6]} == 4'b0101",
+   "{denom_queue[2*19][7:6], denom_queue[2*19+1][7:6]} == 4'b0101",
+   "{denom_queue[2*20][7:6], denom_queue[2*20+1][7:6]} == 4'b0101",
+   "{denom_queue[2*21][7:6], denom_queue[2*21+1][7:6]} == 4'b0101",
+   "{denom_queue[2*22][7:6], denom_queue[2*22+1][7:6]} == 4'b0101",
+   "{denom_queue[2*23][7:6], denom_queue[2*23+1][7:6]} == 4'b0101",
+   "{denom_queue[2*24][7:6], denom_queue[2*24+1][7:6]} == 4'b0101",
+   "{denom_queue[2*25][7:6], denom_queue[2*25+1][7:6]} == 4'b0101",
+   "{denom_queue[2*26][7:6], denom_queue[2*26+1][7:6]} == 4'b0101",
+   "{denom_queue[2*27][7:6], denom_queue[2*27+1][7:6]} == 4'b0101",
+   "{denom_queue[2*28][7:6], denom_queue[2*28+1][7:6]} == 4'b0101",
+   "{denom_queue[2*29][7:6], denom_queue[2*29+1][7:6]} == 4'b0101",
+   "{denom_queue[2*30][7:6], denom_queue[2*30+1][7:6]} == 4'b0101",
+   "{denom_queue[2*31][7:6], denom_queue[2*31+1][7:6]} == 4'b0101",
+   "(mul_turn == 1'b1) || (busy && (denominator != ONE) && (iteration < ITERATIONS))",
+   "peer_count <= PEER_DEPTH"
+  ],
+  "invariants_compact": [
+   "({1'b0, denominator} + {1'b0, factor}) == 9'd128",
+   "(denominator >= 8'd1) && (denominator <= 8'd127)",
+   "(factor >= 8'd1) && (factor <= 8'd127)",
+   "numerator <= denominator",
+   "iteration <= ITERATIONS",
+   "result <= 8'd127",
+   "!(busy && result_pending)",
+   "!armed || past_valid",
+   "fifo_count <= DEPTH_COUNT",
+   "rd_ptr < DEPTH_COUNT",
+   "wr_ptr < DEPTH_COUNT",
+   "({1'b0, rd_ptr} + {1'b0, fifo_count}) == ({1'b0, wr_ptr} + (((wr_ptr < rd_ptr) || (fifo_count == DEPTH_COUNT)) ? DEPTH_EXT : 9'd0))",
+   "forall k in 0..31: {denom_queue[2*k][7:6], denom_queue[2*k+1][7:6]} == 4'b0101",
+   "(mul_turn == 1'b1) || (busy && (denominator != ONE) && (iteration < ITERATIONS))",
+   "peer_count <= PEER_DEPTH"
+  ],
+  "child_verilog": "module activation_reciprocal_queue #(\n    parameter integer DEPTH = 64,\n    parameter [7:0] ITERATIONS = 8'd8\n) (\n    input  wire       clk,\n    input  wire       ce,\n    input  wire       in_valid,\n    output wire       in_ready,\n    input  wire [7:0] in_scale,\n    output wire       out_valid,\n    input  wire       out_ready,\n    output wire [7:0] out_gain,\n    input  wire       peer_in_valid,\n    output wire       peer_in_ready,\n    input  wire [7:0] peer_in_value,\n    input  wire [7:0] peer_in_factor,\n    output wire       peer_out_valid,\n    input  wire       peer_out_ready,\n    output wire [7:0] peer_out_value\n);\n    localparam [7:0] ONE = 8'd64;\n    localparam [7:0] TWO = 8'd128;\n    localparam [7:0] DEPTH_COUNT = DEPTH;\n    localparam [8:0] DEPTH_EXT = DEPTH;\n    localparam integer CHANNELS = 2;\n    localparam integer PEER_DEPTH = 4;\n    localparam integer LANE_W = $clog2(CHANNELS);\n    localparam integer PEER_PTR_W = $clog2(PEER_DEPTH);\n    localparam integer PEER_COUNT_W = $clog2(PEER_DEPTH + 1);\n\n    // Normalized Q2.6 denominators waiting for the reciprocal engine.\n    reg [7:0] denom_queue [0:DEPTH-1];\n    reg [7:0] rd_ptr;\n    reg [7:0] wr_ptr;\n    reg [7:0] fifo_count;\n\n    reg [7:0] numerator;\n    reg [7:0] denominator;\n    reg [7:0] factor;\n    reg [7:0] iteration;\n    reg [7:0] result;\n    reg busy;\n    reg result_pending;\n    reg armed;\n    reg past_valid;\n    reg [7:0] peer_value_queue [0:PEER_DEPTH-1];\n    reg [7:0] peer_factor_queue [0:PEER_DEPTH-1];\n    reg [PEER_PTR_W-1:0] peer_rd, peer_wr;\n    reg [PEER_COUNT_W-1:0] peer_count;\n    reg [7:0] peer_result;\n    reg peer_pending;\n    reg [LANE_W-1:0] mul_turn;\n\n    initial begin\n        rd_ptr = 8'd0;\n        wr_ptr = 8'd0;\n        fifo_count = 8'd0;\n        numerator = ONE;\n        denominator = ONE;\n        factor = ONE;\n        iteration = 8'd0;\n        result = 8'd0;\n        busy = 1'b0;\n        result_pending = 1'b0;\n        armed = 1'b0;\n        past_valid = 1'b0;\n        peer_rd = {PEER_PTR_W{1'b0}};\n        peer_wr = {PEER_PTR_W{1'b0}};\n        peer_count = {PEER_COUNT_W{1'b0}};\n        peer_result = 8'd0;\n        peer_pending = 1'b0;\n        mul_turn = 1'b1;\n    end\n\n    genvar g;\n    generate\n        for (g = 0; g < DEPTH; g = g + 1) begin : init_queue\n            initial denom_queue[g] = ONE;\n        end\n        for (g = 0; g < PEER_DEPTH; g = g + 1) begin : init_peer_queue\n            initial peer_value_queue[g] = 8'd0;\n            initial peer_factor_queue[g] = 8'd0;\n        end\n    endgenerate\n\n    // Handshakes count only on enabled cycles.\n    assign in_ready = ce && (fifo_count < DEPTH_COUNT);\n    assign out_valid = ce && result_pending;\n    assign out_gain = result;\n    assign peer_in_ready = ce && (peer_count < PEER_DEPTH);\n    assign peer_out_valid = ce && peer_pending;\n    assign peer_out_value = peer_result;\n\n    wire enqueue = in_valid && in_ready;\n    wire launch = !busy && !result_pending && (fifo_count != 8'd0);\n    wire [7:0] normalized_scale = ONE | (in_scale & 8'd63);\n\n    // The multiplier and retirement path share the numerator register.\n    wire multiply_grant = busy && (denominator != ONE)\n                              && (iteration < ITERATIONS);\n    wire retire_grant = busy && ((factor == ONE)\n                              || (iteration == ITERATIONS));\n    wire port_collision = multiply_grant && retire_grant;\n    wire peer_push = peer_in_valid && peer_in_ready;\n    wire peer_room = !peer_pending || peer_out_ready;\n    wire peer_request = (peer_count != 0) && peer_room;\n    wire choose_peer = peer_request && (!multiply_grant || mul_turn);\n    wire peer_grant = ce && choose_peer;\n    wire [7:0] mul_a = choose_peer ? peer_value_queue[peer_rd] : numerator;\n    wire [7:0] mul_b = choose_peer ? peer_factor_queue[peer_rd] : factor;\n\n    // Goldschmidt division: N advances as N*F, D as D*F.\n    // The factor has its own recurrence F' = 2 - (2-F)*F.\n    wire [7:0] factor_complement = TWO - factor;\n    wire [15:0] numerator_product = mul_a * mul_b;\n    wire [15:0] denominator_product = denominator * factor;\n    wire [15:0] factor_product = factor_complement * factor;\n    wire [7:0] next_numerator =\n        (numerator_product + 16'd32) >> 8'd6;\n    wire [7:0] next_denominator =\n        (denominator_product + 16'd32) >> 8'd6;\n    wire [7:0] next_factor =\n        TWO - ((factor_product + 16'd32) >> 8'd6);\n\n    always @(posedge clk) begin\n        if (ce) begin\n            past_valid <= 1'b1;\n\n            if (peer_push) begin\n                peer_value_queue[peer_wr] <= peer_in_value;\n                peer_factor_queue[peer_wr] <= peer_in_factor;\n                peer_wr <= (peer_wr == PEER_DEPTH - 1) ? {PEER_PTR_W{1'b0}} : peer_wr + 1'b1;\n            end\n            if (peer_grant)\n                peer_rd <= (peer_rd == PEER_DEPTH - 1) ? {PEER_PTR_W{1'b0}} : peer_rd + 1'b1;\n            case ({peer_push, peer_grant})\n                2'b10: peer_count <= peer_count + 1'b1;\n                2'b01: peer_count <= peer_count - 1'b1;\n            endcase\n            if (peer_pending && peer_out_ready)\n                peer_pending <= 1'b0;\n            if (peer_grant) begin\n                peer_result <= next_numerator;\n                peer_pending <= 1'b1;\n            end\n            // Retain a losing primary request's turn until it is served.\n            if (multiply_grant)\n                mul_turn <= !choose_peer;\n\n            if (enqueue) begin\n                denom_queue[wr_ptr] <= normalized_scale;\n                if (wr_ptr == DEPTH_COUNT - 8'd1)\n                    wr_ptr <= 8'd0;\n                else\n                    wr_ptr <= wr_ptr + 8'd1;\n            end\n\n            // Launch is autonomous; no subsequent input is needed.\n            if (launch) begin\n                numerator <= ONE;\n                denominator <= denom_queue[rd_ptr];\n                factor <= TWO - denom_queue[rd_ptr];\n                iteration <= 8'd0;\n                busy <= 1'b1;\n                armed <= 1'b1;\n                if (rd_ptr == DEPTH_COUNT - 8'd1)\n                    rd_ptr <= 8'd0;\n                else\n                    rd_ptr <= rd_ptr + 8'd1;\n            end\n\n            case ({enqueue, launch})\n                2'b10: fifo_count <= fifo_count + 8'd1;\n                2'b01: fifo_count <= fifo_count - 8'd1;\n                default: fifo_count <= fifo_count;\n            endcase\n\n            if (result_pending && out_ready)\n                result_pending <= 1'b0;\n\n            if (multiply_grant && !choose_peer) begin\n                numerator <= next_numerator;\n                denominator <= next_denominator;\n                factor <= next_factor;\n                iteration <= iteration + 8'd1;\n            end\n\n            if (retire_grant) begin\n                result <= numerator;\n                result_pending <= 1'b1;\n                busy <= 1'b0;\n            end\n        end\n    end\n\n    // After the first launch, an unchanged scope arm requires the\n    // shared-register ownership collision indication to stay low and stable.\n    always @(posedge clk) begin\n        if (past_valid && armed && $stable(armed))\n            assert (!port_collision && $stable(port_collision));\n    end\n    always @(posedge clk) begin\n        if (past_valid && ce)\n            assert (!((mul_turn == 1'b0) && retire_grant) && (peer_count <= PEER_DEPTH));\n    end\nendmodule\n",
+  "new_inputs": [
+   "peer_in_factor",
+   "peer_in_valid",
+   "peer_in_value",
+   "peer_out_ready"
+  ],
+  "own_property": "!((mul_turn == 1'b0) && retire_grant) && (peer_count <= PEER_DEPTH)",
+  "p2_new_ids": [
+   "mul_turn",
+   "peer_count"
+  ],
+  "parent_state_bits": 582,
+  "child_state_bits": 663,
+  "state_grew": true,
+  "new_identifiers": [
+   "CHANNELS",
+   "LANE_W",
+   "PEER_COUNT_W",
+   "PEER_DEPTH",
+   "PEER_PTR_W",
+   "choose_peer",
+   "clog2",
+   "init_peer_queue",
+   "mul_a",
+   "mul_b",
+   "mul_turn",
+   "peer_count",
+   "peer_factor_queue",
+   "peer_grant",
+   "peer_in_factor",
+   "peer_in_ready",
+   "peer_in_valid",
+   "peer_in_value",
+   "peer_out_ready",
+   "peer_out_valid",
+   "peer_out_value",
+   "peer_pending",
+   "peer_push",
+   "peer_rd",
+   "peer_request",
+   "peer_result",
+   "peer_room",
+   "peer_value_queue",
+   "peer_wr"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2027-01-01_08h40m52s_t025_d0_005_9c06e2",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 50.5,
+   "reset": null,
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_08h40m52s_t025_d0_005_9c06e2/nothing_lost/nothing_lost_bmc_2a9559bd/job"
+  },
+  "freeze_check": {
+   "result": "moves",
+   "moved": 747,
+   "still": 0,
+   "last_move": 1999,
+   "quiet": {
+    "bursts": [
+     1,
+     2,
+     4
+    ],
+    "stuck": false
+   },
+   "channels": [
+    {
+     "name": "in",
+     "valid": "in_valid",
+     "ready": "in_ready",
+     "side": "in"
+    },
+    {
+     "name": "out",
+     "valid": "out_valid",
+     "ready": "out_ready",
+     "side": "out"
+    },
+    {
+     "name": "peer_in",
+     "valid": "peer_in_valid",
+     "ready": "peer_in_ready",
+     "side": "in"
+    },
+    {
+     "name": "peer_out",
+     "valid": "peer_out_valid",
+     "ready": "peer_out_ready",
+     "side": "out"
+    }
+   ]
+  },
+  "p2_unaided_tier": "NOT_INDUCTIVE",
+  "p2_unaided_result": {
+   "tier": 4,
+   "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+   "runs": [
+    {
+     "mode": "prove",
+     "rc": 4,
+     "depth": 20,
+     "engine": "smtbmc yices",
+     "duration_s": 62.819015657998534,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_08h40m52s_t025_d0_005_9c06e2/p2_alone/activation_reciprocal_queue_prove_de12d147/job",
+     "log_excerpt": "SBY  9:01:53 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  9:01:53 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  9:01:53 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  9:01:53 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY  9:01:53 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY  9:01:53 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY  9:01:53 [job] engine_0.induction: finished (returncode=1)\nSBY  9:01:53 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  9:01:53 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY  9:01:53 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 9..\nSBY  9:01:53 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 10..\nSBY  9:01:53 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 10..\nSBY  9:01:54 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 11..\nSBY  9:01:54 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 11..\nSBY  9:01:54 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 12..\nSBY  9:01:54 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 12..\nSBY  9:01:56 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 13..\nSBY  9:01:56 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 13..\nSBY  9:01:58 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 14..\nSBY  9:01:58 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 14..\nSBY  9:02:00 [job] engine_0.basecase: ##   0:00:07  Checking assumptions in step 15..\nSBY  9:02:01 [job] engine_0.basecase: ##   0:00:07  Checking assertions in step 15..\nSBY  9:02:04 [job] engine_0.basecase: ##   0:00:11  Checking assumptions in step 16..\nSBY  9:02:04 [job] engine_0.basecase: ##   0:00:11  Checking assertions in step 16..\nSBY  9:02:11 [job] engine_0.basecase: ##   0:00:18  Checking assumptions in step 17..\nSBY  9:02:11 [job] engine_0.basecase: ##   0:00:18  Checking assertions in step 17..\nSBY  9:02:22 [job] engine_0.basecase: ##   0:00:28  Checking assumptions in step 18..\nSBY  9:02:22 [job] engine_0.basecase: ##   0:00:29  Checking assertions in step 18..\nSBY  9:02:38 [job] engine_0.basecase: ##   0:00:44  Checking assumptions in step 19..\nSBY  9:02:38 [job] engine_0.basecase: ##   0:00:44  Checking assertions in step 19..\nSBY  9:02:55 [job] engine_0.basecase: ##   0:01:02  Status: passed\nSBY  9:02:55 [job] engine_0.basecase: finished (returncode=0)\nSBY  9:02:55 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  9:02:55 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:01:02 (62)\nSBY  9:02:55 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:01:02 (62)\nSBY  9:02:55 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  9:02:55 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  9:02:55 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  9:02:55 [job] summary:   failed assertion activation_reciprocal_queue._witness_.check_assert_activation_reciprocal_queue_sv_204_182 at activation_reciprocal_queue.sv:204.13-204.89\nSBY  9:02:55 [job] DONE (UNKNOWN, rc=4)",
+     "trace_paths": [
+      "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_08h40m52s_t025_d0_005_9c06e2/p2_alone/activation_reciprocal_queue_prove_de12d147/job/engine_0/trace_induct.vcd"
+     ],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": null,
+     "notes": [
+      "vacuity_check: not_applicable (no antecedent)"
+     ],
+     "failed_assert_lines": [
+      204
+     ],
+     "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    busy = 0\n    ce = 0\n    choose_peer = 1\n    clk = 1\n    denom_queue<00> = 8'h00\n    denom_queue<01> = 8'h00\n    denominator = 8'h00\n    denominator_product = 14'h0000\n    enqueue = 0\n    factor = 8'h00\n    factor_complement = 8'h80\n    factor_product = 14'h0000\n    fifo_count = 8'h80\n    in_ready = 0\n    in_scale = 8'h00\n    in_valid = 0\n    iteration = 8'h00\n    launch = 1\n    mul_a = 8'h00\n    mul_b = 8'h00\n    mul_turn = 0\n    multiply_grant = 0\n    next_denominator = 8'h00\n    next_factor = 8'h80\n    next_numerator = 8'h00\n    normalized_scale = 6'h00\n    numerator = 8'h00\n    numerator_product = 14'h0000\n    out_gain = 8'h00\n    out_ready = 0\n    out_valid = 0\n    past_valid = 1\n    peer_count = 3'h6\n    peer_factor_queue<0> = 8'h00\n    peer_factor_queue<1> = 8'h00\n    peer_grant = 0\n    peer_in_factor = 8'h00\n    peer_in_ready = 0\n    peer_in_valid = 0\n    peer_in_value = 8'h00\n    peer_out_ready = 0\n    peer_out_valid = 0\n    peer_out_value = 8'h00\n    peer_pending = 0\n    peer_push = 0\n    peer_rd = 2'h0\n    peer_request = 1\n    peer_result = 8'h00\n    peer_room = 1\n    peer_value_queue<0> = 8'h00\n    peer_value_queue<1> = 8'h00\n    peer_wr = 2'h0\n    rd_ptr = 8'h00\n    result = 8'h00\n    result_pending = 0\n    retire_grant = 0\n    wr_ptr = 8'h00\n  At failure (step 21):\n    busy = 1\n    ce = 0\n    choose_peer = 0\n    clk = 1\n    denom_queue<00> = 8'h00\n    denom_queue<01> = 8'h00\n    denominator = 8'h00\n    denominator_product = 14'h0000\n    enqueue = 0\n    factor = 8'h80\n    factor_complement = 8'h00\n    factor_product = 14'h0000\n    fifo_count = 8'h7f\n    in_ready = 0\n    in_scale = 8'h00\n    in_valid = 0\n    iteration = 8'h00\n    launch = 0\n    mul_a = 8'h40\n    mul_b = 8'h80\n    mul_turn = 0\n    multiply_grant = 1\n    next_denominator = 8'h00\n    next_factor = 8'h80\n    next_numerator = 8'h80\n    normalized_scale = 6'h00\n    numerator = 8'h40\n    numerator_product = 14'h2000\n    out_gain = 8'h00\n    out_ready = 0\n    out_valid = 0\n    past_valid = 1\n    peer_count = 3'h5\n    peer_factor_queue<0> = 8'h00\n    peer_factor_queue<1> = 8'h00\n    peer_grant = 0\n    peer_in_factor = 8'h00\n    peer_in_ready = 0\n    peer_in_valid = 0\n    peer_in_value = 8'h00\n    peer_out_ready = 0\n    peer_out_valid = 0\n    peer_out_value = 8'h00\n    peer_pending = 1\n    peer_push = 0\n    peer_rd = 2'h1\n    peer_request = 0\n    peer_result = 8'h00\n    peer_room = 0\n    peer_value_queue<0> = 8'h00\n    peer_value_queue<1> = 8'h00\n    peer_wr = 2'h0\n    rd_ptr = 8'h01\n    result = 8'h00\n    result_pending = 0\n    retire_grant = 0\n    wr_ptr = 8'h00",
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_08h40m52s_t025_d0_005_9c06e2/p2_alone/activation_reciprocal_queue_prove_de12d147/job/logfile.txt"
+    },
+    {
+     "mode": "prove",
+     "rc": 0,
+     "depth": 20,
+     "engine": "abc pdr",
+     "duration_s": 78.3138502490001,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_08h40m52s_t025_d0_005_9c06e2/p2_alone/activation_reciprocal_queue_pdr2nd_prove_aecb3415/job",
+     "log_excerpt": "SBY  9:03:58 [job] engine_0: 11 : 0 14 11 7 5 25 91 236 631 630 288 22 ~173                          496    24     23.15 sec  T/O =  0  PRV =  0\nSBY  9:03:59 [job] engine_0: 11 : 0 14 11 7 5 25 91 236 633 653 334 23 ~173                          516    25     24.09 sec  T/O =  0  PRV =  0\nSBY  9:04:00 [job] engine_0: 11 : 0 14 11 7 5 25 91 236 634 666 391 23 ~173                          520    25     24.99 sec  T/O =  0  PRV =  0\nSBY  9:04:01 [job] engine_0: 11 : 0 14 11 7 5 25 91 236 634 671 445 23 ~173                          513    25     25.80 sec  T/O =  0  PRV =  0\nSBY  9:04:02 [job] engine_0: 11 : 0 14 11 7 5 25 91 236 634 673 479 45 ~173                          481    25     26.67 sec  T/O =  0  PRV =  0\nSBY  9:04:03 [job] engine_0: 11 : 0 14 11 7 5 25 91 236 634 674 501 98 ~173                          441    25     27.69 sec  T/O =  0  PRV =  0\nSBY  9:04:04 [job] engine_0: 11 : 0 14 11 7 5 25 91 236 634 676 529 137 ~173                         407    25     28.68 sec  T/O =  0  PRV =  0\nSBY  9:04:05 [job] engine_0: 11 : 0 14 11 7 5 25 91 236 634 676 552 189 ~173                         395    25     29.73 sec  T/O =  0  PRV =  0\nSBY  9:04:06 [job] engine_0: 11 : 0 14 11 7 5 25 91 236 634 677 574 244 ~173                         362    25     30.86 sec  T/O =  0  PRV =  0\nSBY  9:04:06 [job] engine_0: 11 : 0 14 11 7 5 25 91 236 634 682 586 257 ~173                         331    25     31.37 sec  T/O =  0  PRV =  0\nSBY  9:04:06 [job] engine_0: Timing out on output 0 in frame 11 (retrying in next anytime pass).\nSBY  9:04:06 [job] engine_0: 11 : 0 14 11 7 5 25 91 236 634 682 586 257 ~173                           0    25     31.37 sec  T/O =  1  PRV =  0\nSBY  9:04:13 [job] engine_0: 12 : 0 14 11 7 3 1 1 0 0 0 0 0 614 ~193                                   0    25     38.59 sec  T/O =  1  PRV =  0\nSBY  9:04:14 [job] engine_0: All outputs solved or timed out in frame 12.\nSBY  9:04:14 [job] engine_0: Starting new anytime pass, reusing clauses.\nSBY  9:04:14 [job] engine_0: Frame Clauses                                                     Max Queue Flops Time\nSBY  9:04:14 [job] engine_0: Proved output 0 in frame 0.\nSBY  9:04:14 [job] engine_0: 1 : 0 -356 ~810                                                    0     0      0.04 sec  T/O =  0  PRV =  1\nSBY  9:04:14 [job] engine_0: 2 : 0 14 -370 ~810                                                 0     0      0.05 sec  T/O =  0  PRV =  1\nSBY  9:04:14 [job] engine_0: All outputs solved or timed out in frame 2.\nSBY  9:04:14 [job] engine_0: Block =   12  Oblig =  7298  Clause =  4021  Call = 96151 (sat=50.2%)  Cex =   0  Start = 297\nSBY  9:04:14 [job] engine_0: SAT solving =    65.89 sec ( 84.55 %)\nSBY  9:04:14 [job] engine_0: unsat     =    35.08 sec ( 45.01 %)\nSBY  9:04:14 [job] engine_0: sat       =    30.81 sec ( 39.54 %)\nSBY  9:04:14 [job] engine_0: Generalize  =    45.27 sec ( 58.09 %)\nSBY  9:04:14 [job] engine_0: Push clause =    17.13 sec ( 21.98 %)\nSBY  9:04:14 [job] engine_0: Ternary sim =     0.59 sec (  0.75 %)\nSBY  9:04:14 [job] engine_0: Containment =     0.03 sec (  0.04 %)\nSBY  9:04:14 [job] engine_0: CNF compute =     0.31 sec (  0.40 %)\nSBY  9:04:14 [job] engine_0: Refinement  =     0.00 sec (  0.00 %)\nSBY  9:04:14 [job] engine_0: TOTAL       =    77.93 sec (100.00 %)\nSBY  9:04:14 [job] engine_0: Property proved.  Time =    77.93 sec\nSBY  9:04:14 [job] engine_0: Counter-example is not available.\nSBY  9:04:14 [job] engine_0: finished (returncode=0)\nSBY  9:04:14 [job] engine_0: Status returned by engine: PASS\nSBY  9:04:14 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:01:18 (78)\nSBY  9:04:14 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:01:18 (78)\nSBY  9:04:14 [job] summary: engine_0 (abc pdr) returned PASS\nSBY  9:04:14 [job] summary: engine_0 did not produce any traces\nSBY  9:04:14 [job] DONE (PASS, rc=0)",
+     "trace_paths": [],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": null,
+     "notes": [
+      "pdr_second_opinion: property proven true (unbounded) by abc pdr \u2014 induction failure is a strengthening gap, not falsity"
+     ],
+     "failed_assert_lines": [],
+     "trace_text": null,
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_08h40m52s_t025_d0_005_9c06e2/p2_alone/activation_reciprocal_queue_pdr2nd_prove_aecb3415/job/logfile.txt"
+    }
+   ]
+  },
+  "grade_wall_s": 262.99,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 35.67583449099948,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_08h40m52s_t025_d0_005_9c06e2/with/activation_reciprocal_queue_prove_5158b4dc/job",
+      "log_excerpt": "SBY  9:04:14 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 5..\nSBY  9:04:14 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 5..\nSBY  9:04:15 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 6..\nSBY  9:04:15 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 6..\nSBY  9:04:15 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY  9:04:15 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY  9:04:15 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY  9:04:15 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 8..\nSBY  9:04:15 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 9..\nSBY  9:04:15 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 9..\nSBY  9:04:16 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 10..\nSBY  9:04:17 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 10..\nSBY  9:04:18 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 11..\nSBY  9:04:19 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 11..\nSBY  9:04:20 [job] engine_0.basecase: ##   0:00:06  Checking assumptions in step 12..\nSBY  9:04:21 [job] engine_0.basecase: ##   0:00:06  Checking assertions in step 12..\nSBY  9:04:23 [job] engine_0.basecase: ##   0:00:08  Checking assumptions in step 13..\nSBY  9:04:23 [job] engine_0.basecase: ##   0:00:08  Checking assertions in step 13..\nSBY  9:04:25 [job] engine_0.basecase: ##   0:00:10  Checking assumptions in step 14..\nSBY  9:04:25 [job] engine_0.basecase: ##   0:00:10  Checking assertions in step 14..\nSBY  9:04:27 [job] engine_0.basecase: ##   0:00:13  Checking assumptions in step 15..\nSBY  9:04:28 [job] engine_0.basecase: ##   0:00:13  Checking assertions in step 15..\nSBY  9:04:29 [job] engine_0.basecase: ##   0:00:15  Checking assumptions in step 16..\nSBY  9:04:31 [job] engine_0.basecase: ##   0:00:16  Checking assertions in step 16..\nSBY  9:04:34 [job] engine_0.basecase: ##   0:00:19  Checking assumptions in step 17..\nSBY  9:04:34 [job] engine_0.basecase: ##   0:00:19  Checking assertions in step 17..\nSBY  9:04:37 [job] engine_0.basecase: ##   0:00:22  Checking assumptions in step 18..\nSBY  9:04:38 [job] engine_0.basecase: ##   0:00:24  Checking assertions in step 18..\nSBY  9:04:44 [job] engine_0.basecase: ##   0:00:29  Checking assumptions in step 19..\nSBY  9:04:44 [job] engine_0.basecase: ##   0:00:30  Checking assertions in step 19..\nSBY  9:04:49 [job] engine_0.basecase: ##   0:00:35  Status: passed\nSBY  9:04:50 [job] engine_0.basecase: finished (returncode=0)\nSBY  9:04:50 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  9:04:50 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:35 (35)\nSBY  9:04:50 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:35 (35)\nSBY  9:04:50 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  9:04:50 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY  9:04:50 [job] summary: engine_0 did not produce any traces\nSBY  9:04:50 [job] summary: successful proof by k-induction.\nSBY  9:04:50 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_08h40m52s_t025_d0_005_9c06e2/with/activation_reciprocal_queue_prove_5158b4dc/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.6688486040002317,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_08h40m52s_t025_d0_005_9c06e2/with/activation_reciprocal_queue_cover_3f02631f/job",
+      "log_excerpt": "SBY  9:04:50 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY  9:04:50 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY  9:04:50 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY  9:04:50 [job] engine_0: ##   0:00:00  Reached cover statement in step 3 at activation_reciprocal_queue: activation_reciprocal_queue.sv:262.5-262.73 (_witness_.check_cover_activation_reciprocal_queue_sv_262_512)\nSBY  9:04:50 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace3.vcd\nSBY  9:04:50 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace3_tb.v\nSBY  9:04:50 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace3.smtc\nSBY  9:04:50 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace3.yw\nSBY  9:04:50 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY  9:04:50 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY  9:04:50 [job] engine_0: ##   0:00:00  Reached cover statement in step 4 at activation_reciprocal_queue: activation_reciprocal_queue.sv:260.5-260.49 (_witness_.check_cover_activation_reciprocal_queue_sv_260_504)\nSBY  9:04:50 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace4.vcd\nSBY  9:04:50 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace4_tb.v\nSBY  9:04:50 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace4.smtc\nSBY  9:04:50 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace4.yw\nSBY  9:04:50 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY  9:04:50 [job] engine_0: ##   0:00:00  Reached cover statement in step 4 at activation_reciprocal_queue: activation_reciprocal_queue.sv:261.5-261.45 (_witness_.check_cover_activation_reciprocal_queue_sv_261_508)\nSBY  9:04:50 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace5.vcd\nSBY  9:04:50 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace5_tb.v\nSBY  9:04:50 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace5.smtc\nSBY  9:04:50 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace5.yw\nSBY  9:04:50 [job] engine_0: ##   0:00:00  Status: passed\nSBY  9:04:50 [job] engine_0: finished (returncode=0)\nSBY  9:04:50 [job] engine_0: Status returned by engine: pass\nSBY  9:04:50 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  9:04:50 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  9:04:50 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY  9:04:50 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY  9:04:50 [job] summary:   reached cover statement activation_reciprocal_queue._witness_.check_cover_activation_reciprocal_queue_sv_259_502 at activation_reciprocal_queue.sv:259.5-259.27 step 1\nSBY  9:04:50 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY  9:04:50 [job] summary:   reached cover statement activation_reciprocal_queue._witness_.check_cover_activation_reciprocal_queue_sv_257_500 at activation_reciprocal_queue.sv:257.5-257.23 step 2\nSBY  9:04:50 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY  9:04:50 [job] summary:   reached cover statement activation_reciprocal_queue._witness_.check_cover_activation_reciprocal_queue_sv_258_501 at activation_reciprocal_queue.sv:258.5-258.18 step 3\nSBY  9:04:50 [job] summary: cover trace: job/engine_0/trace3.vcd\nSBY  9:04:50 [job] summary:   reached cover statement activation_reciprocal_queue._witness_.check_cover_activation_reciprocal_queue_sv_262_512 at activation_reciprocal_queue.sv:262.5-262.73 step 3\nSBY  9:04:50 [job] summary: cover trace: job/engine_0/trace4.vcd\nSBY  9:04:50 [job] summary:   reached cover statement activation_reciprocal_queue._witness_.check_cover_activation_reciprocal_queue_sv_260_504 at activation_reciprocal_queue.sv:260.5-260.49 step 4\nSBY  9:04:50 [job] summary: and 1 further trace\nSBY  9:04:50 [job] summary: see job/PASS for a complete summary\nSBY  9:04:50 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_08h40m52s_t025_d0_005_9c06e2/with/activation_reciprocal_queue_cover_3f02631f/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_08h40m52s_t025_d0_005_9c06e2/with/activation_reciprocal_queue_cover_3f02631f/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_08h40m52s_t025_d0_005_9c06e2/with/activation_reciprocal_queue_cover_3f02631f/job/engine_0/trace2.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_08h40m52s_t025_d0_005_9c06e2/with/activation_reciprocal_queue_cover_3f02631f/job/engine_0/trace3.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_08h40m52s_t025_d0_005_9c06e2/with/activation_reciprocal_queue_cover_3f02631f/job/engine_0/trace4.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_08h40m52s_t025_d0_005_9c06e2/with/activation_reciprocal_queue_cover_3f02631f/job/engine_0/trace5.vcd"
+      ],
+      "reached_covers": [
+       "past_valid",
+       "armed",
+       "$stable(armed)",
+       "armed && busy && (iteration == 8'd1)",
+       "armed && result_pending && !busy",
+       "armed && busy && (denominator == 8'd64) && (factor == 8'd64)"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    anyinit_procdff_933 = 0\n    armed = 0\n    busy = 0\n    ce = 0\n    choose_peer = 0\n    clk = 1\n    denom_queue<00> = 8'h40\n    denom_queue<01> = 8'h40\n    denom_queue<02> = 8'h40\n    denom_queue<03> = 8'h40\n    denom_queue<04> = 8'h40\n    denom_queue<05> = 8'h40\n    denom_queue<06> = 8'h40\n    denom_queue<07> = 8'h40\n    denom_queue<08> = 8'h40\n    denom_queue<09> = 8'h40\n    denom_queue<0a> = 8'h40\n    denom_queue<0b> = 8'h40\n    denom_queue<0c> = 8'h40\n    denom_queue<0d> = 8'h40\n    denom_queue<0e> = 8'h40\n    denom_queue<0f> = 8'h40\n    denom_queue<10> = 8'h40\n    denom_queue<11> = 8'h40\n    denom_queue<12> = 8'h40\n    denom_queue<13> = 8'h40\n    denom_queue<14> = 8'h40\n    denom_queue<15> = 8'h40\n    denom_queue<16> = 8'h40\n    denom_queue<17> = 8'h40\n    denom_queue<18> = 8'h40\n    denom_queue<19> = 8'h40\n    denom_queue<1a> = 8'h40\n    denom_queue<1b> = 8'h40\n    denom_queue<1c> = 8'h40\n    denom_queue<1d> = 8'h40\n    denom_queue<1e> = 8'h40\n    denom_queue<1f> = 8'h40\n    denom_queue<20> = 8'h40\n    denom_queue<21> = 8'h40\n    denom_queue<22> = 8'h40\n    denom_queue<23> = 8'h40\n    denom_queue<24> = 8'h40\n    denom_queue<25> = 8'h40\n    denom_queue<26> = 8'h40\n    denom_queue<27> = 8'h40\n    denom_queue<28> = 8'h40\n    denom_queue<29> = 8'h40\n    denom_queue<2a> = 8'h40\n    denom_queue<2b> = 8'h40\n    denom_queue<2c> = 8'h40\n    denom_queue<2d> = 8'h40\n    denom_queue<2e> = 8'h40\n    denom_queue<2f> = 8'h40\n    denom_queue<30> = 8'h40\n    denom_queue<31> = 8'h40\n    denom_queue<32> = 8'h40\n    denom_queue<33> = 8'h40\n    denom_queue<34> = 8'h40\n    denom_queue<35> = 8'h40\n    denom_queue<36> = 8'h40\n    denom_queue<37> = 8'h40\n    denom_queue<38> = 8'h40\n    denom_queue<39> = 8'h40\n    denom_queue<3a> = 8'h40\n    denom_queue<3b> = 8'h40\n    denom_queue<3c> = 8'h40\n    denom_queue<3d> = 8'h40\n    denom_queue<3e> = 8'h40\n    denom_queue<3f> = 8'h40\n    denominator = 8'h40\n    denominator_product = 14'h1000\n    enqueue = 0\n    factor = 8'h40\n    factor_complement = 8'h40\n    factor_product = 14'h1000\n    fifo_count = 8'h00\n    in_ready = 0\n    in_scale = 8'h00\n    in_valid = 0\n    iteration = 8'h00\n    launch = 0\n    mul_a = 8'h40\n    mul_b = 8'h40\n    mul_turn = 1\n    multiply_grant = 0\n    next_denominator = 8'h40\n    next_factor = 8'h40\n    next_numerator = 8'h40\n    normalized_scale = 6'h00\n    numerator = 8'h40\n    numerator_product = 14'h1000\n    out_gain = 8'h00\n    out_ready = 0\n    out_valid = 0\n    past_valid = 0\n    peer_count = 3'h0\n    peer_factor_queue<0> = 8'h00\n    peer_grant = 0\n    peer_in_factor = 8'h00\n    peer_in_ready = 0\n    peer_in_valid = 0\n    peer_in_value = 8'h00\n    peer_out_ready = 0\n    peer_out_valid = 0\n    peer_out_value = 8'h00\n    peer_pending = 0\n    peer_push = 0\n    peer_rd = 2'h0\n    peer_request = 0\n    peer_result = 8'h00\n    peer_room = 1\n    peer_value_queue<0> = 8'h00\n    peer_wr = 2'h0\n    rd_ptr = 8'h00\n    result = 8'h00\n    result_pending = 0\n    retire_grant = 0\n    wr_ptr = 8'h00\n  At cover reached (step 2):\n    anyinit_procdff_933 = 0\n    armed = 0\n    busy = 0\n    ce = 0\n    choose_peer = 0\n    clk = 1\n    denom_queue<00> = 8'h40\n    denom_queue<01> = 8'h40\n    denom_queue<02> = 8'h40\n    denom_queue<03> = 8'h40\n    denom_queue<04> = 8'h40\n    denom_queue<05> = 8'h40\n    denom_queue<06> = 8'h40\n    denom_queue<07> = 8'h40\n    denom_queue<08> = 8'h40\n    denom_queue<09> = 8'h40\n    denom_queue<0a> = 8'h40\n    denom_queue<0b> = 8'h40\n    denom_queue<0c> = 8'h40\n    denom_queue<0d> = 8'h40\n    denom_queue<0e> = 8'h40\n    denom_queue<0f> = 8'h40\n    denom_queue<10> = 8'h40\n    denom_queue<11> = 8'h40\n    denom_queue<12> = 8'h40\n    denom_queue<13> = 8'h40\n    denom_queue<14> = 8'h40\n    denom_queue<15> = 8'h40\n    denom_queue<16> = 8'h40\n    denom_queue<17> = 8'h40\n    denom_queue<18> = 8'h40\n    denom_queue<19> = 8'h40\n    denom_queue<1a> = 8'h40\n    denom_queue<1b> = 8'h40\n    denom_queue<1c> = 8'h40\n    denom_queue<1d> = 8'h40\n    denom_queue<1e> = 8'h40\n    denom_queue<1f> = 8'h40\n    denom_queue<20> = 8'h40\n    denom_queue<21> = 8'h40\n    denom_queue<22> = 8'h40\n    denom_queue<23> = 8'h40\n    denom_queue<24> = 8'h40\n    denom_queue<25> = 8'h40\n    denom_queue<26> = 8'h40\n    denom_queue<27> = 8'h40\n    denom_queue<28> = 8'h40\n    denom_queue<29> = 8'h40\n    denom_queue<2a> = 8'h40\n    denom_queue<2b> = 8'h40\n    denom_queue<2c> = 8'h40\n    denom_queue<2d> = 8'h40\n    denom_queue<2e> = 8'h40\n    denom_queue<2f> = 8'h40\n    denom_queue<30> = 8'h40\n    denom_queue<31> = 8'h40\n    denom_queue<32> = 8'h40\n    denom_queue<33> = 8'h40\n    denom_queue<34> = 8'h40\n    denom_queue<35> = 8'h40\n    denom_queue<36> = 8'h40\n    denom_queue<37> = 8'h40\n    denom_queue<38> = 8'h40\n    denom_queue<39> = 8'h40\n    denom_queue<3a> = 8'h40\n    denom_queue<3b> = 8'h40\n    denom_queue<3c> = 8'h40\n    denom_queue<3d> = 8'h40\n    denom_queue<3e> = 8'h40\n    denom_queue<3f> = 8'h40\n    denominator = 8'h40\n    denominator_product = 14'h1000\n    enqueue = 0\n    factor = 8'h40\n    factor_complement = 8'h40\n    factor_product = 14'h1000\n    fifo_count = 8'h00\n    in_ready = 0\n    in_scale = 8'h00\n    in_valid = 0\n    iteration = 8'h00\n    launch = 0\n    mul_a = 8'h40\n    mul_b = 8'h40\n    mul_turn = 1\n    multiply_grant = 0\n    next_denominator = 8'h40\n    next_factor = 8'h40\n    next_numerator = 8'h40\n    normalized_scale = 6'h00\n    numerator = 8'h40\n    numerator_product = 14'h1000\n    out_gain = 8'h00\n    out_ready = 0\n    out_valid = 0\n    past_valid = 0\n    peer_count = 3'h0\n    peer_factor_queue<0> = 8'h00\n    peer_grant = 0\n    peer_in_factor = 8'h00\n    peer_in_ready = 0\n    peer_in_valid = 0\n    peer_in_value = 8'h00\n    peer_out_ready = 0\n    peer_out_valid = 0\n    peer_out_value = 8'h00\n    peer_pending = 0\n    peer_push = 0\n    peer_rd = 2'h0\n    peer_request = 0\n    peer_result = 8'h00\n    peer_room = 1\n    peer_value_queue<0> = 8'h00\n    peer_wr = 2'h0\n    rd_ptr = 8'h00\n    result = 8'h00\n    result_pending = 0\n    retire_grant = 0\n    wr_ptr = 8'h00",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_08h40m52s_t025_d0_005_9c06e2/with/activation_reciprocal_queue_cover_3f02631f/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 4,
+    "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 4,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 105.02100058900032,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_08h40m52s_t025_d0_005_9c06e2/without/activation_reciprocal_queue_prove_c4f4cbf1/job",
+      "log_excerpt": "SBY  9:04:51 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  9:04:51 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  9:04:51 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  9:04:51 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY  9:04:51 [job] engine_0.induction: finished (returncode=1)\nSBY  9:04:51 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  9:04:51 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY  9:04:51 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY  9:04:51 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY  9:04:51 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 9..\nSBY  9:04:52 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 10..\nSBY  9:04:52 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 10..\nSBY  9:04:54 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 11..\nSBY  9:04:54 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 11..\nSBY  9:04:56 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 12..\nSBY  9:04:56 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 12..\nSBY  9:04:59 [job] engine_0.basecase: ##   0:00:08  Checking assumptions in step 13..\nSBY  9:04:59 [job] engine_0.basecase: ##   0:00:08  Checking assertions in step 13..\nSBY  9:05:03 [job] engine_0.basecase: ##   0:00:12  Checking assumptions in step 14..\nSBY  9:05:03 [job] engine_0.basecase: ##   0:00:12  Checking assertions in step 14..\nSBY  9:05:10 [job] engine_0.basecase: ##   0:00:19  Checking assumptions in step 15..\nSBY  9:05:10 [job] engine_0.basecase: ##   0:00:19  Checking assertions in step 15..\nSBY  9:05:19 [job] engine_0.basecase: ##   0:00:28  Checking assumptions in step 16..\nSBY  9:05:19 [job] engine_0.basecase: ##   0:00:28  Checking assertions in step 16..\nSBY  9:05:32 [job] engine_0.basecase: ##   0:00:41  Checking assumptions in step 17..\nSBY  9:05:32 [job] engine_0.basecase: ##   0:00:41  Checking assertions in step 17..\nSBY  9:05:47 [job] engine_0.basecase: ##   0:00:56  Checking assumptions in step 18..\nSBY  9:05:47 [job] engine_0.basecase: ##   0:00:56  Checking assertions in step 18..\nSBY  9:06:10 [job] engine_0.basecase: ##   0:01:19  Checking assumptions in step 19..\nSBY  9:06:10 [job] engine_0.basecase: ##   0:01:19  Checking assertions in step 19..\nSBY  9:06:35 [job] engine_0.basecase: ##   0:01:44  Status: passed\nSBY  9:06:35 [job] engine_0.basecase: finished (returncode=0)\nSBY  9:06:35 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  9:06:35 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:01:44 (104)\nSBY  9:06:35 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:01:45 (105)\nSBY  9:06:35 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  9:06:35 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  9:06:35 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  9:06:35 [job] summary:   failed assertion activation_reciprocal_queue._witness_.check_assert_activation_reciprocal_queue_sv_204_188 at activation_reciprocal_queue.sv:204.13-204.89\nSBY  9:06:35 [job] DONE (UNKNOWN, rc=4)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_08h40m52s_t025_d0_005_9c06e2/without/activation_reciprocal_queue_prove_c4f4cbf1/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "vacuity_check: not_applicable (no antecedent)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       204
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    anyinit_procdff_609 = 1\n    anyinit_procdff_610 = 0\n    armed = 0\n    busy = 1\n    ce = 0\n    choose_peer = 1\n    clk = 1\n    denom_queue<00> = 8'h00\n    denominator = 8'h00\n    denominator_product = 14'h0000\n    enqueue = 0\n    factor = 8'h40\n    factor_complement = 8'h40\n    factor_product = 14'h1000\n    fifo_count = 8'h80\n    in_ready = 0\n    in_scale = 8'h00\n    in_valid = 0\n    iteration = 8'h00\n    launch = 0\n    mul_a = 8'h00\n    mul_b = 8'h00\n    mul_turn = 1\n    multiply_grant = 1\n    next_denominator = 8'h00\n    next_factor = 8'h40\n    next_numerator = 8'h00\n    normalized_scale = 6'h00\n    numerator = 8'h00\n    numerator_product = 14'h0000\n    out_gain = 8'h00\n    out_ready = 0\n    out_valid = 0\n    past_valid = 0\n    peer_count = 3'h7\n    peer_factor_queue<0> = 8'h00\n    peer_factor_queue<1> = 8'h00\n    peer_grant = 0\n    peer_in_factor = 8'h00\n    peer_in_ready = 0\n    peer_in_valid = 0\n    peer_in_value = 8'h00\n    peer_out_ready = 0\n    peer_out_valid = 0\n    peer_out_value = 8'h00\n    peer_pending = 0\n    peer_push = 0\n    peer_rd = 2'h0\n    peer_request = 1\n    peer_result = 8'h00\n    peer_room = 1\n    peer_value_queue<0> = 8'h00\n    peer_value_queue<1> = 8'h00\n    peer_wr = 2'h0\n    port_collision = 1\n    rd_ptr = 8'h00\n    result = 8'h00\n    result_pending = 0\n    retire_grant = 1\n    wr_ptr = 8'h00\n  At failure (step 21):\n    anyinit_procdff_609 = 0\n    anyinit_procdff_610 = 0\n    armed = 0\n    busy = 0\n    ce = 0\n    choose_peer = 0\n    clk = 1\n    denom_queue<00> = 8'h00\n    denominator = 8'h00\n    denominator_product = 14'h0000\n    enqueue = 0\n    factor = 8'h40\n    factor_complement = 8'h40\n    factor_product = 14'h1000\n    fifo_count = 8'h80\n    in_ready = 0\n    in_scale = 8'h00\n    in_valid = 0\n    iteration = 8'h00\n    launch = 0\n    mul_a = 8'h00\n    mul_b = 8'h40\n    mul_turn = 0\n    multiply_grant = 0\n    next_denominator = 8'h00\n    next_factor = 8'h40\n    next_numerator = 8'h00\n    normalized_scale = 6'h00\n    numerator = 8'h00\n    numerator_product = 14'h0000\n    out_gain = 8'h00\n    out_ready = 0\n    out_valid = 0\n    past_valid = 1\n    peer_count = 3'h6\n    peer_factor_queue<0> = 8'h00\n    peer_factor_queue<1> = 8'h00\n    peer_grant = 0\n    peer_in_factor = 8'h00\n    peer_in_ready = 0\n    peer_in_valid = 0\n    peer_in_value = 8'h00\n    peer_out_ready = 0\n    peer_out_valid = 0\n    peer_out_value = 8'h00\n    peer_pending = 1\n    peer_push = 0\n    peer_rd = 2'h1\n    peer_request = 0\n    peer_result = 8'h00\n    peer_room = 0\n    peer_value_queue<0> = 8'h00\n    peer_value_queue<1> = 8'h00\n    peer_wr = 2'h0\n    port_collision = 0\n    rd_ptr = 8'h00\n    result = 8'h00\n    result_pending = 1\n    retire_grant = 0\n    wr_ptr = 8'h00",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_08h40m52s_t025_d0_005_9c06e2/without/activation_reciprocal_queue_prove_c4f4cbf1/job/logfile.txt"
+     },
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "abc pdr",
+      "duration_s": 121.51882119400034,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_08h40m52s_t025_d0_005_9c06e2/without/activation_reciprocal_queue_pdr2nd_prove_9d8e9145/job",
+      "log_excerpt": "SBY  9:07:55 [job] engine_0: 10 : 0 15 12 31 97 276 472 763 675 278 74 ~194                          274    30     34.80 sec  T/O =  1  PRV =  0\nSBY  9:07:56 [job] engine_0: 10 : 0 15 12 31 97 278 472 764 696 312 79 ~194                          285    30     35.63 sec  T/O =  1  PRV =  0\nSBY  9:07:57 [job] engine_0: 10 : 0 15 12 31 100 290 503 781 696 312 79 ~194                         306    30     36.46 sec  T/O =  1  PRV =  0\nSBY  9:07:58 [job] engine_0: 10 : 0 15 12 31 102 305 530 797 696 312 81 ~194                         326    30     37.40 sec  T/O =  1  PRV =  0\nSBY  9:07:58 [job] engine_0: 10 : 0 15 12 31 104 313 543 807 696 312 84 ~194                         337    30     37.92 sec  T/O =  1  PRV =  0\nSBY  9:07:58 [job] engine_0: Timing out on output 1 in frame 10 (retrying in next anytime pass).\nSBY  9:07:58 [job] engine_0: 10 : 0 15 12 31 104 313 543 807 696 312 84 ~194                           0    30     37.92 sec  T/O =  2  PRV =  0\nSBY  9:08:01 [job] engine_0: 11 : 0 15 12 31 100 309 524 752 625 304 25 10 ~265                        0    30     41.19 sec  T/O =  2  PRV =  0\nSBY  9:08:10 [job] engine_0: All outputs solved or timed out in frame 11.\nSBY  9:08:10 [job] engine_0: Starting new anytime pass, reusing clauses.\nSBY  9:08:10 [job] engine_0: Frame Clauses                                                     Max Queue Flops Time\nSBY  9:08:10 [job] engine_0: 1 : 0 2255 ~275                                                          0     0      8.13 sec  T/O =  0  PRV =  0\nSBY  9:08:10 [job] engine_0: 2 : 0 15 2240 ~275                                                       0     0      8.15 sec  T/O =  0  PRV =  0\nSBY  9:08:10 [job] engine_0: 3 : 0 15 12 2228 ~275                                                    0     0      8.16 sec  T/O =  0  PRV =  0\nSBY  9:08:10 [job] engine_0: 4 : 0 15 12 30 2198 ~275                                                 0     0      8.20 sec  T/O =  0  PRV =  0\nSBY  9:08:10 [job] engine_0: 5 : 0 15 12 30 86 2112 ~275                                              0     0      8.28 sec  T/O =  0  PRV =  0\nSBY  9:08:10 [job] engine_0: 6 : 0 15 12 30 86 279 1833 ~275                                          0     0      8.56 sec  T/O =  0  PRV =  0\nSBY  9:08:11 [job] engine_0: 7 : 0 15 12 30 86 279 424 1409 ~275                                      0     0      9.17 sec  T/O =  0  PRV =  0\nSBY  9:08:12 [job] engine_0: 8 : 0 15 12 30 86 279 430 600 868 ~275                                   7    22     10.94 sec  T/O =  0  PRV =  0\nSBY  9:08:13 [job] engine_0: 8 : 0 15 12 30 86 279 433 608 882 ~275                                   9    25     11.14 sec  T/O =  0  PRV =  0\nSBY  9:08:17 [job] engine_0: 9 : 0 15 12 30 86 268 399 559 615 371 ~280                               8    25     15.50 sec  T/O =  0  PRV =  0\nSBY  9:08:18 [job] engine_0: 9 : 0 15 12 30 86 268 399 560 648 404 ~280                               8    25     16.53 sec  T/O =  0  PRV =  0\nSBY  9:08:19 [job] engine_0: 9 : 0 15 12 30 86 268 399 563 680 437 ~280                               8    25     17.67 sec  T/O =  0  PRV =  0\nSBY  9:08:20 [job] engine_0: 9 : 0 15 12 30 86 268 399 566 713 468 ~280                               9    25     18.82 sec  T/O =  0  PRV =  0\nSBY  9:08:21 [job] engine_0: 9 : 0 15 12 30 86 268 399 571 744 499 ~280                              10    25     19.94 sec  T/O =  0  PRV =  0\nSBY  9:08:23 [job] engine_0: 9 : 0 15 12 30 86 268 399 575 775 533 ~280                               8    25     21.14 sec  T/O =  0  PRV =  0\nSBY  9:08:24 [job] engine_0: 9 : 0 15 12 30 86 268 399 579 807 564 ~280                               7    25     22.19 sec  T/O =  0  PRV =  0\nSBY  9:08:25 [job] engine_0: 9 : 0 15 12 30 86 268 399 583 839 596 ~280                               8    25     23.27 sec  T/O =  0  PRV =  0\nSBY  9:08:26 [job] engine_0: 9 : 0 15 12 30 86 268 399 586 870 628 ~280                               9    25     24.42 sec  T/O =  0  PRV =  0\nSBY  9:08:27 [job] engine_0: 9 : 0 15 12 30 86 268 399 591 902 659 ~280                               7    25     25.48 sec  T/O =  0  PRV =  0\nSBY  9:08:28 [job] engine_0: 9 : 0 15 12 30 86 268 399 595 934 692 ~280                               7    25     26.66 sec  T/O =  0  PRV =  0\nSBY  9:08:29 [job] engine_0: 9 : 0 15 12 30 86 268 400 600 963 722 ~280                               8    26     27.67 sec  T/O =  0  PRV =  0\nSBY  9:08:36 [job] engine_0: 10 : 0 15 12 30 86 264 351 368 809 783 144 ~303                          21    26     34.30 sec  T/O =  0  PRV =  0\nSBY  9:08:37 [job] Reached TIMEOUT (120 seconds). Terminating all subprocesses.\nSBY  9:08:37 [job] engine_0: terminating process\nSBY  9:08:37 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:02:01 (121)\nSBY  9:08:37 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  9:08:37 [job] summary: engine_0 (abc pdr) did not return a status\nSBY  9:08:37 [job] summary: engine_0 did not produce any traces\nSBY  9:08:37 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "pdr_second_opinion: inconclusive (rc=8) - NOT_INDUCTIVE retained; safe error direction is yield, not contamination"
+      ],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_08h40m52s_t025_d0_005_9c06e2/without/activation_reciprocal_queue_pdr2nd_prove_9d8e9145/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "new_shapes": [
+   "( id == N ) || ( id && ( id != id ) && ( id < id ) )",
+   "{ id [ N * N ] [ N : N ] , id [ N * N + N ] [ N : N ] } == N"
+  ],
+  "grew_by": 0.545,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2027-01-01_run4_d1_016",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 6949,
+   "output": 280
+  },
+  "stop": "ok",
+  "parent_key": "2027-01-01_run4_d0_005",
+  "parent_label": "good",
+  "reason": "The added rescaling lane sensibly shares a multiplier with the original engine, using a bounded request queue and fair arbitration without changing the original results.",
+  "concern": "Checked that stalled peer results remain valid, simultaneous queue pushes and removals preserve the count, and continuous peer traffic cannot starve the original engine.",
+  "stored_data_facts": true,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "Goldschmidt divide/square-root unit: Iteratively multiplies numerator and denominator by convergence factors to compute quotients or square roots, keeping numerator, denominator and factor registers plus an iteration counter."
+ ],
+ "parents": [
+  {
+   "id": "2027-01-01_run4_d0_005",
+   "invariants": [
+    "({1'b0, denominator} + {1'b0, factor}) == 9'd128",
+    "(denominator >= 8'd1) && (denominator <= 8'd127)",
+    "(factor >= 8'd1) && (factor <= 8'd127)",
+    "numerator <= denominator",
+    "iteration <= ITERATIONS",
+    "result <= 8'd127",
+    "!(busy && result_pending)",
+    "!armed || past_valid",
+    "fifo_count <= DEPTH_COUNT",
+    "rd_ptr < DEPTH_COUNT",
+    "wr_ptr < DEPTH_COUNT",
+    "({1'b0, rd_ptr} + {1'b0, fifo_count}) == ({1'b0, wr_ptr} + (((wr_ptr < rd_ptr) || (fifo_count == DEPTH_COUNT)) ? DEPTH_EXT : 9'd0))",
+    "denom_queue[0][7:6] == 2'b01",
+    "denom_queue[1][7:6] == 2'b01",
+    "denom_queue[2][7:6] == 2'b01",
+    "denom_queue[3][7:6] == 2'b01",
+    "denom_queue[4][7:6] == 2'b01",
+    "denom_queue[5][7:6] == 2'b01",
+    "denom_queue[6][7:6] == 2'b01",
+    "denom_queue[7][7:6] == 2'b01",
+    "denom_queue[8][7:6] == 2'b01",
+    "denom_queue[9][7:6] == 2'b01",
+    "denom_queue[10][7:6] == 2'b01",
+    "denom_queue[11][7:6] == 2'b01",
+    "denom_queue[12][7:6] == 2'b01",
+    "denom_queue[13][7:6] == 2'b01",
+    "denom_queue[14][7:6] == 2'b01",
+    "denom_queue[15][7:6] == 2'b01",
+    "denom_queue[16][7:6] == 2'b01",
+    "denom_queue[17][7:6] == 2'b01",
+    "denom_queue[18][7:6] == 2'b01",
+    "denom_queue[19][7:6] == 2'b01",
+    "denom_queue[20][7:6] == 2'b01",
+    "denom_queue[21][7:6] == 2'b01",
+    "denom_queue[22][7:6] == 2'b01",
+    "denom_queue[23][7:6] == 2'b01",
+    "denom_queue[24][7:6] == 2'b01",
+    "denom_queue[25][7:6] == 2'b01",
+    "denom_queue[26][7:6] == 2'b01",
+    "denom_queue[27][7:6] == 2'b01",
+    "denom_queue[28][7:6] == 2'b01",
+    "denom_queue[29][7:6] == 2'b01",
+    "denom_queue[30][7:6] == 2'b01",
+    "denom_queue[31][7:6] == 2'b01",
+    "denom_queue[32][7:6] == 2'b01",
+    "denom_queue[33][7:6] == 2'b01",
+    "denom_queue[34][7:6] == 2'b01",
+    "denom_queue[35][7:6] == 2'b01",
+    "denom_queue[36][7:6] == 2'b01",
+    "denom_queue[37][7:6] == 2'b01",
+    "denom_queue[38][7:6] == 2'b01",
+    "denom_queue[39][7:6] == 2'b01",
+    "denom_queue[40][7:6] == 2'b01",
+    "denom_queue[41][7:6] == 2'b01",
+    "denom_queue[42][7:6] == 2'b01",
+    "denom_queue[43][7:6] == 2'b01",
+    "denom_queue[44][7:6] == 2'b01",
+    "denom_queue[45][7:6] == 2'b01",
+    "denom_queue[46][7:6] == 2'b01",
+    "denom_queue[47][7:6] == 2'b01",
+    "denom_queue[48][7:6] == 2'b01",
+    "denom_queue[49][7:6] == 2'b01",
+    "denom_queue[50][7:6] == 2'b01",
+    "denom_queue[51][7:6] == 2'b01",
+    "denom_queue[52][7:6] == 2'b01",
+    "denom_queue[53][7:6] == 2'b01",
+    "denom_queue[54][7:6] == 2'b01",
+    "denom_queue[55][7:6] == 2'b01",
+    "denom_queue[56][7:6] == 2'b01",
+    "denom_queue[57][7:6] == 2'b01",
+    "denom_queue[58][7:6] == 2'b01",
+    "denom_queue[59][7:6] == 2'b01",
+    "denom_queue[60][7:6] == 2'b01",
+    "denom_queue[61][7:6] == 2'b01",
+    "denom_queue[62][7:6] == 2'b01",
+    "denom_queue[63][7:6] == 2'b01"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2027-01-01_run4_d0_005",
+  "verilog": "module activation_reciprocal_queue #(\n    parameter integer DEPTH = 64,\n    parameter [7:0] ITERATIONS = 8'd8\n) (\n    input  wire       clk,\n    input  wire       ce,\n    input  wire       in_valid,\n    output wire       in_ready,\n    input  wire [7:0] in_scale,\n    output wire       out_valid,\n    input  wire       out_ready,\n    output wire [7:0] out_gain\n);\n    localparam [7:0] ONE = 8'd64;\n    localparam [7:0] TWO = 8'd128;\n    localparam [7:0] DEPTH_COUNT = DEPTH;\n    localparam [8:0] DEPTH_EXT = DEPTH;\n\n    // Normalized Q2.6 denominators waiting for the reciprocal engine.\n    reg [7:0] denom_queue [0:DEPTH-1];\n    reg [7:0] rd_ptr;\n    reg [7:0] wr_ptr;\n    reg [7:0] fifo_count;\n\n    reg [7:0] numerator;\n    reg [7:0] denominator;\n    reg [7:0] factor;\n    reg [7:0] iteration;\n    reg [7:0] result;\n    reg busy;\n    reg result_pending;\n    reg armed;\n    reg past_valid;\n\n    initial begin\n        rd_ptr = 8'd0;\n        wr_ptr = 8'd0;\n        fifo_count = 8'd0;\n        numerator = ONE;\n        denominator = ONE;\n        factor = ONE;\n        iteration = 8'd0;\n        result = 8'd0;\n        busy = 1'b0;\n        result_pending = 1'b0;\n        armed = 1'b0;\n        past_valid = 1'b0;\n    end\n\n    genvar g;\n    generate\n        for (g = 0; g < DEPTH; g = g + 1) begin : init_queue\n            initial denom_queue[g] = ONE;\n        end\n    endgenerate\n\n    // Handshakes count only on enabled cycles.\n    assign in_ready = ce && (fifo_count < DEPTH_COUNT);\n    assign out_valid = ce && result_pending;\n    assign out_gain = result;\n\n    wire enqueue = in_valid && in_ready;\n    wire launch = !busy && !result_pending && (fifo_count != 8'd0);\n    wire [7:0] normalized_scale = ONE | (in_scale & 8'd63);\n\n    // The multiplier and retirement path share the numerator register.\n    wire multiply_grant = busy && (denominator != ONE)\n                              && (iteration < ITERATIONS);\n    wire retire_grant = busy && ((factor == ONE)\n                              || (iteration == ITERATIONS));\n    wire port_collision = multiply_grant && retire_grant;\n\n    // Goldschmidt division: N advances as N*F, D as D*F.\n    // The factor has its own recurrence F' = 2 - (2-F)*F.\n    wire [7:0] factor_complement = TWO - factor;\n    wire [15:0] numerator_product = numerator * factor;\n    wire [15:0] denominator_product = denominator * factor;\n    wire [15:0] factor_product = factor_complement * factor;\n    wire [7:0] next_numerator =\n        (numerator_product + 16'd32) >> 8'd6;\n    wire [7:0] next_denominator =\n        (denominator_product + 16'd32) >> 8'd6;\n    wire [7:0] next_factor =\n        TWO - ((factor_product + 16'd32) >> 8'd6);\n\n    always @(posedge clk) begin\n        if (ce) begin\n            past_valid <= 1'b1;\n\n            if (enqueue) begin\n                denom_queue[wr_ptr] <= normalized_scale;\n                if (wr_ptr == DEPTH_COUNT - 8'd1)\n                    wr_ptr <= 8'd0;\n                else\n                    wr_ptr <= wr_ptr + 8'd1;\n            end\n\n            // Launch is autonomous; no subsequent input is needed.\n            if (launch) begin\n                numerator <= ONE;\n                denominator <= denom_queue[rd_ptr];\n                factor <= TWO - denom_queue[rd_ptr];\n                iteration <= 8'd0;\n                busy <= 1'b1;\n                armed <= 1'b1;\n                if (rd_ptr == DEPTH_COUNT - 8'd1)\n                    rd_ptr <= 8'd0;\n                else\n                    rd_ptr <= rd_ptr + 8'd1;\n            end\n\n            case ({enqueue, launch})\n                2'b10: fifo_count <= fifo_count + 8'd1;\n                2'b01: fifo_count <= fifo_count - 8'd1;\n                default: fifo_count <= fifo_count;\n            endcase\n\n            if (result_pending && out_ready)\n                result_pending <= 1'b0;\n\n            if (multiply_grant) begin\n                numerator <= next_numerator;\n                denominator <= next_denominator;\n                factor <= next_factor;\n                iteration <= iteration + 8'd1;\n            end\n\n            if (retire_grant) begin\n                result <= numerator;\n                result_pending <= 1'b1;\n                busy <= 1'b0;\n            end\n        end\n    end\n\n    // After the first launch, an unchanged scope arm requires the\n    // shared-register ownership collision indication to stay low and stable.\n    always @(posedge clk) begin\n        if (past_valid && armed && $stable(armed))\n            assert (!port_collision && $stable(port_collision));\n    end\nendmodule\n"
+ },
+ "closest_logic": [
+  {
+   "id": "2027-01-01_run4_d0_005",
+   "verilog": "module activation_reciprocal_queue #(\n    parameter integer DEPTH = 64,\n    parameter [7:0] ITERATIONS = 8'd8\n) (\n    input  wire       clk,\n    input  wire       ce,\n    input  wire       in_valid,\n    output wire       in_ready,\n    input  wire [7:0] in_scale,\n    output wire       out_valid,\n    input  wire       out_ready,\n    output wire [7:0] out_gain\n);\n    localparam [7:0] ONE = 8'd64;\n    localparam [7:0] TWO = 8'd128;\n    localparam [7:0] DEPTH_COUNT = DEPTH;\n    localparam [8:0] DEPTH_EXT = DEPTH;\n\n    // Normalized Q2.6 denominators waiting for the reciprocal engine.\n    reg [7:0] denom_queue [0:DEPTH-1];\n    reg [7:0] rd_ptr;\n    reg [7:0] wr_ptr;\n    reg [7:0] fifo_count;\n\n    reg [7:0] numerator;\n    reg [7:0] denominator;\n    reg [7:0] factor;\n    reg [7:0] iteration;\n    reg [7:0] result;\n    reg busy;\n    reg result_pending;\n    reg armed;\n    reg past_valid;\n\n    initial begin\n        rd_ptr = 8'd0;\n        wr_ptr = 8'd0;\n        fifo_count = 8'd0;\n        numerator = ONE;\n        denominator = ONE;\n        factor = ONE;\n        iteration = 8'd0;\n        result = 8'd0;\n        busy = 1'b0;\n        result_pending = 1'b0;\n        armed = 1'b0;\n        past_valid = 1'b0;\n    end\n\n    genvar g;\n    generate\n        for (g = 0; g < DEPTH; g = g + 1) begin : init_queue\n            initial denom_queue[g] = ONE;\n        end\n    endgenerate\n\n    // Handshakes count only on enabled cycles.\n    assign in_ready = ce && (fifo_count < DEPTH_COUNT);\n    assign out_valid = ce && result_pending;\n    assign out_gain = result;\n\n    wire enqueue = in_valid && in_ready;\n    wire launch = !busy && !result_pending && (fifo_count != 8'd0);\n    wire [7:0] normalized_scale = ONE | (in_scale & 8'd63);\n\n    // The multiplier and retirement path share the numerator register.\n    wire multiply_grant = busy && (denominator != ONE)\n                              && (iteration < ITERATIONS);\n    wire retire_grant = busy && ((factor == ONE)\n                              || (iteration == ITERATIONS));\n    wire port_collision = multiply_grant && retire_grant;\n\n    // Goldschmidt division: N advances as N*F, D as D*F.\n    // The factor has its own recurrence F' = 2 - (2-F)*F.\n    wire [7:0] factor_complement = TWO - factor;\n    wire [15:0] numerator_product = numerator * factor;\n    wire [15:0] denominator_product = denominator * factor;\n    wire [15:0] factor_product = factor_complement * factor;\n    wire [7:0] next_numerator =\n        (numerator_product + 16'd32) >> 8'd6;\n    wire [7:0] next_denominator =\n        (denominator_product + 16'd32) >> 8'd6;\n    wire [7:0] next_factor =\n        TWO - ((factor_product + 16'd32) >> 8'd6);\n\n    always @(posedge clk) begin\n        if (ce) begin\n            past_valid <= 1'b1;\n\n            if (enqueue) begin\n                denom_queue[wr_ptr] <= normalized_scale;\n                if (wr_ptr == DEPTH_COUNT - 8'd1)\n                    wr_ptr <= 8'd0;\n                else\n                    wr_ptr <= wr_ptr + 8'd1;\n            end\n\n            // Launch is autonomous; no subsequent input is needed.\n            if (launch) begin\n                numerator <= ONE;\n                denominator <= denom_queue[rd_ptr];\n                factor <= TWO - denom_queue[rd_ptr];\n                iteration <= 8'd0;\n                busy <= 1'b1;\n                armed <= 1'b1;\n                if (rd_ptr == DEPTH_COUNT - 8'd1)\n                    rd_ptr <= 8'd0;\n                else\n                    rd_ptr <= rd_ptr + 8'd1;\n            end\n\n            case ({enqueue, launch})\n                2'b10: fifo_count <= fifo_count + 8'd1;\n                2'b01: fifo_count <= fifo_count - 8'd1;\n                default: fifo_count <= fifo_count;\n            endcase\n\n            if (result_pending && out_ready)\n                result_pending <= 1'b0;\n\n            if (multiply_grant) begin\n                numerator <= next_numerator;\n                denominator <= next_denominator;\n                factor <= next_factor;\n                iteration <= iteration + 8'd1;\n            end\n\n            if (retire_grant) begin\n                result <= numerator;\n                result_pending <= 1'b1;\n                busy <= 1'b0;\n            end\n        end\n    end\n\n    // After the first launch, an unchanged scope arm requires the\n    // shared-register ownership collision indication to stay low and stable.\n    always @(posedge clk) begin\n        if (past_valid && armed && $stable(armed))\n            assert (!port_collision && $stable(port_collision));\n    end\nendmodule\n",
+   "top_module": "activation_reciprocal_queue"
+  }
+ ]
+}

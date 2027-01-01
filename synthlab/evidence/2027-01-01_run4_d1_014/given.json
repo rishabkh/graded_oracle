@@ -1,0 +1,482 @@
+{
+ "row": {
+  "id": "2027-01-01_run4_d1_014",
+  "generation": 1,
+  "parent": "2027-01-01_run4_d0_013",
+  "parent2": null,
+  "source_extension_id": "2027-01-01_07h47m17s_t012",
+  "ext_type": "structural",
+  "move": "STORAGE",
+  "added": "Add a five-entry decoded-command FIFO. queued_word holds each command's resolved post-command connector value, while queued_reply holds its precomputed response.",
+  "content_hash": "2721a8cf776dff2466f7b78446df9c6918d21eb1041e19a6be4f956449f70d7a",
+  "top_module": "connector_toggle_bridge",
+  "clock": "clk",
+  "antecedents": [
+   "before_first_response"
+  ],
+  "sanity_covers": [
+   "before_first_response && (outstanding == COUNT_ONE)",
+   "!before_first_response && reply_valid"
+  ],
+  "verilog": "module connector_toggle_bridge #(\n    parameter integer DATA_W = 64,\n    parameter integer ADDR_W = 64,\n    parameter integer COUNT_W = 64,\n    parameter integer QUEUE_DEPTH = 5\n) (\n    input  wire                  clk,\n    input  wire                  i_ce,\n    input  wire                  i_command,\n    input  wire                  i_write,\n    input  wire [ADDR_W-1:0]     i_address,\n    input  wire [DATA_W-1:0]     i_write_data,\n    output wire                  o_busy,\n    output wire                  o_reply_valid,\n    output wire [DATA_W-1:0]     o_read_data,\n    output wire [DATA_W-1:0]     o_connector_word,\n    output wire [$clog2(QUEUE_DEPTH+1)-1:0] o_queued,\n    output wire [DATA_W-1:0]     o_planned_word\n);\n    localparam [COUNT_W-1:0] COUNT_ZERO = {COUNT_W{1'b0}};\n    localparam [COUNT_W-1:0] COUNT_ONE = {{(COUNT_W-1){1'b0}}, 1'b1};\n    localparam [ADDR_W-1:0] CONNECTOR_ADDRESS = {ADDR_W{1'b0}};\n    localparam [DATA_W-1:0] DATA_ZERO = {DATA_W{1'b0}};\n    localparam integer QUEUE_INDEX_W = $clog2(QUEUE_DEPTH);\n    localparam integer QUEUE_PTR_W = QUEUE_INDEX_W + 1;\n    localparam integer QUEUE_COUNT_W = $clog2(QUEUE_DEPTH+1);\n    localparam [QUEUE_INDEX_W-1:0] QUEUE_LAST = QUEUE_DEPTH-1;\n    localparam [QUEUE_COUNT_W-1:0] QUEUE_SIZE = QUEUE_DEPTH;\n\n    // One clock models the two logical bridge domains.\n    // Commands are accepted only when o_busy is low. Replies have no\n    // backpressure input and do not require another command to progress.\n    reg req_toggle;\n    reg req_meta;\n    reg req_sync;\n    reg rsp_toggle;\n    reg rsp_meta;\n    reg rsp_sync;\n    reg response_seen;\n\n    reg [DATA_W-1:0] held_write_data;\n    reg [DATA_W-1:0] connector_word;\n    reg [DATA_W-1:0] rsp_data_hold;\n    reg [DATA_W-1:0] reply_data;\n    reg reply_valid;\n    reg [COUNT_W-1:0] outstanding;\n    reg before_first_response;\n    reg [DATA_W-1:0] queued_word [0:QUEUE_DEPTH-1];\n    reg [DATA_W-1:0] queued_reply [0:QUEUE_DEPTH-1];\n    reg [DATA_W-1:0] planned_word;\n    reg [DATA_W-1:0] held_reply;\n    reg [QUEUE_PTR_W-1:0] queue_read;\n    reg [QUEUE_PTR_W-1:0] queue_write;\n    reg [QUEUE_PTR_W-1:0] queue_read_next;\n    reg [QUEUE_PTR_W-1:0] queue_write_next;\n    reg [DATA_W-1:0] enqueue_word;\n    reg [DATA_W-1:0] enqueue_reply;\n    integer queue_init;\n\n    wire source_busy = (req_toggle != response_seen);\n    wire [QUEUE_INDEX_W-1:0] queue_rindex = queue_read[QUEUE_INDEX_W-1:0];\n    wire [QUEUE_INDEX_W-1:0] queue_windex = queue_write[QUEUE_INDEX_W-1:0];\n    wire queue_empty = (queue_read == queue_write);\n    wire queue_full = (queue_rindex == queue_windex)\n                   && (queue_read[QUEUE_INDEX_W] != queue_write[QUEUE_INDEX_W]);\n    wire enqueue_command = i_ce && i_command && !queue_full;\n    wire accept_command = i_ce && !queue_empty && !source_busy;\n    wire [QUEUE_INDEX_W-1:0] queue_last =\n        (queue_windex == {QUEUE_INDEX_W{1'b0}}) ? QUEUE_LAST :\n        queue_windex - 1'b1;\n    wire [QUEUE_COUNT_W-1:0] queue_used =\n        (queue_write[QUEUE_INDEX_W] == queue_read[QUEUE_INDEX_W]) ?\n        (queue_windex - queue_rindex) :\n        (QUEUE_SIZE - queue_rindex + queue_windex);\n    wire response_arrived = (rsp_sync != response_seen);\n\n    assign o_busy = !i_ce || queue_full;\n    assign o_reply_valid = reply_valid;\n    assign o_read_data = reply_data;\n    assign o_connector_word = connector_word;\n    assign o_queued = queue_used;\n    assign o_planned_word = planned_word;\n\n    // Resolve reads against all earlier accepted writes, not just commits.\n    always @(*) begin\n        enqueue_word = planned_word;\n        enqueue_reply = DATA_ZERO;\n        if (i_address == CONNECTOR_ADDRESS) begin\n            enqueue_reply = planned_word;\n            if (i_write)\n                enqueue_word = i_write_data;\n        end\n        queue_read_next = queue_read + 1'b1;\n        if (queue_rindex == QUEUE_LAST)\n            queue_read_next = {!queue_read[QUEUE_INDEX_W],\n                               {QUEUE_INDEX_W{1'b0}}};\n        queue_write_next = queue_write + 1'b1;\n        if (queue_windex == QUEUE_LAST)\n            queue_write_next = {!queue_write[QUEUE_INDEX_W],\n                                {QUEUE_INDEX_W{1'b0}}};\n    end\n\n    initial begin\n        req_toggle = 1'b0;\n        req_meta = 1'b0;\n        req_sync = 1'b0;\n        rsp_toggle = 1'b0;\n        rsp_meta = 1'b0;\n        rsp_sync = 1'b0;\n        response_seen = 1'b0;\n        held_write_data = DATA_ZERO;\n        connector_word = DATA_ZERO;\n        rsp_data_hold = DATA_ZERO;\n        reply_data = DATA_ZERO;\n        reply_valid = 1'b0;\n        outstanding = COUNT_ZERO;\n        before_first_response = 1'b1;\n        queue_read = {QUEUE_PTR_W{1'b0}};\n        queue_write = {QUEUE_PTR_W{1'b0}};\n        planned_word = DATA_ZERO;\n        held_reply = DATA_ZERO;\n        for (queue_init = 0; queue_init < QUEUE_DEPTH; queue_init = queue_init + 1) begin\n            queued_word[queue_init] = DATA_ZERO;\n            queued_reply[queue_init] = DATA_ZERO;\n        end\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            // Request and response toggle synchronizers.\n            req_meta <= req_toggle;\n            req_sync <= req_meta;\n            rsp_meta <= rsp_toggle;\n            rsp_sync <= rsp_meta;\n            reply_valid <= 1'b0;\n\n            // Source-side holding registers remain stable while busy.\n            if (accept_command) begin\n                held_write_data <= queued_word[queue_rindex];\n                held_reply <= queued_reply[queue_rindex];\n                queue_read <= queue_read_next;\n                req_toggle <= !req_toggle;\n            end\n\n            if (enqueue_command) begin\n                queued_word[queue_windex] <= enqueue_word;\n                queued_reply[queue_windex] <= enqueue_reply;\n                planned_word <= enqueue_word;\n                queue_write <= queue_write_next;\n            end\n\n            // Destination-side register access. Writes return the old word;\n            // unmapped addresses return zero and do not modify the register.\n            if (req_sync != rsp_toggle) begin\n                rsp_data_hold <= held_reply;\n                connector_word <= held_write_data;\n                rsp_toggle <= req_sync;\n            end\n\n            // The response data has been held through the return synchronizer.\n            if (response_arrived) begin\n                response_seen <= rsp_sync;\n                reply_data <= rsp_data_hold;\n                reply_valid <= 1'b1;\n                before_first_response <= 1'b0;\n            end\n\n            if (accept_command)\n                outstanding <= outstanding + COUNT_ONE;\n            else if (response_arrived)\n                outstanding <= outstanding - COUNT_ONE;\n        end\n    end\n\n    always @(posedge clk) begin\n        if (i_ce && (req_sync != rsp_toggle))\n            assert ((held_reply == DATA_ZERO) || (held_reply == connector_word));\n    end\n\n    assert property (!before_first_response || (outstanding <= COUNT_ONE));\nendmodule\n",
+  "property": [
+   "(held_reply == DATA_ZERO) || (held_reply == connector_word)",
+   "!before_first_response || (outstanding <= COUNT_ONE)"
+  ],
+  "invariants": [
+   "outstanding <= COUNT_ONE",
+   "outstanding == ((req_toggle != response_seen) ? COUNT_ONE : COUNT_ZERO)",
+   "(req_meta == response_seen) || (req_toggle != response_seen)",
+   "(req_sync == response_seen) || (req_meta != response_seen)",
+   "(rsp_toggle == response_seen) || (req_sync != response_seen)",
+   "(rsp_meta == response_seen) || (rsp_toggle != response_seen)",
+   "(rsp_sync == response_seen) || (rsp_meta != response_seen)",
+   "queue_rindex <= QUEUE_LAST",
+   "queue_windex <= QUEUE_LAST",
+   "(queue_read[QUEUE_INDEX_W] == queue_write[QUEUE_INDEX_W]) ? (queue_rindex <= queue_windex) : (queue_windex <= queue_rindex)",
+   "planned_word == (queue_empty ? held_write_data : queued_word[queue_last])",
+   "!((queue_read[QUEUE_INDEX_W] == queue_write[QUEUE_INDEX_W]) ? ((0 >= queue_rindex) && (0 < queue_windex)) : ((0 >= queue_rindex) || (0 < queue_windex))) || (queued_reply[0] == DATA_ZERO) || (queued_reply[0] == ((0 == queue_rindex) ? held_write_data : queued_word[(0 == 0) ? 4 : (0 - 1)]))",
+   "!((queue_read[QUEUE_INDEX_W] == queue_write[QUEUE_INDEX_W]) ? ((1 >= queue_rindex) && (1 < queue_windex)) : ((1 >= queue_rindex) || (1 < queue_windex))) || (queued_reply[1] == DATA_ZERO) || (queued_reply[1] == ((1 == queue_rindex) ? held_write_data : queued_word[(1 == 0) ? 4 : (1 - 1)]))",
+   "!((queue_read[QUEUE_INDEX_W] == queue_write[QUEUE_INDEX_W]) ? ((2 >= queue_rindex) && (2 < queue_windex)) : ((2 >= queue_rindex) || (2 < queue_windex))) || (queued_reply[2] == DATA_ZERO) || (queued_reply[2] == ((2 == queue_rindex) ? held_write_data : queued_word[(2 == 0) ? 4 : (2 - 1)]))",
+   "!((queue_read[QUEUE_INDEX_W] == queue_write[QUEUE_INDEX_W]) ? ((3 >= queue_rindex) && (3 < queue_windex)) : ((3 >= queue_rindex) || (3 < queue_windex))) || (queued_reply[3] == DATA_ZERO) || (queued_reply[3] == ((3 == queue_rindex) ? held_write_data : queued_word[(3 == 0) ? 4 : (3 - 1)]))",
+   "!((queue_read[QUEUE_INDEX_W] == queue_write[QUEUE_INDEX_W]) ? ((4 >= queue_rindex) && (4 < queue_windex)) : ((4 >= queue_rindex) || (4 < queue_windex))) || (queued_reply[4] == DATA_ZERO) || (queued_reply[4] == ((4 == queue_rindex) ? held_write_data : queued_word[(4 == 0) ? 4 : (4 - 1)]))",
+   "(req_toggle != rsp_toggle) || (connector_word == held_write_data)",
+   "(req_toggle == rsp_toggle) || (held_reply == DATA_ZERO) || (held_reply == connector_word)"
+  ],
+  "metrics": {
+   "state_bits": 1105,
+   "coi_ratio": 0.166,
+   "pdr_wall_s": null,
+   "engine_alone": "not_tried",
+   "without_main_s": 901.1615016080004,
+   "clause_count": 18,
+   "invariant_templates": [
+    "id <= id",
+    "id == ( ( id != id ) ? id : id )",
+    "( id == id ) || ( id != id )",
+    "( id == id ) || ( id != id )",
+    "( id == id ) || ( id != id )",
+    "( id == id ) || ( id != id )",
+    "( id == id ) || ( id != id )",
+    "id <= id",
+    "id <= id",
+    "( id [ id ] == id [ id ] ) ? ( id <= id ) : ( id <= id )",
+    "id == ( id ? id : id [ id ] )",
+    "! ( ( id [ id ] == id [ id ] ) ? ( ( N >= id ) && ( N < id ) ) : ( ( N >= id ) || ( N < id ) ) ) || ( id [ N ] == id ) || ( id [ N ] == ( ( N == id ) ? id : id [ ( N == N ) ? N : ( N - N ) ] ) )",
+    "! ( ( id [ id ] == id [ id ] ) ? ( ( N >= id ) && ( N < id ) ) : ( ( N >= id ) || ( N < id ) ) ) || ( id [ N ] == id ) || ( id [ N ] == ( ( N == id ) ? id : id [ ( N == N ) ? N : ( N - N ) ] ) )",
+    "! ( ( id [ id ] == id [ id ] ) ? ( ( N >= id ) && ( N < id ) ) : ( ( N >= id ) || ( N < id ) ) ) || ( id [ N ] == id ) || ( id [ N ] == ( ( N == id ) ? id : id [ ( N == N ) ? N : ( N - N ) ] ) )",
+    "! ( ( id [ id ] == id [ id ] ) ? ( ( N >= id ) && ( N < id ) ) : ( ( N >= id ) || ( N < id ) ) ) || ( id [ N ] == id ) || ( id [ N ] == ( ( N == id ) ? id : id [ ( N == N ) ? N : ( N - N ) ] ) )",
+    "! ( ( id [ id ] == id [ id ] ) ? ( ( N >= id ) && ( N < id ) ) : ( ( N >= id ) || ( N < id ) ) ) || ( id [ N ] == id ) || ( id [ N ] == ( ( N == id ) ? id : id [ ( N == N ) ? N : ( N - N ) ] ) )",
+    "( id != id ) || ( id == id )",
+    "( id == id ) || ( id == id ) || ( id == id )"
+   ]
+  },
+  "invariants_compact": [
+   "outstanding <= COUNT_ONE",
+   "outstanding == ((req_toggle != response_seen) ? COUNT_ONE : COUNT_ZERO)",
+   "(req_meta == response_seen) || (req_toggle != response_seen)",
+   "(req_sync == response_seen) || (req_meta != response_seen)",
+   "(rsp_toggle == response_seen) || (req_sync != response_seen)",
+   "(rsp_meta == response_seen) || (rsp_toggle != response_seen)",
+   "(rsp_sync == response_seen) || (rsp_meta != response_seen)",
+   "queue_rindex <= QUEUE_LAST",
+   "queue_windex <= QUEUE_LAST",
+   "(queue_read[QUEUE_INDEX_W] == queue_write[QUEUE_INDEX_W]) ? (queue_rindex <= queue_windex) : (queue_windex <= queue_rindex)",
+   "planned_word == (queue_empty ? held_write_data : queued_word[queue_last])",
+   "forall k in 0..4: !((queue_read[QUEUE_INDEX_W] == queue_write[QUEUE_INDEX_W]) ? ((k >= queue_rindex) && (k < queue_windex)) : ((k >= queue_rindex) || (k < queue_windex))) || (queued_reply[k] == DATA_ZERO) || (queued_reply[k] == ((k == queue_rindex) ? held_write_data : queued_word[(k == 0) ? 4 : (k - 1)]))",
+   "(req_toggle != rsp_toggle) || (connector_word == held_write_data)",
+   "(req_toggle == rsp_toggle) || (held_reply == DATA_ZERO) || (held_reply == connector_word)"
+  ]
+ },
+ "record": {
+  "extension_id": "2027-01-01_07h47m17s_t012",
+  "ext_type": "structural",
+  "move": "STORAGE",
+  "k": 1,
+  "parent_id": "2027-01-01_run4_d0_013",
+  "parent2_id": null,
+  "batch_task": 12,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "42afabd74e0c",
+  "usage": {
+   "input": 5983,
+   "output": 14814
+  },
+  "new_state": "Add a five-entry decoded-command FIFO. queued_word holds each command's resolved post-command connector value, while queued_reply holds its precomputed response. planned_word forwards the logical connector value across all accepted commands, including commands still queued. queue_read and queue_write include wrap bits and gate dispatch into req_toggle and outstanding. Dispatch loads queued_word into existing held_write_data and queued_reply into new held_reply; destination execution writes connector_word and rsp_data_hold from those holding registers. Address decoding and read forwarding happen at enqueue, replacing the obsolete held_address and held_write registers. o_queued exposes occupancy and o_planned_word exposes the forwarded value. The new assertion reads existing req_sync, rsp_toggle, and connector_word and checks that a nonzero precomputed response agrees with the connector value immediately before execution.",
+  "coupling": "Queued replies must reflect the preceding queued post-command word, or the last-issued held_write_data at the queue head, so that every nonzero forwarded reply agrees with connector_word when its command executes.",
+  "induction_gap": "At the default widths, let req_toggle=req_meta=req_sync=1; rsp_toggle=rsp_meta=rsp_sync=response_seen=0; outstanding=COUNT_ONE; before_first_response=1; connector_word=held_write_data=planned_word=64'd1; held_reply=64'd2; and queue_read=queue_write=0. Set both arrays, rsp_data_hold, reply_data, and reply_valid to zero. Every parent invariant holds. With i_ce=0, all sequential state remains unchanged indefinitely and the new assertion is disabled, so this state survives any twenty-step disabled induction prefix. On the first enabled edge, req_sync differs from rsp_toggle and the new assertion immediately fails because the nonzero held_reply differs from connector_word. This state is unreachable because dispatch and FIFO forwarding preserve the staged reply/value relation.",
+  "why_parent_insufficient": "All seven parent clauses hold in the stated induction state: outstanding is one, the request is in flight, and the synchronizer phases are consistent. None constrains connector_word, held_write_data, held_reply, planned_word, or FIFO contents. They therefore still prove the original outstanding property but cannot establish the added forwarded-response assertion.",
+  "patch": "@@     parameter integer ADDR_W = 64, @@\n-     parameter integer COUNT_W = 64\n+     parameter integer COUNT_W = 64,\n+     parameter integer QUEUE_DEPTH = 5\n@@     output wire [DATA_W-1:0]     o_read_data, @@\n-     output wire [DATA_W-1:0]     o_connector_word\n+     output wire [DATA_W-1:0]     o_connector_word,\n+     output wire [$clog2(QUEUE_DEPTH+1)-1:0] o_queued,\n+     output wire [DATA_W-1:0]     o_planned_word\n@@     localparam [DATA_W-1:0] DATA_ZERO = {DATA_W{1'b0}}; @@\n+     localparam integer QUEUE_INDEX_W = $clog2(QUEUE_DEPTH);\n+     localparam integer QUEUE_PTR_W = QUEUE_INDEX_W + 1;\n+     localparam integer QUEUE_COUNT_W = $clog2(QUEUE_DEPTH+1);\n+     localparam [QUEUE_INDEX_W-1:0] QUEUE_LAST = QUEUE_DEPTH-1;\n+     localparam [QUEUE_COUNT_W-1:0] QUEUE_SIZE = QUEUE_DEPTH;\n@@     reg response_seen; @@\n-     reg [ADDR_W-1:0] held_address;\n=     reg [DATA_W-1:0] held_write_data;\n-     reg held_write;\n@@     reg before_first_response; @@\n+     reg [DATA_W-1:0] queued_word [0:QUEUE_DEPTH-1];\n+     reg [DATA_W-1:0] queued_reply [0:QUEUE_DEPTH-1];\n+     reg [DATA_W-1:0] planned_word;\n+     reg [DATA_W-1:0] held_reply;\n+     reg [QUEUE_PTR_W-1:0] queue_read;\n+     reg [QUEUE_PTR_W-1:0] queue_write;\n+     reg [QUEUE_PTR_W-1:0] queue_read_next;\n+     reg [QUEUE_PTR_W-1:0] queue_write_next;\n+     reg [DATA_W-1:0] enqueue_word;\n+     reg [DATA_W-1:0] enqueue_reply;\n+     integer queue_init;\n@@     wire source_busy = (req_toggle != response_seen); @@\n-     wire accept_command = i_ce && i_command && !source_busy;\n+     wire [QUEUE_INDEX_W-1:0] queue_rindex = queue_read[QUEUE_INDEX_W-1:0];\n+     wire [QUEUE_INDEX_W-1:0] queue_windex = queue_write[QUEUE_INDEX_W-1:0];\n+     wire queue_empty = (queue_read == queue_write);\n+     wire queue_full = (queue_rindex == queue_windex)\n+                    && (queue_read[QUEUE_INDEX_W] != queue_write[QUEUE_INDEX_W]);\n+     wire enqueue_command = i_ce && i_command && !queue_full;\n+     wire accept_command = i_ce && !queue_empty && !source_busy;\n+     wire [QUEUE_INDEX_W-1:0] queue_last =\n+         (queue_windex == {QUEUE_INDEX_W{1'b0}}) ? QUEUE_LAST :\n+         queue_windex - 1'b1;\n+     wire [QUEUE_COUNT_W-1:0] queue_used =\n+         (queue_write[QUEUE_INDEX_W] == queue_read[QUEUE_INDEX_W]) ?\n+         (queue_windex - queue_rindex) :\n+         (QUEUE_SIZE - queue_rindex + queue_windex);\n@@     wire response_arrived = (rsp_sync != response_seen); @@\n-     assign o_busy = !i_ce || source_busy;\n+     assign o_busy = !i_ce || queue_full;\n=     assign o_reply_valid = reply_valid;\n=     assign o_read_data = reply_data;\n=     assign o_connector_word = connector_word;\n+     assign o_queued = queue_used;\n+     assign o_planned_word = planned_word;\n+\n+     // Resolve reads against all earlier accepted writes, not just commits.\n+     always @(*) begin\n+         enqueue_word = planned_word;\n+         enqueue_reply = DATA_ZERO;\n+         if (i_address == CONNECTOR_ADDRESS) begin\n+             enqueue_reply = planned_word;\n+             if (i_write)\n+                 enqueue_word = i_write_data;\n+         end\n+         queue_read_next = queue_read + 1'b1;\n+         if (queue_rindex == QUEUE_LAST)\n+             queue_read_next = {!queue_read[QUEUE_INDEX_W],\n+                                {QUEUE_INDEX_W{1'b0}}};\n+         queue_write_next = queue_write + 1'b1;\n+         if (queue_windex == QUEUE_LAST)\n+             queue_write_next = {!queue_write[QUEUE_INDEX_W],\n+                                 {QUEUE_INDEX_W{1'b0}}};\n+     end\n@@         response_seen = 1'b0; @@\n-         held_address = CONNECTOR_ADDRESS;\n=         held_write_data = DATA_ZERO;\n-         held_write = 1'b0;\n@@         before_first_response = 1'b1; @@\n+         queue_read = {QUEUE_PTR_W{1'b0}};\n+         queue_write = {QUEUE_PTR_W{1'b0}};\n+         planned_word = DATA_ZERO;\n+         held_reply = DATA_ZERO;\n+         for (queue_init = 0; queue_init < QUEUE_DEPTH; queue_init = queue_init + 1) begin\n+             queued_word[queue_init] = DATA_ZERO;\n+             queued_reply[queue_init] = DATA_ZERO;\n+         end\n@@             // Source-side holding registers remain stable while busy. @@\n=             if (accept_command) begin\n-                 held_address <= i_address;\n-                 held_write_data <= i_write_data;\n-                 held_write <= i_write;\n+                 held_write_data <= queued_word[queue_rindex];\n+                 held_reply <= queued_reply[queue_rindex];\n+                 queue_read <= queue_read_next;\n=                 req_toggle <= !req_toggle;\n=             end\n+\n+             if (enqueue_command) begin\n+                 queued_word[queue_windex] <= enqueue_word;\n+                 queued_reply[queue_windex] <= enqueue_reply;\n+                 planned_word <= enqueue_word;\n+                 queue_write <= queue_write_next;\n+             end\n@@             // Destination-side register access. Writes return the old word; @@\n=             // unmapped addresses return zero and do not modify the register.\n=             if (req_sync != rsp_toggle) begin\n-                 if (held_address == CONNECTOR_ADDRESS) begin\n-                     rsp_data_hold <= connector_word;\n-                     if (held_write)\n-                         connector_word <= held_write_data;\n-                 end else begin\n-                     rsp_data_hold <= DATA_ZERO;\n-                 end\n+                 rsp_data_hold <= held_reply;\n+                 connector_word <= held_write_data;\n@@                 outstanding <= outstanding - COUNT_ONE; @@\n=         end\n=     end\n+\n+     always @(posedge clk) begin\n+         if (i_ce && (req_sync != rsp_toggle))\n+             assert ((held_reply == DATA_ZERO) || (held_reply == connector_word));\n+     end",
+  "dispositions": [
+   {
+    "reason": "outstanding continues to count only commands dispatched into the single-flight toggle bridge.",
+    "status": "kept",
+    "clause": "outstanding <= COUNT_ONE",
+    "replaced_by": []
+   },
+   {
+    "reason": "FIFO dispatch replaces direct input acceptance as the event that increments outstanding and changes req_toggle.",
+    "status": "kept",
+    "clause": "outstanding == ((req_toggle != response_seen) ? COUNT_ONE : COUNT_ZERO)",
+    "replaced_by": []
+   },
+   {
+    "reason": "The request synchronizer and its single-flight launch condition are unchanged.",
+    "status": "kept",
+    "clause": "(req_meta == response_seen) || (req_toggle != response_seen)",
+    "replaced_by": []
+   },
+   {
+    "reason": "The request synchronizer stages are unchanged.",
+    "status": "kept",
+    "clause": "(req_sync == response_seen) || (req_meta != response_seen)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Destination execution still acknowledges req_sync through rsp_toggle.",
+    "status": "kept",
+    "clause": "(rsp_toggle == response_seen) || (req_sync != response_seen)",
+    "replaced_by": []
+   },
+   {
+    "reason": "The response synchronizer stages are unchanged.",
+    "status": "kept",
+    "clause": "(rsp_meta == response_seen) || (rsp_toggle != response_seen)",
+    "replaced_by": []
+   },
+   {
+    "reason": "The response synchronizer and response retirement are unchanged.",
+    "status": "kept",
+    "clause": "(rsp_sync == response_seen) || (rsp_meta != response_seen)",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "i_ce && response_arrived",
+    "held": "queue_used + outstanding",
+    "inputs": [
+     {
+      "offer": "i_ce && i_command",
+      "ready": "!o_busy"
+     }
+    ],
+    "flush": "",
+    "name": "buffered commands through reply retirement"
+   }
+  ],
+  "invariants": [
+   "outstanding <= COUNT_ONE",
+   "outstanding == ((req_toggle != response_seen) ? COUNT_ONE : COUNT_ZERO)",
+   "(req_meta == response_seen) || (req_toggle != response_seen)",
+   "(req_sync == response_seen) || (req_meta != response_seen)",
+   "(rsp_toggle == response_seen) || (req_sync != response_seen)",
+   "(rsp_meta == response_seen) || (rsp_toggle != response_seen)",
+   "(rsp_sync == response_seen) || (rsp_meta != response_seen)",
+   "queue_rindex <= QUEUE_LAST",
+   "queue_windex <= QUEUE_LAST",
+   "(queue_read[QUEUE_INDEX_W] == queue_write[QUEUE_INDEX_W]) ? (queue_rindex <= queue_windex) : (queue_windex <= queue_rindex)",
+   "planned_word == (queue_empty ? held_write_data : queued_word[queue_last])",
+   "!((queue_read[QUEUE_INDEX_W] == queue_write[QUEUE_INDEX_W]) ? ((0 >= queue_rindex) && (0 < queue_windex)) : ((0 >= queue_rindex) || (0 < queue_windex))) || (queued_reply[0] == DATA_ZERO) || (queued_reply[0] == ((0 == queue_rindex) ? held_write_data : queued_word[(0 == 0) ? 4 : (0 - 1)]))",
+   "!((queue_read[QUEUE_INDEX_W] == queue_write[QUEUE_INDEX_W]) ? ((1 >= queue_rindex) && (1 < queue_windex)) : ((1 >= queue_rindex) || (1 < queue_windex))) || (queued_reply[1] == DATA_ZERO) || (queued_reply[1] == ((1 == queue_rindex) ? held_write_data : queued_word[(1 == 0) ? 4 : (1 - 1)]))",
+   "!((queue_read[QUEUE_INDEX_W] == queue_write[QUEUE_INDEX_W]) ? ((2 >= queue_rindex) && (2 < queue_windex)) : ((2 >= queue_rindex) || (2 < queue_windex))) || (queued_reply[2] == DATA_ZERO) || (queued_reply[2] == ((2 == queue_rindex) ? held_write_data : queued_word[(2 == 0) ? 4 : (2 - 1)]))",
+   "!((queue_read[QUEUE_INDEX_W] == queue_write[QUEUE_INDEX_W]) ? ((3 >= queue_rindex) && (3 < queue_windex)) : ((3 >= queue_rindex) || (3 < queue_windex))) || (queued_reply[3] == DATA_ZERO) || (queued_reply[3] == ((3 == queue_rindex) ? held_write_data : queued_word[(3 == 0) ? 4 : (3 - 1)]))",
+   "!((queue_read[QUEUE_INDEX_W] == queue_write[QUEUE_INDEX_W]) ? ((4 >= queue_rindex) && (4 < queue_windex)) : ((4 >= queue_rindex) || (4 < queue_windex))) || (queued_reply[4] == DATA_ZERO) || (queued_reply[4] == ((4 == queue_rindex) ? held_write_data : queued_word[(4 == 0) ? 4 : (4 - 1)]))",
+   "(req_toggle != rsp_toggle) || (connector_word == held_write_data)",
+   "(req_toggle == rsp_toggle) || (held_reply == DATA_ZERO) || (held_reply == connector_word)"
+  ],
+  "invariants_compact": [
+   "outstanding <= COUNT_ONE",
+   "outstanding == ((req_toggle != response_seen) ? COUNT_ONE : COUNT_ZERO)",
+   "(req_meta == response_seen) || (req_toggle != response_seen)",
+   "(req_sync == response_seen) || (req_meta != response_seen)",
+   "(rsp_toggle == response_seen) || (req_sync != response_seen)",
+   "(rsp_meta == response_seen) || (rsp_toggle != response_seen)",
+   "(rsp_sync == response_seen) || (rsp_meta != response_seen)",
+   "queue_rindex <= QUEUE_LAST",
+   "queue_windex <= QUEUE_LAST",
+   "(queue_read[QUEUE_INDEX_W] == queue_write[QUEUE_INDEX_W]) ? (queue_rindex <= queue_windex) : (queue_windex <= queue_rindex)",
+   "planned_word == (queue_empty ? held_write_data : queued_word[queue_last])",
+   "forall k in 0..4: !((queue_read[QUEUE_INDEX_W] == queue_write[QUEUE_INDEX_W]) ? ((k >= queue_rindex) && (k < queue_windex)) : ((k >= queue_rindex) || (k < queue_windex))) || (queued_reply[k] == DATA_ZERO) || (queued_reply[k] == ((k == queue_rindex) ? held_write_data : queued_word[(k == 0) ? 4 : (k - 1)]))",
+   "(req_toggle != rsp_toggle) || (connector_word == held_write_data)",
+   "(req_toggle == rsp_toggle) || (held_reply == DATA_ZERO) || (held_reply == connector_word)"
+  ],
+  "child_verilog": "module connector_toggle_bridge #(\n    parameter integer DATA_W = 64,\n    parameter integer ADDR_W = 64,\n    parameter integer COUNT_W = 64,\n    parameter integer QUEUE_DEPTH = 5\n) (\n    input  wire                  clk,\n    input  wire                  i_ce,\n    input  wire                  i_command,\n    input  wire                  i_write,\n    input  wire [ADDR_W-1:0]     i_address,\n    input  wire [DATA_W-1:0]     i_write_data,\n    output wire                  o_busy,\n    output wire                  o_reply_valid,\n    output wire [DATA_W-1:0]     o_read_data,\n    output wire [DATA_W-1:0]     o_connector_word,\n    output wire [$clog2(QUEUE_DEPTH+1)-1:0] o_queued,\n    output wire [DATA_W-1:0]     o_planned_word\n);\n    localparam [COUNT_W-1:0] COUNT_ZERO = {COUNT_W{1'b0}};\n    localparam [COUNT_W-1:0] COUNT_ONE = {{(COUNT_W-1){1'b0}}, 1'b1};\n    localparam [ADDR_W-1:0] CONNECTOR_ADDRESS = {ADDR_W{1'b0}};\n    localparam [DATA_W-1:0] DATA_ZERO = {DATA_W{1'b0}};\n    localparam integer QUEUE_INDEX_W = $clog2(QUEUE_DEPTH);\n    localparam integer QUEUE_PTR_W = QUEUE_INDEX_W + 1;\n    localparam integer QUEUE_COUNT_W = $clog2(QUEUE_DEPTH+1);\n    localparam [QUEUE_INDEX_W-1:0] QUEUE_LAST = QUEUE_DEPTH-1;\n    localparam [QUEUE_COUNT_W-1:0] QUEUE_SIZE = QUEUE_DEPTH;\n\n    // One clock models the two logical bridge domains.\n    // Commands are accepted only when o_busy is low. Replies have no\n    // backpressure input and do not require another command to progress.\n    reg req_toggle;\n    reg req_meta;\n    reg req_sync;\n    reg rsp_toggle;\n    reg rsp_meta;\n    reg rsp_sync;\n    reg response_seen;\n\n    reg [DATA_W-1:0] held_write_data;\n    reg [DATA_W-1:0] connector_word;\n    reg [DATA_W-1:0] rsp_data_hold;\n    reg [DATA_W-1:0] reply_data;\n    reg reply_valid;\n    reg [COUNT_W-1:0] outstanding;\n    reg before_first_response;\n    reg [DATA_W-1:0] queued_word [0:QUEUE_DEPTH-1];\n    reg [DATA_W-1:0] queued_reply [0:QUEUE_DEPTH-1];\n    reg [DATA_W-1:0] planned_word;\n    reg [DATA_W-1:0] held_reply;\n    reg [QUEUE_PTR_W-1:0] queue_read;\n    reg [QUEUE_PTR_W-1:0] queue_write;\n    reg [QUEUE_PTR_W-1:0] queue_read_next;\n    reg [QUEUE_PTR_W-1:0] queue_write_next;\n    reg [DATA_W-1:0] enqueue_word;\n    reg [DATA_W-1:0] enqueue_reply;\n    integer queue_init;\n\n    wire source_busy = (req_toggle != response_seen);\n    wire [QUEUE_INDEX_W-1:0] queue_rindex = queue_read[QUEUE_INDEX_W-1:0];\n    wire [QUEUE_INDEX_W-1:0] queue_windex = queue_write[QUEUE_INDEX_W-1:0];\n    wire queue_empty = (queue_read == queue_write);\n    wire queue_full = (queue_rindex == queue_windex)\n                   && (queue_read[QUEUE_INDEX_W] != queue_write[QUEUE_INDEX_W]);\n    wire enqueue_command = i_ce && i_command && !queue_full;\n    wire accept_command = i_ce && !queue_empty && !source_busy;\n    wire [QUEUE_INDEX_W-1:0] queue_last =\n        (queue_windex == {QUEUE_INDEX_W{1'b0}}) ? QUEUE_LAST :\n        queue_windex - 1'b1;\n    wire [QUEUE_COUNT_W-1:0] queue_used =\n        (queue_write[QUEUE_INDEX_W] == queue_read[QUEUE_INDEX_W]) ?\n        (queue_windex - queue_rindex) :\n        (QUEUE_SIZE - queue_rindex + queue_windex);\n    wire response_arrived = (rsp_sync != response_seen);\n\n    assign o_busy = !i_ce || queue_full;\n    assign o_reply_valid = reply_valid;\n    assign o_read_data = reply_data;\n    assign o_connector_word = connector_word;\n    assign o_queued = queue_used;\n    assign o_planned_word = planned_word;\n\n    // Resolve reads against all earlier accepted writes, not just commits.\n    always @(*) begin\n        enqueue_word = planned_word;\n        enqueue_reply = DATA_ZERO;\n        if (i_address == CONNECTOR_ADDRESS) begin\n            enqueue_reply = planned_word;\n            if (i_write)\n                enqueue_word = i_write_data;\n        end\n        queue_read_next = queue_read + 1'b1;\n        if (queue_rindex == QUEUE_LAST)\n            queue_read_next = {!queue_read[QUEUE_INDEX_W],\n                               {QUEUE_INDEX_W{1'b0}}};\n        queue_write_next = queue_write + 1'b1;\n        if (queue_windex == QUEUE_LAST)\n            queue_write_next = {!queue_write[QUEUE_INDEX_W],\n                                {QUEUE_INDEX_W{1'b0}}};\n    end\n\n    initial begin\n        req_toggle = 1'b0;\n        req_meta = 1'b0;\n        req_sync = 1'b0;\n        rsp_toggle = 1'b0;\n        rsp_meta = 1'b0;\n        rsp_sync = 1'b0;\n        response_seen = 1'b0;\n        held_write_data = DATA_ZERO;\n        connector_word = DATA_ZERO;\n        rsp_data_hold = DATA_ZERO;\n        reply_data = DATA_ZERO;\n        reply_valid = 1'b0;\n        outstanding = COUNT_ZERO;\n        before_first_response = 1'b1;\n        queue_read = {QUEUE_PTR_W{1'b0}};\n        queue_write = {QUEUE_PTR_W{1'b0}};\n        planned_word = DATA_ZERO;\n        held_reply = DATA_ZERO;\n        for (queue_init = 0; queue_init < QUEUE_DEPTH; queue_init = queue_init + 1) begin\n            queued_word[queue_init] = DATA_ZERO;\n            queued_reply[queue_init] = DATA_ZERO;\n        end\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            // Request and response toggle synchronizers.\n            req_meta <= req_toggle;\n            req_sync <= req_meta;\n            rsp_meta <= rsp_toggle;\n            rsp_sync <= rsp_meta;\n            reply_valid <= 1'b0;\n\n            // Source-side holding registers remain stable while busy.\n            if (accept_command) begin\n                held_write_data <= queued_word[queue_rindex];\n                held_reply <= queued_reply[queue_rindex];\n                queue_read <= queue_read_next;\n                req_toggle <= !req_toggle;\n            end\n\n            if (enqueue_command) begin\n                queued_word[queue_windex] <= enqueue_word;\n                queued_reply[queue_windex] <= enqueue_reply;\n                planned_word <= enqueue_word;\n                queue_write <= queue_write_next;\n            end\n\n            // Destination-side register access. Writes return the old word;\n            // unmapped addresses return zero and do not modify the register.\n            if (req_sync != rsp_toggle) begin\n                rsp_data_hold <= held_reply;\n                connector_word <= held_write_data;\n                rsp_toggle <= req_sync;\n            end\n\n            // The response data has been held through the return synchronizer.\n            if (response_arrived) begin\n                response_seen <= rsp_sync;\n                reply_data <= rsp_data_hold;\n                reply_valid <= 1'b1;\n                before_first_response <= 1'b0;\n            end\n\n            if (accept_command)\n                outstanding <= outstanding + COUNT_ONE;\n            else if (response_arrived)\n                outstanding <= outstanding - COUNT_ONE;\n        end\n    end\n\n    always @(posedge clk) begin\n        if (i_ce && (req_sync != rsp_toggle))\n            assert ((held_reply == DATA_ZERO) || (held_reply == connector_word));\n    end\n\n    assert property (!before_first_response || (outstanding <= COUNT_ONE));\nendmodule\n",
+  "new_inputs": [],
+  "own_property": "(held_reply == DATA_ZERO) || (held_reply == connector_word)",
+  "p2_new_ids": [
+   "connector_word",
+   "held_reply"
+  ],
+  "parent_state_bits": 394,
+  "child_state_bits": 1105,
+  "state_grew": true,
+  "new_identifiers": [
+   "QUEUE_COUNT_W",
+   "QUEUE_DEPTH",
+   "QUEUE_INDEX_W",
+   "QUEUE_LAST",
+   "QUEUE_PTR_W",
+   "QUEUE_SIZE",
+   "clog2",
+   "enqueue_command",
+   "enqueue_reply",
+   "enqueue_word",
+   "for",
+   "held_reply",
+   "o_planned_word",
+   "o_queued",
+   "planned_word",
+   "queue_empty",
+   "queue_full",
+   "queue_init",
+   "queue_last",
+   "queue_read",
+   "queue_read_next",
+   "queue_rindex",
+   "queue_used",
+   "queue_windex",
+   "queue_write",
+   "queue_write_next",
+   "queued_reply",
+   "queued_word"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2027-01-01_07h47m17s_t012_d0_013_952ed2",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 100.1,
+   "reset": null,
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_07h47m17s_t012_d0_013_952ed2/nothing_lost/nothing_lost_bmc_ec2f43a1/job"
+  },
+  "freeze_check": {
+   "result": "not_checked",
+   "why": "no valid/ready pair"
+  },
+  "p2_unaided_tier": "TIMEOUT",
+  "p2_unaided_result": {
+   "tier": 1,
+   "reason": "prove run hit sby timeout (300s)",
+   "runs": [
+    {
+     "mode": "prove",
+     "rc": 8,
+     "depth": 20,
+     "engine": "smtbmc yices",
+     "duration_s": 301.48451468799976,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_07h47m17s_t012_d0_013_952ed2/p2_alone/connector_toggle_bridge_prove_14b61dbd/job",
+     "log_excerpt": "SBY  8:22:57 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY  8:22:57 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY  8:22:57 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY  8:22:57 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY  8:22:57 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY  8:22:57 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY  8:22:57 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 9..\nSBY  8:22:57 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY  8:22:57 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY  8:22:57 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY  8:22:57 [job] engine_0.induction: ##   0:00:00  Assert failed in connector_toggle_bridge: connector_toggle_bridge.sv:177.13-177.81 (_witness_.check_assert_connector_toggle_bridge_sv_177_73)\nSBY  8:22:57 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  8:22:57 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  8:22:57 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  8:22:57 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 10..\nSBY  8:22:57 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  8:22:57 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY  8:22:57 [job] engine_0.induction: finished (returncode=1)\nSBY  8:22:57 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  8:22:57 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 10..\nSBY  8:22:57 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 11..\nSBY  8:22:57 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 11..\nSBY  8:22:57 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 12..\nSBY  8:22:57 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 12..\nSBY  8:22:57 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 13..\nSBY  8:22:57 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 13..\nSBY  8:23:02 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 14..\nSBY  8:23:02 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 14..\nSBY  8:24:02 [job] engine_0.basecase: ##   0:01:05  waiting for solver (1 minute)\nSBY  8:24:22 [job] engine_0.basecase: ##   0:01:24  Checking assumptions in step 15..\nSBY  8:24:22 [job] engine_0.basecase: ##   0:01:25  Checking assertions in step 15..\nSBY  8:25:22 [job] engine_0.basecase: ##   0:02:25  waiting for solver (1 minute)\nSBY  8:27:58 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY  8:27:58 [job] engine_0.basecase: terminating process\nSBY  8:27:58 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY  8:27:58 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  8:27:58 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  8:27:58 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  8:27:58 [job] summary:   failed assertion connector_toggle_bridge._witness_.check_assert_connector_toggle_bridge_sv_177_73 at connector_toggle_bridge.sv:177.13-177.81\nSBY  8:27:58 [job] DONE (TIMEOUT, rc=8)",
+     "trace_paths": [
+      "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_07h47m17s_t012_d0_013_952ed2/p2_alone/connector_toggle_bridge_prove_14b61dbd/job/engine_0/trace_induct.vcd"
+     ],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": "sby",
+     "notes": [
+      "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)"
+     ],
+     "failed_assert_lines": [
+      177
+     ],
+     "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    accept_command = 0\n    clk = 1\n    connector_word = 64'h0000000000000000\n    enqueue_command = 0\n    enqueue_reply = 64'h0000000000000000\n    enqueue_word = 64'h0000000000000000\n    held_reply = 64'h8000000000000000\n    held_write_data = 64'h0000000000000000\n    i_address = 64'h0000000000000000\n    i_ce = 0\n    i_command = 0\n    i_write = 0\n    i_write_data = 64'h0000000000000000\n    o_busy = 1\n    o_connector_word = 64'h0000000000000000\n    o_planned_word = 64'h0000000000000000\n    o_queued = 3'h5\n    o_read_data = 64'h0000000000000000\n    o_reply_valid = 0\n    planned_word = 64'h0000000000000000\n    queue_empty = 0\n    queue_full = 1\n    queue_init = 32'h00000005\n    queue_read = 4'h0\n    queue_read_next = 4'h1\n    queue_rindex = 3'h0\n    queue_used = 3'h5\n    queue_windex = 3'h0\n    queue_write = 4'h8\n    queue_write_next = 4'h9\n    queued_reply<0> = 64'h0000000000000000\n    queued_word<0> = 64'h0000000000000000\n    reply_data = 64'h0000000000000000\n    reply_valid = 0\n    req_meta = 0\n    req_sync = 0\n    req_toggle = 0\n    response_arrived = 1\n    response_seen = 1\n    rsp_data_hold = 64'h0000000000000000\n    rsp_meta = 0\n    rsp_sync = 0\n    rsp_toggle = 1\n    source_busy = 1\n  At failure (step 21):\n    accept_command = 0\n    clk = 1\n    connector_word = 64'h0000000000000000\n    enqueue_command = 0\n    enqueue_reply = 64'h0000000000000000\n    enqueue_word = 64'h0000000000000000\n    held_reply = 64'h8000000000000000\n    held_write_data = 64'h0000000000000000\n    i_address = 64'h0000000000000000\n    i_ce = 0\n    i_command = 0\n    i_write = 0\n    i_write_data = 64'h0000000000000000\n    o_busy = 1\n    o_connector_word = 64'h0000000000000000\n    o_planned_word = 64'h0000000000000000\n    o_queued = 3'h5\n    o_read_data = 64'h0000000000000000\n    o_reply_valid = 1\n    planned_word = 64'h0000000000000000\n    queue_empty = 0\n    queue_full = 1\n    queue_init = 32'h00000005\n    queue_read = 4'h0\n    queue_read_next = 4'h1\n    queue_rindex = 3'h0\n    queue_used = 3'h5\n    queue_windex = 3'h0\n    queue_write = 4'h8\n    queue_write_next = 4'h9\n    queued_reply<0> = 64'h0000000000000000\n    queued_word<0> = 64'h0000000000000000\n    reply_data = 64'h0000000000000000\n    reply_valid = 1\n    req_meta = 0\n    req_sync = 0\n    req_toggle = 0\n    response_arrived = 0\n    response_seen = 0\n    rsp_data_hold = 64'h8000000000000000\n    rsp_meta = 1\n    rsp_sync = 0\n    rsp_toggle = 0\n    source_busy = 0",
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_07h47m17s_t012_d0_013_952ed2/p2_alone/connector_toggle_bridge_prove_14b61dbd/job/logfile.txt"
+    }
+   ]
+  },
+  "grade_wall_s": 1621.59,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 719.8606883379998,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_07h47m17s_t012_d0_013_952ed2/recheck/with/connector_toggle_bridge_prove_379897c7/job",
+      "log_excerpt": "SBY  8:33:17 [job] engine_0.basecase: ##   0:00:17  Checking assumptions in step 8..\nSBY  8:33:17 [job] engine_0.basecase: ##   0:00:17  Checking assertions in step 8..\nSBY  8:33:30 [job] engine_0.basecase: ##   0:00:30  Checking assumptions in step 9..\nSBY  8:33:30 [job] engine_0.basecase: ##   0:00:30  Checking assertions in step 9..\nSBY  8:34:12 [job] engine_0.basecase: ##   0:01:12  Checking assumptions in step 10..\nSBY  8:34:12 [job] engine_0.basecase: ##   0:01:12  Checking assertions in step 10..\nSBY  8:34:48 [job] engine_0.basecase: ##   0:01:48  Checking assumptions in step 11..\nSBY  8:34:48 [job] engine_0.basecase: ##   0:01:48  Checking assertions in step 11..\nSBY  8:35:26 [job] engine_0.basecase: ##   0:02:25  Checking assumptions in step 12..\nSBY  8:35:26 [job] engine_0.basecase: ##   0:02:25  Checking assertions in step 12..\nSBY  8:36:26 [job] engine_0.basecase: ##   0:03:25  waiting for solver (1 minute)\nSBY  8:37:01 [job] engine_0.basecase: ##   0:04:00  Checking assumptions in step 13..\nSBY  8:37:01 [job] engine_0.basecase: ##   0:04:01  Checking assertions in step 13..\nSBY  8:38:01 [job] engine_0.basecase: ##   0:05:01  waiting for solver (1 minute)\nSBY  8:38:11 [job] engine_0.basecase: ##   0:05:11  Checking assumptions in step 14..\nSBY  8:38:11 [job] engine_0.basecase: ##   0:05:11  Checking assertions in step 14..\nSBY  8:38:20 [job] engine_0.basecase: ##   0:05:19  Checking assumptions in step 15..\nSBY  8:38:20 [job] engine_0.basecase: ##   0:05:20  Checking assertions in step 15..\nSBY  8:38:43 [job] engine_0.basecase: ##   0:05:43  Checking assumptions in step 16..\nSBY  8:38:43 [job] engine_0.basecase: ##   0:05:43  Checking assertions in step 16..\nSBY  8:39:43 [job] engine_0.basecase: ##   0:06:43  waiting for solver (1 minute)\nSBY  8:40:34 [job] engine_0.basecase: ##   0:07:34  Checking assumptions in step 17..\nSBY  8:40:34 [job] engine_0.basecase: ##   0:07:34  Checking assertions in step 17..\nSBY  8:41:34 [job] engine_0.basecase: ##   0:08:34  waiting for solver (1 minute)\nSBY  8:42:44 [job] engine_0.basecase: ##   0:09:43  Checking assumptions in step 18..\nSBY  8:42:44 [job] engine_0.basecase: ##   0:09:44  Checking assertions in step 18..\nSBY  8:43:44 [job] engine_0.basecase: ##   0:10:44  waiting for solver (1 minute)\nSBY  8:43:49 [job] engine_0.basecase: ##   0:10:49  Checking assumptions in step 19..\nSBY  8:43:50 [job] engine_0.basecase: ##   0:10:50  Checking assertions in step 19..\nSBY  8:44:50 [job] engine_0.basecase: ##   0:11:50  waiting for solver (1 minute)\nSBY  8:44:59 [job] engine_0.basecase: ##   0:11:59  Status: passed\nSBY  8:44:59 [job] engine_0.basecase: finished (returncode=0)\nSBY  8:44:59 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  8:44:59 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:11:59 (719)\nSBY  8:44:59 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:12:00 (720)\nSBY  8:44:59 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  8:44:59 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY  8:44:59 [job] summary: engine_0 did not produce any traces\nSBY  8:44:59 [job] summary: successful proof by k-induction.\nSBY  8:44:59 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_07h47m17s_t012_d0_013_952ed2/recheck/with/connector_toggle_bridge_prove_379897c7/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.4596517820000372,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_07h47m17s_t012_d0_013_952ed2/recheck/with/connector_toggle_bridge_cover_28a5aac9/job",
+      "log_excerpt": "SBY  8:45:00 [job] engine_0: ##   0:00:00  Checking cover reachability in step 0..\nSBY  8:45:00 [job] engine_0: ##   0:00:00  Checking cover reachability in step 1..\nSBY  8:45:00 [job] engine_0: ##   0:00:00  Reached cover statement in step 1 at connector_toggle_bridge: connector_toggle_bridge.sv:204.5-204.34 (_witness_.check_cover_connector_toggle_bridge_sv_204_227)\nSBY  8:45:00 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace0.vcd\nSBY  8:45:00 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace0_tb.v\nSBY  8:45:00 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace0.smtc\nSBY  8:45:00 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace0.yw\nSBY  8:45:00 [job] engine_0: ##   0:00:00  Checking cover reachability in step 1..\nSBY  8:45:00 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY  8:45:00 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY  8:45:00 [job] engine_0: ##   0:00:00  Reached cover statement in step 3 at connector_toggle_bridge: connector_toggle_bridge.sv:205.5-205.64 (_witness_.check_cover_connector_toggle_bridge_sv_205_228)\nSBY  8:45:00 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY  8:45:00 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY  8:45:00 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY  8:45:00 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY  8:45:00 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY  8:45:00 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY  8:45:00 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY  8:45:00 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY  8:45:00 [job] engine_0: ##   0:00:00  Checking cover reachability in step 7..\nSBY  8:45:00 [job] engine_0: ##   0:00:00  Checking cover reachability in step 8..\nSBY  8:45:00 [job] engine_0: ##   0:00:00  Checking cover reachability in step 9..\nSBY  8:45:00 [job] engine_0: ##   0:00:00  Reached cover statement in step 9 at connector_toggle_bridge: connector_toggle_bridge.sv:206.5-206.50 (_witness_.check_cover_connector_toggle_bridge_sv_206_231)\nSBY  8:45:00 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY  8:45:00 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY  8:45:00 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY  8:45:00 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY  8:45:00 [job] engine_0: ##   0:00:00  Status: passed\nSBY  8:45:00 [job] engine_0: finished (returncode=0)\nSBY  8:45:00 [job] engine_0: Status returned by engine: pass\nSBY  8:45:00 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  8:45:00 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  8:45:00 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY  8:45:00 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY  8:45:00 [job] summary:   reached cover statement connector_toggle_bridge._witness_.check_cover_connector_toggle_bridge_sv_204_227 at connector_toggle_bridge.sv:204.5-204.34 step 1\nSBY  8:45:00 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY  8:45:00 [job] summary:   reached cover statement connector_toggle_bridge._witness_.check_cover_connector_toggle_bridge_sv_205_228 at connector_toggle_bridge.sv:205.5-205.64 step 3\nSBY  8:45:00 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY  8:45:00 [job] summary:   reached cover statement connector_toggle_bridge._witness_.check_cover_connector_toggle_bridge_sv_206_231 at connector_toggle_bridge.sv:206.5-206.50 step 9\nSBY  8:45:00 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_07h47m17s_t012_d0_013_952ed2/recheck/with/connector_toggle_bridge_cover_28a5aac9/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_07h47m17s_t012_d0_013_952ed2/recheck/with/connector_toggle_bridge_cover_28a5aac9/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_07h47m17s_t012_d0_013_952ed2/recheck/with/connector_toggle_bridge_cover_28a5aac9/job/engine_0/trace2.vcd"
+      ],
+      "reached_covers": [
+       "before_first_response",
+       "before_first_response && (outstanding == COUNT_ONE)",
+       "!before_first_response && reply_valid"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    accept_command = 0\n    before_first_response = 1\n    clk = 1\n    connector_word = 64'h0000000000000000\n    enqueue_command = 0\n    enqueue_reply = 64'h0000000000000000\n    enqueue_word = 64'h0000000000000000\n    held_reply = 64'h0000000000000000\n    held_write_data = 64'h0000000000000000\n    i_address = 64'h0000000000000000\n    i_ce = 0\n    i_command = 0\n    i_write = 0\n    i_write_data = 64'h0000000000000000\n    o_busy = 1\n    o_connector_word = 64'h0000000000000000\n    o_planned_word = 64'h0000000000000000\n    o_queued = 3'h0\n    o_read_data = 64'h0000000000000000\n    o_reply_valid = 0\n    outstanding = 64'h0000000000000000\n    planned_word = 64'h0000000000000000\n    queue_empty = 1\n    queue_full = 0\n    queue_init = 32'h00000005\n    queue_last = 3'h4\n    queue_read = 4'h0\n    queue_read_next = 4'h1\n    queue_rindex = 3'h0\n    queue_used = 3'h0\n    queue_windex = 3'h0\n    queue_write = 4'h0\n    queue_write_next = 4'h1\n    queued_reply<0> = 64'h0000000000000000\n    queued_reply<1> = 64'h0000000000000000\n    queued_reply<2> = 64'h0000000000000000\n    queued_reply<3> = 64'h0000000000000000\n    queued_reply<4> = 64'h0000000000000000\n    queued_word<0> = 64'h0000000000000000\n    queued_word<1> = 64'h0000000000000000\n    queued_word<2> = 64'h0000000000000000\n    queued_word<3> = 64'h0000000000000000\n    queued_word<4> = 64'h0000000000000000\n    reply_data = 64'h0000000000000000\n    reply_valid = 0\n    req_meta = 0\n    req_sync = 0\n    req_toggle = 0\n    response_arrived = 0\n    response_seen = 0\n    rsp_data_hold = 64'h0000000000000000\n    rsp_meta = 0\n    rsp_sync = 0\n    rsp_toggle = 0\n    source_busy = 0\n  At cover reached (step 2):\n    accept_command = 0\n    before_first_response = 1\n    clk = 1\n    connector_word = 64'h0000000000000000\n    enqueue_command = 0\n    enqueue_reply = 64'h0000000000000000\n    enqueue_word = 64'h0000000000000000\n    held_reply = 64'h0000000000000000\n    held_write_data = 64'h0000000000000000\n    i_address = 64'h0000000000000000\n    i_ce = 0\n    i_command = 0\n    i_write = 0\n    i_write_data = 64'h0000000000000000\n    o_busy = 1\n    o_connector_word = 64'h0000000000000000\n    o_planned_word = 64'h0000000000000000\n    o_queued = 3'h0\n    o_read_data = 64'h0000000000000000\n    o_reply_valid = 0\n    outstanding = 64'h0000000000000000\n    planned_word = 64'h0000000000000000\n    queue_empty = 1\n    queue_full = 0\n    queue_init = 32'h00000005\n    queue_last = 3'h4\n    queue_read = 4'h0\n    queue_read_next = 4'h1\n    queue_rindex = 3'h0\n    queue_used = 3'h0\n    queue_windex = 3'h0\n    queue_write = 4'h0\n    queue_write_next = 4'h1\n    queued_reply<0> = 64'h0000000000000000\n    queued_reply<1> = 64'h0000000000000000\n    queued_reply<2> = 64'h0000000000000000\n    queued_reply<3> = 64'h0000000000000000\n    queued_reply<4> = 64'h0000000000000000\n    queued_word<0> = 64'h0000000000000000\n    queued_word<1> = 64'h0000000000000000\n    queued_word<2> = 64'h0000000000000000\n    queued_word<3> = 64'h0000000000000000\n    queued_word<4> = 64'h0000000000000000\n    reply_data = 64'h0000000000000000\n    reply_valid = 0\n    req_meta = 0\n    req_sync = 0\n    req_toggle = 0\n    response_arrived = 0\n    response_seen = 0\n    rsp_data_hold = 64'h0000000000000000\n    rsp_meta = 0\n    rsp_sync = 0\n    rsp_toggle = 0\n    source_busy = 0",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_07h47m17s_t012_d0_013_952ed2/recheck/with/connector_toggle_bridge_cover_28a5aac9/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 1,
+    "reason": "prove run hit sby timeout (900s)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 901.1615016080004,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_07h47m17s_t012_d0_013_952ed2/recheck/without/connector_toggle_bridge_prove_6029604d/job",
+      "log_excerpt": "SBY  8:45:00 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY  8:45:00 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY  8:45:00 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY  8:45:00 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY  8:45:00 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY  8:45:01 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY  8:45:01 [job] engine_0.induction: ##   0:00:00  Assert failed in connector_toggle_bridge: connector_toggle_bridge.sv:178.8-180.75 (_witness_.check_assert_connector_toggle_bridge_sv_178_77)\nSBY  8:45:01 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  8:45:01 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY  8:45:01 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  8:45:01 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  8:45:01 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  8:45:01 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 9..\nSBY  8:45:01 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY  8:45:01 [job] engine_0.induction: finished (returncode=1)\nSBY  8:45:01 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  8:45:01 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 10..\nSBY  8:45:01 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 10..\nSBY  8:45:01 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 11..\nSBY  8:45:01 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 11..\nSBY  8:45:01 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 12..\nSBY  8:45:01 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 12..\nSBY  8:45:01 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 13..\nSBY  8:45:01 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 13..\nSBY  8:45:06 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 14..\nSBY  8:45:06 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 14..\nSBY  8:46:06 [job] engine_0.basecase: ##   0:01:05  waiting for solver (1 minute)\nSBY  8:46:23 [job] engine_0.basecase: ##   0:01:22  Checking assumptions in step 15..\nSBY  8:46:23 [job] engine_0.basecase: ##   0:01:22  Checking assertions in step 15..\nSBY  8:47:23 [job] engine_0.basecase: ##   0:02:22  waiting for solver (1 minute)\nSBY  8:51:23 [job] engine_0.basecase: ##   0:06:22  waiting for solver (5 minutes)\nSBY  8:56:23 [job] engine_0.basecase: ##   0:11:22  waiting for solver (10 minutes)\nSBY  9:00:01 [job] Reached TIMEOUT (900 seconds). Terminating all subprocesses.\nSBY  9:00:01 [job] engine_0.basecase: terminating process\nSBY  9:00:01 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:15:01 (901)\nSBY  9:00:01 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  9:00:01 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  9:00:01 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  9:00:01 [job] summary:   failed assertion connector_toggle_bridge._witness_.check_assert_connector_toggle_bridge_sv_178_77 at connector_toggle_bridge.sv:178.8-180.75\nSBY  9:00:01 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_07h47m17s_t012_d0_013_952ed2/recheck/without/connector_toggle_bridge_prove_6029604d/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": "sby",
+      "notes": [
+       "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       178
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    accept_command = 0\n    before_first_response = 1\n    clk = 1\n    connector_word = 64'h0000000000000000\n    enqueue_command = 0\n    enqueue_reply = 64'h0000000000000000\n    enqueue_word = 64'h0000000000000000\n    held_reply = 64'h8000000000000000\n    held_write_data = 64'h0000000000000000\n    i_address = 64'h0000000000000000\n    i_ce = 0\n    i_command = 0\n    i_write = 0\n    i_write_data = 64'h0000000000000000\n    o_busy = 1\n    o_connector_word = 64'h0000000000000000\n    o_planned_word = 64'h0000000000000000\n    o_queued = 3'h5\n    o_read_data = 64'h0000000000000000\n    o_reply_valid = 0\n    outstanding = 64'h0000000000000001\n    planned_word = 64'h0000000000000000\n    queue_empty = 0\n    queue_full = 1\n    queue_init = 32'h00000005\n    queue_read = 4'h0\n    queue_read_next = 4'h1\n    queue_rindex = 3'h0\n    queue_used = 3'h5\n    queue_windex = 3'h0\n    queue_write = 4'h8\n    queue_write_next = 4'h9\n    queued_reply<0> = 64'h0000000000000000\n    queued_reply<1> = 64'h0000000000000001\n    queued_word<0> = 64'h0000000000000000\n    queued_word<1> = 64'h0000000000000000\n    reply_data = 64'h0000000000000000\n    reply_valid = 0\n    req_meta = 0\n    req_sync = 0\n    req_toggle = 0\n    response_arrived = 0\n    response_seen = 0\n    rsp_data_hold = 64'h0000000000000000\n    rsp_meta = 0\n    rsp_sync = 0\n    rsp_toggle = 0\n    source_busy = 0\n  At failure (step 21):\n    accept_command = 0\n    before_first_response = 1\n    clk = 1\n    connector_word = 64'h0000000000000000\n    enqueue_command = 0\n    enqueue_reply = 64'h0000000000000000\n    enqueue_word = 64'h0000000000000000\n    held_reply = 64'h0000000000000000\n    held_write_data = 64'h0000000000000000\n    i_address = 64'h0000000000000000\n    i_ce = 0\n    i_command = 0\n    i_write = 0\n    i_write_data = 64'h0000000000000000\n    o_busy = 1\n    o_connector_word = 64'h0000000000000000\n    o_planned_word = 64'h0000000000000000\n    o_queued = 3'h4\n    o_read_data = 64'h0000000000000000\n    o_reply_valid = 0\n    outstanding = 64'h0000000000000002\n    planned_word = 64'h0000000000000000\n    queue_empty = 0\n    queue_full = 0\n    queue_init = 32'h00000005\n    queue_read = 4'h1\n    queue_read_next = 4'h2\n    queue_rindex = 3'h1\n    queue_used = 3'h4\n    queue_windex = 3'h0\n    queue_write = 4'h8\n    queue_write_next = 4'h9\n    queued_reply<0> = 64'h0000000000000000\n    queued_reply<1> = 64'h0000000000000001\n    queued_word<0> = 64'h0000000000000000\n    queued_word<1> = 64'h0000000000000000\n    reply_data = 64'h0000000000000000\n    reply_valid = 0\n    req_meta = 0\n    req_sync = 0\n    req_toggle = 1\n    response_arrived = 0\n    response_seen = 0\n    rsp_data_hold = 64'h0000000000000000\n    rsp_meta = 0\n    rsp_sync = 0\n    rsp_toggle = 0\n    source_busy = 1",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_07h47m17s_t012_d0_013_952ed2/recheck/without/connector_toggle_bridge_prove_6029604d/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "first_result": {
+   "verdict": "NOT_PROVEN",
+   "reason": "with-invariants grade is TIMEOUT, not PROVEN",
+   "grade_wall_s": 301.78,
+   "result": {
+    "verdict": "NecessityVerdict.NOT_PROVEN",
+    "reason": "with-invariants grade is TIMEOUT, not PROVEN",
+    "with_invariants": {
+     "tier": 1,
+     "reason": "prove run hit sby timeout (300s)",
+     "runs": [
+      {
+       "mode": "prove",
+       "rc": 8,
+       "depth": 20,
+       "engine": "smtbmc yices",
+       "duration_s": 301.7739560789996,
+       "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_07h47m17s_t012_d0_013_952ed2/with/connector_toggle_bridge_prove_6b18f614/job",
+       "log_excerpt": "SBY  8:27:58 [job] engine_0.induction: ##   0:00:00  Trying induction in step 19..\nSBY  8:27:58 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 1..\nSBY  8:27:58 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 1..\nSBY  8:27:58 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 2..\nSBY  8:27:58 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 2..\nSBY  8:27:58 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 3..\nSBY  8:27:58 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 3..\nSBY  8:27:58 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 4..\nSBY  8:27:58 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 4..\nSBY  8:28:00 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 5..\nSBY  8:28:00 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 5..\nSBY  8:28:00 [job] engine_0.induction: ##   0:00:01  Temporal induction successful.\nSBY  8:28:00 [job] engine_0.induction: ##   0:00:01  Status: passed\nSBY  8:28:00 [job] engine_0.induction: finished (returncode=0)\nSBY  8:28:00 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY  8:28:04 [job] engine_0.basecase: ##   0:00:06  Checking assumptions in step 6..\nSBY  8:28:04 [job] engine_0.basecase: ##   0:00:06  Checking assertions in step 6..\nSBY  8:28:09 [job] engine_0.basecase: ##   0:00:11  Checking assumptions in step 7..\nSBY  8:28:09 [job] engine_0.basecase: ##   0:00:11  Checking assertions in step 7..\nSBY  8:28:15 [job] engine_0.basecase: ##   0:00:17  Checking assumptions in step 8..\nSBY  8:28:15 [job] engine_0.basecase: ##   0:00:17  Checking assertions in step 8..\nSBY  8:28:29 [job] engine_0.basecase: ##   0:00:30  Checking assumptions in step 9..\nSBY  8:28:29 [job] engine_0.basecase: ##   0:00:30  Checking assertions in step 9..\nSBY  8:29:10 [job] engine_0.basecase: ##   0:01:11  Checking assumptions in step 10..\nSBY  8:29:10 [job] engine_0.basecase: ##   0:01:12  Checking assertions in step 10..\nSBY  8:29:47 [job] engine_0.basecase: ##   0:01:49  Checking assumptions in step 11..\nSBY  8:29:48 [job] engine_0.basecase: ##   0:01:49  Checking assertions in step 11..\nSBY  8:30:25 [job] engine_0.basecase: ##   0:02:27  Checking assumptions in step 12..\nSBY  8:30:26 [job] engine_0.basecase: ##   0:02:27  Checking assertions in step 12..\nSBY  8:31:26 [job] engine_0.basecase: ##   0:03:27  waiting for solver (1 minute)\nSBY  8:31:53 [job] engine_0.basecase: ##   0:03:55  Checking assumptions in step 13..\nSBY  8:31:54 [job] engine_0.basecase: ##   0:03:55  Checking assertions in step 13..\nSBY  8:32:54 [job] engine_0.basecase: ##   0:04:55  waiting for solver (1 minute)\nSBY  8:33:00 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY  8:33:00 [job] engine_0.basecase: terminating process\nSBY  8:33:00 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY  8:33:00 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY  8:33:00 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY  8:33:00 [job] summary: engine_0 did not produce any traces\nSBY  8:33:00 [job] DONE (TIMEOUT, rc=8)",
+       "trace_paths": [],
+       "reached_covers": [],
+       "unreached_covers": [],
+       "timeout_source": "sby",
+       "notes": [],
+       "failed_assert_lines": [],
+       "trace_text": null,
+       "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_07h47m17s_t012_d0_013_952ed2/with/connector_toggle_bridge_prove_6b18f614/job/logfile.txt"
+      }
+     ]
+    },
+    "without_invariants": null
+   }
+  },
+  "rechecked": true,
+  "recheck_timeout_s": 900,
+  "recheck_wall_s": 1621.59,
+  "new_shapes": [
+   "! ( ( id [ id ] == id [ id ] ) ? ( ( N >= id ) && ( N < id ) ) : ( ( N >= id ) || ( N < id ) ) ) || ( id [ N ] == id ) || ( id [ N ] == ( ( N == id ) ? id : id [ ( N == N ) ? N : ( N - N ) ] ) )",
+   "( id != id ) || ( id == id )",
+   "( id == id ) || ( id == id ) || ( id == id )",
+   "( id [ id ] == id [ id ] ) ? ( id <= id ) : ( id <= id )",
+   "id == ( id ? id : id [ id ] )"
+  ],
+  "grew_by": 1.805,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2027-01-01_run4_d1_014",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 5713,
+   "output": 148
+  },
+  "stop": "ok",
+  "parent_key": "2027-01-01_run4_d0_013",
+  "parent_label": "good",
+  "reason": "The decoded-command queue absorbs bursts while preserving command order, write results, and replies, with facts linking stored replies to earlier writes.",
+  "concern": "Checked full-queue backpressure, five-entry pointer wraparound, and simultaneous enqueue/dequeue; queued commands drain without requiring new input.",
+  "stored_data_facts": true,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "Cross-domain register access bridge: Carries bus read/write transactions between domains by holding address, write data and read data in registers and exchanging request and response toggles through synchronizers."
+ ],
+ "parents": [
+  {
+   "id": "2027-01-01_run4_d0_013",
+   "invariants": [
+    "outstanding <= COUNT_ONE",
+    "outstanding == ((req_toggle != response_seen) ? COUNT_ONE : COUNT_ZERO)",
+    "(req_meta == response_seen) || (req_toggle != response_seen)",
+    "(req_sync == response_seen) || (req_meta != response_seen)",
+    "(rsp_toggle == response_seen) || (req_sync != response_seen)",
+    "(rsp_meta == response_seen) || (rsp_toggle != response_seen)",
+    "(rsp_sync == response_seen) || (rsp_meta != response_seen)"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2027-01-01_run4_d0_013",
+  "verilog": "module connector_toggle_bridge #(\n    parameter integer DATA_W = 64,\n    parameter integer ADDR_W = 64,\n    parameter integer COUNT_W = 64\n) (\n    input  wire                  clk,\n    input  wire                  i_ce,\n    input  wire                  i_command,\n    input  wire                  i_write,\n    input  wire [ADDR_W-1:0]     i_address,\n    input  wire [DATA_W-1:0]     i_write_data,\n    output wire                  o_busy,\n    output wire                  o_reply_valid,\n    output wire [DATA_W-1:0]     o_read_data,\n    output wire [DATA_W-1:0]     o_connector_word\n);\n    localparam [COUNT_W-1:0] COUNT_ZERO = {COUNT_W{1'b0}};\n    localparam [COUNT_W-1:0] COUNT_ONE = {{(COUNT_W-1){1'b0}}, 1'b1};\n    localparam [ADDR_W-1:0] CONNECTOR_ADDRESS = {ADDR_W{1'b0}};\n    localparam [DATA_W-1:0] DATA_ZERO = {DATA_W{1'b0}};\n\n    // One clock models the two logical bridge domains.\n    // Commands are accepted only when o_busy is low. Replies have no\n    // backpressure input and do not require another command to progress.\n    reg req_toggle;\n    reg req_meta;\n    reg req_sync;\n    reg rsp_toggle;\n    reg rsp_meta;\n    reg rsp_sync;\n    reg response_seen;\n\n    reg [ADDR_W-1:0] held_address;\n    reg [DATA_W-1:0] held_write_data;\n    reg held_write;\n    reg [DATA_W-1:0] connector_word;\n    reg [DATA_W-1:0] rsp_data_hold;\n    reg [DATA_W-1:0] reply_data;\n    reg reply_valid;\n    reg [COUNT_W-1:0] outstanding;\n    reg before_first_response;\n\n    wire source_busy = (req_toggle != response_seen);\n    wire accept_command = i_ce && i_command && !source_busy;\n    wire response_arrived = (rsp_sync != response_seen);\n\n    assign o_busy = !i_ce || source_busy;\n    assign o_reply_valid = reply_valid;\n    assign o_read_data = reply_data;\n    assign o_connector_word = connector_word;\n\n    initial begin\n        req_toggle = 1'b0;\n        req_meta = 1'b0;\n        req_sync = 1'b0;\n        rsp_toggle = 1'b0;\n        rsp_meta = 1'b0;\n        rsp_sync = 1'b0;\n        response_seen = 1'b0;\n        held_address = CONNECTOR_ADDRESS;\n        held_write_data = DATA_ZERO;\n        held_write = 1'b0;\n        connector_word = DATA_ZERO;\n        rsp_data_hold = DATA_ZERO;\n        reply_data = DATA_ZERO;\n        reply_valid = 1'b0;\n        outstanding = COUNT_ZERO;\n        before_first_response = 1'b1;\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            // Request and response toggle synchronizers.\n            req_meta <= req_toggle;\n            req_sync <= req_meta;\n            rsp_meta <= rsp_toggle;\n            rsp_sync <= rsp_meta;\n            reply_valid <= 1'b0;\n\n            // Source-side holding registers remain stable while busy.\n            if (accept_command) begin\n                held_address <= i_address;\n                held_write_data <= i_write_data;\n                held_write <= i_write;\n                req_toggle <= !req_toggle;\n            end\n\n            // Destination-side register access. Writes return the old word;\n            // unmapped addresses return zero and do not modify the register.\n            if (req_sync != rsp_toggle) begin\n                if (held_address == CONNECTOR_ADDRESS) begin\n                    rsp_data_hold <= connector_word;\n                    if (held_write)\n                        connector_word <= held_write_data;\n                end else begin\n                    rsp_data_hold <= DATA_ZERO;\n                end\n                rsp_toggle <= req_sync;\n            end\n\n            // The response data has been held through the return synchronizer.\n            if (response_arrived) begin\n                response_seen <= rsp_sync;\n                reply_data <= rsp_data_hold;\n                reply_valid <= 1'b1;\n                before_first_response <= 1'b0;\n            end\n\n            if (accept_command)\n                outstanding <= outstanding + COUNT_ONE;\n            else if (response_arrived)\n                outstanding <= outstanding - COUNT_ONE;\n        end\n    end\n\n    assert property (!before_first_response || (outstanding <= COUNT_ONE));\nendmodule\n"
+ },
+ "closest_logic": [
+  {
+   "id": "2026-12-30_run4_d1_013",
+   "verilog": "module pad_latch_bank #(\n    parameter integer DATA_WIDTH = 32'd32,\n    parameter integer EVENT_DEPTH = 6\n) (\n    input  wire                  clk,\n    input  wire                  i_ce,\n    input  wire                  i_latch_enable,\n    input  wire                  i_output_enable,\n    input  wire [DATA_WIDTH-1:0] i_data,\n    output wire [DATA_WIDTH-1:0] o_pad_pos,\n    output wire [DATA_WIDTH-1:0] o_pad_neg,\n    output wire                  o_event_ready,\n    output wire [DATA_WIDTH-1:0] o_event_data,\n    output wire                  o_event_valid\n);\n    // Complementary keeper rails represent one captured bus word.\n    reg [DATA_WIDTH-1:0] keeper_pos;\n    reg [DATA_WIDTH-1:0] keeper_neg;\n    reg latch_open;\n    reg drive_enable;\n\n    wire [DATA_WIDTH-1:0] transparent_pos;\n    wire [DATA_WIDTH-1:0] transparent_neg;\n    localparam integer EVENT_AW = $clog2(EVENT_DEPTH);\n    reg [DATA_WIDTH-1:0] event_mem [0:EVENT_DEPTH-1];\n    reg [EVENT_AW:0] event_rd, event_wr;\n    reg event_gap;\n    integer event_i;\n    wire event_empty = (event_rd == event_wr);\n    wire event_full = (event_rd[EVENT_AW] != event_wr[EVENT_AW]) &&\n                      (event_rd[EVENT_AW-1:0] == event_wr[EVENT_AW-1:0]);\n    wire event_push = i_ce && !i_latch_enable && o_event_ready;\n    wire event_pop = o_event_valid;\n    wire [EVENT_AW:0] event_level = (event_wr[EVENT_AW] == event_rd[EVENT_AW])\n        ? ({1'b0, event_wr[EVENT_AW-1:0]} - {1'b0, event_rd[EVENT_AW-1:0]})\n        : (EVENT_DEPTH + {1'b0, event_wr[EVENT_AW-1:0]} - {1'b0, event_rd[EVENT_AW-1:0]});\n    assign o_event_ready = i_latch_enable ? event_empty : !event_full;\n    assign o_event_data = event_mem[event_rd[EVENT_AW-1:0]];\n    assign o_event_valid = i_ce && !event_empty && !event_gap;\n\n    initial begin\n        keeper_pos = {DATA_WIDTH{1'b0}};\n        keeper_neg = {DATA_WIDTH{1'b1}};\n        latch_open = 1'b0;\n        drive_enable = 1'b0;\n        event_rd = {(EVENT_AW+1){1'b0}};\n        event_wr = {(EVENT_AW+1){1'b0}};\n        event_gap = 1'b0;\n        for (event_i = 0; event_i < EVENT_DEPTH; event_i = event_i + 1)\n            event_mem[event_i] = {DATA_WIDTH{1'b0}};\n    end\n\n    // The latch gate changes only on rising clock edges. While open,\n    // the bypass paths are transparent. Enabled programming beats update\n    // the keeper mask once all previously queued masked events have issued.\n    always @(posedge clk) begin\n        if (i_ce) begin\n            event_gap <= event_pop;\n            if (event_pop) begin\n                event_rd <= (event_rd[EVENT_AW-1:0] == EVENT_DEPTH-1)\n                    ? {!event_rd[EVENT_AW], {EVENT_AW{1'b0}}} : event_rd + 1'b1;\n            end\n            if (event_push) begin\n                event_mem[event_wr[EVENT_AW-1:0]] <= i_data & keeper_pos;\n                event_wr <= (event_wr[EVENT_AW-1:0] == EVENT_DEPTH-1)\n                    ? {!event_wr[EVENT_AW], {EVENT_AW{1'b0}}} : event_wr + 1'b1;\n            end\n            latch_open <= i_latch_enable;\n            drive_enable <= i_output_enable;\n            if (i_latch_enable && o_event_ready) begin\n                keeper_pos <= i_data;\n                keeper_neg <= ~i_data;\n            end\n        end\n    end\n\n    assign transparent_pos = latch_open ? i_data : keeper_pos;\n    assign transparent_neg = latch_open ? ~i_data : keeper_neg;\n\n    // Output enable is independent of latch transparency.\n    assign o_pad_pos = drive_enable ? transparent_pos\n                                   : {DATA_WIDTH{1'bz}};\n    assign o_pad_neg = drive_enable ? transparent_neg\n                                   : {DATA_WIDTH{1'bz}};\n    always @(posedge clk)\n        if (event_pop)\n            assert ((o_event_data & keeper_neg) == {DATA_WIDTH{1'b0}});\n\n    // A driven, closed bank never asserts both complementary rails.\n    always @(posedge clk)\n        if (drive_enable && !latch_open)\n            assert ((keeper_pos & keeper_neg) == {DATA_WIDTH{1'b0}});\nendmodule\n",
+   "top_module": "pad_latch_bank"
+  },
+  {
+   "id": "2027-01-01_run4_d0_013",
+   "verilog": "module connector_toggle_bridge #(\n    parameter integer DATA_W = 64,\n    parameter integer ADDR_W = 64,\n    parameter integer COUNT_W = 64\n) (\n    input  wire                  clk,\n    input  wire                  i_ce,\n    input  wire                  i_command,\n    input  wire                  i_write,\n    input  wire [ADDR_W-1:0]     i_address,\n    input  wire [DATA_W-1:0]     i_write_data,\n    output wire                  o_busy,\n    output wire                  o_reply_valid,\n    output wire [DATA_W-1:0]     o_read_data,\n    output wire [DATA_W-1:0]     o_connector_word\n);\n    localparam [COUNT_W-1:0] COUNT_ZERO = {COUNT_W{1'b0}};\n    localparam [COUNT_W-1:0] COUNT_ONE = {{(COUNT_W-1){1'b0}}, 1'b1};\n    localparam [ADDR_W-1:0] CONNECTOR_ADDRESS = {ADDR_W{1'b0}};\n    localparam [DATA_W-1:0] DATA_ZERO = {DATA_W{1'b0}};\n\n    // One clock models the two logical bridge domains.\n    // Commands are accepted only when o_busy is low. Replies have no\n    // backpressure input and do not require another command to progress.\n    reg req_toggle;\n    reg req_meta;\n    reg req_sync;\n    reg rsp_toggle;\n    reg rsp_meta;\n    reg rsp_sync;\n    reg response_seen;\n\n    reg [ADDR_W-1:0] held_address;\n    reg [DATA_W-1:0] held_write_data;\n    reg held_write;\n    reg [DATA_W-1:0] connector_word;\n    reg [DATA_W-1:0] rsp_data_hold;\n    reg [DATA_W-1:0] reply_data;\n    reg reply_valid;\n    reg [COUNT_W-1:0] outstanding;\n    reg before_first_response;\n\n    wire source_busy = (req_toggle != response_seen);\n    wire accept_command = i_ce && i_command && !source_busy;\n    wire response_arrived = (rsp_sync != response_seen);\n\n    assign o_busy = !i_ce || source_busy;\n    assign o_reply_valid = reply_valid;\n    assign o_read_data = reply_data;\n    assign o_connector_word = connector_word;\n\n    initial begin\n        req_toggle = 1'b0;\n        req_meta = 1'b0;\n        req_sync = 1'b0;\n        rsp_toggle = 1'b0;\n        rsp_meta = 1'b0;\n        rsp_sync = 1'b0;\n        response_seen = 1'b0;\n        held_address = CONNECTOR_ADDRESS;\n        held_write_data = DATA_ZERO;\n        held_write = 1'b0;\n        connector_word = DATA_ZERO;\n        rsp_data_hold = DATA_ZERO;\n        reply_data = DATA_ZERO;\n        reply_valid = 1'b0;\n        outstanding = COUNT_ZERO;\n        before_first_response = 1'b1;\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            // Request and response toggle synchronizers.\n            req_meta <= req_toggle;\n            req_sync <= req_meta;\n            rsp_meta <= rsp_toggle;\n            rsp_sync <= rsp_meta;\n            reply_valid <= 1'b0;\n\n            // Source-side holding registers remain stable while busy.\n            if (accept_command) begin\n                held_address <= i_address;\n                held_write_data <= i_write_data;\n                held_write <= i_write;\n                req_toggle <= !req_toggle;\n            end\n\n            // Destination-side register access. Writes return the old word;\n            // unmapped addresses return zero and do not modify the register.\n            if (req_sync != rsp_toggle) begin\n                if (held_address == CONNECTOR_ADDRESS) begin\n                    rsp_data_hold <= connector_word;\n                    if (held_write)\n                        connector_word <= held_write_data;\n                end else begin\n                    rsp_data_hold <= DATA_ZERO;\n                end\n                rsp_toggle <= req_sync;\n            end\n\n            // The response data has been held through the return synchronizer.\n            if (response_arrived) begin\n                response_seen <= rsp_sync;\n                reply_data <= rsp_data_hold;\n                reply_valid <= 1'b1;\n                before_first_response <= 1'b0;\n            end\n\n            if (accept_command)\n                outstanding <= outstanding + COUNT_ONE;\n            else if (response_arrived)\n                outstanding <= outstanding - COUNT_ONE;\n        end\n    end\n\n    assert property (!before_first_response || (outstanding <= COUNT_ONE));\nendmodule\n",
+   "top_module": "connector_toggle_bridge"
+  }
+ ]
+}

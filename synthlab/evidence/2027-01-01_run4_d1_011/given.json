@@ -1,0 +1,378 @@
+{
+ "row": {
+  "id": "2027-01-01_run4_d1_011",
+  "generation": 1,
+  "parent": "2027-01-01_run4_d0_014",
+  "parent2": null,
+  "source_extension_id": "2027-01-01_07h49m11s_t013",
+  "ext_type": "structural",
+  "move": "STORAGE",
+  "added": "Add a five-entry trace_mem FIFO with wrapping read and write pointers, a half-rate service phase, and last_trace_word holding the most recently emitted word. FIFO fullness gates kick_ready and therefore acceptance writes to the existing watchdog state and last_kick_word.",
+  "content_hash": "dd9b829c9906e7ecdb98dbf2b1d1faa301014c07960f87cbb8a837e129c347f2",
+  "top_module": "heartbeat_watchdog",
+  "clock": "clk",
+  "antecedents": [],
+  "sanity_covers": [
+   "state == MONITOR && terminal_next",
+   "state == TRIPPED && expired && watch_count == LIMIT_COUNT"
+  ],
+  "verilog": "module heartbeat_watchdog #(\n    parameter integer DATA_WIDTH = 128,\n    parameter integer TIMEOUT = 6,\n    parameter integer DEPTH = 5\n) (\n    input  wire                  clk,\n    input  wire                  i_ce,\n    input  wire                  clear,\n    input  wire                  kick_valid,\n    output wire                  kick_ready,\n    input  wire [DATA_WIDTH-1:0] kick_word,\n    output reg  [DATA_WIDTH-1:0] last_kick_word,\n    output reg                   expired,\n    output wire                  trace_valid,\n    output wire [DATA_WIDTH-1:0] trace_data,\n    output reg  [DATA_WIDTH-1:0] last_trace_word\n);\n    // Supported timer settings have TIMEOUT >= 1.\n    localparam integer CW = (TIMEOUT < 2) ? 1 : $clog2(TIMEOUT + 1);\n    localparam logic [CW-1:0] COUNT_ZERO  = {CW{1'b0}};\n    localparam logic [CW-1:0] COUNT_ONE   = CW'(1);\n    localparam logic [CW-1:0] LIMIT_COUNT = CW'(TIMEOUT);\n    localparam logic [CW-1:0] PRE_LIMIT   = CW'(TIMEOUT - 1);\n\n    typedef enum logic [1:0] {\n        IDLE    = 2'b00,\n        MONITOR = 2'b01,\n        TRIPPED = 2'b10\n    } state_t;\n\n    state_t state;\n    reg [CW-1:0] watch_count;\n    reg terminal_next;\n    localparam integer AW = (DEPTH < 2) ? 1 : $clog2(DEPTH);\n    localparam integer QW = AW + 1;\n    reg [DATA_WIDTH-1:0] trace_mem [0:DEPTH-1];\n    reg [QW-1:0] trace_rd, trace_wr;\n    reg trace_phase;\n    integer trace_slot;\n    wire [AW-1:0] trace_ri = trace_rd[AW-1:0];\n    wire [AW-1:0] trace_wi = trace_wr[AW-1:0];\n    wire trace_empty = (trace_rd == trace_wr);\n    wire trace_full = (trace_ri == trace_wi) &&\n                      (trace_rd[AW] != trace_wr[AW]);\n    wire [QW-1:0] trace_count =\n        (trace_wr[AW] == trace_rd[AW]) ?\n        ({1'b0, trace_wi} - {1'b0, trace_ri}) :\n        (QW'(DEPTH) + {1'b0, trace_wi} - {1'b0, trace_ri});\n    wire [AW-1:0] trace_tail =\n        (trace_wi == AW'(0)) ? AW'(DEPTH - 1) : trace_wi - AW'(1);\n    wire trace_push = kick_valid && kick_ready;\n    wire trace_pop = trace_valid;\n    assign trace_valid = i_ce && !clear && trace_phase && !trace_empty;\n    assign trace_data = trace_mem[trace_ri];\n\n    initial begin\n        state          = IDLE;\n        watch_count    = COUNT_ZERO;\n        terminal_next  = (COUNT_ZERO == PRE_LIMIT);\n        expired        = 1'b0;\n        last_kick_word = {DATA_WIDTH{1'b0}};\n        trace_rd        = {QW{1'b0}};\n        trace_wr        = {QW{1'b0}};\n        trace_phase     = 1'b0;\n        last_trace_word = {DATA_WIDTH{1'b0}};\n        for (trace_slot = 0; trace_slot < DEPTH; trace_slot = trace_slot + 1)\n            trace_mem[trace_slot] = {DATA_WIDTH{1'b0}};\n    end\n\n    // Accepted kicks publish immediately; trace copies use a half-rate port.\n    // Trace draining continues after a trip, but new kicks require clear.\n    // Clear flushes the trace and re-baselines its last-delivered word.\n    assign kick_ready = i_ce && !clear && (state != TRIPPED) && !trace_full;\n    always @(posedge clk) begin\n        if (i_ce) begin\n            if (clear) begin\n                trace_rd        <= {QW{1'b0}};\n                trace_wr        <= {QW{1'b0}};\n                trace_phase     <= 1'b0;\n                last_trace_word <= last_kick_word;\n                for (trace_slot = 0; trace_slot < DEPTH; trace_slot = trace_slot + 1)\n                    trace_mem[trace_slot] <= {DATA_WIDTH{1'b0}};\n            end else begin\n                trace_phase <= !trace_phase;\n                if (trace_push) begin\n                    trace_mem[trace_wi] <= kick_word;\n                    trace_wr <= (trace_wi == AW'(DEPTH - 1)) ?\n                        {!trace_wr[AW], {AW{1'b0}}} : trace_wr + QW'(1);\n                end\n                if (trace_pop) begin\n                    last_trace_word <= trace_mem[trace_ri];\n                    trace_rd <= (trace_ri == AW'(DEPTH - 1)) ?\n                        {!trace_rd[AW], {AW{1'b0}}} : trace_rd + QW'(1);\n                end\n            end\n        end\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            if (clear) begin\n                state         <= IDLE;\n                watch_count   <= COUNT_ZERO;\n                terminal_next <= (COUNT_ZERO == PRE_LIMIT);\n                expired       <= 1'b0;\n            end else if (kick_valid && kick_ready) begin\n                state          <= MONITOR;\n                watch_count    <= COUNT_ZERO;\n                terminal_next  <= (COUNT_ZERO == PRE_LIMIT);\n                expired        <= 1'b0;\n                last_kick_word <= kick_word;\n            end else begin\n                case (state)\n                    IDLE: begin\n                    end\n                    MONITOR: begin\n                        watch_count <= watch_count + COUNT_ONE;\n                        if (terminal_next) begin\n                            terminal_next <= 1'b0;\n                            expired       <= 1'b1;\n                            state         <= TRIPPED;\n                        end else begin\n                            terminal_next <=\n                                ((watch_count + COUNT_ONE) == PRE_LIMIT);\n                        end\n                    end\n                    TRIPPED: begin\n                    end\n                    default: begin\n                    end\n                endcase\n            end\n        end\n    end\n\n    always @(posedge clk) assert (expired == (watch_count == LIMIT_COUNT));\n    always @(posedge clk) assert ((state != TRIPPED) || !trace_empty ||\n                                 (last_trace_word == last_kick_word));\nendmodule\n",
+  "property": [
+   "expired == (watch_count == LIMIT_COUNT)",
+   "(state != TRIPPED) || !trace_empty ||\n                                 (last_trace_word == last_kick_word)"
+  ],
+  "invariants": [
+   "(state == IDLE) || (state == MONITOR) || (state == TRIPPED)",
+   "watch_count <= LIMIT_COUNT",
+   "terminal_next == (watch_count == PRE_LIMIT)",
+   "(state != MONITOR) || (watch_count < LIMIT_COUNT)",
+   "expired == (state == TRIPPED)",
+   "trace_rd[AW-1:0] < DEPTH",
+   "trace_wr[AW-1:0] < DEPTH",
+   "trace_count <= DEPTH",
+   "last_kick_word == (trace_empty ? last_trace_word : trace_mem[trace_tail])"
+  ],
+  "metrics": {
+   "state_bits": 1295,
+   "coi_ratio": 0.209,
+   "pdr_wall_s": null,
+   "engine_alone": "not_tried",
+   "without_main_s": 901.9134833940007,
+   "clause_count": 9,
+   "invariant_templates": [
+    "( id == id ) || ( id == id ) || ( id == id )",
+    "id <= id",
+    "id == ( id == id )",
+    "( id != id ) || ( id < id )",
+    "id == ( id == id )",
+    "id [ id - N : N ] < id",
+    "id [ id - N : N ] < id",
+    "id <= id",
+    "id == ( id ? id : id [ id ] )"
+   ]
+  }
+ },
+ "record": {
+  "extension_id": "2027-01-01_07h49m11s_t013",
+  "ext_type": "structural",
+  "move": "STORAGE",
+  "k": 1,
+  "parent_id": "2027-01-01_run4_d0_014",
+  "parent2_id": null,
+  "batch_task": 13,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "42afabd74e0c",
+  "usage": {
+   "input": 5649,
+   "output": 10007
+  },
+  "new_state": "Add a five-entry trace_mem FIFO with wrapping read and write pointers, a half-rate service phase, and last_trace_word holding the most recently emitted word. FIFO fullness gates kick_ready and therefore acceptance writes to the existing watchdog state and last_kick_word. Accepted kicks still publish immediately; their trace copies drain independently, including while TRIPPED. Enabled clear flushes the trace and re-baselines last_trace_word to last_kick_word. The new assertion reads existing state and last_kick_word: once a tripped watchdog's trace has drained, its last emitted word must match its last accepted kick.",
+  "coupling": "The last accepted kick word must equal the newest queued trace word while the trace FIFO is nonempty, and the last emitted trace word when it is empty.",
+  "induction_gap": "With the supplied defaults, take state=MONITOR, watch_count=5, terminal_next=1, expired=0, last_kick_word=128'd1, trace_rd=0, trace_wr=1, trace_phase=1, trace_mem[0]=128'd2, and last_trace_word=0. Both assertions currently hold, and every parent invariant holds. Holding i_ce=0 and clear=0 preserves this state indefinitely, including throughout twenty induction steps. Then set i_ce=1, clear=0, and kick_valid=0: the watchdog trips while the sole trace entry drains. The resulting state has TRIPPED, trace_empty, and last_trace_word=128'd2 != last_kick_word, violating the new assertion after one transition. The word-conservation invariant excludes this unreachable starting state.",
+  "why_parent_insufficient": "All five parent clauses constrain only the watchdog's control and timer registers. They permit the induction-gap state, including its unrelated stored trace word. They still establish the original assertion, but cannot establish the added trace-drain assertion without pointer bounds, FIFO occupancy consistency, and word conservation.",
+  "patch": "@@ parameter integer DATA_WIDTH = 128, @@\n-     parameter integer TIMEOUT = 6\n+     parameter integer TIMEOUT = 6,\n+     parameter integer DEPTH = 5\n@@ output reg  [DATA_WIDTH-1:0] last_kick_word, @@\n-     output reg                   expired\n+     output reg                   expired,\n+     output wire                  trace_valid,\n+     output wire [DATA_WIDTH-1:0] trace_data,\n+     output reg  [DATA_WIDTH-1:0] last_trace_word\n@@ reg terminal_next; @@\n+     localparam integer AW = (DEPTH < 2) ? 1 : $clog2(DEPTH);\n+     localparam integer QW = AW + 1;\n+     reg [DATA_WIDTH-1:0] trace_mem [0:DEPTH-1];\n+     reg [QW-1:0] trace_rd, trace_wr;\n+     reg trace_phase;\n+     integer trace_slot;\n+     wire [AW-1:0] trace_ri = trace_rd[AW-1:0];\n+     wire [AW-1:0] trace_wi = trace_wr[AW-1:0];\n+     wire trace_empty = (trace_rd == trace_wr);\n+     wire trace_full = (trace_ri == trace_wi) &&\n+                       (trace_rd[AW] != trace_wr[AW]);\n+     wire [QW-1:0] trace_count =\n+         (trace_wr[AW] == trace_rd[AW]) ?\n+         ({1'b0, trace_wi} - {1'b0, trace_ri}) :\n+         (QW'(DEPTH) + {1'b0, trace_wi} - {1'b0, trace_ri});\n+     wire [AW-1:0] trace_tail =\n+         (trace_wi == AW'(0)) ? AW'(DEPTH - 1) : trace_wi - AW'(1);\n+     wire trace_push = kick_valid && kick_ready;\n+     wire trace_pop = trace_valid;\n+     assign trace_valid = i_ce && !clear && trace_phase && !trace_empty;\n+     assign trace_data = trace_mem[trace_ri];\n@@ last_kick_word = {DATA_WIDTH{1'b0}}; @@\n+         trace_rd        = {QW{1'b0}};\n+         trace_wr        = {QW{1'b0}};\n+         trace_phase     = 1'b0;\n+         last_trace_word = {DATA_WIDTH{1'b0}};\n+         for (trace_slot = 0; trace_slot < DEPTH; trace_slot = trace_slot + 1)\n+             trace_mem[trace_slot] = {DATA_WIDTH{1'b0}};\n=     end\n-     // A kick completes on acceptance: its word is published immediately\n-     // after that edge. There is no pending transaction or output queue.\n-     // A tripped watchdog refuses further kicks until explicitly cleared.\n-     assign kick_ready = i_ce && !clear && (state != TRIPPED);\n+     // Accepted kicks publish immediately; trace copies use a half-rate port.\n+     // Trace draining continues after a trip, but new kicks require clear.\n+     // Clear flushes the trace and re-baselines its last-delivered word.\n+     assign kick_ready = i_ce && !clear && (state != TRIPPED) && !trace_full;\n+     always @(posedge clk) begin\n+         if (i_ce) begin\n+             if (clear) begin\n+                 trace_rd        <= {QW{1'b0}};\n+                 trace_wr        <= {QW{1'b0}};\n+                 trace_phase     <= 1'b0;\n+                 last_trace_word <= last_kick_word;\n+                 for (trace_slot = 0; trace_slot < DEPTH; trace_slot = trace_slot + 1)\n+                     trace_mem[trace_slot] <= {DATA_WIDTH{1'b0}};\n+             end else begin\n+                 trace_phase <= !trace_phase;\n+                 if (trace_push) begin\n+                     trace_mem[trace_wi] <= kick_word;\n+                     trace_wr <= (trace_wi == AW'(DEPTH - 1)) ?\n+                         {!trace_wr[AW], {AW{1'b0}}} : trace_wr + QW'(1);\n+                 end\n+                 if (trace_pop) begin\n+                     last_trace_word <= trace_mem[trace_ri];\n+                     trace_rd <= (trace_ri == AW'(DEPTH - 1)) ?\n+                         {!trace_rd[AW], {AW{1'b0}}} : trace_rd + QW'(1);\n+                 end\n+             end\n+         end\n+     end\n@@ always @(posedge clk) assert (expired == (watch_count == LIMIT_COUNT)); @@\n+     always @(posedge clk) assert ((state != TRIPPED) || !trace_empty ||\n+                                  (last_trace_word == last_kick_word));",
+  "dispositions": [
+   {
+    "reason": "The watchdog retains its original state transitions.",
+    "status": "kept",
+    "clause": "(state == IDLE) || (state == MONITOR) || (state == TRIPPED)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Trace backpressure does not change the timer's range.",
+    "status": "kept",
+    "clause": "watch_count <= LIMIT_COUNT",
+    "replaced_by": []
+   },
+   {
+    "reason": "The terminal-count prediction logic is unchanged.",
+    "status": "kept",
+    "clause": "terminal_next == (watch_count == PRE_LIMIT)",
+    "replaced_by": []
+   },
+   {
+    "reason": "A monitoring watchdog still trips upon reaching the limit.",
+    "status": "kept",
+    "clause": "(state != MONITOR) || (watch_count < LIMIT_COUNT)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Trace draining does not alter the expired-state relationship.",
+    "status": "kept",
+    "clause": "expired == (state == TRIPPED)",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "trace_pop",
+    "held": "trace_count",
+    "inputs": [
+     {
+      "offer": "i_ce && kick_valid",
+      "ready": "kick_ready"
+     }
+    ],
+    "flush": "clear",
+    "name": "accepted kick trace words"
+   }
+  ],
+  "invariants": [
+   "(state == IDLE) || (state == MONITOR) || (state == TRIPPED)",
+   "watch_count <= LIMIT_COUNT",
+   "terminal_next == (watch_count == PRE_LIMIT)",
+   "(state != MONITOR) || (watch_count < LIMIT_COUNT)",
+   "expired == (state == TRIPPED)",
+   "trace_rd[AW-1:0] < DEPTH",
+   "trace_wr[AW-1:0] < DEPTH",
+   "trace_count <= DEPTH",
+   "last_kick_word == (trace_empty ? last_trace_word : trace_mem[trace_tail])"
+  ],
+  "child_verilog": "module heartbeat_watchdog #(\n    parameter integer DATA_WIDTH = 128,\n    parameter integer TIMEOUT = 6,\n    parameter integer DEPTH = 5\n) (\n    input  wire                  clk,\n    input  wire                  i_ce,\n    input  wire                  clear,\n    input  wire                  kick_valid,\n    output wire                  kick_ready,\n    input  wire [DATA_WIDTH-1:0] kick_word,\n    output reg  [DATA_WIDTH-1:0] last_kick_word,\n    output reg                   expired,\n    output wire                  trace_valid,\n    output wire [DATA_WIDTH-1:0] trace_data,\n    output reg  [DATA_WIDTH-1:0] last_trace_word\n);\n    // Supported timer settings have TIMEOUT >= 1.\n    localparam integer CW = (TIMEOUT < 2) ? 1 : $clog2(TIMEOUT + 1);\n    localparam logic [CW-1:0] COUNT_ZERO  = {CW{1'b0}};\n    localparam logic [CW-1:0] COUNT_ONE   = CW'(1);\n    localparam logic [CW-1:0] LIMIT_COUNT = CW'(TIMEOUT);\n    localparam logic [CW-1:0] PRE_LIMIT   = CW'(TIMEOUT - 1);\n\n    typedef enum logic [1:0] {\n        IDLE    = 2'b00,\n        MONITOR = 2'b01,\n        TRIPPED = 2'b10\n    } state_t;\n\n    state_t state;\n    reg [CW-1:0] watch_count;\n    reg terminal_next;\n    localparam integer AW = (DEPTH < 2) ? 1 : $clog2(DEPTH);\n    localparam integer QW = AW + 1;\n    reg [DATA_WIDTH-1:0] trace_mem [0:DEPTH-1];\n    reg [QW-1:0] trace_rd, trace_wr;\n    reg trace_phase;\n    integer trace_slot;\n    wire [AW-1:0] trace_ri = trace_rd[AW-1:0];\n    wire [AW-1:0] trace_wi = trace_wr[AW-1:0];\n    wire trace_empty = (trace_rd == trace_wr);\n    wire trace_full = (trace_ri == trace_wi) &&\n                      (trace_rd[AW] != trace_wr[AW]);\n    wire [QW-1:0] trace_count =\n        (trace_wr[AW] == trace_rd[AW]) ?\n        ({1'b0, trace_wi} - {1'b0, trace_ri}) :\n        (QW'(DEPTH) + {1'b0, trace_wi} - {1'b0, trace_ri});\n    wire [AW-1:0] trace_tail =\n        (trace_wi == AW'(0)) ? AW'(DEPTH - 1) : trace_wi - AW'(1);\n    wire trace_push = kick_valid && kick_ready;\n    wire trace_pop = trace_valid;\n    assign trace_valid = i_ce && !clear && trace_phase && !trace_empty;\n    assign trace_data = trace_mem[trace_ri];\n\n    initial begin\n        state          = IDLE;\n        watch_count    = COUNT_ZERO;\n        terminal_next  = (COUNT_ZERO == PRE_LIMIT);\n        expired        = 1'b0;\n        last_kick_word = {DATA_WIDTH{1'b0}};\n        trace_rd        = {QW{1'b0}};\n        trace_wr        = {QW{1'b0}};\n        trace_phase     = 1'b0;\n        last_trace_word = {DATA_WIDTH{1'b0}};\n        for (trace_slot = 0; trace_slot < DEPTH; trace_slot = trace_slot + 1)\n            trace_mem[trace_slot] = {DATA_WIDTH{1'b0}};\n    end\n\n    // Accepted kicks publish immediately; trace copies use a half-rate port.\n    // Trace draining continues after a trip, but new kicks require clear.\n    // Clear flushes the trace and re-baselines its last-delivered word.\n    assign kick_ready = i_ce && !clear && (state != TRIPPED) && !trace_full;\n    always @(posedge clk) begin\n        if (i_ce) begin\n            if (clear) begin\n                trace_rd        <= {QW{1'b0}};\n                trace_wr        <= {QW{1'b0}};\n                trace_phase     <= 1'b0;\n                last_trace_word <= last_kick_word;\n                for (trace_slot = 0; trace_slot < DEPTH; trace_slot = trace_slot + 1)\n                    trace_mem[trace_slot] <= {DATA_WIDTH{1'b0}};\n            end else begin\n                trace_phase <= !trace_phase;\n                if (trace_push) begin\n                    trace_mem[trace_wi] <= kick_word;\n                    trace_wr <= (trace_wi == AW'(DEPTH - 1)) ?\n                        {!trace_wr[AW], {AW{1'b0}}} : trace_wr + QW'(1);\n                end\n                if (trace_pop) begin\n                    last_trace_word <= trace_mem[trace_ri];\n                    trace_rd <= (trace_ri == AW'(DEPTH - 1)) ?\n                        {!trace_rd[AW], {AW{1'b0}}} : trace_rd + QW'(1);\n                end\n            end\n        end\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            if (clear) begin\n                state         <= IDLE;\n                watch_count   <= COUNT_ZERO;\n                terminal_next <= (COUNT_ZERO == PRE_LIMIT);\n                expired       <= 1'b0;\n            end else if (kick_valid && kick_ready) begin\n                state          <= MONITOR;\n                watch_count    <= COUNT_ZERO;\n                terminal_next  <= (COUNT_ZERO == PRE_LIMIT);\n                expired        <= 1'b0;\n                last_kick_word <= kick_word;\n            end else begin\n                case (state)\n                    IDLE: begin\n                    end\n                    MONITOR: begin\n                        watch_count <= watch_count + COUNT_ONE;\n                        if (terminal_next) begin\n                            terminal_next <= 1'b0;\n                            expired       <= 1'b1;\n                            state         <= TRIPPED;\n                        end else begin\n                            terminal_next <=\n                                ((watch_count + COUNT_ONE) == PRE_LIMIT);\n                        end\n                    end\n                    TRIPPED: begin\n                    end\n                    default: begin\n                    end\n                endcase\n            end\n        end\n    end\n\n    always @(posedge clk) assert (expired == (watch_count == LIMIT_COUNT));\n    always @(posedge clk) assert ((state != TRIPPED) || !trace_empty ||\n                                 (last_trace_word == last_kick_word));\nendmodule\n",
+  "new_inputs": [],
+  "own_property": "(state != TRIPPED) || !trace_empty ||\n                                 (last_trace_word == last_kick_word)",
+  "p2_new_ids": [
+   "last_kick_word",
+   "last_trace_word",
+   "trace_empty"
+  ],
+  "parent_state_bits": 134,
+  "child_state_bits": 1295,
+  "state_grew": true,
+  "new_identifiers": [
+   "AW",
+   "DEPTH",
+   "QW",
+   "for",
+   "last_trace_word",
+   "trace_count",
+   "trace_data",
+   "trace_empty",
+   "trace_full",
+   "trace_mem",
+   "trace_phase",
+   "trace_pop",
+   "trace_push",
+   "trace_rd",
+   "trace_ri",
+   "trace_slot",
+   "trace_tail",
+   "trace_valid",
+   "trace_wi",
+   "trace_wr"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2027-01-01_07h49m11s_t013_d0_014_804346",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 4.1,
+   "reset": null,
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_07h49m11s_t013_d0_014_804346/nothing_lost/nothing_lost_bmc_d802db4b/job"
+  },
+  "freeze_check": {
+   "result": "moves",
+   "moved": 386,
+   "still": 1,
+   "last_move": 1998,
+   "channels": [
+    {
+     "name": "kick",
+     "valid": "kick_valid",
+     "ready": "kick_ready",
+     "side": "in"
+    }
+   ]
+  },
+  "p2_unaided_tier": "TIMEOUT",
+  "p2_unaided_result": {
+   "tier": 1,
+   "reason": "prove run hit sby timeout (300s)",
+   "runs": [
+    {
+     "mode": "prove",
+     "rc": 8,
+     "depth": 20,
+     "engine": "smtbmc yices",
+     "duration_s": 301.80147520799983,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_07h49m11s_t013_d0_014_804346/p2_alone/heartbeat_watchdog_prove_bfdaf1f8/job",
+     "log_excerpt": "SBY  7:58:01 [job] engine_0.induction: ##   0:00:00  Trying induction in step 13..\nSBY  7:58:01 [job] engine_0.induction: ##   0:00:00  Trying induction in step 12..\nSBY  7:58:01 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY  7:58:01 [job] engine_0.induction: ##   0:00:00  Trying induction in step 11..\nSBY  7:58:01 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 9..\nSBY  7:58:01 [job] engine_0.induction: ##   0:00:00  Trying induction in step 10..\nSBY  7:58:01 [job] engine_0.induction: ##   0:00:00  Trying induction in step 9..\nSBY  7:58:01 [job] engine_0.induction: ##   0:00:00  Trying induction in step 8..\nSBY  7:58:01 [job] engine_0.induction: ##   0:00:00  Trying induction in step 7..\nSBY  7:58:01 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY  7:58:01 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY  7:58:01 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY  7:58:02 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY  7:58:02 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY  7:58:02 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY  7:58:02 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY  7:58:02 [job] engine_0.induction: ##   0:00:01  Temporal induction failed!\nSBY  7:58:02 [job] engine_0.induction: ##   0:00:01  Assert failed in heartbeat_watchdog: heartbeat_watchdog.sv:137.27-138.70 (_witness_.check_assert_heartbeat_watchdog_sv_137_84)\nSBY  7:58:02 [job] engine_0.induction: ##   0:00:01  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  7:58:02 [job] engine_0.induction: ##   0:00:01  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  7:58:02 [job] engine_0.induction: ##   0:00:01  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  7:58:02 [job] engine_0.induction: ##   0:00:01  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  7:58:02 [job] engine_0.induction: ##   0:00:01  Status: failed\nSBY  7:58:02 [job] engine_0.induction: finished (returncode=1)\nSBY  7:58:02 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  7:58:03 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 10..\nSBY  7:58:04 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 10..\nSBY  7:58:14 [job] engine_0.basecase: ##   0:00:12  Checking assumptions in step 11..\nSBY  7:58:14 [job] engine_0.basecase: ##   0:00:12  Checking assertions in step 11..\nSBY  7:59:13 [job] engine_0.basecase: ##   0:01:12  Checking assumptions in step 12..\nSBY  7:59:13 [job] engine_0.basecase: ##   0:01:12  Checking assertions in step 12..\nSBY  8:00:13 [job] engine_0.basecase: ##   0:02:12  waiting for solver (1 minute)\nSBY  8:03:02 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY  8:03:02 [job] engine_0.basecase: terminating process\nSBY  8:03:02 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY  8:03:02 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY  8:03:02 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  8:03:02 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  8:03:02 [job] summary:   failed assertion heartbeat_watchdog._witness_.check_assert_heartbeat_watchdog_sv_137_84 at heartbeat_watchdog.sv:137.27-138.70\nSBY  8:03:02 [job] DONE (TIMEOUT, rc=8)",
+     "trace_paths": [
+      "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_07h49m11s_t013_d0_014_804346/p2_alone/heartbeat_watchdog_prove_bfdaf1f8/job/engine_0/trace_induct.vcd"
+     ],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": "sby",
+     "notes": [
+      "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)"
+     ],
+     "failed_assert_lines": [
+      137
+     ],
+     "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    clear = 0\n    clk = 1\n    expired = 0\n    i_ce = 0\n    kick_ready = 0\n    kick_valid = 0\n    kick_word = 128'h00000000000000000000000000000000\n    last_kick_word = 128'h00000000000000000000000000000000\n    last_trace_word = 128'h80000000000000000000000000000000\n    state = 2'h1\n    terminal_next = 1\n    trace_data = 128'h00000000000000000000000000000000\n    trace_empty = 1\n    trace_full = 0\n    trace_mem<0> = 128'h00000000000000000000000000000000\n    trace_mem<1> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    trace_mem<2> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    trace_mem<3> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    trace_mem<4> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    trace_phase = 0\n    trace_pop = 0\n    trace_push = 0\n    trace_rd = 4'h0\n    trace_ri = 3'h0\n    trace_valid = 0\n    trace_wi = 3'h0\n    trace_wr = 4'h0\n    watch_count = 3'h0\n  At failure (step 21):\n    clear = 0\n    clk = 1\n    expired = 1\n    i_ce = 0\n    kick_ready = 0\n    kick_valid = 0\n    kick_word = 128'h00000000000000000000000000000000\n    last_kick_word = 128'h00000000000000000000000000000000\n    last_trace_word = 128'h80000000000000000000000000000000\n    state = 2'h2\n    terminal_next = 0\n    trace_data = 128'h00000000000000000000000000000000\n    trace_empty = 1\n    trace_full = 0\n    trace_mem<0> = 128'h00000000000000000000000000000000\n    trace_mem<1> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    trace_mem<2> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    trace_mem<3> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    trace_mem<4> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    trace_phase = 1\n    trace_pop = 0\n    trace_push = 0\n    trace_rd = 4'h0\n    trace_ri = 3'h0\n    trace_valid = 0\n    trace_wi = 3'h0\n    trace_wr = 4'h0\n    watch_count = 3'h1",
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_07h49m11s_t013_d0_014_804346/p2_alone/heartbeat_watchdog_prove_bfdaf1f8/job/logfile.txt"
+    }
+   ]
+  },
+  "grade_wall_s": 1231.34,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; vacuity check not applicable (no antecedent)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 329.3236435580002,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_07h49m11s_t013_d0_014_804346/recheck/with/heartbeat_watchdog_prove_b9218993/job",
+      "log_excerpt": "SBY  8:08:08 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 5..\nSBY  8:08:18 [job] engine_0.basecase: ##   0:00:14  Checking assumptions in step 6..\nSBY  8:08:19 [job] engine_0.basecase: ##   0:00:14  Checking assertions in step 6..\nSBY  8:08:20 [job] engine_0.basecase: ##   0:00:16  Checking assumptions in step 7..\nSBY  8:08:20 [job] engine_0.basecase: ##   0:00:16  Checking assertions in step 7..\nSBY  8:08:23 [job] engine_0.basecase: ##   0:00:18  Checking assumptions in step 8..\nSBY  8:08:24 [job] engine_0.basecase: ##   0:00:19  Checking assertions in step 8..\nSBY  8:08:32 [job] engine_0.basecase: ##   0:00:27  Checking assumptions in step 9..\nSBY  8:08:32 [job] engine_0.basecase: ##   0:00:28  Checking assertions in step 9..\nSBY  8:08:37 [job] engine_0.basecase: ##   0:00:33  Checking assumptions in step 10..\nSBY  8:08:38 [job] engine_0.basecase: ##   0:00:34  Checking assertions in step 10..\nSBY  8:08:44 [job] engine_0.basecase: ##   0:00:39  Checking assumptions in step 11..\nSBY  8:08:45 [job] engine_0.basecase: ##   0:00:40  Checking assertions in step 11..\nSBY  8:08:48 [job] engine_0.basecase: ##   0:00:43  Checking assumptions in step 12..\nSBY  8:08:50 [job] engine_0.basecase: ##   0:00:46  Checking assertions in step 12..\nSBY  8:09:16 [job] engine_0.basecase: ##   0:01:11  Checking assumptions in step 13..\nSBY  8:09:18 [job] engine_0.basecase: ##   0:01:14  Checking assertions in step 13..\nSBY  8:09:29 [job] engine_0.basecase: ##   0:01:24  Checking assumptions in step 14..\nSBY  8:09:34 [job] engine_0.basecase: ##   0:01:30  Checking assertions in step 14..\nSBY  8:09:44 [job] engine_0.basecase: ##   0:01:39  Checking assumptions in step 15..\nSBY  8:09:50 [job] engine_0.basecase: ##   0:01:45  Checking assertions in step 15..\nSBY  8:10:06 [job] engine_0.basecase: ##   0:02:01  Checking assumptions in step 16..\nSBY  8:10:09 [job] engine_0.basecase: ##   0:02:04  Checking assertions in step 16..\nSBY  8:10:45 [job] engine_0.basecase: ##   0:02:41  Checking assumptions in step 17..\nSBY  8:10:52 [job] engine_0.basecase: ##   0:02:48  Checking assertions in step 17..\nSBY  8:11:36 [job] engine_0.basecase: ##   0:03:31  Checking assumptions in step 18..\nSBY  8:11:40 [job] engine_0.basecase: ##   0:03:36  Checking assertions in step 18..\nSBY  8:12:41 [job] engine_0.basecase: ##   0:04:36  waiting for solver (1 minute)\nSBY  8:12:46 [job] engine_0.basecase: ##   0:04:41  Checking assumptions in step 19..\nSBY  8:12:47 [job] engine_0.basecase: ##   0:04:42  Checking assertions in step 19..\nSBY  8:13:33 [job] engine_0.basecase: ##   0:05:29  Status: passed\nSBY  8:13:33 [job] engine_0.basecase: finished (returncode=0)\nSBY  8:13:33 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  8:13:33 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:29 (329)\nSBY  8:13:33 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:05:28 (328)\nSBY  8:13:33 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  8:13:33 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY  8:13:33 [job] summary: engine_0 did not produce any traces\nSBY  8:13:33 [job] summary: successful proof by k-induction.\nSBY  8:13:33 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "vacuity_check: not_applicable (no antecedent)"
+      ],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_07h49m11s_t013_d0_014_804346/recheck/with/heartbeat_watchdog_prove_b9218993/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 1,
+    "reason": "prove run hit sby timeout (900s)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 901.9134833940007,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_07h49m11s_t013_d0_014_804346/recheck/without/heartbeat_watchdog_prove_69e7bf07/job",
+      "log_excerpt": "SBY  8:13:34 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY  8:13:34 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 9..\nSBY  8:13:34 [job] engine_0.induction: ##   0:00:00  Trying induction in step 10..\nSBY  8:13:34 [job] engine_0.induction: ##   0:00:00  Trying induction in step 9..\nSBY  8:13:34 [job] engine_0.induction: ##   0:00:00  Trying induction in step 8..\nSBY  8:13:34 [job] engine_0.induction: ##   0:00:00  Trying induction in step 7..\nSBY  8:13:34 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY  8:13:34 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY  8:13:34 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY  8:13:34 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY  8:13:34 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY  8:13:34 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY  8:13:34 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY  8:13:34 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY  8:13:34 [job] engine_0.induction: ##   0:00:00  Assert failed in heartbeat_watchdog: heartbeat_watchdog.sv:137.27-138.70 (_witness_.check_assert_heartbeat_watchdog_sv_137_87)\nSBY  8:13:34 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  8:13:34 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  8:13:34 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  8:13:34 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  8:13:34 [job] engine_0.induction: ##   0:00:01  Status: failed\nSBY  8:13:34 [job] engine_0.induction: finished (returncode=1)\nSBY  8:13:34 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  8:13:35 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 10..\nSBY  8:13:36 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 10..\nSBY  8:13:51 [job] engine_0.basecase: ##   0:00:17  Checking assumptions in step 11..\nSBY  8:13:52 [job] engine_0.basecase: ##   0:00:18  Checking assertions in step 11..\nSBY  8:14:52 [job] engine_0.basecase: ##   0:01:18  waiting for solver (1 minute)\nSBY  8:16:02 [job] engine_0.basecase: ##   0:02:28  Checking assumptions in step 12..\nSBY  8:16:03 [job] engine_0.basecase: ##   0:02:29  Checking assertions in step 12..\nSBY  8:17:03 [job] engine_0.basecase: ##   0:03:29  waiting for solver (1 minute)\nSBY  8:21:03 [job] engine_0.basecase: ##   0:07:29  waiting for solver (5 minutes)\nSBY  8:26:03 [job] engine_0.basecase: ##   0:12:29  waiting for solver (10 minutes)\nSBY  8:28:35 [job] Reached TIMEOUT (900 seconds). Terminating all subprocesses.\nSBY  8:28:35 [job] engine_0.basecase: terminating process\nSBY  8:28:35 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:15:01 (901)\nSBY  8:28:35 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY  8:28:35 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  8:28:35 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  8:28:35 [job] summary:   failed assertion heartbeat_watchdog._witness_.check_assert_heartbeat_watchdog_sv_137_87 at heartbeat_watchdog.sv:137.27-138.70\nSBY  8:28:35 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_07h49m11s_t013_d0_014_804346/recheck/without/heartbeat_watchdog_prove_69e7bf07/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": "sby",
+      "notes": [
+       "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)"
+      ],
+      "failed_assert_lines": [
+       137
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    clear = 0\n    clk = 1\n    expired = 0\n    i_ce = 0\n    kick_ready = 0\n    kick_valid = 0\n    kick_word = 128'h00000000000000000000000000000000\n    last_kick_word = 128'h00000000000000000000000000000000\n    last_trace_word = 128'h80000000000000000000000000000000\n    state = 2'h2\n    terminal_next = 1\n    trace_data = 128'h80000000000000000000000000000000\n    trace_empty = 0\n    trace_full = 0\n    trace_mem<0> = 128'h00000000000000000000000000000000\n    trace_mem<1> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    trace_mem<2> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    trace_mem<3> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    trace_mem<4> = 128'h80000000000000000000000000000000\n    trace_phase = 1\n    trace_pop = 0\n    trace_push = 0\n    trace_rd = 4'hc\n    trace_ri = 3'h4\n    trace_valid = 0\n    trace_wi = 3'h0\n    trace_wr = 4'h0\n    watch_count = 3'h0\n  At failure (step 21):\n    clear = 0\n    clk = 1\n    expired = 0\n    i_ce = 0\n    kick_ready = 0\n    kick_valid = 0\n    kick_word = 128'h00000000000000000000000000000000\n    last_kick_word = 128'h00000000000000000000000000000000\n    last_trace_word = 128'h80000000000000000000000000000000\n    state = 2'h2\n    terminal_next = 1\n    trace_data = 128'h00000000000000000000000000000000\n    trace_empty = 1\n    trace_full = 0\n    trace_mem<0> = 128'h00000000000000000000000000000000\n    trace_mem<1> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    trace_mem<2> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    trace_mem<3> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    trace_mem<4> = 128'h80000000000000000000000000000000\n    trace_phase = 0\n    trace_pop = 0\n    trace_push = 0\n    trace_rd = 4'h0\n    trace_ri = 3'h0\n    trace_valid = 0\n    trace_wi = 3'h0\n    trace_wr = 4'h0\n    watch_count = 3'h0",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_07h49m11s_t013_d0_014_804346/recheck/without/heartbeat_watchdog_prove_69e7bf07/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "first_result": {
+   "verdict": "NOT_PROVEN",
+   "reason": "with-invariants grade is TIMEOUT, not PROVEN",
+   "grade_wall_s": 301.34,
+   "result": {
+    "verdict": "NecessityVerdict.NOT_PROVEN",
+    "reason": "with-invariants grade is TIMEOUT, not PROVEN",
+    "with_invariants": {
+     "tier": 1,
+     "reason": "prove run hit sby timeout (300s)",
+     "runs": [
+      {
+       "mode": "prove",
+       "rc": 8,
+       "depth": 20,
+       "engine": "smtbmc yices",
+       "duration_s": 301.33904973899917,
+       "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_07h49m11s_t013_d0_014_804346/with/heartbeat_watchdog_prove_55fde66e/job",
+       "log_excerpt": "SBY  8:03:04 [job] engine_0.induction: finished (returncode=0)\nSBY  8:03:04 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY  8:03:04 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 4..\nSBY  8:03:04 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 4..\nSBY  8:03:05 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 5..\nSBY  8:03:06 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 5..\nSBY  8:03:12 [job] engine_0.basecase: ##   0:00:09  Checking assumptions in step 6..\nSBY  8:03:12 [job] engine_0.basecase: ##   0:00:09  Checking assertions in step 6..\nSBY  8:03:14 [job] engine_0.basecase: ##   0:00:11  Checking assumptions in step 7..\nSBY  8:03:14 [job] engine_0.basecase: ##   0:00:11  Checking assertions in step 7..\nSBY  8:03:17 [job] engine_0.basecase: ##   0:00:14  Checking assumptions in step 8..\nSBY  8:03:18 [job] engine_0.basecase: ##   0:00:14  Checking assertions in step 8..\nSBY  8:03:26 [job] engine_0.basecase: ##   0:00:23  Checking assumptions in step 9..\nSBY  8:03:27 [job] engine_0.basecase: ##   0:00:24  Checking assertions in step 9..\nSBY  8:03:32 [job] engine_0.basecase: ##   0:00:29  Checking assumptions in step 10..\nSBY  8:03:33 [job] engine_0.basecase: ##   0:00:29  Checking assertions in step 10..\nSBY  8:03:39 [job] engine_0.basecase: ##   0:00:35  Checking assumptions in step 11..\nSBY  8:03:40 [job] engine_0.basecase: ##   0:00:36  Checking assertions in step 11..\nSBY  8:03:43 [job] engine_0.basecase: ##   0:00:40  Checking assumptions in step 12..\nSBY  8:03:46 [job] engine_0.basecase: ##   0:00:42  Checking assertions in step 12..\nSBY  8:04:13 [job] engine_0.basecase: ##   0:01:10  Checking assumptions in step 13..\nSBY  8:04:16 [job] engine_0.basecase: ##   0:01:13  Checking assertions in step 13..\nSBY  8:04:27 [job] engine_0.basecase: ##   0:01:24  Checking assumptions in step 14..\nSBY  8:04:33 [job] engine_0.basecase: ##   0:01:30  Checking assertions in step 14..\nSBY  8:04:43 [job] engine_0.basecase: ##   0:01:40  Checking assumptions in step 15..\nSBY  8:04:49 [job] engine_0.basecase: ##   0:01:46  Checking assertions in step 15..\nSBY  8:05:06 [job] engine_0.basecase: ##   0:02:03  Checking assumptions in step 16..\nSBY  8:05:09 [job] engine_0.basecase: ##   0:02:06  Checking assertions in step 16..\nSBY  8:05:47 [job] engine_0.basecase: ##   0:02:43  Checking assumptions in step 17..\nSBY  8:05:54 [job] engine_0.basecase: ##   0:02:51  Checking assertions in step 17..\nSBY  8:06:38 [job] engine_0.basecase: ##   0:03:35  Checking assumptions in step 18..\nSBY  8:06:43 [job] engine_0.basecase: ##   0:03:39  Checking assertions in step 18..\nSBY  8:07:43 [job] engine_0.basecase: ##   0:04:39  waiting for solver (1 minute)\nSBY  8:08:04 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY  8:08:04 [job] engine_0.basecase: terminating process\nSBY  8:08:04 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY  8:08:04 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  8:08:04 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY  8:08:04 [job] summary: engine_0 did not produce any traces\nSBY  8:08:04 [job] DONE (TIMEOUT, rc=8)",
+       "trace_paths": [],
+       "reached_covers": [],
+       "unreached_covers": [],
+       "timeout_source": "sby",
+       "notes": [],
+       "failed_assert_lines": [],
+       "trace_text": null,
+       "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_07h49m11s_t013_d0_014_804346/with/heartbeat_watchdog_prove_55fde66e/job/logfile.txt"
+      }
+     ]
+    },
+    "without_invariants": null
+   }
+  },
+  "rechecked": true,
+  "recheck_timeout_s": 900,
+  "recheck_wall_s": 1231.34,
+  "new_shapes": [
+   "id == ( id ? id : id [ id ] )",
+   "id [ id - N : N ] < id"
+  ],
+  "grew_by": 8.664,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2027-01-01_run4_d1_011",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 4266,
+   "output": 284
+  },
+  "stop": "ok",
+  "parent_key": "2027-01-01_run4_d0_014",
+  "parent_label": "good",
+  "reason": "The trace FIFO adds useful event history with proper backpressure, wrapping pointers, and a fact connecting stored words to the latest accepted kick.",
+  "concern": "Checked that a full FIFO blocks acceptance without overwriting entries, simultaneous push and pop preserve order, and tracing continues after timeout.",
+  "stored_data_facts": true,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "a watchdog timer that must be kicked before a timeout; the expired flag implies the counter reached its limit: a watchdog timer that must be kicked before a timeout; the expired flag implies the counter reached its limit"
+ ],
+ "parents": [
+  {
+   "id": "2027-01-01_run4_d0_014",
+   "invariants": [
+    "(state == IDLE) || (state == MONITOR) || (state == TRIPPED)",
+    "watch_count <= LIMIT_COUNT",
+    "terminal_next == (watch_count == PRE_LIMIT)",
+    "(state != MONITOR) || (watch_count < LIMIT_COUNT)",
+    "expired == (state == TRIPPED)"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2027-01-01_run4_d0_014",
+  "verilog": "module heartbeat_watchdog #(\n    parameter integer DATA_WIDTH = 128,\n    parameter integer TIMEOUT = 6\n) (\n    input  wire                  clk,\n    input  wire                  i_ce,\n    input  wire                  clear,\n    input  wire                  kick_valid,\n    output wire                  kick_ready,\n    input  wire [DATA_WIDTH-1:0] kick_word,\n    output reg  [DATA_WIDTH-1:0] last_kick_word,\n    output reg                   expired\n);\n    // Supported timer settings have TIMEOUT >= 1.\n    localparam integer CW = (TIMEOUT < 2) ? 1 : $clog2(TIMEOUT + 1);\n    localparam logic [CW-1:0] COUNT_ZERO  = {CW{1'b0}};\n    localparam logic [CW-1:0] COUNT_ONE   = CW'(1);\n    localparam logic [CW-1:0] LIMIT_COUNT = CW'(TIMEOUT);\n    localparam logic [CW-1:0] PRE_LIMIT   = CW'(TIMEOUT - 1);\n\n    typedef enum logic [1:0] {\n        IDLE    = 2'b00,\n        MONITOR = 2'b01,\n        TRIPPED = 2'b10\n    } state_t;\n\n    state_t state;\n    reg [CW-1:0] watch_count;\n    reg terminal_next;\n\n    initial begin\n        state          = IDLE;\n        watch_count    = COUNT_ZERO;\n        terminal_next  = (COUNT_ZERO == PRE_LIMIT);\n        expired        = 1'b0;\n        last_kick_word = {DATA_WIDTH{1'b0}};\n    end\n\n    // A kick completes on acceptance: its word is published immediately\n    // after that edge. There is no pending transaction or output queue.\n    // A tripped watchdog refuses further kicks until explicitly cleared.\n    assign kick_ready = i_ce && !clear && (state != TRIPPED);\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            if (clear) begin\n                state         <= IDLE;\n                watch_count   <= COUNT_ZERO;\n                terminal_next <= (COUNT_ZERO == PRE_LIMIT);\n                expired       <= 1'b0;\n            end else if (kick_valid && kick_ready) begin\n                state          <= MONITOR;\n                watch_count    <= COUNT_ZERO;\n                terminal_next  <= (COUNT_ZERO == PRE_LIMIT);\n                expired        <= 1'b0;\n                last_kick_word <= kick_word;\n            end else begin\n                case (state)\n                    IDLE: begin\n                    end\n                    MONITOR: begin\n                        watch_count <= watch_count + COUNT_ONE;\n                        if (terminal_next) begin\n                            terminal_next <= 1'b0;\n                            expired       <= 1'b1;\n                            state         <= TRIPPED;\n                        end else begin\n                            terminal_next <=\n                                ((watch_count + COUNT_ONE) == PRE_LIMIT);\n                        end\n                    end\n                    TRIPPED: begin\n                    end\n                    default: begin\n                    end\n                endcase\n            end\n        end\n    end\n\n    always @(posedge clk) assert (expired == (watch_count == LIMIT_COUNT));\nendmodule\n"
+ },
+ "closest_logic": [
+  {
+   "id": "2027-01-01_run4_d0_014",
+   "verilog": "module heartbeat_watchdog #(\n    parameter integer DATA_WIDTH = 128,\n    parameter integer TIMEOUT = 6\n) (\n    input  wire                  clk,\n    input  wire                  i_ce,\n    input  wire                  clear,\n    input  wire                  kick_valid,\n    output wire                  kick_ready,\n    input  wire [DATA_WIDTH-1:0] kick_word,\n    output reg  [DATA_WIDTH-1:0] last_kick_word,\n    output reg                   expired\n);\n    // Supported timer settings have TIMEOUT >= 1.\n    localparam integer CW = (TIMEOUT < 2) ? 1 : $clog2(TIMEOUT + 1);\n    localparam logic [CW-1:0] COUNT_ZERO  = {CW{1'b0}};\n    localparam logic [CW-1:0] COUNT_ONE   = CW'(1);\n    localparam logic [CW-1:0] LIMIT_COUNT = CW'(TIMEOUT);\n    localparam logic [CW-1:0] PRE_LIMIT   = CW'(TIMEOUT - 1);\n\n    typedef enum logic [1:0] {\n        IDLE    = 2'b00,\n        MONITOR = 2'b01,\n        TRIPPED = 2'b10\n    } state_t;\n\n    state_t state;\n    reg [CW-1:0] watch_count;\n    reg terminal_next;\n\n    initial begin\n        state          = IDLE;\n        watch_count    = COUNT_ZERO;\n        terminal_next  = (COUNT_ZERO == PRE_LIMIT);\n        expired        = 1'b0;\n        last_kick_word = {DATA_WIDTH{1'b0}};\n    end\n\n    // A kick completes on acceptance: its word is published immediately\n    // after that edge. There is no pending transaction or output queue.\n    // A tripped watchdog refuses further kicks until explicitly cleared.\n    assign kick_ready = i_ce && !clear && (state != TRIPPED);\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            if (clear) begin\n                state         <= IDLE;\n                watch_count   <= COUNT_ZERO;\n                terminal_next <= (COUNT_ZERO == PRE_LIMIT);\n                expired       <= 1'b0;\n            end else if (kick_valid && kick_ready) begin\n                state          <= MONITOR;\n                watch_count    <= COUNT_ZERO;\n                terminal_next  <= (COUNT_ZERO == PRE_LIMIT);\n                expired        <= 1'b0;\n                last_kick_word <= kick_word;\n            end else begin\n                case (state)\n                    IDLE: begin\n                    end\n                    MONITOR: begin\n                        watch_count <= watch_count + COUNT_ONE;\n                        if (terminal_next) begin\n                            terminal_next <= 1'b0;\n                            expired       <= 1'b1;\n                            state         <= TRIPPED;\n                        end else begin\n                            terminal_next <=\n                                ((watch_count + COUNT_ONE) == PRE_LIMIT);\n                        end\n                    end\n                    TRIPPED: begin\n                    end\n                    default: begin\n                    end\n                endcase\n            end\n        end\n    end\n\n    always @(posedge clk) assert (expired == (watch_count == LIMIT_COUNT));\nendmodule\n",
+   "top_module": "heartbeat_watchdog"
+  }
+ ]
+}

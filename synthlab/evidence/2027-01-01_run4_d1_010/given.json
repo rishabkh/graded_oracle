@@ -1,0 +1,443 @@
+{
+ "row": {
+  "id": "2027-01-01_run4_d1_010",
+  "generation": 1,
+  "parent": "2027-01-01_run4_d0_020",
+  "parent2": null,
+  "source_extension_id": "2027-01-01_08h11m33s_t017",
+  "ext_type": "structural",
+  "move": "STORAGE",
+  "added": "Add an eight-entry word FIFO, wrap-bit read/write pointers, and an aggregate pending_ticks register. The FIFO head writes shift_reg when an idle serializer dispatches a word; FIFO emptiness gates the existing bits_left, frame_ticks, bit_ticks, busy, and window loads.",
+  "content_hash": "f01aad4fc9d2b96e9bcda520010bbdb8c92028c0a2c5f3545a146dd6c974fa3d",
+  "top_module": "manchester_deadline_encoder",
+  "clock": "clk",
+  "antecedents": [
+   "window",
+   "busy"
+  ],
+  "sanity_covers": [
+   "window && busy && bits_left == WORD_COUNT && !half_phase && frame_ticks == FRAME_TICKS && bit_ticks == 8'd2",
+   "window && busy && bits_left == 8'd1 && half_phase && frame_ticks == 8'd1 && bit_ticks == 8'd1",
+   "!window && !busy"
+  ],
+  "verilog": "module manchester_deadline_encoder #(\n   parameter integer WORD_BITS = 8,\n   parameter integer FIFO_DEPTH = 8\n) (\n    input  wire                 clk,\n    input  wire                 i_ce,\n    input  wire                 word_valid,\n    output wire                 word_ready,\n    input  wire [WORD_BITS-1:0]  word_data,\n    output wire                 tx_active,\n   output wire                 tx_line,\n   output wire [$clog2(FIFO_DEPTH):0] queued_words,\n   output wire [WORD_BITS-1:0]  queued_head,\n   output wire                 queue_empty,\n   output wire                 queue_full,\n   output wire                 word_done,\n   output reg [$clog2(FIFO_DEPTH * WORD_BITS * 2 + 1)-1:0] pending_ticks\n);\n    // Supported WORD_BITS range: 1 through 127.\n    // Each enabled cycle consumes one Manchester half-bit period.\n    localparam [7:0] WORD_COUNT  = WORD_BITS;\n    localparam [7:0] FRAME_TICKS = WORD_BITS * 8'd2;\n   localparam integer FIFO_ADDR_BITS = $clog2(FIFO_DEPTH);\n   localparam integer PENDING_BITS = $clog2(FIFO_DEPTH * WORD_BITS * 2 + 1);\n\n    reg [WORD_BITS-1:0] shift_reg;\n    reg [7:0] bits_left;\n    reg [7:0] frame_ticks;\n    reg [7:0] bit_ticks;\n    reg half_phase;\n    reg busy;\n    reg window;\n   reg [WORD_BITS-1:0] fifo_words [0:FIFO_DEPTH-1];\n   reg [FIFO_ADDR_BITS:0] fifo_rd_ptr;\n   reg [FIFO_ADDR_BITS:0] fifo_wr_ptr;\n   wire [FIFO_ADDR_BITS-1:0] fifo_read_index;\n   wire [FIFO_ADDR_BITS-1:0] fifo_write_index;\n   wire fifo_push;\n   wire fifo_pop;\n   wire fifo_start;\n   integer fifo_slot;\n\n   assign fifo_read_index = fifo_rd_ptr[FIFO_ADDR_BITS-1:0];\n   assign fifo_write_index = fifo_wr_ptr[FIFO_ADDR_BITS-1:0];\n   assign queued_words = fifo_wr_ptr - fifo_rd_ptr;\n   assign queued_head = fifo_words[fifo_read_index];\n   assign queue_empty = (fifo_wr_ptr == fifo_rd_ptr);\n   assign queue_full =\n       (fifo_wr_ptr[FIFO_ADDR_BITS] != fifo_rd_ptr[FIFO_ADDR_BITS]) &&\n       (fifo_write_index == fifo_read_index);\n   assign fifo_push = word_valid && word_ready;\n   assign fifo_pop = i_ce && busy && half_phase &&\n                     (bits_left == 8'd1);\n   assign fifo_start = i_ce && !busy && !queue_empty;\n   assign word_done = fifo_pop;\n\n   assign word_ready = i_ce && !queue_full;\n    assign tx_active = busy;\n    assign tx_line = half_phase ? ~shift_reg[WORD_BITS-1]\n                                :  shift_reg[WORD_BITS-1];\n\n    initial begin\n        shift_reg   = {WORD_BITS{1'b0}};\n        bits_left   = 8'd0;\n        frame_ticks = 8'd0;\n        bit_ticks   = 8'd0;\n        half_phase  = 1'b0;\n        busy        = 1'b0;\n        window      = 1'b0;\n       fifo_rd_ptr = {(FIFO_ADDR_BITS+1){1'b0}};\n       fifo_wr_ptr = {(FIFO_ADDR_BITS+1){1'b0}};\n       pending_ticks = {PENDING_BITS{1'b0}};\n       for (fifo_slot = 0; fifo_slot < FIFO_DEPTH; fifo_slot = fifo_slot + 1) begin\n           fifo_words[fifo_slot] = {WORD_BITS{1'b0}};\n       end\n    end\n\n   always @(posedge clk) begin\n       if (fifo_push) begin\n           fifo_words[fifo_write_index] <= word_data;\n           fifo_wr_ptr <= fifo_wr_ptr + 1'b1;\n       end\n       if (fifo_pop)\n           fifo_rd_ptr <= fifo_rd_ptr + 1'b1;\n       case ({fifo_push, (i_ce && busy)})\n           2'b10: pending_ticks <= pending_ticks + FRAME_TICKS;\n           2'b01: pending_ticks <= pending_ticks - 1'b1;\n           2'b11: pending_ticks <= pending_ticks + FRAME_TICKS - 1'b1;\n           default: pending_ticks <= pending_ticks;\n       endcase\n   end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n           if (fifo_start) begin\n               shift_reg   <= queued_head;\n                bits_left   <= WORD_COUNT;\n                frame_ticks <= FRAME_TICKS;\n                bit_ticks   <= 8'd2;\n                half_phase  <= 1'b0;\n                busy        <= 1'b1;\n                // Q: accepting a word opens the checking window.\n                window      <= 1'b1;\n            end else if (busy) begin\n                frame_ticks <= frame_ticks - 8'd1;\n                if (!half_phase) begin\n                    // First half carries the data bit.\n                    half_phase <= 1'b1;\n                    bit_ticks  <= bit_ticks - 8'd1;\n                end else begin\n                    // Second half carries its complement, then shift.\n                    shift_reg  <= shift_reg << 1'b1;\n                    half_phase <= 1'b0;\n                    bits_left  <= bits_left - 8'd1;\n                    if (bits_left == 8'd1) begin\n                        frame_ticks <= 8'd0;\n                        bit_ticks   <= 8'd0;\n                        busy        <= 1'b0;\n                        // R: completing the word closes the window.\n                        window      <= 1'b0;\n                    end else begin\n                        // The next bit starts its two-tick deadline.\n                        bit_ticks <= 8'd2;\n                    end\n                end\n            end\n        end\n    end\n\n    // An accepted frame must finish before its enabled-cycle budget expires.\n    always @(posedge clk)\n        if (window && busy)\n            assert (frame_ticks != 8'd0);\n\n    // Each outstanding bit must finish before its two-half-period budget expires.\n    always @(posedge clk)\n        if (window && busy)\n            assert (bit_ticks != 8'd0);\n\n   always @(posedge clk)\n       if (i_ce && window && busy)\n           assert ((tx_line ==\n                    (half_phase ? ~queued_head[bits_left - 8'd1]\n                                : queued_head[bits_left - 8'd1])) &&\n                   (pending_ticks >= frame_ticks));\nendmodule\n",
+  "property": [
+   "frame_ticks != 8'd0",
+   "bit_ticks != 8'd0",
+   "(tx_line ==\n                    (half_phase ? ~queued_head[bits_left - 8'd1]\n                                : queued_head[bits_left - 8'd1])) &&\n                   (pending_ticks >= frame_ticks)"
+  ],
+  "invariants": [
+   "bits_left <= WORD_COUNT",
+   "frame_ticks <= FRAME_TICKS",
+   "bit_ticks <= 8'd2",
+   "busy == (bits_left != 8'd0)",
+   "window == busy",
+   "busy || (!half_phase && frame_ticks == 8'd0 && bit_ticks == 8'd0)",
+   "!busy || (bit_ticks == (half_phase ? 8'd1 : 8'd2))",
+   "!busy || (frame_ticks == (((bits_left - 8'd1) << 1'b1) + bit_ticks))",
+   "queued_words <= FIFO_DEPTH",
+   "!busy || !queue_empty",
+   "!busy || (shift_reg == (queued_head << (WORD_COUNT - bits_left)))",
+   "(pending_ticks <= FIFO_DEPTH * FRAME_TICKS) && (pending_ticks == ((queued_words - (busy ? 1'b1 : 1'b0)) * FRAME_TICKS + frame_ticks))"
+  ],
+  "metrics": {
+   "state_bits": 115,
+   "coi_ratio": 0.253,
+   "pdr_wall_s": 121.23633686499943,
+   "engine_alone": "timed_out",
+   "without_main_s": 30.668927405999966,
+   "clause_count": 12,
+   "invariant_templates": [
+    "id <= id",
+    "id <= id",
+    "id <= N",
+    "id == ( id != N )",
+    "id == id",
+    "id || ( ! id && id == N && id == N )",
+    "! id || ( id == ( id ? N : N ) )",
+    "! id || ( id == ( ( ( id - N ) << N ) + id ) )",
+    "id <= id",
+    "! id || ! id",
+    "! id || ( id == ( id << ( id - id ) ) )",
+    "( id <= id * id ) && ( id == ( ( id - ( id ? N : N ) ) * id + id ) )"
+   ]
+  }
+ },
+ "record": {
+  "extension_id": "2027-01-01_08h11m33s_t017",
+  "ext_type": "structural",
+  "move": "STORAGE",
+  "k": 1,
+  "parent_id": "2027-01-01_run4_d0_020",
+  "parent2_id": null,
+  "batch_task": 17,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "42afabd74e0c",
+  "usage": {
+   "input": 5744,
+   "output": 10933
+  },
+  "new_state": "Add an eight-entry word FIFO, wrap-bit read/write pointers, and an aggregate pending_ticks register. The FIFO head writes shift_reg when an idle serializer dispatches a word; FIFO emptiness gates the existing bits_left, frame_ticks, bit_ticks, busy, and window loads. The active word remains in its FIFO slot until its last half-bit is transmitted. pending_ticks counts the enabled transmission periods required by all accepted words, including the active frame, and is exposed for scheduling. The FIFO reads existing busy, half_phase, and bits_left to retire completed words. One new assertion checks that the transmitted half-bit matches the retained FIFO word and that the total pending budget covers the active frame's remaining budget. Head data, occupancy, fullness, emptiness, completion, and pending budget are observable outputs.",
+  "coupling": "While a frame is active, the FIFO head must contain the unshifted source of shift_reg, and pending_ticks must equal the active frame's remaining budget plus the full budgets of all waiting words.",
+  "induction_gap": "At WORD_BITS=8 and FIFO_DEPTH=8, take fifo_rd_ptr=0, fifo_wr_ptr=1, fifo_words[0]=8'h00, shift_reg=8'h80, bits_left=8, frame_ticks=16, bit_ticks=2, half_phase=0, busy=1, window=1, and pending_ticks=16. Every parent invariant holds, and even the new occupancy and budget relationships hold. With i_ce=0 and word_valid=0, every register can remain unchanged indefinitely, so this state survives a twenty-step induction prefix while the new assertion is disabled. Raising i_ce makes the new assertion fail at the next edge: tx_line is 1 but queued_head[7] is 0. This state is unreachable because dispatch loads shift_reg from the retained head, which cannot be overwritten while its frame is active.",
+  "why_parent_insufficient": "All eight parent clauses constrain only serializer activity and timing. They permit the concrete gap state because its counters, phase, busy, and window satisfy every original relationship. None connects shift_reg to the retained FIFO head, constrains FIFO occupancy, or accounts for pending_ticks. Consequently they cannot establish the new assertion or preserve the required storage-to-serializer coupling.",
+  "patch": "@@ module manchester_deadline_encoder #( @@\n-    parameter integer WORD_BITS = 8\n+    parameter integer WORD_BITS = 8,\n+    parameter integer FIFO_DEPTH = 8\n@@     output wire                 tx_active, @@\n-    output wire                 tx_line\n+    output wire                 tx_line,\n+    output wire [$clog2(FIFO_DEPTH):0] queued_words,\n+    output wire [WORD_BITS-1:0]  queued_head,\n+    output wire                 queue_empty,\n+    output wire                 queue_full,\n+    output wire                 word_done,\n+    output reg [$clog2(FIFO_DEPTH * WORD_BITS * 2 + 1)-1:0] pending_ticks\n@@     localparam [7:0] FRAME_TICKS = WORD_BITS * 8'd2; @@\n+    localparam integer FIFO_ADDR_BITS = $clog2(FIFO_DEPTH);\n+    localparam integer PENDING_BITS = $clog2(FIFO_DEPTH * WORD_BITS * 2 + 1);\n@@     reg window; @@\n+    reg [WORD_BITS-1:0] fifo_words [0:FIFO_DEPTH-1];\n+    reg [FIFO_ADDR_BITS:0] fifo_rd_ptr;\n+    reg [FIFO_ADDR_BITS:0] fifo_wr_ptr;\n+    wire [FIFO_ADDR_BITS-1:0] fifo_read_index;\n+    wire [FIFO_ADDR_BITS-1:0] fifo_write_index;\n+    wire fifo_push;\n+    wire fifo_pop;\n+    wire fifo_start;\n+    integer fifo_slot;\n+\n+    assign fifo_read_index = fifo_rd_ptr[FIFO_ADDR_BITS-1:0];\n+    assign fifo_write_index = fifo_wr_ptr[FIFO_ADDR_BITS-1:0];\n+    assign queued_words = fifo_wr_ptr - fifo_rd_ptr;\n+    assign queued_head = fifo_words[fifo_read_index];\n+    assign queue_empty = (fifo_wr_ptr == fifo_rd_ptr);\n+    assign queue_full =\n+        (fifo_wr_ptr[FIFO_ADDR_BITS] != fifo_rd_ptr[FIFO_ADDR_BITS]) &&\n+        (fifo_write_index == fifo_read_index);\n+    assign fifo_push = word_valid && word_ready;\n+    assign fifo_pop = i_ce && busy && half_phase &&\n+                      (bits_left == 8'd1);\n+    assign fifo_start = i_ce && !busy && !queue_empty;\n+    assign word_done = fifo_pop;\n-    assign word_ready = i_ce && !busy;\n+    assign word_ready = i_ce && !queue_full;\n@@         window      = 1'b0; @@\n+        fifo_rd_ptr = {(FIFO_ADDR_BITS+1){1'b0}};\n+        fifo_wr_ptr = {(FIFO_ADDR_BITS+1){1'b0}};\n+        pending_ticks = {PENDING_BITS{1'b0}};\n+        for (fifo_slot = 0; fifo_slot < FIFO_DEPTH; fifo_slot = fifo_slot + 1) begin\n+            fifo_words[fifo_slot] = {WORD_BITS{1'b0}};\n+        end\n=    end\n+\n+    always @(posedge clk) begin\n+        if (fifo_push) begin\n+            fifo_words[fifo_write_index] <= word_data;\n+            fifo_wr_ptr <= fifo_wr_ptr + 1'b1;\n+        end\n+        if (fifo_pop)\n+            fifo_rd_ptr <= fifo_rd_ptr + 1'b1;\n+        case ({fifo_push, (i_ce && busy)})\n+            2'b10: pending_ticks <= pending_ticks + FRAME_TICKS;\n+            2'b01: pending_ticks <= pending_ticks - 1'b1;\n+            2'b11: pending_ticks <= pending_ticks + FRAME_TICKS - 1'b1;\n+            default: pending_ticks <= pending_ticks;\n+        endcase\n+    end\n@@     always @(posedge clk) begin @@\n-            if (word_valid && word_ready) begin\n+            if (fifo_start) begin\n-                shift_reg   <= word_data;\n+                shift_reg   <= queued_head;\n@@             assert (bit_ticks != 8'd0); @@\n+\n+    always @(posedge clk)\n+        if (i_ce && window && busy)\n+            assert ((tx_line ==\n+                     (half_phase ? ~queued_head[bits_left - 8'd1]\n+                                 : queued_head[bits_left - 8'd1])) &&\n+                    (pending_ticks >= frame_ticks));",
+  "dispositions": [
+   {
+    "reason": "The serializer still loads WORD_COUNT and decrements once per completed bit.",
+    "status": "kept",
+    "clause": "bits_left <= WORD_COUNT",
+    "replaced_by": []
+   },
+   {
+    "reason": "Each dispatched frame retains the original enabled-cycle budget.",
+    "status": "kept",
+    "clause": "frame_ticks <= FRAME_TICKS",
+    "replaced_by": []
+   },
+   {
+    "reason": "Manchester half-bit timing is unchanged.",
+    "status": "kept",
+    "clause": "bit_ticks <= 8'd2",
+    "replaced_by": []
+   },
+   {
+    "reason": "Dispatch and completion preserve the original active-frame relationship.",
+    "status": "kept",
+    "clause": "busy == (bits_left != 8'd0)",
+    "replaced_by": []
+   },
+   {
+    "reason": "The checking window still follows the active frame.",
+    "status": "kept",
+    "clause": "window == busy",
+    "replaced_by": []
+   },
+   {
+    "reason": "Waiting FIFO entries do not activate serializer timing state.",
+    "status": "kept",
+    "clause": "busy || (!half_phase && frame_ticks == 8'd0 && bit_ticks == 8'd0)",
+    "replaced_by": []
+   },
+   {
+    "reason": "The two-half-period bit schedule is unchanged.",
+    "status": "kept",
+    "clause": "!busy || (bit_ticks == (half_phase ? 8'd1 : 8'd2))",
+    "replaced_by": []
+   },
+   {
+    "reason": "The active frame's remaining-bit and remaining-tick relationship is unchanged.",
+    "status": "kept",
+    "clause": "!busy || (frame_ticks == (((bits_left - 8'd1) << 1'b1) + bit_ticks))",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "word_done",
+    "held": "queued_words",
+    "inputs": [
+     {
+      "offer": "i_ce && word_valid",
+      "ready": "word_ready"
+     }
+    ],
+    "flush": "",
+    "name": "accepted words through FIFO and serializer"
+   }
+  ],
+  "invariants": [
+   "bits_left <= WORD_COUNT",
+   "frame_ticks <= FRAME_TICKS",
+   "bit_ticks <= 8'd2",
+   "busy == (bits_left != 8'd0)",
+   "window == busy",
+   "busy || (!half_phase && frame_ticks == 8'd0 && bit_ticks == 8'd0)",
+   "!busy || (bit_ticks == (half_phase ? 8'd1 : 8'd2))",
+   "!busy || (frame_ticks == (((bits_left - 8'd1) << 1'b1) + bit_ticks))",
+   "queued_words <= FIFO_DEPTH",
+   "!busy || !queue_empty",
+   "!busy || (shift_reg == (queued_head << (WORD_COUNT - bits_left)))",
+   "(pending_ticks <= FIFO_DEPTH * FRAME_TICKS) && (pending_ticks == ((queued_words - (busy ? 1'b1 : 1'b0)) * FRAME_TICKS + frame_ticks))"
+  ],
+  "child_verilog": "module manchester_deadline_encoder #(\n   parameter integer WORD_BITS = 8,\n   parameter integer FIFO_DEPTH = 8\n) (\n    input  wire                 clk,\n    input  wire                 i_ce,\n    input  wire                 word_valid,\n    output wire                 word_ready,\n    input  wire [WORD_BITS-1:0]  word_data,\n    output wire                 tx_active,\n   output wire                 tx_line,\n   output wire [$clog2(FIFO_DEPTH):0] queued_words,\n   output wire [WORD_BITS-1:0]  queued_head,\n   output wire                 queue_empty,\n   output wire                 queue_full,\n   output wire                 word_done,\n   output reg [$clog2(FIFO_DEPTH * WORD_BITS * 2 + 1)-1:0] pending_ticks\n);\n    // Supported WORD_BITS range: 1 through 127.\n    // Each enabled cycle consumes one Manchester half-bit period.\n    localparam [7:0] WORD_COUNT  = WORD_BITS;\n    localparam [7:0] FRAME_TICKS = WORD_BITS * 8'd2;\n   localparam integer FIFO_ADDR_BITS = $clog2(FIFO_DEPTH);\n   localparam integer PENDING_BITS = $clog2(FIFO_DEPTH * WORD_BITS * 2 + 1);\n\n    reg [WORD_BITS-1:0] shift_reg;\n    reg [7:0] bits_left;\n    reg [7:0] frame_ticks;\n    reg [7:0] bit_ticks;\n    reg half_phase;\n    reg busy;\n    reg window;\n   reg [WORD_BITS-1:0] fifo_words [0:FIFO_DEPTH-1];\n   reg [FIFO_ADDR_BITS:0] fifo_rd_ptr;\n   reg [FIFO_ADDR_BITS:0] fifo_wr_ptr;\n   wire [FIFO_ADDR_BITS-1:0] fifo_read_index;\n   wire [FIFO_ADDR_BITS-1:0] fifo_write_index;\n   wire fifo_push;\n   wire fifo_pop;\n   wire fifo_start;\n   integer fifo_slot;\n\n   assign fifo_read_index = fifo_rd_ptr[FIFO_ADDR_BITS-1:0];\n   assign fifo_write_index = fifo_wr_ptr[FIFO_ADDR_BITS-1:0];\n   assign queued_words = fifo_wr_ptr - fifo_rd_ptr;\n   assign queued_head = fifo_words[fifo_read_index];\n   assign queue_empty = (fifo_wr_ptr == fifo_rd_ptr);\n   assign queue_full =\n       (fifo_wr_ptr[FIFO_ADDR_BITS] != fifo_rd_ptr[FIFO_ADDR_BITS]) &&\n       (fifo_write_index == fifo_read_index);\n   assign fifo_push = word_valid && word_ready;\n   assign fifo_pop = i_ce && busy && half_phase &&\n                     (bits_left == 8'd1);\n   assign fifo_start = i_ce && !busy && !queue_empty;\n   assign word_done = fifo_pop;\n\n   assign word_ready = i_ce && !queue_full;\n    assign tx_active = busy;\n    assign tx_line = half_phase ? ~shift_reg[WORD_BITS-1]\n                                :  shift_reg[WORD_BITS-1];\n\n    initial begin\n        shift_reg   = {WORD_BITS{1'b0}};\n        bits_left   = 8'd0;\n        frame_ticks = 8'd0;\n        bit_ticks   = 8'd0;\n        half_phase  = 1'b0;\n        busy        = 1'b0;\n        window      = 1'b0;\n       fifo_rd_ptr = {(FIFO_ADDR_BITS+1){1'b0}};\n       fifo_wr_ptr = {(FIFO_ADDR_BITS+1){1'b0}};\n       pending_ticks = {PENDING_BITS{1'b0}};\n       for (fifo_slot = 0; fifo_slot < FIFO_DEPTH; fifo_slot = fifo_slot + 1) begin\n           fifo_words[fifo_slot] = {WORD_BITS{1'b0}};\n       end\n    end\n\n   always @(posedge clk) begin\n       if (fifo_push) begin\n           fifo_words[fifo_write_index] <= word_data;\n           fifo_wr_ptr <= fifo_wr_ptr + 1'b1;\n       end\n       if (fifo_pop)\n           fifo_rd_ptr <= fifo_rd_ptr + 1'b1;\n       case ({fifo_push, (i_ce && busy)})\n           2'b10: pending_ticks <= pending_ticks + FRAME_TICKS;\n           2'b01: pending_ticks <= pending_ticks - 1'b1;\n           2'b11: pending_ticks <= pending_ticks + FRAME_TICKS - 1'b1;\n           default: pending_ticks <= pending_ticks;\n       endcase\n   end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n           if (fifo_start) begin\n               shift_reg   <= queued_head;\n                bits_left   <= WORD_COUNT;\n                frame_ticks <= FRAME_TICKS;\n                bit_ticks   <= 8'd2;\n                half_phase  <= 1'b0;\n                busy        <= 1'b1;\n                // Q: accepting a word opens the checking window.\n                window      <= 1'b1;\n            end else if (busy) begin\n                frame_ticks <= frame_ticks - 8'd1;\n                if (!half_phase) begin\n                    // First half carries the data bit.\n                    half_phase <= 1'b1;\n                    bit_ticks  <= bit_ticks - 8'd1;\n                end else begin\n                    // Second half carries its complement, then shift.\n                    shift_reg  <= shift_reg << 1'b1;\n                    half_phase <= 1'b0;\n                    bits_left  <= bits_left - 8'd1;\n                    if (bits_left == 8'd1) begin\n                        frame_ticks <= 8'd0;\n                        bit_ticks   <= 8'd0;\n                        busy        <= 1'b0;\n                        // R: completing the word closes the window.\n                        window      <= 1'b0;\n                    end else begin\n                        // The next bit starts its two-tick deadline.\n                        bit_ticks <= 8'd2;\n                    end\n                end\n            end\n        end\n    end\n\n    // An accepted frame must finish before its enabled-cycle budget expires.\n    always @(posedge clk)\n        if (window && busy)\n            assert (frame_ticks != 8'd0);\n\n    // Each outstanding bit must finish before its two-half-period budget expires.\n    always @(posedge clk)\n        if (window && busy)\n            assert (bit_ticks != 8'd0);\n\n   always @(posedge clk)\n       if (i_ce && window && busy)\n           assert ((tx_line ==\n                    (half_phase ? ~queued_head[bits_left - 8'd1]\n                                : queued_head[bits_left - 8'd1])) &&\n                   (pending_ticks >= frame_ticks));\nendmodule\n",
+  "new_inputs": [],
+  "own_property": "(tx_line ==\n                    (half_phase ? ~queued_head[bits_left - 8'd1]\n                                : queued_head[bits_left - 8'd1])) &&\n                   (pending_ticks >= frame_ticks)",
+  "p2_new_ids": [
+   "bits_left",
+   "half_phase",
+   "pending_ticks",
+   "queued_head"
+  ],
+  "parent_state_bits": 35,
+  "child_state_bits": 115,
+  "state_grew": true,
+  "new_identifiers": [
+   "FIFO_ADDR_BITS",
+   "FIFO_DEPTH",
+   "PENDING_BITS",
+   "clog2",
+   "fifo_pop",
+   "fifo_push",
+   "fifo_rd_ptr",
+   "fifo_read_index",
+   "fifo_slot",
+   "fifo_start",
+   "fifo_words",
+   "fifo_wr_ptr",
+   "fifo_write_index",
+   "for",
+   "pending_ticks",
+   "queue_empty",
+   "queue_full",
+   "queued_head",
+   "queued_words",
+   "word_done"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2027-01-01_08h11m33s_t017_d0_020_636634",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 0.8,
+   "reset": null,
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_08h11m33s_t017_d0_020_636634/nothing_lost/nothing_lost_bmc_26c55aa6/job"
+  },
+  "freeze_check": {
+   "result": "moves",
+   "moved": 64,
+   "still": 27,
+   "last_move": 1972,
+   "channels": [
+    {
+     "name": "word",
+     "valid": "word_valid",
+     "ready": "word_ready",
+     "side": "in"
+    }
+   ]
+  },
+  "p2_unaided_tier": "NOT_INDUCTIVE",
+  "p2_unaided_result": {
+   "tier": 4,
+   "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+   "runs": [
+    {
+     "mode": "prove",
+     "rc": 4,
+     "depth": 20,
+     "engine": "smtbmc yices",
+     "duration_s": 34.62785057800011,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_08h11m33s_t017_d0_020_636634/p2_alone/manchester_deadline_encoder_prove_d3e53b83/job",
+     "log_excerpt": "SBY  8:22:55 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY  8:22:55 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY  8:22:55 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY  8:22:55 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY  8:22:55 [job] engine_0.induction: ##   0:00:00  Assert failed in manchester_deadline_encoder: manchester_deadline_encoder.sv:142.12-145.51 (_witness_.check_assert_manchester_deadline_encoder_sv_142_58)\nSBY  8:22:55 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  8:22:55 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 11..\nSBY  8:22:55 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 11..\nSBY  8:22:55 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  8:22:55 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  8:22:55 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  8:22:55 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY  8:22:55 [job] engine_0.induction: finished (returncode=1)\nSBY  8:22:55 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  8:22:55 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 12..\nSBY  8:22:55 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 12..\nSBY  8:22:55 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 13..\nSBY  8:22:55 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 13..\nSBY  8:22:55 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 14..\nSBY  8:22:55 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 14..\nSBY  8:22:56 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 15..\nSBY  8:22:56 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 15..\nSBY  8:22:57 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 16..\nSBY  8:22:57 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 16..\nSBY  8:22:59 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 17..\nSBY  8:22:59 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 17..\nSBY  8:23:03 [job] engine_0.basecase: ##   0:00:08  Checking assumptions in step 18..\nSBY  8:23:03 [job] engine_0.basecase: ##   0:00:08  Checking assertions in step 18..\nSBY  8:23:12 [job] engine_0.basecase: ##   0:00:17  Checking assumptions in step 19..\nSBY  8:23:12 [job] engine_0.basecase: ##   0:00:17  Checking assertions in step 19..\nSBY  8:23:29 [job] engine_0.basecase: ##   0:00:34  Status: passed\nSBY  8:23:29 [job] engine_0.basecase: finished (returncode=0)\nSBY  8:23:29 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  8:23:29 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:34 (34)\nSBY  8:23:29 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:34 (34)\nSBY  8:23:29 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  8:23:29 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  8:23:29 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  8:23:29 [job] summary:   failed assertion manchester_deadline_encoder._witness_.check_assert_manchester_deadline_encoder_sv_142_58 at manchester_deadline_encoder.sv:142.12-145.51\nSBY  8:23:29 [job] DONE (UNKNOWN, rc=4)",
+     "trace_paths": [
+      "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_08h11m33s_t017_d0_020_636634/p2_alone/manchester_deadline_encoder_prove_d3e53b83/job/engine_0/trace_induct.vcd"
+     ],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": null,
+     "notes": [
+      "vacuity_check: not_applicable (no antecedent)"
+     ],
+     "failed_assert_lines": [
+      142
+     ],
+     "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    bits_left = 8'h00\n    busy = 1\n    clk = 1\n    fifo_pop = 0\n    fifo_push = 0\n    fifo_rd_ptr = 4'h0\n    fifo_read_index = 3'h0\n    fifo_slot = 32'h00000008\n    fifo_start = 0\n    fifo_words<0> = 8'h00\n    fifo_wr_ptr = 4'h4\n    fifo_write_index = 3'h4\n    frame_ticks = 8'h80\n    half_phase = 0\n    i_ce = 0\n    pending_ticks = 8'h00\n    queue_empty = 0\n    queue_full = 0\n    queued_head = 8'h00\n    queued_words = 4'h4\n    shift_reg = 8'h00\n    tx_active = 1\n    tx_line = 0\n    window = 1\n    word_data = 8'h00\n    word_done = 0\n    word_ready = 0\n    word_valid = 0\n  At failure (step 21):\n    bits_left = 8'h00\n    busy = 1\n    clk = 1\n    fifo_pop = 0\n    fifo_push = 0\n    fifo_rd_ptr = 4'h0\n    fifo_read_index = 3'h0\n    fifo_slot = 32'h00000008\n    fifo_start = 0\n    fifo_words<0> = 8'h00\n    fifo_wr_ptr = 4'h4\n    fifo_write_index = 3'h4\n    frame_ticks = 8'h7f\n    half_phase = 1\n    i_ce = 0\n    pending_ticks = 8'hff\n    queue_empty = 0\n    queue_full = 0\n    queued_head = 8'h00\n    queued_words = 4'h4\n    shift_reg = 8'h00\n    tx_active = 1\n    tx_line = 1\n    window = 1\n    word_data = 8'h00\n    word_done = 0\n    word_ready = 0\n    word_valid = 0",
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_08h11m33s_t017_d0_020_636634/p2_alone/manchester_deadline_encoder_prove_d3e53b83/job/logfile.txt"
+    },
+    {
+     "mode": "prove",
+     "rc": 8,
+     "depth": 20,
+     "engine": "abc pdr",
+     "duration_s": 121.1741135909997,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_08h11m33s_t017_d0_020_636634/p2_alone/manchester_deadline_encoder_pdr2nd_prove_b003ecb4/job",
+     "log_excerpt": "SBY  8:25:17 [job] engine_0: 42 : ... 40 78 23 50 18 50 34 53 221 135 178 79 134 58 114 8726 ~65       0     0     28.17 sec  T/O =  0  PRV =  0\nSBY  8:25:17 [job] engine_0: 43 : ... 78 23 50 18 50 34 53 221 135 178 79 134 58 114 58 8668 ~65       0     0     28.53 sec  T/O =  0  PRV =  0\nSBY  8:25:17 [job] engine_0: 44 : ... 23 50 18 50 34 53 221 135 178 79 134 58 114 58 63 8605 ~65       0     0     28.90 sec  T/O =  0  PRV =  0\nSBY  8:25:18 [job] engine_0: 45 : ... 50 18 50 34 53 221 135 178 79 134 58 114 58 63 88 8517 ~65       0     0     29.27 sec  T/O =  0  PRV =  0\nSBY  8:25:18 [job] engine_0: 46 : ... 18 50 34 53 221 135 178 79 134 58 114 58 63 88 130 8387 ~65      0     0     29.64 sec  T/O =  0  PRV =  0\nSBY  8:25:18 [job] engine_0: 47 : ... 50 34 53 221 135 178 79 134 58 114 58 63 88 130 47 8340 ~65      0     0     30.07 sec  T/O =  0  PRV =  0\nSBY  8:25:19 [job] engine_0: 48 : ... 34 53 221 135 178 79 134 58 114 58 63 88 130 47 52 8288 ~65      0     0     30.44 sec  T/O =  0  PRV =  0\nSBY  8:25:19 [job] engine_0: 49 : ... 53 221 135 178 79 134 58 114 58 63 88 130 47 52 29 8259 ~65      0     0     30.82 sec  T/O =  0  PRV =  0\nSBY  8:25:20 [job] engine_0: 50 : ... 221 135 178 79 134 58 114 58 63 88 130 47 52 29 66 8193 ~65      0     0     31.20 sec  T/O =  0  PRV =  0\nSBY  8:25:20 [job] engine_0: 51 : ... 135 178 79 134 58 114 58 63 88 130 47 52 29 66 33 8160 ~65       0     0     31.58 sec  T/O =  0  PRV =  0\nSBY  8:25:20 [job] engine_0: 52 : ... 178 79 134 58 114 58 63 88 130 47 52 29 66 33 51 8109 ~65        0     0     31.95 sec  T/O =  0  PRV =  0\nSBY  8:25:21 [job] engine_0: 53 : ... 79 134 58 114 58 63 88 130 47 52 29 66 33 51 114 7995 ~65        0     0     32.33 sec  T/O =  0  PRV =  0\nSBY  8:25:21 [job] engine_0: 54 : ... 134 58 114 58 63 88 130 47 52 29 66 33 51 114 113 7882 ~65       0     0     32.71 sec  T/O =  0  PRV =  0\nSBY  8:25:21 [job] engine_0: 55 : ... 58 114 58 63 88 130 47 52 29 66 33 51 114 113 182 7700 ~65       0     0     33.10 sec  T/O =  0  PRV =  0\nSBY  8:25:22 [job] engine_0: 56 : ... 114 58 63 88 130 47 52 29 66 33 51 114 113 182 72 7628 ~65       0     0     33.48 sec  T/O =  0  PRV =  0\nSBY  8:25:22 [job] engine_0: 57 : ... 58 63 88 130 47 52 29 66 33 51 114 113 182 72 81 7547 ~65        0     0     33.87 sec  T/O =  0  PRV =  0\nSBY  8:25:23 [job] engine_0: 58 : ... 63 88 130 47 52 29 66 33 51 114 113 182 72 81 278 7269 ~65       0     0     34.25 sec  T/O =  0  PRV =  0\nSBY  8:25:23 [job] engine_0: 59 : ... 88 130 47 52 29 66 33 51 114 113 182 72 81 278 257 7012 ~65      0     0     34.65 sec  T/O =  0  PRV =  0\nSBY  8:25:23 [job] engine_0: 60 : ... 47 52 29 66 33 51 114 113 182 72 81 278 257 226 6786 ~65         0     0     35.07 sec  T/O =  0  PRV =  0\nSBY  8:25:24 [job] engine_0: 61 : ... 52 29 66 33 51 114 113 182 72 81 278 257 226 179 6607 ~65        0     0     35.49 sec  T/O =  0  PRV =  0\nSBY  8:25:24 [job] engine_0: 62 : ... 29 66 33 51 114 113 182 72 81 278 257 226 179 101 6506 ~65       0     0     35.91 sec  T/O =  0  PRV =  0\nSBY  8:25:25 [job] engine_0: 63 : ... 66 33 51 114 113 182 72 81 278 257 226 179 101 122 6384 ~65      0     0     36.33 sec  T/O =  0  PRV =  0\nSBY  8:25:25 [job] engine_0: 64 : ... 33 51 114 113 182 72 81 278 257 226 179 101 122 63 6321 ~65      0     0     36.84 sec  T/O =  0  PRV =  0\nSBY  8:25:26 [job] engine_0: 65 : ... 51 114 113 182 72 81 278 257 226 179 101 122 63 68 6253 ~65      0     0     37.27 sec  T/O =  0  PRV =  0\nSBY  8:25:26 [job] engine_0: 66 : ... 114 113 182 72 81 278 257 226 179 101 122 63 68 34 6219 ~65      0     0     37.70 sec  T/O =  0  PRV =  0\nSBY  8:25:27 [job] engine_0: 67 : ... 113 182 72 81 278 257 226 179 101 122 63 68 34 298 5921 ~65      0     0     38.13 sec  T/O =  0  PRV =  0\nSBY  8:25:27 [job] engine_0: 68 : ... 182 72 81 278 257 226 179 101 122 63 68 34 298 161 5760 ~65      0     0     38.58 sec  T/O =  0  PRV =  0\nSBY  8:25:27 [job] engine_0: 69 : ... 72 81 278 257 226 179 101 122 63 68 34 298 161 206 5554 ~65      0     0     39.05 sec  T/O =  0  PRV =  0\nSBY  8:25:28 [job] engine_0: 70 : ... 278 257 226 179 101 122 63 68 34 298 161 206 385 5169 ~65        0     0     39.50 sec  T/O =  0  PRV =  0\nSBY  8:25:28 [job] engine_0: 71 : ... 257 226 179 101 122 63 68 34 298 161 206 385 470 4699 ~65        0     0     39.99 sec  T/O =  0  PRV =  0\nSBY  8:25:29 [job] engine_0: 72 : ... 226 179 101 122 63 68 34 298 161 206 385 470 410 4289 ~65        0     0     40.51 sec  T/O =  0  PRV =  0\nSBY  8:25:29 [job] engine_0: 73 : ... 179 101 122 63 68 34 298 161 206 385 470 410 403 3886 ~65        0     0     41.05 sec  T/O =  0  PRV =  0\nSBY  8:25:30 [job] engine_0: 74 : ... 101 122 63 68 34 298 161 206 385 470 410 403 372 3514 ~65        0     0     41.63 sec  T/O =  0  PRV =  0\nSBY  8:25:30 [job] Reached TIMEOUT (120 seconds). Terminating all subprocesses.\nSBY  8:25:30 [job] engine_0: terminating process\nSBY  8:25:30 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:02:01 (121)\nSBY  8:25:30 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  8:25:30 [job] summary: engine_0 (abc pdr) did not return a status\nSBY  8:25:30 [job] summary: engine_0 did not produce any traces\nSBY  8:25:30 [job] DONE (TIMEOUT, rc=8)",
+     "trace_paths": [],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": null,
+     "notes": [
+      "pdr_second_opinion: inconclusive (rc=8) - NOT_INDUCTIVE retained; safe error direction is yield, not contamination"
+     ],
+     "failed_assert_lines": [],
+     "trace_text": null,
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_08h11m33s_t017_d0_020_636634/p2_alone/manchester_deadline_encoder_pdr2nd_prove_b003ecb4/job/logfile.txt"
+    }
+   ]
+  },
+  "grade_wall_s": 153.2,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.8816526239997984,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_08h11m33s_t017_d0_020_636634/with/manchester_deadline_encoder_prove_8c201654/job",
+      "log_excerpt": "SBY  8:25:30 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 5..\nSBY  8:25:30 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 5..\nSBY  8:25:30 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 6..\nSBY  8:25:30 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 6..\nSBY  8:25:30 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY  8:25:30 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY  8:25:30 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY  8:25:30 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY  8:25:30 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY  8:25:30 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 9..\nSBY  8:25:30 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 10..\nSBY  8:25:30 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 10..\nSBY  8:25:30 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 11..\nSBY  8:25:30 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 11..\nSBY  8:25:30 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 12..\nSBY  8:25:30 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 12..\nSBY  8:25:30 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 13..\nSBY  8:25:30 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 13..\nSBY  8:25:30 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 14..\nSBY  8:25:30 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 14..\nSBY  8:25:30 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 15..\nSBY  8:25:31 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 15..\nSBY  8:25:31 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 16..\nSBY  8:25:31 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 16..\nSBY  8:25:31 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 17..\nSBY  8:25:31 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 17..\nSBY  8:25:31 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 18..\nSBY  8:25:31 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 18..\nSBY  8:25:31 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 19..\nSBY  8:25:31 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 19..\nSBY  8:25:31 [job] engine_0.basecase: ##   0:00:00  Status: passed\nSBY  8:25:31 [job] engine_0.basecase: finished (returncode=0)\nSBY  8:25:31 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  8:25:31 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  8:25:31 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  8:25:31 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  8:25:31 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY  8:25:31 [job] summary: engine_0 did not produce any traces\nSBY  8:25:31 [job] summary: successful proof by k-induction.\nSBY  8:25:31 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_08h11m33s_t017_d0_020_636634/with/manchester_deadline_encoder_prove_8c201654/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.3642301130003034,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_08h11m33s_t017_d0_020_636634/with/manchester_deadline_encoder_cover_e94ed757/job",
+      "log_excerpt": "SBY  8:25:31 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY  8:25:31 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY  8:25:31 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY  8:25:31 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY  8:25:31 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY  8:25:31 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY  8:25:31 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY  8:25:31 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY  8:25:31 [job] engine_0: ##   0:00:00  Checking cover reachability in step 7..\nSBY  8:25:31 [job] engine_0: ##   0:00:00  Checking cover reachability in step 8..\nSBY  8:25:31 [job] engine_0: ##   0:00:00  Checking cover reachability in step 9..\nSBY  8:25:31 [job] engine_0: ##   0:00:00  Checking cover reachability in step 10..\nSBY  8:25:31 [job] engine_0: ##   0:00:00  Checking cover reachability in step 11..\nSBY  8:25:31 [job] engine_0: ##   0:00:00  Checking cover reachability in step 12..\nSBY  8:25:31 [job] engine_0: ##   0:00:00  Checking cover reachability in step 13..\nSBY  8:25:31 [job] engine_0: ##   0:00:00  Checking cover reachability in step 14..\nSBY  8:25:31 [job] engine_0: ##   0:00:00  Checking cover reachability in step 15..\nSBY  8:25:31 [job] engine_0: ##   0:00:00  Checking cover reachability in step 16..\nSBY  8:25:31 [job] engine_0: ##   0:00:00  Checking cover reachability in step 17..\nSBY  8:25:31 [job] engine_0: ##   0:00:00  Checking cover reachability in step 18..\nSBY  8:25:31 [job] engine_0: ##   0:00:00  Reached cover statement in step 18 at manchester_deadline_encoder: manchester_deadline_encoder.sv:166.5-166.106 (_witness_.check_cover_manchester_deadline_encoder_sv_166_136)\nSBY  8:25:31 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY  8:25:31 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY  8:25:31 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY  8:25:31 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY  8:25:31 [job] engine_0: ##   0:00:00  Status: passed\nSBY  8:25:31 [job] engine_0: finished (returncode=0)\nSBY  8:25:31 [job] engine_0: Status returned by engine: pass\nSBY  8:25:31 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  8:25:31 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  8:25:31 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY  8:25:31 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY  8:25:31 [job] summary:   reached cover statement manchester_deadline_encoder._witness_.check_cover_manchester_deadline_encoder_sv_167_145 at manchester_deadline_encoder.sv:167.5-167.29 step 1\nSBY  8:25:31 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY  8:25:31 [job] summary:   reached cover statement manchester_deadline_encoder._witness_.check_cover_manchester_deadline_encoder_sv_163_124 at manchester_deadline_encoder.sv:163.5-163.19 step 3\nSBY  8:25:31 [job] summary:   reached cover statement manchester_deadline_encoder._witness_.check_cover_manchester_deadline_encoder_sv_164_125 at manchester_deadline_encoder.sv:164.5-164.17 step 3\nSBY  8:25:31 [job] summary:   reached cover statement manchester_deadline_encoder._witness_.check_cover_manchester_deadline_encoder_sv_165_126 at manchester_deadline_encoder.sv:165.5-165.120 step 3\nSBY  8:25:31 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY  8:25:31 [job] summary:   reached cover statement manchester_deadline_encoder._witness_.check_cover_manchester_deadline_encoder_sv_166_136 at manchester_deadline_encoder.sv:166.5-166.106 step 18\nSBY  8:25:31 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_08h11m33s_t017_d0_020_636634/with/manchester_deadline_encoder_cover_e94ed757/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_08h11m33s_t017_d0_020_636634/with/manchester_deadline_encoder_cover_e94ed757/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_08h11m33s_t017_d0_020_636634/with/manchester_deadline_encoder_cover_e94ed757/job/engine_0/trace2.vcd"
+      ],
+      "reached_covers": [
+       "window",
+       "busy",
+       "window && busy && bits_left == WORD_COUNT && !half_phase && frame_ticks == FRAME_TICKS && bit_ticks == 8'd2",
+       "window && busy && bits_left == 8'd1 && half_phase && frame_ticks == 8'd1 && bit_ticks == 8'd1",
+       "!window && !busy"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    bit_ticks = 8'h00\n    bits_left = 8'h00\n    busy = 0\n    clk = 1\n    fifo_pop = 0\n    fifo_push = 0\n    fifo_rd_ptr = 4'h0\n    fifo_read_index = 3'h0\n    fifo_slot = 32'h00000008\n    fifo_start = 0\n    fifo_words<0> = 8'h00\n    fifo_wr_ptr = 4'h0\n    fifo_write_index = 3'h0\n    frame_ticks = 8'h00\n    half_phase = 0\n    i_ce = 0\n    pending_ticks = 8'h00\n    queue_empty = 1\n    queue_full = 0\n    queued_head = 8'h00\n    queued_words = 4'h0\n    shift_reg = 8'h00\n    tx_active = 0\n    tx_line = 0\n    window = 0\n    word_data = 8'h00\n    word_done = 0\n    word_ready = 0\n    word_valid = 0\n  At cover reached (step 2):\n    bit_ticks = 8'h00\n    bits_left = 8'h00\n    busy = 0\n    clk = 1\n    fifo_pop = 0\n    fifo_push = 0\n    fifo_rd_ptr = 4'h0\n    fifo_read_index = 3'h0\n    fifo_slot = 32'h00000008\n    fifo_start = 0\n    fifo_words<0> = 8'h00\n    fifo_wr_ptr = 4'h0\n    fifo_write_index = 3'h0\n    frame_ticks = 8'h00\n    half_phase = 0\n    i_ce = 0\n    pending_ticks = 8'h00\n    queue_empty = 1\n    queue_full = 0\n    queued_head = 8'h00\n    queued_words = 4'h0\n    shift_reg = 8'h00\n    tx_active = 0\n    tx_line = 0\n    window = 0\n    word_data = 8'h00\n    word_done = 0\n    word_ready = 0\n    word_valid = 0",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_08h11m33s_t017_d0_020_636634/with/manchester_deadline_encoder_cover_e94ed757/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 4,
+    "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 4,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 30.668927405999966,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_08h11m33s_t017_d0_020_636634/without/manchester_deadline_encoder_prove_9d01ac7c/job",
+      "log_excerpt": "SBY  8:25:32 [job] engine_0.induction: ##   0:00:00  Assert failed in manchester_deadline_encoder: manchester_deadline_encoder.sv:142.12-145.51 (_witness_.check_assert_manchester_deadline_encoder_sv_142_62)\nSBY  8:25:32 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  8:25:32 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY  8:25:32 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 9..\nSBY  8:25:32 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  8:25:32 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  8:25:32 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  8:25:32 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY  8:25:32 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 10..\nSBY  8:25:32 [job] engine_0.induction: finished (returncode=1)\nSBY  8:25:32 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  8:25:32 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 10..\nSBY  8:25:32 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 11..\nSBY  8:25:32 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 11..\nSBY  8:25:32 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 12..\nSBY  8:25:32 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 12..\nSBY  8:25:32 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 13..\nSBY  8:25:32 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 13..\nSBY  8:25:32 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 14..\nSBY  8:25:32 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 14..\nSBY  8:25:33 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 15..\nSBY  8:25:33 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 15..\nSBY  8:25:34 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 16..\nSBY  8:25:34 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 16..\nSBY  8:25:37 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 17..\nSBY  8:25:37 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 17..\nSBY  8:25:41 [job] engine_0.basecase: ##   0:00:09  Checking assumptions in step 18..\nSBY  8:25:41 [job] engine_0.basecase: ##   0:00:09  Checking assertions in step 18..\nSBY  8:25:50 [job] engine_0.basecase: ##   0:00:18  Checking assumptions in step 19..\nSBY  8:25:50 [job] engine_0.basecase: ##   0:00:18  Checking assertions in step 19..\nSBY  8:26:02 [job] engine_0.basecase: ##   0:00:30  Status: passed\nSBY  8:26:02 [job] engine_0.basecase: finished (returncode=0)\nSBY  8:26:02 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  8:26:02 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:30 (30)\nSBY  8:26:02 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:30 (30)\nSBY  8:26:02 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  8:26:02 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  8:26:02 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  8:26:02 [job] summary:   failed assertion manchester_deadline_encoder._witness_.check_assert_manchester_deadline_encoder_sv_142_62 at manchester_deadline_encoder.sv:142.12-145.51\nSBY  8:26:02 [job] DONE (UNKNOWN, rc=4)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_08h11m33s_t017_d0_020_636634/without/manchester_deadline_encoder_prove_9d01ac7c/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "vacuity_check: not_applicable (no antecedent)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       142
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    bit_ticks = 8'h00\n    bits_left = 8'h00\n    busy = 0\n    clk = 1\n    fifo_pop = 0\n    fifo_push = 0\n    fifo_rd_ptr = 4'h0\n    fifo_read_index = 3'h0\n    fifo_slot = 32'h00000008\n    fifo_start = 0\n    fifo_words<0> = 8'h00\n    fifo_wr_ptr = 4'h4\n    fifo_write_index = 3'h4\n    frame_ticks = 8'h00\n    half_phase = 1\n    i_ce = 0\n    pending_ticks = 8'h00\n    queue_empty = 0\n    queue_full = 0\n    queued_head = 8'h00\n    queued_words = 4'h4\n    shift_reg = 8'h80\n    tx_active = 0\n    tx_line = 0\n    window = 0\n    word_data = 8'h00\n    word_done = 0\n    word_ready = 0\n    word_valid = 0\n  At failure (step 21):\n    bit_ticks = 8'h01\n    bits_left = 8'h08\n    busy = 1\n    clk = 1\n    fifo_pop = 0\n    fifo_push = 0\n    fifo_rd_ptr = 4'h0\n    fifo_read_index = 3'h0\n    fifo_slot = 32'h00000008\n    fifo_start = 0\n    fifo_words<0> = 8'h00\n    fifo_wr_ptr = 4'h4\n    fifo_write_index = 3'h4\n    frame_ticks = 8'h0f\n    half_phase = 1\n    i_ce = 0\n    pending_ticks = 8'hff\n    queue_empty = 0\n    queue_full = 0\n    queued_head = 8'h00\n    queued_words = 4'h4\n    shift_reg = 8'h00\n    tx_active = 1\n    tx_line = 1\n    window = 1\n    word_data = 8'h00\n    word_done = 0\n    word_ready = 0\n    word_valid = 0",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_08h11m33s_t017_d0_020_636634/without/manchester_deadline_encoder_prove_9d01ac7c/job/logfile.txt"
+     },
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "abc pdr",
+      "duration_s": 121.23633686499943,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_08h11m33s_t017_d0_020_636634/without/manchester_deadline_encoder_pdr2nd_prove_adc47359/job",
+      "log_excerpt": "SBY  8:27:52 [job] engine_0: 18 : 0 3 4 8 3 5 7 14 6 8 9 17 6 15 7 14 17 18 10586 ~67                  0     0     19.52 sec  T/O =  0  PRV =  2\nSBY  8:27:52 [job] engine_0: 19 : 0 3 4 8 3 5 7 14 6 8 9 17 6 15 7 14 17 18 63 10523 ~67               0     0     19.83 sec  T/O =  0  PRV =  2\nSBY  8:27:52 [job] engine_0: 20 : 0 3 4 8 3 5 7 14 6 8 9 17 6 15 7 14 17 18 63 66 10457 ~67            0     0     20.15 sec  T/O =  0  PRV =  2\nSBY  8:27:53 [job] engine_0: 21 : ... 3 4 8 3 5 7 14 6 8 9 17 6 15 7 14 17 18 63 66 79 10378 ~67       0     0     20.46 sec  T/O =  0  PRV =  2\nSBY  8:27:53 [job] engine_0: 22 : ... 4 8 3 5 7 14 6 8 9 17 6 15 7 14 17 18 63 66 79 91 10287 ~67      0     0     20.78 sec  T/O =  0  PRV =  2\nSBY  8:27:53 [job] engine_0: 23 : ... 3 5 7 14 6 8 9 17 6 15 7 14 17 18 63 66 79 91 156 10131 ~67      0     0     21.10 sec  T/O =  0  PRV =  2\nSBY  8:27:54 [job] engine_0: 24 : ... 7 14 6 8 9 17 6 15 7 14 17 18 63 66 79 91 156 87 10044 ~67       0     0     21.44 sec  T/O =  0  PRV =  2\nSBY  8:27:54 [job] engine_0: 25 : ... 14 6 8 9 17 6 15 7 14 17 18 63 66 79 91 156 87 115 9929 ~67      0     0     21.76 sec  T/O =  0  PRV =  2\nSBY  8:27:54 [job] engine_0: 26 : ... 6 8 9 17 6 15 7 14 17 18 63 66 79 91 156 87 115 51 9878 ~67      0     0     22.09 sec  T/O =  0  PRV =  2\nSBY  8:27:55 [job] engine_0: 27 : ... 9 17 6 15 7 14 17 18 63 66 79 91 156 87 115 51 76 9802 ~67       0     0     22.42 sec  T/O =  0  PRV =  2\nSBY  8:27:55 [job] engine_0: 28 : ... 17 6 15 7 14 17 18 63 66 79 91 156 87 115 51 76 71 9731 ~67      0     0     22.76 sec  T/O =  0  PRV =  2\nSBY  8:27:55 [job] engine_0: 29 : ... 6 15 7 14 17 18 63 66 79 91 156 87 115 51 76 71 95 9636 ~67      0     0     23.10 sec  T/O =  0  PRV =  2\nSBY  8:27:56 [job] engine_0: 30 : ... 7 14 17 18 63 66 79 91 156 87 115 51 76 71 95 55 9581 ~67        0     0     23.44 sec  T/O =  0  PRV =  2\nSBY  8:27:56 [job] engine_0: 31 : ... 14 17 18 63 66 79 91 156 87 115 51 76 71 95 55 58 9523 ~67       0     0     23.78 sec  T/O =  0  PRV =  2\nSBY  8:27:56 [job] engine_0: 32 : ... 17 18 63 66 79 91 156 87 115 51 76 71 95 55 58 37 9486 ~67       0     0     24.13 sec  T/O =  0  PRV =  2\nSBY  8:27:57 [job] engine_0: 33 : ... 18 63 66 79 91 156 87 115 51 76 71 95 55 58 37 84 9402 ~67       0     0     24.48 sec  T/O =  0  PRV =  2\nSBY  8:27:57 [job] engine_0: 34 : ... 63 66 79 91 156 87 115 51 76 71 95 55 58 37 84 56 9346 ~67       0     0     24.83 sec  T/O =  0  PRV =  2\nSBY  8:27:57 [job] engine_0: 35 : ... 66 79 91 156 87 115 51 76 71 95 55 58 37 84 56 88 9258 ~67       0     0     25.17 sec  T/O =  0  PRV =  2\nSBY  8:27:58 [job] engine_0: 36 : ... 79 91 156 87 115 51 76 71 95 55 58 37 84 56 88 139 9119 ~67      0     0     25.52 sec  T/O =  0  PRV =  2\nSBY  8:27:58 [job] engine_0: 37 : ... 156 87 115 51 76 71 95 55 58 37 84 56 88 139 136 8983 ~67        0     0     25.87 sec  T/O =  0  PRV =  2\nSBY  8:27:59 [job] engine_0: 38 : ... 87 115 51 76 71 95 55 58 37 84 56 88 139 136 239 8744 ~67        0     0     26.24 sec  T/O =  0  PRV =  2\nSBY  8:27:59 [job] engine_0: 39 : ... 115 51 76 71 95 55 58 37 84 56 88 139 136 239 121 8623 ~67       0     0     26.61 sec  T/O =  0  PRV =  2\nSBY  8:27:59 [job] engine_0: 40 : ... 51 76 71 95 55 58 37 84 56 88 139 136 239 121 113 8510 ~67       0     0     26.99 sec  T/O =  0  PRV =  2\nSBY  8:28:00 [job] engine_0: 41 : ... 76 71 95 55 58 37 84 56 88 139 136 239 121 113 74 8436 ~67       0     0     27.37 sec  T/O =  0  PRV =  2\nSBY  8:28:00 [job] engine_0: 42 : ... 71 95 55 58 37 84 56 88 139 136 239 121 113 74 113 8323 ~67      0     0     27.76 sec  T/O =  0  PRV =  2\nSBY  8:28:00 [job] engine_0: 43 : ... 95 55 58 37 84 56 88 139 136 239 121 113 74 113 82 8241 ~67      0     0     28.14 sec  T/O =  0  PRV =  2\nSBY  8:28:01 [job] engine_0: 44 : ... 58 37 84 56 88 139 136 239 121 113 74 113 82 100 8141 ~67        0     0     28.54 sec  T/O =  0  PRV =  2\nSBY  8:28:01 [job] engine_0: 45 : ... 37 84 56 88 139 136 239 121 113 74 113 82 100 97 8044 ~67        0     0     28.93 sec  T/O =  0  PRV =  2\nSBY  8:28:02 [job] engine_0: 46 : ... 84 56 88 139 136 239 121 113 74 113 82 100 97 163 7881 ~67       0     0     29.32 sec  T/O =  0  PRV =  2\nSBY  8:28:02 [job] engine_0: 47 : ... 56 88 139 136 239 121 113 74 113 82 100 97 163 74 7807 ~67       0     0     29.73 sec  T/O =  0  PRV =  2\nSBY  8:28:02 [job] engine_0: 48 : ... 88 139 136 239 121 113 74 113 82 100 97 163 74 68 7739 ~67       0     0     30.14 sec  T/O =  0  PRV =  2\nSBY  8:28:03 [job] engine_0: 49 : ... 139 136 239 121 113 74 113 82 100 97 163 74 68 38 7701 ~67       0     0     30.54 sec  T/O =  0  PRV =  2\nSBY  8:28:03 [job] engine_0: 50 : ... 136 239 121 113 74 113 82 100 97 163 74 68 38 65 7636 ~67        0     0     30.94 sec  T/O =  0  PRV =  2\nSBY  8:28:03 [job] Reached TIMEOUT (120 seconds). Terminating all subprocesses.\nSBY  8:28:03 [job] engine_0: terminating process\nSBY  8:28:03 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:02:01 (121)\nSBY  8:28:03 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  8:28:03 [job] summary: engine_0 (abc pdr) did not return a status\nSBY  8:28:03 [job] summary: engine_0 did not produce any traces\nSBY  8:28:03 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "pdr_second_opinion: inconclusive (rc=8) - NOT_INDUCTIVE retained; safe error direction is yield, not contamination"
+      ],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_08h11m33s_t017_d0_020_636634/without/manchester_deadline_encoder_pdr2nd_prove_adc47359/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "new_shapes": [
+   "! id || ! id",
+   "! id || ( id == ( id << ( id - id ) ) )",
+   "( id <= id * id ) && ( id == ( ( id - ( id ? N : N ) ) * id + id ) )"
+  ],
+  "grew_by": 2.286,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2027-01-01_run4_d1_010",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 4410,
+   "output": 159
+  },
+  "stop": "ok",
+  "parent_key": "2027-01-01_run4_d0_020",
+  "parent_label": "weak",
+  "reason": "The added queue sensibly buffers words for the encoder, with meaningful facts linking the stored word, transmitted bits, and remaining work.",
+  "concern": "The active word stays in the queue until transmission finishes; full blocks new inputs, and simultaneous insertion and completion update separate pointers correctly.",
+  "stored_data_facts": true,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "Manchester-encoding shift register: Shifts out data bits one per bit period and expands each into a two-half-period transition pattern on the line, keeping the data shift register and a half-bit phase flip-flop."
+ ],
+ "parents": [
+  {
+   "id": "2027-01-01_run4_d0_020",
+   "invariants": [
+    "bits_left <= WORD_COUNT",
+    "frame_ticks <= FRAME_TICKS",
+    "bit_ticks <= 8'd2",
+    "busy == (bits_left != 8'd0)",
+    "window == busy",
+    "busy || (!half_phase && frame_ticks == 8'd0 && bit_ticks == 8'd0)",
+    "!busy || (bit_ticks == (half_phase ? 8'd1 : 8'd2))",
+    "!busy || (frame_ticks == (((bits_left - 8'd1) << 1'b1) + bit_ticks))"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2027-01-01_run4_d0_020",
+  "verilog": "module manchester_deadline_encoder #(\n    parameter integer WORD_BITS = 8\n) (\n    input  wire                 clk,\n    input  wire                 i_ce,\n    input  wire                 word_valid,\n    output wire                 word_ready,\n    input  wire [WORD_BITS-1:0]  word_data,\n    output wire                 tx_active,\n    output wire                 tx_line\n);\n    // Supported WORD_BITS range: 1 through 127.\n    // Each enabled cycle consumes one Manchester half-bit period.\n    localparam [7:0] WORD_COUNT  = WORD_BITS;\n    localparam [7:0] FRAME_TICKS = WORD_BITS * 8'd2;\n\n    reg [WORD_BITS-1:0] shift_reg;\n    reg [7:0] bits_left;\n    reg [7:0] frame_ticks;\n    reg [7:0] bit_ticks;\n    reg half_phase;\n    reg busy;\n    reg window;\n\n    assign word_ready = i_ce && !busy;\n    assign tx_active = busy;\n    assign tx_line = half_phase ? ~shift_reg[WORD_BITS-1]\n                                :  shift_reg[WORD_BITS-1];\n\n    initial begin\n        shift_reg   = {WORD_BITS{1'b0}};\n        bits_left   = 8'd0;\n        frame_ticks = 8'd0;\n        bit_ticks   = 8'd0;\n        half_phase  = 1'b0;\n        busy        = 1'b0;\n        window      = 1'b0;\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            if (word_valid && word_ready) begin\n                shift_reg   <= word_data;\n                bits_left   <= WORD_COUNT;\n                frame_ticks <= FRAME_TICKS;\n                bit_ticks   <= 8'd2;\n                half_phase  <= 1'b0;\n                busy        <= 1'b1;\n                // Q: accepting a word opens the checking window.\n                window      <= 1'b1;\n            end else if (busy) begin\n                frame_ticks <= frame_ticks - 8'd1;\n                if (!half_phase) begin\n                    // First half carries the data bit.\n                    half_phase <= 1'b1;\n                    bit_ticks  <= bit_ticks - 8'd1;\n                end else begin\n                    // Second half carries its complement, then shift.\n                    shift_reg  <= shift_reg << 1'b1;\n                    half_phase <= 1'b0;\n                    bits_left  <= bits_left - 8'd1;\n                    if (bits_left == 8'd1) begin\n                        frame_ticks <= 8'd0;\n                        bit_ticks   <= 8'd0;\n                        busy        <= 1'b0;\n                        // R: completing the word closes the window.\n                        window      <= 1'b0;\n                    end else begin\n                        // The next bit starts its two-tick deadline.\n                        bit_ticks <= 8'd2;\n                    end\n                end\n            end\n        end\n    end\n\n    // An accepted frame must finish before its enabled-cycle budget expires.\n    always @(posedge clk)\n        if (window && busy)\n            assert (frame_ticks != 8'd0);\n\n    // Each outstanding bit must finish before its two-half-period budget expires.\n    always @(posedge clk)\n        if (window && busy)\n            assert (bit_ticks != 8'd0);\nendmodule\n"
+ },
+ "closest_logic": [
+  {
+   "id": "2027-01-01_run4_d0_020",
+   "verilog": "module manchester_deadline_encoder #(\n    parameter integer WORD_BITS = 8\n) (\n    input  wire                 clk,\n    input  wire                 i_ce,\n    input  wire                 word_valid,\n    output wire                 word_ready,\n    input  wire [WORD_BITS-1:0]  word_data,\n    output wire                 tx_active,\n    output wire                 tx_line\n);\n    // Supported WORD_BITS range: 1 through 127.\n    // Each enabled cycle consumes one Manchester half-bit period.\n    localparam [7:0] WORD_COUNT  = WORD_BITS;\n    localparam [7:0] FRAME_TICKS = WORD_BITS * 8'd2;\n\n    reg [WORD_BITS-1:0] shift_reg;\n    reg [7:0] bits_left;\n    reg [7:0] frame_ticks;\n    reg [7:0] bit_ticks;\n    reg half_phase;\n    reg busy;\n    reg window;\n\n    assign word_ready = i_ce && !busy;\n    assign tx_active = busy;\n    assign tx_line = half_phase ? ~shift_reg[WORD_BITS-1]\n                                :  shift_reg[WORD_BITS-1];\n\n    initial begin\n        shift_reg   = {WORD_BITS{1'b0}};\n        bits_left   = 8'd0;\n        frame_ticks = 8'd0;\n        bit_ticks   = 8'd0;\n        half_phase  = 1'b0;\n        busy        = 1'b0;\n        window      = 1'b0;\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            if (word_valid && word_ready) begin\n                shift_reg   <= word_data;\n                bits_left   <= WORD_COUNT;\n                frame_ticks <= FRAME_TICKS;\n                bit_ticks   <= 8'd2;\n                half_phase  <= 1'b0;\n                busy        <= 1'b1;\n                // Q: accepting a word opens the checking window.\n                window      <= 1'b1;\n            end else if (busy) begin\n                frame_ticks <= frame_ticks - 8'd1;\n                if (!half_phase) begin\n                    // First half carries the data bit.\n                    half_phase <= 1'b1;\n                    bit_ticks  <= bit_ticks - 8'd1;\n                end else begin\n                    // Second half carries its complement, then shift.\n                    shift_reg  <= shift_reg << 1'b1;\n                    half_phase <= 1'b0;\n                    bits_left  <= bits_left - 8'd1;\n                    if (bits_left == 8'd1) begin\n                        frame_ticks <= 8'd0;\n                        bit_ticks   <= 8'd0;\n                        busy        <= 1'b0;\n                        // R: completing the word closes the window.\n                        window      <= 1'b0;\n                    end else begin\n                        // The next bit starts its two-tick deadline.\n                        bit_ticks <= 8'd2;\n                    end\n                end\n            end\n        end\n    end\n\n    // An accepted frame must finish before its enabled-cycle budget expires.\n    always @(posedge clk)\n        if (window && busy)\n            assert (frame_ticks != 8'd0);\n\n    // Each outstanding bit must finish before its two-half-period budget expires.\n    always @(posedge clk)\n        if (window && busy)\n            assert (bit_ticks != 8'd0);\nendmodule\n",
+   "top_module": "manchester_deadline_encoder"
+  }
+ ]
+}

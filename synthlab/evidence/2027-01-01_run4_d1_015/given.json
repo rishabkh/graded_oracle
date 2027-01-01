@@ -1,0 +1,1101 @@
+{
+ "row": {
+  "id": "2027-01-01_run4_d1_015",
+  "generation": 1,
+  "parent": "2027-01-01_run4_d0_016",
+  "parent2": null,
+  "source_extension_id": "2027-01-01_07h55m39s_t014",
+  "ext_type": "structural",
+  "move": "STORAGE",
+  "added": "Add a four-entry Lite-response FIFO carrying data, response, beat index, address, and the response-prefix maximum. Extra-wrap-bit pointers gate m_rready, m_arvalid, and admission of a subsequent burst.",
+  "content_hash": "a2e7ba4ad70abc2ccf4e9d9b76a3e6d4186baf7c77ebe1944f483be2a4d4d44a",
+  "top_module": "axi_read_burst_downconverter",
+  "clock": "clk",
+  "antecedents": [
+   "scope_armed",
+   "$stable(ordered_finish)"
+  ],
+  "sanity_covers": [
+   "scope_armed && (order_phase == 2'd2) && (q_count == CNT_W'(1))",
+   "scope_armed && !active && finish_toggle"
+  ],
+  "verilog": "module axi_read_burst_downconverter #(\n    parameter integer DATA_W = 128,\n    parameter integer DEPTH = 24,\n    parameter integer ADDR_W = 32,\n    parameter integer ID_W = 4\n) (\n    input  wire                  clk,\n    input  wire                  s_arvalid,\n    output wire                  s_arready,\n    input  wire [ID_W-1:0]       s_arid,\n    input  wire [ADDR_W-1:0]     s_araddr,\n    input  wire [7:0]            s_arlen,\n    output wire                  s_rvalid,\n    input  wire                  s_rready,\n    output wire [ID_W-1:0]       s_rid,\n    output wire [DATA_W-1:0]     s_rdata,\n    output wire [1:0]            s_rresp,\n    output wire                  s_rlast,\n    output wire                  m_arvalid,\n    input  wire                  m_arready,\n    output wire [ADDR_W-1:0]     m_araddr,\n    input  wire                  m_rvalid,\n    output wire                  m_rready,\n    input  wire [DATA_W-1:0]     m_rdata,\n    input  wire [1:0]            m_rresp,\noutput wire [1:0]            burst_worst_resp,\noutput wire                  response_commit_valid,\noutput wire [ADDR_W-1:0]     response_commit_addr,\noutput wire [1:0]            response_commit_worst,\noutput wire                  response_buffer_busy\n);\n    // Read-only, fixed-word-size INCR specialization. Each Lite request\n    // is one beat. Supported burst lengths are 1 through DEPTH.\n    // DEPTH is in 1..256; DATA_W/8 is a power of two.\n    localparam integer PTR_W = (DEPTH > 1) ? $clog2(DEPTH) : 1;\n    localparam integer CNT_W = $clog2(DEPTH + 1);\n    localparam integer SUM_W = CNT_W + 1;\n    localparam integer BYTE_LG = $clog2(DATA_W / 8);\n    localparam [CNT_W-1:0] CAPACITY = CNT_W'(DEPTH);\n    localparam [SUM_W-1:0] CAPACITY_EXT = SUM_W'(DEPTH);\n    localparam [8:0] MAX_BEATS9 = 9'(DEPTH);\n    localparam [PTR_W-1:0] LAST_PTR = PTR_W'(DEPTH - 1);\n    localparam [ADDR_W-1:0] BEAT_BYTES = ADDR_W'(DATA_W / 8);\n    localparam [1:0] IDLE = 2'd0, ARMED = 2'd1, STARTED = 2'd2;\nlocalparam integer RX_DEPTH = 4;\nlocalparam integer RX_AW = $clog2(RX_DEPTH);\nlocalparam integer RX_PW = RX_AW + 1;\nlocalparam [RX_PW-1:0] RX_CAPACITY = RX_PW'(RX_DEPTH);\n\n    reg active, ar_sent;\n    reg [ID_W-1:0] saved_id;\n    reg [ADDR_W-1:0] base_addr, running_addr;\n    reg [CNT_W-1:0] burst_beats, beats_remaining;\n    reg [CNT_W-1:0] returned_beats, delivered_beats, q_count;\n    reg [PTR_W-1:0] rptr, wptr;\n    reg [1:0] worst_resp;\n\n    reg [DATA_W-1:0] data_mem [0:DEPTH-1];\n    reg [1:0] resp_mem [0:DEPTH-1];\n    reg [CNT_W-1:0] beat_index [0:DEPTH-1];\n    reg [DEPTH-1:0] entry_valid;\n\n    // Arm/start/finish chain recognizer. The scope latch is also a\n    // past-valid guard: it cannot be high at the first sampled edge.\n    reg scope_armed;\n    reg [1:0] order_phase;\n    reg ordered_finish, finish_toggle;\n// Return records cross a bank-read stage before the ring write stage.\nreg [CNT_W-1:0] received_beats;\nreg [RX_PW-1:0] rx_rptr, rx_wptr;\nreg [DATA_W-1:0] rx_data_mem [0:RX_DEPTH-1];\nreg [1:0] rx_resp_mem [0:RX_DEPTH-1];\nreg [1:0] rx_worst_mem [0:RX_DEPTH-1];\nreg [CNT_W-1:0] rx_index_mem [0:RX_DEPTH-1];\nreg [ADDR_W-1:0] rx_addr_mem [0:RX_DEPTH-1];\nreg prefetch_valid;\nreg [DATA_W-1:0] prefetch_data;\nreg [1:0] prefetch_resp, prefetch_worst;\nreg [CNT_W-1:0] prefetch_index;\nreg [ADDR_W-1:0] prefetch_addr;\nreg stage_valid;\nreg [DATA_W-1:0] stage_data;\nreg [1:0] stage_resp, stage_worst;\nreg [CNT_W-1:0] stage_index;\nreg [ADDR_W-1:0] stage_addr;\nwire rx_empty, rx_full;\nwire [RX_PW-1:0] rx_used;\nwire [RX_DEPTH-1:0] rx_head_select;\nwire [RX_AW-1:0] rx_distance [0:RX_DEPTH-1];\nwire rx_push, rx_pop, promote_fire, commit_fire;\nwire [1:0] next_worst_resp;\nreg [DATA_W-1:0] rx_head_data;\nreg [1:0] rx_head_resp, rx_head_worst;\nreg [CNT_W-1:0] rx_head_index;\nreg [ADDR_W-1:0] rx_head_addr;\ninteger rx_scan;\ninteger rx_init;\n\n    wire [DEPTH-1:0] head_select;\n    wire [CNT_W-1:0] slot_distance [0:DEPTH-1];\n    wire [SUM_W-1:0] tail_sum;\n    wire [PTR_W-1:0] expected_wptr;\n    assign tail_sum = SUM_W'(rptr) + SUM_W'(q_count);\n    assign expected_wptr = PTR_W'((tail_sum >= CAPACITY_EXT)\n                                ? tail_sum - CAPACITY_EXT : tail_sum);\n\n    genvar g;\n    generate for (g = 0; g < DEPTH; g = g + 1) begin : slots\n        localparam [PTR_W-1:0] SLOT_PTR = PTR_W'(g);\n        localparam [CNT_W-1:0] SLOT_COUNT = CNT_W'(g);\n        assign slot_distance[g] = (SLOT_COUNT >= CNT_W'(rptr))\n            ? SLOT_COUNT - CNT_W'(rptr)\n            : CAPACITY - CNT_W'(rptr) + SLOT_COUNT;\n        // Only the oldest occupied slot can be presented for retirement.\n        assign head_select[g] = entry_valid[g] && (rptr == SLOT_PTR);\n    end endgenerate\ngenvar rg;\ngenerate for (rg = 0; rg < RX_DEPTH; rg = rg + 1) begin : return_slots\n    localparam [RX_AW-1:0] RX_SLOT = RX_AW'(rg);\n    assign rx_distance[rg] = RX_SLOT - rx_rptr[RX_AW-1:0];\n    assign rx_head_select[rg] = !rx_empty\n        && (rx_rptr[RX_AW-1:0] == RX_SLOT);\nend endgenerate\nalways @(*) begin\n    rx_head_data = {DATA_W{1'b0}};\n    rx_head_resp = 2'd0;\n    rx_head_worst = 2'd0;\n    rx_head_index = CNT_W'(0);\n    rx_head_addr = {ADDR_W{1'b0}};\n    for (rx_scan = 0; rx_scan < RX_DEPTH; rx_scan = rx_scan + 1) begin\n        if (rx_head_select[rx_scan]) begin\n            rx_head_data = rx_data_mem[rx_scan];\n            rx_head_resp = rx_resp_mem[rx_scan];\n            rx_head_worst = rx_worst_mem[rx_scan];\n            rx_head_index = rx_index_mem[rx_scan];\n            rx_head_addr = rx_addr_mem[rx_scan];\n        end\n    end\nend\nassign rx_empty = (rx_wptr == rx_rptr);\nassign rx_full = (rx_wptr[RX_AW-1:0] == rx_rptr[RX_AW-1:0])\n                 && (rx_wptr[RX_AW] != rx_rptr[RX_AW]);\nassign rx_used = rx_wptr - rx_rptr;\n\n    assign s_arready = !active && (q_count == CNT_W'(0))\n&& rx_empty && !prefetch_valid && !stage_valid\n&& ({1'b0, s_arlen} < MAX_BEATS9);\n    assign m_arvalid = active && (beats_remaining != CNT_W'(0))\n&& !ar_sent && !rx_full;\n    assign m_araddr = running_addr;\nassign m_rready = active && ar_sent && !rx_full;\n\n    assign s_rvalid = |head_select;\n    assign s_rid = saved_id;\n    assign s_rdata = data_mem[rptr];\n    assign s_rresp = resp_mem[rptr];\n    assign s_rlast = (beat_index[rptr] == burst_beats - CNT_W'(1));\n    assign burst_worst_resp = worst_resp;\nassign response_commit_valid = commit_fire;\nassign response_commit_addr = stage_addr;\nassign response_commit_worst = stage_worst;\nassign response_buffer_busy = !rx_empty || prefetch_valid || stage_valid;\n\n    wire arm_fire = s_arvalid && s_arready;\n    wire lite_ar_fire = m_arvalid && m_arready;\n    wire lite_r_fire = m_rvalid && m_rready;\n    wire retire_fire = s_rvalid && s_rready;\nwire start_fire = lite_ar_fire && (received_beats == CNT_W'(0));\n    wire finish_fire = retire_fire && s_rlast;\nassign next_worst_resp = (m_rresp > worst_resp)\n                         ? m_rresp : worst_resp;\nassign rx_push = lite_r_fire;\nassign commit_fire = active && stage_valid\n                     && (q_count < CAPACITY);\nassign promote_fire = prefetch_valid\n                      && (!stage_valid || commit_fire);\nassign rx_pop = !rx_empty\n                && (!prefetch_valid || promote_fire);\n\n    integer i;\n    initial begin\n        active = 1'b0;\n        ar_sent = 1'b0;\n        saved_id = {ID_W{1'b0}};\n        base_addr = {ADDR_W{1'b0}};\n        running_addr = {ADDR_W{1'b0}};\n        burst_beats = CNT_W'(0);\n        beats_remaining = CNT_W'(0);\n        returned_beats = CNT_W'(0);\n        delivered_beats = CNT_W'(0);\n        q_count = CNT_W'(0);\n        rptr = PTR_W'(0);\n        wptr = PTR_W'(0);\n        worst_resp = 2'd0;\n        entry_valid = {DEPTH{1'b0}};\n        scope_armed = 1'b0;\n        order_phase = IDLE;\n        ordered_finish = 1'b0;\n        finish_toggle = 1'b0;\n        for (i = 0; i < DEPTH; i = i + 1) begin\n            data_mem[i] = {DATA_W{1'b0}};\n            resp_mem[i] = 2'd0;\n            beat_index[i] = CNT_W'(0);\n        end\n    end\ninitial begin\n    received_beats = CNT_W'(0);\n    rx_rptr = RX_PW'(0);\n    rx_wptr = RX_PW'(0);\n    prefetch_valid = 1'b0;\n    prefetch_data = {DATA_W{1'b0}};\n    prefetch_resp = 2'd0;\n    prefetch_worst = 2'd0;\n    prefetch_index = CNT_W'(0);\n    prefetch_addr = {ADDR_W{1'b0}};\n    stage_valid = 1'b0;\n    stage_data = {DATA_W{1'b0}};\n    stage_resp = 2'd0;\n    stage_worst = 2'd0;\n    stage_index = CNT_W'(0);\n    stage_addr = {ADDR_W{1'b0}};\n    for (rx_init = 0; rx_init < RX_DEPTH; rx_init = rx_init + 1) begin\n        rx_data_mem[rx_init] = {DATA_W{1'b0}};\n        rx_resp_mem[rx_init] = 2'd0;\n        rx_worst_mem[rx_init] = 2'd0;\n        rx_index_mem[rx_init] = CNT_W'(0);\n        rx_addr_mem[rx_init] = {ADDR_W{1'b0}};\n    end\nend\nalways @(posedge clk) begin\n    if (arm_fire)\n        received_beats <= CNT_W'(0);\n    if (lite_r_fire)\n        received_beats <= received_beats + CNT_W'(1);\n    if (rx_push) begin\n        rx_data_mem[rx_wptr[RX_AW-1:0]] <= m_rdata;\n        rx_resp_mem[rx_wptr[RX_AW-1:0]] <= m_rresp;\n        rx_worst_mem[rx_wptr[RX_AW-1:0]] <= next_worst_resp;\n        rx_index_mem[rx_wptr[RX_AW-1:0]] <= received_beats;\n        rx_addr_mem[rx_wptr[RX_AW-1:0]] <= running_addr;\n        rx_wptr <= rx_wptr + RX_PW'(1);\n    end\n    if (rx_pop) begin\n        prefetch_data <= rx_head_data;\n        prefetch_resp <= rx_head_resp;\n        prefetch_worst <= rx_head_worst;\n        prefetch_index <= rx_head_index;\n        prefetch_addr <= rx_head_addr;\n        rx_rptr <= rx_rptr + RX_PW'(1);\n    end\n    if (promote_fire) begin\n        stage_data <= prefetch_data;\n        stage_resp <= prefetch_resp;\n        stage_worst <= prefetch_worst;\n        stage_index <= prefetch_index;\n        stage_addr <= prefetch_addr;\n    end\n    case ({rx_pop, promote_fire})\n        2'b10, 2'b11: prefetch_valid <= 1'b1;\n        2'b01: prefetch_valid <= 1'b0;\n        default: begin end\n    endcase\n    case ({promote_fire, commit_fire})\n        2'b10, 2'b11: stage_valid <= 1'b1;\n        2'b01: stage_valid <= 1'b0;\n        default: begin end\n    endcase\nend\n\n// Lite handshakes advance receipt progress; buffered records can\n// continue to the return ring independently of the Lite bus.\n    always @(posedge clk) begin\n        if (arm_fire) begin\n            active <= 1'b1;\n            ar_sent <= 1'b0;\n            saved_id <= s_arid;\n            base_addr <= s_araddr;\n            running_addr <= s_araddr;\n            burst_beats <= CNT_W'({1'b0, s_arlen} + 9'd1);\n            beats_remaining <= CNT_W'({1'b0, s_arlen} + 9'd1);\n            returned_beats <= CNT_W'(0);\n            delivered_beats <= CNT_W'(0);\n            worst_resp <= 2'd0;\n            scope_armed <= 1'b1;\n        end\n\n        if (lite_ar_fire)\n            ar_sent <= 1'b1;\n\n        if (lite_r_fire) begin\n            ar_sent <= 1'b0;\n            beats_remaining <= beats_remaining - CNT_W'(1);\n            running_addr <= running_addr + BEAT_BYTES;\n            if (m_rresp > worst_resp)\n                worst_resp <= m_rresp;\n        end\nif (commit_fire) begin\n    data_mem[wptr] <= stage_data;\n    resp_mem[wptr] <= stage_resp;\n    beat_index[wptr] <= stage_index;\n    entry_valid[wptr] <= 1'b1;\n    wptr <= (wptr == LAST_PTR) ? PTR_W'(0) : wptr + PTR_W'(1);\n    returned_beats <= returned_beats + CNT_W'(1);\nend\n\n        if (retire_fire) begin\n            entry_valid[rptr] <= 1'b0;\n            rptr <= (rptr == LAST_PTR) ? PTR_W'(0) : rptr + PTR_W'(1);\n            delivered_beats <= delivered_beats + CNT_W'(1);\n            if (finish_fire) begin\n                active <= 1'b0;\n                finish_toggle <= !finish_toggle;\n            end\n        end\n\ncase ({commit_fire, retire_fire})\n            2'b10: q_count <= q_count + CNT_W'(1);\n            2'b01: q_count <= q_count - CNT_W'(1);\n            default: begin end\n        endcase\n\n        case (order_phase)\n            IDLE: if (arm_fire) order_phase <= ARMED;\n            ARMED: if (start_fire) order_phase <= STARTED;\n            STARTED: if (finish_fire) begin\n                order_phase <= IDLE;\n                ordered_finish <= !ordered_finish;\n            end\n            default: begin end\n        endcase\n    end\nalways @(posedge clk)\n    if (response_commit_valid)\n        assert ((stage_index == returned_beats)\n                && (stage_addr == (base_addr\n                    + (ADDR_W'(returned_beats) << BYTE_LG)))\n                && (stage_resp <= stage_worst)\n                && (stage_worst <= worst_resp));\n\n    // After the first accepted burst, an observed finish must have been\n    // recognized by the arm-then-start-then-finish chain machine.\n    always @(posedge clk)\n        if (scope_armed && $stable(ordered_finish))\n            assert ($stable(finish_toggle));\nendmodule\n",
+  "property": [
+   "(stage_index == returned_beats)\n                && (stage_addr == (base_addr\n                    + (ADDR_W'(returned_beats) << BYTE_LG)))\n                && (stage_resp <= stage_worst)\n                && (stage_worst <= worst_resp)",
+   "$stable(finish_toggle)"
+  ],
+  "invariants": [
+   "burst_beats <= CAPACITY",
+   "beats_remaining <= CAPACITY",
+   "returned_beats <= burst_beats",
+   "delivered_beats <= returned_beats",
+   "q_count <= CAPACITY",
+   "({1'b0, beats_remaining} + {1'b0, received_beats}) == {1'b0, burst_beats}",
+   "({1'b0, q_count} + {1'b0, delivered_beats}) == {1'b0, returned_beats}",
+   "active == (delivered_beats < burst_beats)",
+   "!active || scope_armed",
+   "!ar_sent || (active && (beats_remaining != CNT_W'(0)) && (q_count < CAPACITY))",
+   "running_addr == (base_addr + (ADDR_W'(received_beats) << BYTE_LG))",
+   "rptr <= LAST_PTR",
+   "wptr <= LAST_PTR",
+   "wptr == expected_wptr",
+   "order_phase <= 2'd2",
+   "(order_phase == 2'd0) == !active",
+   "(order_phase == 2'd1) == (active && (received_beats == CNT_W'(0)) && !ar_sent)",
+   "(order_phase == 2'd2) == (active && ((received_beats != CNT_W'(0)) || ar_sent))",
+   "ordered_finish == finish_toggle",
+   "(q_count == CNT_W'(0)) == (head_select == {DEPTH{1'b0}})",
+   "!s_rvalid || (entry_valid[rptr] && (beat_index[rptr] == delivered_beats))",
+   "(CNT_W'(head_select[0]) + CNT_W'(head_select[1]) + CNT_W'(head_select[2]) + CNT_W'(head_select[3]) + CNT_W'(head_select[4]) + CNT_W'(head_select[5]) + CNT_W'(head_select[6]) + CNT_W'(head_select[7]) + CNT_W'(head_select[8]) + CNT_W'(head_select[9]) + CNT_W'(head_select[10]) + CNT_W'(head_select[11]) + CNT_W'(head_select[12]) + CNT_W'(head_select[13]) + CNT_W'(head_select[14]) + CNT_W'(head_select[15]) + CNT_W'(head_select[16]) + CNT_W'(head_select[17]) + CNT_W'(head_select[18]) + CNT_W'(head_select[19]) + CNT_W'(head_select[20]) + CNT_W'(head_select[21]) + CNT_W'(head_select[22]) + CNT_W'(head_select[23])) <= CNT_W'(1)",
+   "q_count == (CNT_W'(entry_valid[0]) + CNT_W'(entry_valid[1]) + CNT_W'(entry_valid[2]) + CNT_W'(entry_valid[3]) + CNT_W'(entry_valid[4]) + CNT_W'(entry_valid[5]) + CNT_W'(entry_valid[6]) + CNT_W'(entry_valid[7]) + CNT_W'(entry_valid[8]) + CNT_W'(entry_valid[9]) + CNT_W'(entry_valid[10]) + CNT_W'(entry_valid[11]) + CNT_W'(entry_valid[12]) + CNT_W'(entry_valid[13]) + CNT_W'(entry_valid[14]) + CNT_W'(entry_valid[15]) + CNT_W'(entry_valid[16]) + CNT_W'(entry_valid[17]) + CNT_W'(entry_valid[18]) + CNT_W'(entry_valid[19]) + CNT_W'(entry_valid[20]) + CNT_W'(entry_valid[21]) + CNT_W'(entry_valid[22]) + CNT_W'(entry_valid[23]))",
+   "(beat_index[0] < CAPACITY) && (entry_valid[0] == (slot_distance[0] < q_count)) && (!entry_valid[0] || (beat_index[0] == delivered_beats + slot_distance[0]))",
+   "(beat_index[1] < CAPACITY) && (entry_valid[1] == (slot_distance[1] < q_count)) && (!entry_valid[1] || (beat_index[1] == delivered_beats + slot_distance[1]))",
+   "(beat_index[2] < CAPACITY) && (entry_valid[2] == (slot_distance[2] < q_count)) && (!entry_valid[2] || (beat_index[2] == delivered_beats + slot_distance[2]))",
+   "(beat_index[3] < CAPACITY) && (entry_valid[3] == (slot_distance[3] < q_count)) && (!entry_valid[3] || (beat_index[3] == delivered_beats + slot_distance[3]))",
+   "(beat_index[4] < CAPACITY) && (entry_valid[4] == (slot_distance[4] < q_count)) && (!entry_valid[4] || (beat_index[4] == delivered_beats + slot_distance[4]))",
+   "(beat_index[5] < CAPACITY) && (entry_valid[5] == (slot_distance[5] < q_count)) && (!entry_valid[5] || (beat_index[5] == delivered_beats + slot_distance[5]))",
+   "(beat_index[6] < CAPACITY) && (entry_valid[6] == (slot_distance[6] < q_count)) && (!entry_valid[6] || (beat_index[6] == delivered_beats + slot_distance[6]))",
+   "(beat_index[7] < CAPACITY) && (entry_valid[7] == (slot_distance[7] < q_count)) && (!entry_valid[7] || (beat_index[7] == delivered_beats + slot_distance[7]))",
+   "(beat_index[8] < CAPACITY) && (entry_valid[8] == (slot_distance[8] < q_count)) && (!entry_valid[8] || (beat_index[8] == delivered_beats + slot_distance[8]))",
+   "(beat_index[9] < CAPACITY) && (entry_valid[9] == (slot_distance[9] < q_count)) && (!entry_valid[9] || (beat_index[9] == delivered_beats + slot_distance[9]))",
+   "(beat_index[10] < CAPACITY) && (entry_valid[10] == (slot_distance[10] < q_count)) && (!entry_valid[10] || (beat_index[10] == delivered_beats + slot_distance[10]))",
+   "(beat_index[11] < CAPACITY) && (entry_valid[11] == (slot_distance[11] < q_count)) && (!entry_valid[11] || (beat_index[11] == delivered_beats + slot_distance[11]))",
+   "(beat_index[12] < CAPACITY) && (entry_valid[12] == (slot_distance[12] < q_count)) && (!entry_valid[12] || (beat_index[12] == delivered_beats + slot_distance[12]))",
+   "(beat_index[13] < CAPACITY) && (entry_valid[13] == (slot_distance[13] < q_count)) && (!entry_valid[13] || (beat_index[13] == delivered_beats + slot_distance[13]))",
+   "(beat_index[14] < CAPACITY) && (entry_valid[14] == (slot_distance[14] < q_count)) && (!entry_valid[14] || (beat_index[14] == delivered_beats + slot_distance[14]))",
+   "(beat_index[15] < CAPACITY) && (entry_valid[15] == (slot_distance[15] < q_count)) && (!entry_valid[15] || (beat_index[15] == delivered_beats + slot_distance[15]))",
+   "(beat_index[16] < CAPACITY) && (entry_valid[16] == (slot_distance[16] < q_count)) && (!entry_valid[16] || (beat_index[16] == delivered_beats + slot_distance[16]))",
+   "(beat_index[17] < CAPACITY) && (entry_valid[17] == (slot_distance[17] < q_count)) && (!entry_valid[17] || (beat_index[17] == delivered_beats + slot_distance[17]))",
+   "(beat_index[18] < CAPACITY) && (entry_valid[18] == (slot_distance[18] < q_count)) && (!entry_valid[18] || (beat_index[18] == delivered_beats + slot_distance[18]))",
+   "(beat_index[19] < CAPACITY) && (entry_valid[19] == (slot_distance[19] < q_count)) && (!entry_valid[19] || (beat_index[19] == delivered_beats + slot_distance[19]))",
+   "(beat_index[20] < CAPACITY) && (entry_valid[20] == (slot_distance[20] < q_count)) && (!entry_valid[20] || (beat_index[20] == delivered_beats + slot_distance[20]))",
+   "(beat_index[21] < CAPACITY) && (entry_valid[21] == (slot_distance[21] < q_count)) && (!entry_valid[21] || (beat_index[21] == delivered_beats + slot_distance[21]))",
+   "(beat_index[22] < CAPACITY) && (entry_valid[22] == (slot_distance[22] < q_count)) && (!entry_valid[22] || (beat_index[22] == delivered_beats + slot_distance[22]))",
+   "(beat_index[23] < CAPACITY) && (entry_valid[23] == (slot_distance[23] < q_count)) && (!entry_valid[23] || (beat_index[23] == delivered_beats + slot_distance[23]))",
+   "received_beats <= burst_beats",
+   "rx_used <= RX_CAPACITY",
+   "(SUM_W'(returned_beats) + SUM_W'(rx_used) + SUM_W'(prefetch_valid) + SUM_W'(stage_valid)) == SUM_W'(received_beats)",
+   "stage_index < CAPACITY",
+   "prefetch_index < CAPACITY",
+   "!stage_valid || (stage_index == returned_beats)",
+   "!prefetch_valid || (prefetch_index == returned_beats + CNT_W'(stage_valid))",
+   "!stage_valid || (stage_addr == (base_addr + (ADDR_W'(stage_index) << BYTE_LG)))",
+   "!prefetch_valid || (prefetch_addr == (base_addr + (ADDR_W'(prefetch_index) << BYTE_LG)))",
+   "!stage_valid || ((stage_resp <= stage_worst) && (stage_worst <= worst_resp))",
+   "!prefetch_valid || ((prefetch_resp <= prefetch_worst) && (prefetch_worst <= worst_resp))",
+   "rx_index_mem[0] < CAPACITY",
+   "rx_index_mem[1] < CAPACITY",
+   "rx_index_mem[2] < CAPACITY",
+   "rx_index_mem[3] < CAPACITY",
+   "!(rx_distance[0] < rx_used) || (rx_index_mem[0] == returned_beats + CNT_W'(stage_valid) + CNT_W'(prefetch_valid) + CNT_W'(rx_distance[0]))",
+   "!(rx_distance[1] < rx_used) || (rx_index_mem[1] == returned_beats + CNT_W'(stage_valid) + CNT_W'(prefetch_valid) + CNT_W'(rx_distance[1]))",
+   "!(rx_distance[2] < rx_used) || (rx_index_mem[2] == returned_beats + CNT_W'(stage_valid) + CNT_W'(prefetch_valid) + CNT_W'(rx_distance[2]))",
+   "!(rx_distance[3] < rx_used) || (rx_index_mem[3] == returned_beats + CNT_W'(stage_valid) + CNT_W'(prefetch_valid) + CNT_W'(rx_distance[3]))",
+   "!(rx_distance[0] < rx_used) || (rx_addr_mem[0] == (base_addr + (ADDR_W'(rx_index_mem[0]) << BYTE_LG)))",
+   "!(rx_distance[1] < rx_used) || (rx_addr_mem[1] == (base_addr + (ADDR_W'(rx_index_mem[1]) << BYTE_LG)))",
+   "!(rx_distance[2] < rx_used) || (rx_addr_mem[2] == (base_addr + (ADDR_W'(rx_index_mem[2]) << BYTE_LG)))",
+   "!(rx_distance[3] < rx_used) || (rx_addr_mem[3] == (base_addr + (ADDR_W'(rx_index_mem[3]) << BYTE_LG)))",
+   "!(rx_distance[0] < rx_used) || ((rx_resp_mem[0] <= rx_worst_mem[0]) && (rx_worst_mem[0] <= worst_resp))",
+   "!(rx_distance[1] < rx_used) || ((rx_resp_mem[1] <= rx_worst_mem[1]) && (rx_worst_mem[1] <= worst_resp))",
+   "!(rx_distance[2] < rx_used) || ((rx_resp_mem[2] <= rx_worst_mem[2]) && (rx_worst_mem[2] <= worst_resp))",
+   "!(rx_distance[3] < rx_used) || ((rx_resp_mem[3] <= rx_worst_mem[3]) && (rx_worst_mem[3] <= worst_resp))"
+  ],
+  "metrics": {
+   "state_bits": 4400,
+   "coi_ratio": 0.223,
+   "pdr_wall_s": 121.77989173700007,
+   "engine_alone": "timed_out",
+   "without_main_s": 75.27198193899949,
+   "clause_count": 74,
+   "invariant_templates": [
+    "id <= id",
+    "id <= id",
+    "id <= id",
+    "id <= id",
+    "id <= id",
+    "( id + id ) == id",
+    "( id + id ) == id",
+    "id == ( id < id )",
+    "! id || id",
+    "! id || ( id && ( id != id ' ( N ) ) && ( id < id ) )",
+    "id == ( id + ( id ' ( id ) << id ) )",
+    "id <= id",
+    "id <= id",
+    "id == id",
+    "id <= N",
+    "( id == N ) == ! id",
+    "( id == N ) == ( id && ( id == id ' ( N ) ) && ! id )",
+    "( id == N ) == ( id && ( ( id != id ' ( N ) ) || id ) )",
+    "id == id",
+    "( id == id ' ( N ) ) == ( id == { id { N } } )",
+    "! id || ( id [ id ] && ( id [ id ] == id ) )",
+    "( id ' ( id [ N ] ) + id ' ( id [ N ] ) + id ' ( id [ N ] ) + id ' ( id [ N ] ) + id ' ( id [ N ] ) + id ' ( id [ N ] ) + id ' ( id [ N ] ) + id ' ( id [ N ] ) + id ' ( id [ N ] ) + id ' ( id [ N ] ) + id ' ( id [ N ] ) + id ' ( id [ N ] ) + id ' ( id [ N ] ) + id ' ( id [ N ] ) + id ' ( id [ N ] ) + id ' ( id [ N ] ) + id ' ( id [ N ] ) + id ' ( id [ N ] ) + id ' ( id [ N ] ) + id ' ( id [ N ] ) + id ' ( id [ N ] ) + id ' ( id [ N ] ) + id ' ( id [ N ] ) + id ' ( id [ N ] ) ) <= id ' ( N )",
+    "id == ( id ' ( id [ N ] ) + id ' ( id [ N ] ) + id ' ( id [ N ] ) + id ' ( id [ N ] ) + id ' ( id [ N ] ) + id ' ( id [ N ] ) + id ' ( id [ N ] ) + id ' ( id [ N ] ) + id ' ( id [ N ] ) + id ' ( id [ N ] ) + id ' ( id [ N ] ) + id ' ( id [ N ] ) + id ' ( id [ N ] ) + id ' ( id [ N ] ) + id ' ( id [ N ] ) + id ' ( id [ N ] ) + id ' ( id [ N ] ) + id ' ( id [ N ] ) + id ' ( id [ N ] ) + id ' ( id [ N ] ) + id ' ( id [ N ] ) + id ' ( id [ N ] ) + id ' ( id [ N ] ) + id ' ( id [ N ] ) )",
+    "( id [ N ] < id ) && ( id [ N ] == ( id [ N ] < id ) ) && ( ! id [ N ] || ( id [ N ] == id + id [ N ] ) )",
+    "( id [ N ] < id ) && ( id [ N ] == ( id [ N ] < id ) ) && ( ! id [ N ] || ( id [ N ] == id + id [ N ] ) )",
+    "( id [ N ] < id ) && ( id [ N ] == ( id [ N ] < id ) ) && ( ! id [ N ] || ( id [ N ] == id + id [ N ] ) )",
+    "( id [ N ] < id ) && ( id [ N ] == ( id [ N ] < id ) ) && ( ! id [ N ] || ( id [ N ] == id + id [ N ] ) )",
+    "( id [ N ] < id ) && ( id [ N ] == ( id [ N ] < id ) ) && ( ! id [ N ] || ( id [ N ] == id + id [ N ] ) )",
+    "( id [ N ] < id ) && ( id [ N ] == ( id [ N ] < id ) ) && ( ! id [ N ] || ( id [ N ] == id + id [ N ] ) )",
+    "( id [ N ] < id ) && ( id [ N ] == ( id [ N ] < id ) ) && ( ! id [ N ] || ( id [ N ] == id + id [ N ] ) )",
+    "( id [ N ] < id ) && ( id [ N ] == ( id [ N ] < id ) ) && ( ! id [ N ] || ( id [ N ] == id + id [ N ] ) )",
+    "( id [ N ] < id ) && ( id [ N ] == ( id [ N ] < id ) ) && ( ! id [ N ] || ( id [ N ] == id + id [ N ] ) )",
+    "( id [ N ] < id ) && ( id [ N ] == ( id [ N ] < id ) ) && ( ! id [ N ] || ( id [ N ] == id + id [ N ] ) )",
+    "( id [ N ] < id ) && ( id [ N ] == ( id [ N ] < id ) ) && ( ! id [ N ] || ( id [ N ] == id + id [ N ] ) )",
+    "( id [ N ] < id ) && ( id [ N ] == ( id [ N ] < id ) ) && ( ! id [ N ] || ( id [ N ] == id + id [ N ] ) )",
+    "( id [ N ] < id ) && ( id [ N ] == ( id [ N ] < id ) ) && ( ! id [ N ] || ( id [ N ] == id + id [ N ] ) )",
+    "( id [ N ] < id ) && ( id [ N ] == ( id [ N ] < id ) ) && ( ! id [ N ] || ( id [ N ] == id + id [ N ] ) )",
+    "( id [ N ] < id ) && ( id [ N ] == ( id [ N ] < id ) ) && ( ! id [ N ] || ( id [ N ] == id + id [ N ] ) )",
+    "( id [ N ] < id ) && ( id [ N ] == ( id [ N ] < id ) ) && ( ! id [ N ] || ( id [ N ] == id + id [ N ] ) )",
+    "( id [ N ] < id ) && ( id [ N ] == ( id [ N ] < id ) ) && ( ! id [ N ] || ( id [ N ] == id + id [ N ] ) )",
+    "( id [ N ] < id ) && ( id [ N ] == ( id [ N ] < id ) ) && ( ! id [ N ] || ( id [ N ] == id + id [ N ] ) )",
+    "( id [ N ] < id ) && ( id [ N ] == ( id [ N ] < id ) ) && ( ! id [ N ] || ( id [ N ] == id + id [ N ] ) )",
+    "( id [ N ] < id ) && ( id [ N ] == ( id [ N ] < id ) ) && ( ! id [ N ] || ( id [ N ] == id + id [ N ] ) )",
+    "( id [ N ] < id ) && ( id [ N ] == ( id [ N ] < id ) ) && ( ! id [ N ] || ( id [ N ] == id + id [ N ] ) )",
+    "( id [ N ] < id ) && ( id [ N ] == ( id [ N ] < id ) ) && ( ! id [ N ] || ( id [ N ] == id + id [ N ] ) )",
+    "( id [ N ] < id ) && ( id [ N ] == ( id [ N ] < id ) ) && ( ! id [ N ] || ( id [ N ] == id + id [ N ] ) )",
+    "( id [ N ] < id ) && ( id [ N ] == ( id [ N ] < id ) ) && ( ! id [ N ] || ( id [ N ] == id + id [ N ] ) )",
+    "id <= id",
+    "id <= id",
+    "( id ' ( id ) + id ' ( id ) + id ' ( id ) + id ' ( id ) ) == id ' ( id )",
+    "id < id",
+    "id < id",
+    "! id || ( id == id )",
+    "! id || ( id == id + id ' ( id ) )",
+    "! id || ( id == ( id + ( id ' ( id ) << id ) ) )",
+    "! id || ( id == ( id + ( id ' ( id ) << id ) ) )",
+    "! id || ( ( id <= id ) && ( id <= id ) )",
+    "! id || ( ( id <= id ) && ( id <= id ) )",
+    "id [ N ] < id",
+    "id [ N ] < id",
+    "id [ N ] < id",
+    "id [ N ] < id",
+    "! ( id [ N ] < id ) || ( id [ N ] == id + id ' ( id ) + id ' ( id ) + id ' ( id [ N ] ) )",
+    "! ( id [ N ] < id ) || ( id [ N ] == id + id ' ( id ) + id ' ( id ) + id ' ( id [ N ] ) )",
+    "! ( id [ N ] < id ) || ( id [ N ] == id + id ' ( id ) + id ' ( id ) + id ' ( id [ N ] ) )",
+    "! ( id [ N ] < id ) || ( id [ N ] == id + id ' ( id ) + id ' ( id ) + id ' ( id [ N ] ) )",
+    "! ( id [ N ] < id ) || ( id [ N ] == ( id + ( id ' ( id [ N ] ) << id ) ) )",
+    "! ( id [ N ] < id ) || ( id [ N ] == ( id + ( id ' ( id [ N ] ) << id ) ) )",
+    "! ( id [ N ] < id ) || ( id [ N ] == ( id + ( id ' ( id [ N ] ) << id ) ) )",
+    "! ( id [ N ] < id ) || ( id [ N ] == ( id + ( id ' ( id [ N ] ) << id ) ) )",
+    "! ( id [ N ] < id ) || ( ( id [ N ] <= id [ N ] ) && ( id [ N ] <= id ) )",
+    "! ( id [ N ] < id ) || ( ( id [ N ] <= id [ N ] ) && ( id [ N ] <= id ) )",
+    "! ( id [ N ] < id ) || ( ( id [ N ] <= id [ N ] ) && ( id [ N ] <= id ) )",
+    "! ( id [ N ] < id ) || ( ( id [ N ] <= id [ N ] ) && ( id [ N ] <= id ) )"
+   ]
+  },
+  "invariants_compact": [
+   "burst_beats <= CAPACITY",
+   "beats_remaining <= CAPACITY",
+   "returned_beats <= burst_beats",
+   "delivered_beats <= returned_beats",
+   "q_count <= CAPACITY",
+   "({1'b0, beats_remaining} + {1'b0, received_beats}) == {1'b0, burst_beats}",
+   "({1'b0, q_count} + {1'b0, delivered_beats}) == {1'b0, returned_beats}",
+   "active == (delivered_beats < burst_beats)",
+   "!active || scope_armed",
+   "!ar_sent || (active && (beats_remaining != CNT_W'(0)) && (q_count < CAPACITY))",
+   "running_addr == (base_addr + (ADDR_W'(received_beats) << BYTE_LG))",
+   "rptr <= LAST_PTR",
+   "wptr <= LAST_PTR",
+   "wptr == expected_wptr",
+   "order_phase <= 2'd2",
+   "(order_phase == 2'd0) == !active",
+   "(order_phase == 2'd1) == (active && (received_beats == CNT_W'(0)) && !ar_sent)",
+   "(order_phase == 2'd2) == (active && ((received_beats != CNT_W'(0)) || ar_sent))",
+   "ordered_finish == finish_toggle",
+   "(q_count == CNT_W'(0)) == (head_select == {DEPTH{1'b0}})",
+   "!s_rvalid || (entry_valid[rptr] && (beat_index[rptr] == delivered_beats))",
+   "(CNT_W'(head_select[0]) + CNT_W'(head_select[1]) + CNT_W'(head_select[2]) + CNT_W'(head_select[3]) + CNT_W'(head_select[4]) + CNT_W'(head_select[5]) + CNT_W'(head_select[6]) + CNT_W'(head_select[7]) + CNT_W'(head_select[8]) + CNT_W'(head_select[9]) + CNT_W'(head_select[10]) + CNT_W'(head_select[11]) + CNT_W'(head_select[12]) + CNT_W'(head_select[13]) + CNT_W'(head_select[14]) + CNT_W'(head_select[15]) + CNT_W'(head_select[16]) + CNT_W'(head_select[17]) + CNT_W'(head_select[18]) + CNT_W'(head_select[19]) + CNT_W'(head_select[20]) + CNT_W'(head_select[21]) + CNT_W'(head_select[22]) + CNT_W'(head_select[23])) <= CNT_W'(1)",
+   "q_count == (CNT_W'(entry_valid[0]) + CNT_W'(entry_valid[1]) + CNT_W'(entry_valid[2]) + CNT_W'(entry_valid[3]) + CNT_W'(entry_valid[4]) + CNT_W'(entry_valid[5]) + CNT_W'(entry_valid[6]) + CNT_W'(entry_valid[7]) + CNT_W'(entry_valid[8]) + CNT_W'(entry_valid[9]) + CNT_W'(entry_valid[10]) + CNT_W'(entry_valid[11]) + CNT_W'(entry_valid[12]) + CNT_W'(entry_valid[13]) + CNT_W'(entry_valid[14]) + CNT_W'(entry_valid[15]) + CNT_W'(entry_valid[16]) + CNT_W'(entry_valid[17]) + CNT_W'(entry_valid[18]) + CNT_W'(entry_valid[19]) + CNT_W'(entry_valid[20]) + CNT_W'(entry_valid[21]) + CNT_W'(entry_valid[22]) + CNT_W'(entry_valid[23]))",
+   "(beat_index[0] < CAPACITY) && (entry_valid[0] == (slot_distance[0] < q_count)) && (!entry_valid[0] || (beat_index[0] == delivered_beats + slot_distance[0]))",
+   "(beat_index[1] < CAPACITY) && (entry_valid[1] == (slot_distance[1] < q_count)) && (!entry_valid[1] || (beat_index[1] == delivered_beats + slot_distance[1]))",
+   "(beat_index[2] < CAPACITY) && (entry_valid[2] == (slot_distance[2] < q_count)) && (!entry_valid[2] || (beat_index[2] == delivered_beats + slot_distance[2]))",
+   "(beat_index[3] < CAPACITY) && (entry_valid[3] == (slot_distance[3] < q_count)) && (!entry_valid[3] || (beat_index[3] == delivered_beats + slot_distance[3]))",
+   "(beat_index[4] < CAPACITY) && (entry_valid[4] == (slot_distance[4] < q_count)) && (!entry_valid[4] || (beat_index[4] == delivered_beats + slot_distance[4]))",
+   "(beat_index[5] < CAPACITY) && (entry_valid[5] == (slot_distance[5] < q_count)) && (!entry_valid[5] || (beat_index[5] == delivered_beats + slot_distance[5]))",
+   "(beat_index[6] < CAPACITY) && (entry_valid[6] == (slot_distance[6] < q_count)) && (!entry_valid[6] || (beat_index[6] == delivered_beats + slot_distance[6]))",
+   "(beat_index[7] < CAPACITY) && (entry_valid[7] == (slot_distance[7] < q_count)) && (!entry_valid[7] || (beat_index[7] == delivered_beats + slot_distance[7]))",
+   "(beat_index[8] < CAPACITY) && (entry_valid[8] == (slot_distance[8] < q_count)) && (!entry_valid[8] || (beat_index[8] == delivered_beats + slot_distance[8]))",
+   "(beat_index[9] < CAPACITY) && (entry_valid[9] == (slot_distance[9] < q_count)) && (!entry_valid[9] || (beat_index[9] == delivered_beats + slot_distance[9]))",
+   "(beat_index[10] < CAPACITY) && (entry_valid[10] == (slot_distance[10] < q_count)) && (!entry_valid[10] || (beat_index[10] == delivered_beats + slot_distance[10]))",
+   "(beat_index[11] < CAPACITY) && (entry_valid[11] == (slot_distance[11] < q_count)) && (!entry_valid[11] || (beat_index[11] == delivered_beats + slot_distance[11]))",
+   "(beat_index[12] < CAPACITY) && (entry_valid[12] == (slot_distance[12] < q_count)) && (!entry_valid[12] || (beat_index[12] == delivered_beats + slot_distance[12]))",
+   "(beat_index[13] < CAPACITY) && (entry_valid[13] == (slot_distance[13] < q_count)) && (!entry_valid[13] || (beat_index[13] == delivered_beats + slot_distance[13]))",
+   "(beat_index[14] < CAPACITY) && (entry_valid[14] == (slot_distance[14] < q_count)) && (!entry_valid[14] || (beat_index[14] == delivered_beats + slot_distance[14]))",
+   "(beat_index[15] < CAPACITY) && (entry_valid[15] == (slot_distance[15] < q_count)) && (!entry_valid[15] || (beat_index[15] == delivered_beats + slot_distance[15]))",
+   "(beat_index[16] < CAPACITY) && (entry_valid[16] == (slot_distance[16] < q_count)) && (!entry_valid[16] || (beat_index[16] == delivered_beats + slot_distance[16]))",
+   "(beat_index[17] < CAPACITY) && (entry_valid[17] == (slot_distance[17] < q_count)) && (!entry_valid[17] || (beat_index[17] == delivered_beats + slot_distance[17]))",
+   "(beat_index[18] < CAPACITY) && (entry_valid[18] == (slot_distance[18] < q_count)) && (!entry_valid[18] || (beat_index[18] == delivered_beats + slot_distance[18]))",
+   "(beat_index[19] < CAPACITY) && (entry_valid[19] == (slot_distance[19] < q_count)) && (!entry_valid[19] || (beat_index[19] == delivered_beats + slot_distance[19]))",
+   "(beat_index[20] < CAPACITY) && (entry_valid[20] == (slot_distance[20] < q_count)) && (!entry_valid[20] || (beat_index[20] == delivered_beats + slot_distance[20]))",
+   "(beat_index[21] < CAPACITY) && (entry_valid[21] == (slot_distance[21] < q_count)) && (!entry_valid[21] || (beat_index[21] == delivered_beats + slot_distance[21]))",
+   "(beat_index[22] < CAPACITY) && (entry_valid[22] == (slot_distance[22] < q_count)) && (!entry_valid[22] || (beat_index[22] == delivered_beats + slot_distance[22]))",
+   "(beat_index[23] < CAPACITY) && (entry_valid[23] == (slot_distance[23] < q_count)) && (!entry_valid[23] || (beat_index[23] == delivered_beats + slot_distance[23]))",
+   "received_beats <= burst_beats",
+   "rx_used <= RX_CAPACITY",
+   "(SUM_W'(returned_beats) + SUM_W'(rx_used) + SUM_W'(prefetch_valid) + SUM_W'(stage_valid)) == SUM_W'(received_beats)",
+   "stage_index < CAPACITY",
+   "prefetch_index < CAPACITY",
+   "!stage_valid || (stage_index == returned_beats)",
+   "!prefetch_valid || (prefetch_index == returned_beats + CNT_W'(stage_valid))",
+   "!stage_valid || (stage_addr == (base_addr + (ADDR_W'(stage_index) << BYTE_LG)))",
+   "!prefetch_valid || (prefetch_addr == (base_addr + (ADDR_W'(prefetch_index) << BYTE_LG)))",
+   "!stage_valid || ((stage_resp <= stage_worst) && (stage_worst <= worst_resp))",
+   "!prefetch_valid || ((prefetch_resp <= prefetch_worst) && (prefetch_worst <= worst_resp))",
+   "forall k in 0..3: rx_index_mem[k] < CAPACITY",
+   "forall k in 0..3: !(rx_distance[k] < rx_used) || (rx_index_mem[k] == returned_beats + CNT_W'(stage_valid) + CNT_W'(prefetch_valid) + CNT_W'(rx_distance[k]))",
+   "forall k in 0..3: !(rx_distance[k] < rx_used) || (rx_addr_mem[k] == (base_addr + (ADDR_W'(rx_index_mem[k]) << BYTE_LG)))",
+   "forall k in 0..3: !(rx_distance[k] < rx_used) || ((rx_resp_mem[k] <= rx_worst_mem[k]) && (rx_worst_mem[k] <= worst_resp))"
+  ]
+ },
+ "record": {
+  "extension_id": "2027-01-01_07h55m39s_t014",
+  "ext_type": "structural",
+  "move": "STORAGE",
+  "k": 1,
+  "parent_id": "2027-01-01_run4_d0_016",
+  "parent2_id": null,
+  "batch_task": 14,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "42afabd74e0c",
+  "usage": {
+   "input": 9152,
+   "output": 23755
+  },
+  "new_state": "Add a four-entry Lite-response FIFO carrying data, response, beat index, address, and the response-prefix maximum. Extra-wrap-bit pointers gate m_rready, m_arvalid, and admission of a subsequent burst. A prefetch register and a commit register decouple the FIFO read mux from the existing return-ring write port; commit_fire writes data_mem, resp_mem, and beat_index and advances wptr, returned_beats, and q_count. received_beats tracks Lite receipts separately and drives the address/phase relationships. Prefix records read the existing worst_resp, and address records read running_addr. Commit address and prefix outputs provide a per-record trace. One new assertion checks each committing record's sequence index, address, and response-prefix bounds.",
+  "coupling": "The received-beat count equals committed beats plus every response held in the FIFO and its two pipeline stages, whose records retain the corresponding beat index, address, and response prefix.",
+  "induction_gap": "At the default parameters, take active=1, scope_armed=1, burst_beats=24, beats_remaining=0, returned_beats=received_beats=24, delivered_beats=0, q_count=24, rptr=wptr=0, all entry_valid bits set, and beat_index[k]=k. Set base_addr=0, running_addr=384, ar_sent=0, order_phase=STARTED, and both finish toggles to zero. Let the new FIFO be empty with both pointers zero, prefetch_valid=0, but stage_valid=1 with stage_index=0, stage_addr=0, and stage_resp=stage_worst=worst_resp=0. All parent clauses hold. With incoming valids, m_arready, and s_rready low, this state remains unchanged indefinitely and both assertions hold. Raise s_rready for one retirement: q_count becomes 23 while returned_beats remains 24. During the following cycle response_commit_valid is high, so the new assertion fails at the next sampled edge because stage_index is 0 rather than 24. This spurious extra stage record is unreachable but survives an arbitrarily long induction prefix.",
+  "why_parent_insufficient": "Every parent clause constrains the original return ring, burst counters, address progress, or chain recognizer. None constrains the new FIFO or pipeline occupancy and record contents. In particular, the parent's returned/delivered/q_count equation accounts only for committed records, so all parent clauses permit an extra valid commit-stage record after all 24 responses have already committed. The new conservation and record-order facts exclude that state.",
+  "patch": "@@ input  wire [1:0]            m_rresp, @@\n- output wire [1:0]            burst_worst_resp\n+ output wire [1:0]            burst_worst_resp,\n+ output wire                  response_commit_valid,\n+ output wire [ADDR_W-1:0]     response_commit_addr,\n+ output wire [1:0]            response_commit_worst,\n+ output wire                  response_buffer_busy\n@@ localparam [1:0] IDLE = 2'd0, ARMED = 2'd1, STARTED = 2'd2; @@\n+ localparam integer RX_DEPTH = 4;\n+ localparam integer RX_AW = $clog2(RX_DEPTH);\n+ localparam integer RX_PW = RX_AW + 1;\n+ localparam [RX_PW-1:0] RX_CAPACITY = RX_PW'(RX_DEPTH);\n@@ reg ordered_finish, finish_toggle; @@\n+ // Return records cross a bank-read stage before the ring write stage.\n+ reg [CNT_W-1:0] received_beats;\n+ reg [RX_PW-1:0] rx_rptr, rx_wptr;\n+ reg [DATA_W-1:0] rx_data_mem [0:RX_DEPTH-1];\n+ reg [1:0] rx_resp_mem [0:RX_DEPTH-1];\n+ reg [1:0] rx_worst_mem [0:RX_DEPTH-1];\n+ reg [CNT_W-1:0] rx_index_mem [0:RX_DEPTH-1];\n+ reg [ADDR_W-1:0] rx_addr_mem [0:RX_DEPTH-1];\n+ reg prefetch_valid;\n+ reg [DATA_W-1:0] prefetch_data;\n+ reg [1:0] prefetch_resp, prefetch_worst;\n+ reg [CNT_W-1:0] prefetch_index;\n+ reg [ADDR_W-1:0] prefetch_addr;\n+ reg stage_valid;\n+ reg [DATA_W-1:0] stage_data;\n+ reg [1:0] stage_resp, stage_worst;\n+ reg [CNT_W-1:0] stage_index;\n+ reg [ADDR_W-1:0] stage_addr;\n+ wire rx_empty, rx_full;\n+ wire [RX_PW-1:0] rx_used;\n+ wire [RX_DEPTH-1:0] rx_head_select;\n+ wire [RX_AW-1:0] rx_distance [0:RX_DEPTH-1];\n+ wire rx_push, rx_pop, promote_fire, commit_fire;\n+ wire [1:0] next_worst_resp;\n+ reg [DATA_W-1:0] rx_head_data;\n+ reg [1:0] rx_head_resp, rx_head_worst;\n+ reg [CNT_W-1:0] rx_head_index;\n+ reg [ADDR_W-1:0] rx_head_addr;\n+ integer rx_scan;\n+ integer rx_init;\n@@ end endgenerate @@\n+ genvar rg;\n+ generate for (rg = 0; rg < RX_DEPTH; rg = rg + 1) begin : return_slots\n+     localparam [RX_AW-1:0] RX_SLOT = RX_AW'(rg);\n+     assign rx_distance[rg] = RX_SLOT - rx_rptr[RX_AW-1:0];\n+     assign rx_head_select[rg] = !rx_empty\n+         && (rx_rptr[RX_AW-1:0] == RX_SLOT);\n+ end endgenerate\n+ always @(*) begin\n+     rx_head_data = {DATA_W{1'b0}};\n+     rx_head_resp = 2'd0;\n+     rx_head_worst = 2'd0;\n+     rx_head_index = CNT_W'(0);\n+     rx_head_addr = {ADDR_W{1'b0}};\n+     for (rx_scan = 0; rx_scan < RX_DEPTH; rx_scan = rx_scan + 1) begin\n+         if (rx_head_select[rx_scan]) begin\n+             rx_head_data = rx_data_mem[rx_scan];\n+             rx_head_resp = rx_resp_mem[rx_scan];\n+             rx_head_worst = rx_worst_mem[rx_scan];\n+             rx_head_index = rx_index_mem[rx_scan];\n+             rx_head_addr = rx_addr_mem[rx_scan];\n+         end\n+     end\n+ end\n+ assign rx_empty = (rx_wptr == rx_rptr);\n+ assign rx_full = (rx_wptr[RX_AW-1:0] == rx_rptr[RX_AW-1:0])\n+                  && (rx_wptr[RX_AW] != rx_rptr[RX_AW]);\n+ assign rx_used = rx_wptr - rx_rptr;\n= assign s_arready = !active && (q_count == CNT_W'(0))\n- && ({1'b0, s_arlen} < MAX_BEATS9);\n+ && rx_empty && !prefetch_valid && !stage_valid\n+ && ({1'b0, s_arlen} < MAX_BEATS9);\n= assign m_arvalid = active && (beats_remaining != CNT_W'(0))\n- && !ar_sent && (q_count < CAPACITY);\n+ && !ar_sent && !rx_full;\n= assign m_araddr = running_addr;\n- assign m_rready = active && ar_sent && (q_count < CAPACITY);\n+ assign m_rready = active && ar_sent && !rx_full;\n@@ assign burst_worst_resp = worst_resp; @@\n+ assign response_commit_valid = commit_fire;\n+ assign response_commit_addr = stage_addr;\n+ assign response_commit_worst = stage_worst;\n+ assign response_buffer_busy = !rx_empty || prefetch_valid || stage_valid;\n@@ wire retire_fire = s_rvalid && s_rready; @@\n- wire start_fire = lite_ar_fire && (returned_beats == CNT_W'(0));\n+ wire start_fire = lite_ar_fire && (received_beats == CNT_W'(0));\n= wire finish_fire = retire_fire && s_rlast;\n+ assign next_worst_resp = (m_rresp > worst_resp)\n+                          ? m_rresp : worst_resp;\n+ assign rx_push = lite_r_fire;\n+ assign commit_fire = active && stage_valid\n+                      && (q_count < CAPACITY);\n+ assign promote_fire = prefetch_valid\n+                       && (!stage_valid || commit_fire);\n+ assign rx_pop = !rx_empty\n+                 && (!prefetch_valid || promote_fire);\n@@ beat_index[i] = CNT_W'(0); @@\n= end\n= end\n+ initial begin\n+     received_beats = CNT_W'(0);\n+     rx_rptr = RX_PW'(0);\n+     rx_wptr = RX_PW'(0);\n+     prefetch_valid = 1'b0;\n+     prefetch_data = {DATA_W{1'b0}};\n+     prefetch_resp = 2'd0;\n+     prefetch_worst = 2'd0;\n+     prefetch_index = CNT_W'(0);\n+     prefetch_addr = {ADDR_W{1'b0}};\n+     stage_valid = 1'b0;\n+     stage_data = {DATA_W{1'b0}};\n+     stage_resp = 2'd0;\n+     stage_worst = 2'd0;\n+     stage_index = CNT_W'(0);\n+     stage_addr = {ADDR_W{1'b0}};\n+     for (rx_init = 0; rx_init < RX_DEPTH; rx_init = rx_init + 1) begin\n+         rx_data_mem[rx_init] = {DATA_W{1'b0}};\n+         rx_resp_mem[rx_init] = 2'd0;\n+         rx_worst_mem[rx_init] = 2'd0;\n+         rx_index_mem[rx_init] = CNT_W'(0);\n+         rx_addr_mem[rx_init] = {ADDR_W{1'b0}};\n+     end\n+ end\n+ always @(posedge clk) begin\n+     if (arm_fire)\n+         received_beats <= CNT_W'(0);\n+     if (lite_r_fire)\n+         received_beats <= received_beats + CNT_W'(1);\n+     if (rx_push) begin\n+         rx_data_mem[rx_wptr[RX_AW-1:0]] <= m_rdata;\n+         rx_resp_mem[rx_wptr[RX_AW-1:0]] <= m_rresp;\n+         rx_worst_mem[rx_wptr[RX_AW-1:0]] <= next_worst_resp;\n+         rx_index_mem[rx_wptr[RX_AW-1:0]] <= received_beats;\n+         rx_addr_mem[rx_wptr[RX_AW-1:0]] <= running_addr;\n+         rx_wptr <= rx_wptr + RX_PW'(1);\n+     end\n+     if (rx_pop) begin\n+         prefetch_data <= rx_head_data;\n+         prefetch_resp <= rx_head_resp;\n+         prefetch_worst <= rx_head_worst;\n+         prefetch_index <= rx_head_index;\n+         prefetch_addr <= rx_head_addr;\n+         rx_rptr <= rx_rptr + RX_PW'(1);\n+     end\n+     if (promote_fire) begin\n+         stage_data <= prefetch_data;\n+         stage_resp <= prefetch_resp;\n+         stage_worst <= prefetch_worst;\n+         stage_index <= prefetch_index;\n+         stage_addr <= prefetch_addr;\n+     end\n+     case ({rx_pop, promote_fire})\n+         2'b10, 2'b11: prefetch_valid <= 1'b1;\n+         2'b01: prefetch_valid <= 1'b0;\n+         default: begin end\n+     endcase\n+     case ({promote_fire, commit_fire})\n+         2'b10, 2'b11: stage_valid <= 1'b1;\n+         2'b01: stage_valid <= 1'b0;\n+         default: begin end\n+     endcase\n+ end\n- // Every state change is caused by an interface handshake. Holding\n- // all incoming valids and readies low freezes all state and storage.\n+ // Lite handshakes advance receipt progress; buffered records can\n+ // continue to the return ring independently of the Lite bus.\n@@ if (lite_r_fire) begin @@\n- data_mem[wptr] <= m_rdata;\n- resp_mem[wptr] <= m_rresp;\n- beat_index[wptr] <= returned_beats;\n- entry_valid[wptr] <= 1'b1;\n- wptr <= (wptr == LAST_PTR) ? PTR_W'(0) : wptr + PTR_W'(1);\n= ar_sent <= 1'b0;\n- returned_beats <= returned_beats + CNT_W'(1);\n= beats_remaining <= beats_remaining - CNT_W'(1);\n= running_addr <= running_addr + BEAT_BYTES;\n= if (m_rresp > worst_resp)\n= worst_resp <= m_rresp;\n= end\n+ if (commit_fire) begin\n+     data_mem[wptr] <= stage_data;\n+     resp_mem[wptr] <= stage_resp;\n+     beat_index[wptr] <= stage_index;\n+     entry_valid[wptr] <= 1'b1;\n+     wptr <= (wptr == LAST_PTR) ? PTR_W'(0) : wptr + PTR_W'(1);\n+     returned_beats <= returned_beats + CNT_W'(1);\n+ end\n- case ({lite_r_fire, retire_fire})\n+ case ({commit_fire, retire_fire})\n@@ ordered_finish <= !ordered_finish; @@\n= end\n= default: begin end\n= endcase\n= end\n+ always @(posedge clk)\n+     if (response_commit_valid)\n+         assert ((stage_index == returned_beats)\n+                 && (stage_addr == (base_addr\n+                     + (ADDR_W'(returned_beats) << BYTE_LG)))\n+                 && (stage_resp <= stage_worst)\n+                 && (stage_worst <= worst_resp));",
+  "dispositions": [
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "burst_beats <= CAPACITY",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "beats_remaining <= CAPACITY",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "returned_beats <= burst_beats",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "delivered_beats <= returned_beats",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "q_count <= CAPACITY",
+    "replaced_by": []
+   },
+   {
+    "reason": "Lite responses now consume beats_remaining before their records commit to the existing return ring.",
+    "status": "superseded",
+    "clause": "({1'b0, beats_remaining} + {1'b0, returned_beats}) == {1'b0, burst_beats}",
+    "replaced_by": [
+     "({1'b0, beats_remaining} + {1'b0, received_beats}) == {1'b0, burst_beats}",
+     "(SUM_W'(returned_beats) + SUM_W'(rx_used) + SUM_W'(prefetch_valid) + SUM_W'(stage_valid)) == SUM_W'(received_beats)"
+    ]
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "({1'b0, q_count} + {1'b0, delivered_beats}) == {1'b0, returned_beats}",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "active == (delivered_beats < burst_beats)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "!active || scope_armed",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged; an outstanding Lite request still reserves an unreceived beat.",
+    "status": "kept",
+    "clause": "!ar_sent || (active && (beats_remaining != CNT_W'(0)) && (q_count < CAPACITY))",
+    "replaced_by": []
+   },
+   {
+    "reason": "The Lite address advances when a response is received, independently of its later ring commit.",
+    "status": "superseded",
+    "clause": "running_addr == (base_addr + (ADDR_W'(returned_beats) << BYTE_LG))",
+    "replaced_by": [
+     "running_addr == (base_addr + (ADDR_W'(received_beats) << BYTE_LG))"
+    ]
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "rptr <= LAST_PTR",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "wptr <= LAST_PTR",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "wptr == expected_wptr",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "order_phase <= 2'd2",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "(order_phase == 2'd0) == !active",
+    "replaced_by": []
+   },
+   {
+    "reason": "A burst has started once its first Lite request is outstanding or its first response has been received, even before ring commit.",
+    "status": "superseded",
+    "clause": "(order_phase == 2'd1) == (active && (returned_beats == CNT_W'(0)) && !ar_sent)",
+    "replaced_by": [
+     "(order_phase == 2'd1) == (active && (received_beats == CNT_W'(0)) && !ar_sent)"
+    ]
+   },
+   {
+    "reason": "The started phase follows Lite receipt progress rather than delayed ring commits.",
+    "status": "superseded",
+    "clause": "(order_phase == 2'd2) == (active && ((returned_beats != CNT_W'(0)) || ar_sent))",
+    "replaced_by": [
+     "(order_phase == 2'd2) == (active && ((received_beats != CNT_W'(0)) || ar_sent))"
+    ]
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "ordered_finish == finish_toggle",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "(q_count == CNT_W'(0)) == (head_select == {DEPTH{1'b0}})",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "!s_rvalid || (entry_valid[rptr] && (beat_index[rptr] == delivered_beats))",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "(CNT_W'(head_select[0]) + CNT_W'(head_select[1]) + CNT_W'(head_select[2]) + CNT_W'(head_select[3]) + CNT_W'(head_select[4]) + CNT_W'(head_select[5]) + CNT_W'(head_select[6]) + CNT_W'(head_select[7]) + CNT_W'(head_select[8]) + CNT_W'(head_select[9]) + CNT_W'(head_select[10]) + CNT_W'(head_select[11]) + CNT_W'(head_select[12]) + CNT_W'(head_select[13]) + CNT_W'(head_select[14]) + CNT_W'(head_select[15]) + CNT_W'(head_select[16]) + CNT_W'(head_select[17]) + CNT_W'(head_select[18]) + CNT_W'(head_select[19]) + CNT_W'(head_select[20]) + CNT_W'(head_select[21]) + CNT_W'(head_select[22]) + CNT_W'(head_select[23])) <= CNT_W'(1)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "q_count == (CNT_W'(entry_valid[0]) + CNT_W'(entry_valid[1]) + CNT_W'(entry_valid[2]) + CNT_W'(entry_valid[3]) + CNT_W'(entry_valid[4]) + CNT_W'(entry_valid[5]) + CNT_W'(entry_valid[6]) + CNT_W'(entry_valid[7]) + CNT_W'(entry_valid[8]) + CNT_W'(entry_valid[9]) + CNT_W'(entry_valid[10]) + CNT_W'(entry_valid[11]) + CNT_W'(entry_valid[12]) + CNT_W'(entry_valid[13]) + CNT_W'(entry_valid[14]) + CNT_W'(entry_valid[15]) + CNT_W'(entry_valid[16]) + CNT_W'(entry_valid[17]) + CNT_W'(entry_valid[18]) + CNT_W'(entry_valid[19]) + CNT_W'(entry_valid[20]) + CNT_W'(entry_valid[21]) + CNT_W'(entry_valid[22]) + CNT_W'(entry_valid[23]))",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "(beat_index[0] < CAPACITY) && (entry_valid[0] == (slot_distance[0] < q_count)) && (!entry_valid[0] || (beat_index[0] == delivered_beats + slot_distance[0]))",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "(beat_index[1] < CAPACITY) && (entry_valid[1] == (slot_distance[1] < q_count)) && (!entry_valid[1] || (beat_index[1] == delivered_beats + slot_distance[1]))",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "(beat_index[2] < CAPACITY) && (entry_valid[2] == (slot_distance[2] < q_count)) && (!entry_valid[2] || (beat_index[2] == delivered_beats + slot_distance[2]))",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "(beat_index[3] < CAPACITY) && (entry_valid[3] == (slot_distance[3] < q_count)) && (!entry_valid[3] || (beat_index[3] == delivered_beats + slot_distance[3]))",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "(beat_index[4] < CAPACITY) && (entry_valid[4] == (slot_distance[4] < q_count)) && (!entry_valid[4] || (beat_index[4] == delivered_beats + slot_distance[4]))",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "(beat_index[5] < CAPACITY) && (entry_valid[5] == (slot_distance[5] < q_count)) && (!entry_valid[5] || (beat_index[5] == delivered_beats + slot_distance[5]))",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "(beat_index[6] < CAPACITY) && (entry_valid[6] == (slot_distance[6] < q_count)) && (!entry_valid[6] || (beat_index[6] == delivered_beats + slot_distance[6]))",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "(beat_index[7] < CAPACITY) && (entry_valid[7] == (slot_distance[7] < q_count)) && (!entry_valid[7] || (beat_index[7] == delivered_beats + slot_distance[7]))",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "(beat_index[8] < CAPACITY) && (entry_valid[8] == (slot_distance[8] < q_count)) && (!entry_valid[8] || (beat_index[8] == delivered_beats + slot_distance[8]))",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "(beat_index[9] < CAPACITY) && (entry_valid[9] == (slot_distance[9] < q_count)) && (!entry_valid[9] || (beat_index[9] == delivered_beats + slot_distance[9]))",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "(beat_index[10] < CAPACITY) && (entry_valid[10] == (slot_distance[10] < q_count)) && (!entry_valid[10] || (beat_index[10] == delivered_beats + slot_distance[10]))",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "(beat_index[11] < CAPACITY) && (entry_valid[11] == (slot_distance[11] < q_count)) && (!entry_valid[11] || (beat_index[11] == delivered_beats + slot_distance[11]))",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "(beat_index[12] < CAPACITY) && (entry_valid[12] == (slot_distance[12] < q_count)) && (!entry_valid[12] || (beat_index[12] == delivered_beats + slot_distance[12]))",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "(beat_index[13] < CAPACITY) && (entry_valid[13] == (slot_distance[13] < q_count)) && (!entry_valid[13] || (beat_index[13] == delivered_beats + slot_distance[13]))",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "(beat_index[14] < CAPACITY) && (entry_valid[14] == (slot_distance[14] < q_count)) && (!entry_valid[14] || (beat_index[14] == delivered_beats + slot_distance[14]))",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "(beat_index[15] < CAPACITY) && (entry_valid[15] == (slot_distance[15] < q_count)) && (!entry_valid[15] || (beat_index[15] == delivered_beats + slot_distance[15]))",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "(beat_index[16] < CAPACITY) && (entry_valid[16] == (slot_distance[16] < q_count)) && (!entry_valid[16] || (beat_index[16] == delivered_beats + slot_distance[16]))",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "(beat_index[17] < CAPACITY) && (entry_valid[17] == (slot_distance[17] < q_count)) && (!entry_valid[17] || (beat_index[17] == delivered_beats + slot_distance[17]))",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "(beat_index[18] < CAPACITY) && (entry_valid[18] == (slot_distance[18] < q_count)) && (!entry_valid[18] || (beat_index[18] == delivered_beats + slot_distance[18]))",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "(beat_index[19] < CAPACITY) && (entry_valid[19] == (slot_distance[19] < q_count)) && (!entry_valid[19] || (beat_index[19] == delivered_beats + slot_distance[19]))",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "(beat_index[20] < CAPACITY) && (entry_valid[20] == (slot_distance[20] < q_count)) && (!entry_valid[20] || (beat_index[20] == delivered_beats + slot_distance[20]))",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "(beat_index[21] < CAPACITY) && (entry_valid[21] == (slot_distance[21] < q_count)) && (!entry_valid[21] || (beat_index[21] == delivered_beats + slot_distance[21]))",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "(beat_index[22] < CAPACITY) && (entry_valid[22] == (slot_distance[22] < q_count)) && (!entry_valid[22] || (beat_index[22] == delivered_beats + slot_distance[22]))",
+    "replaced_by": []
+   },
+   {
+    "reason": "Unchanged.",
+    "status": "kept",
+    "clause": "(beat_index[23] < CAPACITY) && (entry_valid[23] == (slot_distance[23] < q_count)) && (!entry_valid[23] || (beat_index[23] == delivered_beats + slot_distance[23]))",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "retire_fire",
+    "held": "SUM_W'(q_count) + SUM_W'(rx_used) + SUM_W'(prefetch_valid) + SUM_W'(stage_valid)",
+    "inputs": [
+     {
+      "offer": "m_rvalid",
+      "ready": "m_rready"
+     }
+    ],
+    "flush": "",
+    "name": "Lite responses through buffering to burst read retirement"
+   }
+  ],
+  "invariants": [
+   "burst_beats <= CAPACITY",
+   "beats_remaining <= CAPACITY",
+   "returned_beats <= burst_beats",
+   "delivered_beats <= returned_beats",
+   "q_count <= CAPACITY",
+   "({1'b0, beats_remaining} + {1'b0, received_beats}) == {1'b0, burst_beats}",
+   "({1'b0, q_count} + {1'b0, delivered_beats}) == {1'b0, returned_beats}",
+   "active == (delivered_beats < burst_beats)",
+   "!active || scope_armed",
+   "!ar_sent || (active && (beats_remaining != CNT_W'(0)) && (q_count < CAPACITY))",
+   "running_addr == (base_addr + (ADDR_W'(received_beats) << BYTE_LG))",
+   "rptr <= LAST_PTR",
+   "wptr <= LAST_PTR",
+   "wptr == expected_wptr",
+   "order_phase <= 2'd2",
+   "(order_phase == 2'd0) == !active",
+   "(order_phase == 2'd1) == (active && (received_beats == CNT_W'(0)) && !ar_sent)",
+   "(order_phase == 2'd2) == (active && ((received_beats != CNT_W'(0)) || ar_sent))",
+   "ordered_finish == finish_toggle",
+   "(q_count == CNT_W'(0)) == (head_select == {DEPTH{1'b0}})",
+   "!s_rvalid || (entry_valid[rptr] && (beat_index[rptr] == delivered_beats))",
+   "(CNT_W'(head_select[0]) + CNT_W'(head_select[1]) + CNT_W'(head_select[2]) + CNT_W'(head_select[3]) + CNT_W'(head_select[4]) + CNT_W'(head_select[5]) + CNT_W'(head_select[6]) + CNT_W'(head_select[7]) + CNT_W'(head_select[8]) + CNT_W'(head_select[9]) + CNT_W'(head_select[10]) + CNT_W'(head_select[11]) + CNT_W'(head_select[12]) + CNT_W'(head_select[13]) + CNT_W'(head_select[14]) + CNT_W'(head_select[15]) + CNT_W'(head_select[16]) + CNT_W'(head_select[17]) + CNT_W'(head_select[18]) + CNT_W'(head_select[19]) + CNT_W'(head_select[20]) + CNT_W'(head_select[21]) + CNT_W'(head_select[22]) + CNT_W'(head_select[23])) <= CNT_W'(1)",
+   "q_count == (CNT_W'(entry_valid[0]) + CNT_W'(entry_valid[1]) + CNT_W'(entry_valid[2]) + CNT_W'(entry_valid[3]) + CNT_W'(entry_valid[4]) + CNT_W'(entry_valid[5]) + CNT_W'(entry_valid[6]) + CNT_W'(entry_valid[7]) + CNT_W'(entry_valid[8]) + CNT_W'(entry_valid[9]) + CNT_W'(entry_valid[10]) + CNT_W'(entry_valid[11]) + CNT_W'(entry_valid[12]) + CNT_W'(entry_valid[13]) + CNT_W'(entry_valid[14]) + CNT_W'(entry_valid[15]) + CNT_W'(entry_valid[16]) + CNT_W'(entry_valid[17]) + CNT_W'(entry_valid[18]) + CNT_W'(entry_valid[19]) + CNT_W'(entry_valid[20]) + CNT_W'(entry_valid[21]) + CNT_W'(entry_valid[22]) + CNT_W'(entry_valid[23]))",
+   "(beat_index[0] < CAPACITY) && (entry_valid[0] == (slot_distance[0] < q_count)) && (!entry_valid[0] || (beat_index[0] == delivered_beats + slot_distance[0]))",
+   "(beat_index[1] < CAPACITY) && (entry_valid[1] == (slot_distance[1] < q_count)) && (!entry_valid[1] || (beat_index[1] == delivered_beats + slot_distance[1]))",
+   "(beat_index[2] < CAPACITY) && (entry_valid[2] == (slot_distance[2] < q_count)) && (!entry_valid[2] || (beat_index[2] == delivered_beats + slot_distance[2]))",
+   "(beat_index[3] < CAPACITY) && (entry_valid[3] == (slot_distance[3] < q_count)) && (!entry_valid[3] || (beat_index[3] == delivered_beats + slot_distance[3]))",
+   "(beat_index[4] < CAPACITY) && (entry_valid[4] == (slot_distance[4] < q_count)) && (!entry_valid[4] || (beat_index[4] == delivered_beats + slot_distance[4]))",
+   "(beat_index[5] < CAPACITY) && (entry_valid[5] == (slot_distance[5] < q_count)) && (!entry_valid[5] || (beat_index[5] == delivered_beats + slot_distance[5]))",
+   "(beat_index[6] < CAPACITY) && (entry_valid[6] == (slot_distance[6] < q_count)) && (!entry_valid[6] || (beat_index[6] == delivered_beats + slot_distance[6]))",
+   "(beat_index[7] < CAPACITY) && (entry_valid[7] == (slot_distance[7] < q_count)) && (!entry_valid[7] || (beat_index[7] == delivered_beats + slot_distance[7]))",
+   "(beat_index[8] < CAPACITY) && (entry_valid[8] == (slot_distance[8] < q_count)) && (!entry_valid[8] || (beat_index[8] == delivered_beats + slot_distance[8]))",
+   "(beat_index[9] < CAPACITY) && (entry_valid[9] == (slot_distance[9] < q_count)) && (!entry_valid[9] || (beat_index[9] == delivered_beats + slot_distance[9]))",
+   "(beat_index[10] < CAPACITY) && (entry_valid[10] == (slot_distance[10] < q_count)) && (!entry_valid[10] || (beat_index[10] == delivered_beats + slot_distance[10]))",
+   "(beat_index[11] < CAPACITY) && (entry_valid[11] == (slot_distance[11] < q_count)) && (!entry_valid[11] || (beat_index[11] == delivered_beats + slot_distance[11]))",
+   "(beat_index[12] < CAPACITY) && (entry_valid[12] == (slot_distance[12] < q_count)) && (!entry_valid[12] || (beat_index[12] == delivered_beats + slot_distance[12]))",
+   "(beat_index[13] < CAPACITY) && (entry_valid[13] == (slot_distance[13] < q_count)) && (!entry_valid[13] || (beat_index[13] == delivered_beats + slot_distance[13]))",
+   "(beat_index[14] < CAPACITY) && (entry_valid[14] == (slot_distance[14] < q_count)) && (!entry_valid[14] || (beat_index[14] == delivered_beats + slot_distance[14]))",
+   "(beat_index[15] < CAPACITY) && (entry_valid[15] == (slot_distance[15] < q_count)) && (!entry_valid[15] || (beat_index[15] == delivered_beats + slot_distance[15]))",
+   "(beat_index[16] < CAPACITY) && (entry_valid[16] == (slot_distance[16] < q_count)) && (!entry_valid[16] || (beat_index[16] == delivered_beats + slot_distance[16]))",
+   "(beat_index[17] < CAPACITY) && (entry_valid[17] == (slot_distance[17] < q_count)) && (!entry_valid[17] || (beat_index[17] == delivered_beats + slot_distance[17]))",
+   "(beat_index[18] < CAPACITY) && (entry_valid[18] == (slot_distance[18] < q_count)) && (!entry_valid[18] || (beat_index[18] == delivered_beats + slot_distance[18]))",
+   "(beat_index[19] < CAPACITY) && (entry_valid[19] == (slot_distance[19] < q_count)) && (!entry_valid[19] || (beat_index[19] == delivered_beats + slot_distance[19]))",
+   "(beat_index[20] < CAPACITY) && (entry_valid[20] == (slot_distance[20] < q_count)) && (!entry_valid[20] || (beat_index[20] == delivered_beats + slot_distance[20]))",
+   "(beat_index[21] < CAPACITY) && (entry_valid[21] == (slot_distance[21] < q_count)) && (!entry_valid[21] || (beat_index[21] == delivered_beats + slot_distance[21]))",
+   "(beat_index[22] < CAPACITY) && (entry_valid[22] == (slot_distance[22] < q_count)) && (!entry_valid[22] || (beat_index[22] == delivered_beats + slot_distance[22]))",
+   "(beat_index[23] < CAPACITY) && (entry_valid[23] == (slot_distance[23] < q_count)) && (!entry_valid[23] || (beat_index[23] == delivered_beats + slot_distance[23]))",
+   "received_beats <= burst_beats",
+   "rx_used <= RX_CAPACITY",
+   "(SUM_W'(returned_beats) + SUM_W'(rx_used) + SUM_W'(prefetch_valid) + SUM_W'(stage_valid)) == SUM_W'(received_beats)",
+   "stage_index < CAPACITY",
+   "prefetch_index < CAPACITY",
+   "!stage_valid || (stage_index == returned_beats)",
+   "!prefetch_valid || (prefetch_index == returned_beats + CNT_W'(stage_valid))",
+   "!stage_valid || (stage_addr == (base_addr + (ADDR_W'(stage_index) << BYTE_LG)))",
+   "!prefetch_valid || (prefetch_addr == (base_addr + (ADDR_W'(prefetch_index) << BYTE_LG)))",
+   "!stage_valid || ((stage_resp <= stage_worst) && (stage_worst <= worst_resp))",
+   "!prefetch_valid || ((prefetch_resp <= prefetch_worst) && (prefetch_worst <= worst_resp))",
+   "rx_index_mem[0] < CAPACITY",
+   "rx_index_mem[1] < CAPACITY",
+   "rx_index_mem[2] < CAPACITY",
+   "rx_index_mem[3] < CAPACITY",
+   "!(rx_distance[0] < rx_used) || (rx_index_mem[0] == returned_beats + CNT_W'(stage_valid) + CNT_W'(prefetch_valid) + CNT_W'(rx_distance[0]))",
+   "!(rx_distance[1] < rx_used) || (rx_index_mem[1] == returned_beats + CNT_W'(stage_valid) + CNT_W'(prefetch_valid) + CNT_W'(rx_distance[1]))",
+   "!(rx_distance[2] < rx_used) || (rx_index_mem[2] == returned_beats + CNT_W'(stage_valid) + CNT_W'(prefetch_valid) + CNT_W'(rx_distance[2]))",
+   "!(rx_distance[3] < rx_used) || (rx_index_mem[3] == returned_beats + CNT_W'(stage_valid) + CNT_W'(prefetch_valid) + CNT_W'(rx_distance[3]))",
+   "!(rx_distance[0] < rx_used) || (rx_addr_mem[0] == (base_addr + (ADDR_W'(rx_index_mem[0]) << BYTE_LG)))",
+   "!(rx_distance[1] < rx_used) || (rx_addr_mem[1] == (base_addr + (ADDR_W'(rx_index_mem[1]) << BYTE_LG)))",
+   "!(rx_distance[2] < rx_used) || (rx_addr_mem[2] == (base_addr + (ADDR_W'(rx_index_mem[2]) << BYTE_LG)))",
+   "!(rx_distance[3] < rx_used) || (rx_addr_mem[3] == (base_addr + (ADDR_W'(rx_index_mem[3]) << BYTE_LG)))",
+   "!(rx_distance[0] < rx_used) || ((rx_resp_mem[0] <= rx_worst_mem[0]) && (rx_worst_mem[0] <= worst_resp))",
+   "!(rx_distance[1] < rx_used) || ((rx_resp_mem[1] <= rx_worst_mem[1]) && (rx_worst_mem[1] <= worst_resp))",
+   "!(rx_distance[2] < rx_used) || ((rx_resp_mem[2] <= rx_worst_mem[2]) && (rx_worst_mem[2] <= worst_resp))",
+   "!(rx_distance[3] < rx_used) || ((rx_resp_mem[3] <= rx_worst_mem[3]) && (rx_worst_mem[3] <= worst_resp))"
+  ],
+  "invariants_compact": [
+   "burst_beats <= CAPACITY",
+   "beats_remaining <= CAPACITY",
+   "returned_beats <= burst_beats",
+   "delivered_beats <= returned_beats",
+   "q_count <= CAPACITY",
+   "({1'b0, beats_remaining} + {1'b0, received_beats}) == {1'b0, burst_beats}",
+   "({1'b0, q_count} + {1'b0, delivered_beats}) == {1'b0, returned_beats}",
+   "active == (delivered_beats < burst_beats)",
+   "!active || scope_armed",
+   "!ar_sent || (active && (beats_remaining != CNT_W'(0)) && (q_count < CAPACITY))",
+   "running_addr == (base_addr + (ADDR_W'(received_beats) << BYTE_LG))",
+   "rptr <= LAST_PTR",
+   "wptr <= LAST_PTR",
+   "wptr == expected_wptr",
+   "order_phase <= 2'd2",
+   "(order_phase == 2'd0) == !active",
+   "(order_phase == 2'd1) == (active && (received_beats == CNT_W'(0)) && !ar_sent)",
+   "(order_phase == 2'd2) == (active && ((received_beats != CNT_W'(0)) || ar_sent))",
+   "ordered_finish == finish_toggle",
+   "(q_count == CNT_W'(0)) == (head_select == {DEPTH{1'b0}})",
+   "!s_rvalid || (entry_valid[rptr] && (beat_index[rptr] == delivered_beats))",
+   "(CNT_W'(head_select[0]) + CNT_W'(head_select[1]) + CNT_W'(head_select[2]) + CNT_W'(head_select[3]) + CNT_W'(head_select[4]) + CNT_W'(head_select[5]) + CNT_W'(head_select[6]) + CNT_W'(head_select[7]) + CNT_W'(head_select[8]) + CNT_W'(head_select[9]) + CNT_W'(head_select[10]) + CNT_W'(head_select[11]) + CNT_W'(head_select[12]) + CNT_W'(head_select[13]) + CNT_W'(head_select[14]) + CNT_W'(head_select[15]) + CNT_W'(head_select[16]) + CNT_W'(head_select[17]) + CNT_W'(head_select[18]) + CNT_W'(head_select[19]) + CNT_W'(head_select[20]) + CNT_W'(head_select[21]) + CNT_W'(head_select[22]) + CNT_W'(head_select[23])) <= CNT_W'(1)",
+   "q_count == (CNT_W'(entry_valid[0]) + CNT_W'(entry_valid[1]) + CNT_W'(entry_valid[2]) + CNT_W'(entry_valid[3]) + CNT_W'(entry_valid[4]) + CNT_W'(entry_valid[5]) + CNT_W'(entry_valid[6]) + CNT_W'(entry_valid[7]) + CNT_W'(entry_valid[8]) + CNT_W'(entry_valid[9]) + CNT_W'(entry_valid[10]) + CNT_W'(entry_valid[11]) + CNT_W'(entry_valid[12]) + CNT_W'(entry_valid[13]) + CNT_W'(entry_valid[14]) + CNT_W'(entry_valid[15]) + CNT_W'(entry_valid[16]) + CNT_W'(entry_valid[17]) + CNT_W'(entry_valid[18]) + CNT_W'(entry_valid[19]) + CNT_W'(entry_valid[20]) + CNT_W'(entry_valid[21]) + CNT_W'(entry_valid[22]) + CNT_W'(entry_valid[23]))",
+   "(beat_index[0] < CAPACITY) && (entry_valid[0] == (slot_distance[0] < q_count)) && (!entry_valid[0] || (beat_index[0] == delivered_beats + slot_distance[0]))",
+   "(beat_index[1] < CAPACITY) && (entry_valid[1] == (slot_distance[1] < q_count)) && (!entry_valid[1] || (beat_index[1] == delivered_beats + slot_distance[1]))",
+   "(beat_index[2] < CAPACITY) && (entry_valid[2] == (slot_distance[2] < q_count)) && (!entry_valid[2] || (beat_index[2] == delivered_beats + slot_distance[2]))",
+   "(beat_index[3] < CAPACITY) && (entry_valid[3] == (slot_distance[3] < q_count)) && (!entry_valid[3] || (beat_index[3] == delivered_beats + slot_distance[3]))",
+   "(beat_index[4] < CAPACITY) && (entry_valid[4] == (slot_distance[4] < q_count)) && (!entry_valid[4] || (beat_index[4] == delivered_beats + slot_distance[4]))",
+   "(beat_index[5] < CAPACITY) && (entry_valid[5] == (slot_distance[5] < q_count)) && (!entry_valid[5] || (beat_index[5] == delivered_beats + slot_distance[5]))",
+   "(beat_index[6] < CAPACITY) && (entry_valid[6] == (slot_distance[6] < q_count)) && (!entry_valid[6] || (beat_index[6] == delivered_beats + slot_distance[6]))",
+   "(beat_index[7] < CAPACITY) && (entry_valid[7] == (slot_distance[7] < q_count)) && (!entry_valid[7] || (beat_index[7] == delivered_beats + slot_distance[7]))",
+   "(beat_index[8] < CAPACITY) && (entry_valid[8] == (slot_distance[8] < q_count)) && (!entry_valid[8] || (beat_index[8] == delivered_beats + slot_distance[8]))",
+   "(beat_index[9] < CAPACITY) && (entry_valid[9] == (slot_distance[9] < q_count)) && (!entry_valid[9] || (beat_index[9] == delivered_beats + slot_distance[9]))",
+   "(beat_index[10] < CAPACITY) && (entry_valid[10] == (slot_distance[10] < q_count)) && (!entry_valid[10] || (beat_index[10] == delivered_beats + slot_distance[10]))",
+   "(beat_index[11] < CAPACITY) && (entry_valid[11] == (slot_distance[11] < q_count)) && (!entry_valid[11] || (beat_index[11] == delivered_beats + slot_distance[11]))",
+   "(beat_index[12] < CAPACITY) && (entry_valid[12] == (slot_distance[12] < q_count)) && (!entry_valid[12] || (beat_index[12] == delivered_beats + slot_distance[12]))",
+   "(beat_index[13] < CAPACITY) && (entry_valid[13] == (slot_distance[13] < q_count)) && (!entry_valid[13] || (beat_index[13] == delivered_beats + slot_distance[13]))",
+   "(beat_index[14] < CAPACITY) && (entry_valid[14] == (slot_distance[14] < q_count)) && (!entry_valid[14] || (beat_index[14] == delivered_beats + slot_distance[14]))",
+   "(beat_index[15] < CAPACITY) && (entry_valid[15] == (slot_distance[15] < q_count)) && (!entry_valid[15] || (beat_index[15] == delivered_beats + slot_distance[15]))",
+   "(beat_index[16] < CAPACITY) && (entry_valid[16] == (slot_distance[16] < q_count)) && (!entry_valid[16] || (beat_index[16] == delivered_beats + slot_distance[16]))",
+   "(beat_index[17] < CAPACITY) && (entry_valid[17] == (slot_distance[17] < q_count)) && (!entry_valid[17] || (beat_index[17] == delivered_beats + slot_distance[17]))",
+   "(beat_index[18] < CAPACITY) && (entry_valid[18] == (slot_distance[18] < q_count)) && (!entry_valid[18] || (beat_index[18] == delivered_beats + slot_distance[18]))",
+   "(beat_index[19] < CAPACITY) && (entry_valid[19] == (slot_distance[19] < q_count)) && (!entry_valid[19] || (beat_index[19] == delivered_beats + slot_distance[19]))",
+   "(beat_index[20] < CAPACITY) && (entry_valid[20] == (slot_distance[20] < q_count)) && (!entry_valid[20] || (beat_index[20] == delivered_beats + slot_distance[20]))",
+   "(beat_index[21] < CAPACITY) && (entry_valid[21] == (slot_distance[21] < q_count)) && (!entry_valid[21] || (beat_index[21] == delivered_beats + slot_distance[21]))",
+   "(beat_index[22] < CAPACITY) && (entry_valid[22] == (slot_distance[22] < q_count)) && (!entry_valid[22] || (beat_index[22] == delivered_beats + slot_distance[22]))",
+   "(beat_index[23] < CAPACITY) && (entry_valid[23] == (slot_distance[23] < q_count)) && (!entry_valid[23] || (beat_index[23] == delivered_beats + slot_distance[23]))",
+   "received_beats <= burst_beats",
+   "rx_used <= RX_CAPACITY",
+   "(SUM_W'(returned_beats) + SUM_W'(rx_used) + SUM_W'(prefetch_valid) + SUM_W'(stage_valid)) == SUM_W'(received_beats)",
+   "stage_index < CAPACITY",
+   "prefetch_index < CAPACITY",
+   "!stage_valid || (stage_index == returned_beats)",
+   "!prefetch_valid || (prefetch_index == returned_beats + CNT_W'(stage_valid))",
+   "!stage_valid || (stage_addr == (base_addr + (ADDR_W'(stage_index) << BYTE_LG)))",
+   "!prefetch_valid || (prefetch_addr == (base_addr + (ADDR_W'(prefetch_index) << BYTE_LG)))",
+   "!stage_valid || ((stage_resp <= stage_worst) && (stage_worst <= worst_resp))",
+   "!prefetch_valid || ((prefetch_resp <= prefetch_worst) && (prefetch_worst <= worst_resp))",
+   "forall k in 0..3: rx_index_mem[k] < CAPACITY",
+   "forall k in 0..3: !(rx_distance[k] < rx_used) || (rx_index_mem[k] == returned_beats + CNT_W'(stage_valid) + CNT_W'(prefetch_valid) + CNT_W'(rx_distance[k]))",
+   "forall k in 0..3: !(rx_distance[k] < rx_used) || (rx_addr_mem[k] == (base_addr + (ADDR_W'(rx_index_mem[k]) << BYTE_LG)))",
+   "forall k in 0..3: !(rx_distance[k] < rx_used) || ((rx_resp_mem[k] <= rx_worst_mem[k]) && (rx_worst_mem[k] <= worst_resp))"
+  ],
+  "child_verilog": "module axi_read_burst_downconverter #(\n    parameter integer DATA_W = 128,\n    parameter integer DEPTH = 24,\n    parameter integer ADDR_W = 32,\n    parameter integer ID_W = 4\n) (\n    input  wire                  clk,\n    input  wire                  s_arvalid,\n    output wire                  s_arready,\n    input  wire [ID_W-1:0]       s_arid,\n    input  wire [ADDR_W-1:0]     s_araddr,\n    input  wire [7:0]            s_arlen,\n    output wire                  s_rvalid,\n    input  wire                  s_rready,\n    output wire [ID_W-1:0]       s_rid,\n    output wire [DATA_W-1:0]     s_rdata,\n    output wire [1:0]            s_rresp,\n    output wire                  s_rlast,\n    output wire                  m_arvalid,\n    input  wire                  m_arready,\n    output wire [ADDR_W-1:0]     m_araddr,\n    input  wire                  m_rvalid,\n    output wire                  m_rready,\n    input  wire [DATA_W-1:0]     m_rdata,\n    input  wire [1:0]            m_rresp,\noutput wire [1:0]            burst_worst_resp,\noutput wire                  response_commit_valid,\noutput wire [ADDR_W-1:0]     response_commit_addr,\noutput wire [1:0]            response_commit_worst,\noutput wire                  response_buffer_busy\n);\n    // Read-only, fixed-word-size INCR specialization. Each Lite request\n    // is one beat. Supported burst lengths are 1 through DEPTH.\n    // DEPTH is in 1..256; DATA_W/8 is a power of two.\n    localparam integer PTR_W = (DEPTH > 1) ? $clog2(DEPTH) : 1;\n    localparam integer CNT_W = $clog2(DEPTH + 1);\n    localparam integer SUM_W = CNT_W + 1;\n    localparam integer BYTE_LG = $clog2(DATA_W / 8);\n    localparam [CNT_W-1:0] CAPACITY = CNT_W'(DEPTH);\n    localparam [SUM_W-1:0] CAPACITY_EXT = SUM_W'(DEPTH);\n    localparam [8:0] MAX_BEATS9 = 9'(DEPTH);\n    localparam [PTR_W-1:0] LAST_PTR = PTR_W'(DEPTH - 1);\n    localparam [ADDR_W-1:0] BEAT_BYTES = ADDR_W'(DATA_W / 8);\n    localparam [1:0] IDLE = 2'd0, ARMED = 2'd1, STARTED = 2'd2;\nlocalparam integer RX_DEPTH = 4;\nlocalparam integer RX_AW = $clog2(RX_DEPTH);\nlocalparam integer RX_PW = RX_AW + 1;\nlocalparam [RX_PW-1:0] RX_CAPACITY = RX_PW'(RX_DEPTH);\n\n    reg active, ar_sent;\n    reg [ID_W-1:0] saved_id;\n    reg [ADDR_W-1:0] base_addr, running_addr;\n    reg [CNT_W-1:0] burst_beats, beats_remaining;\n    reg [CNT_W-1:0] returned_beats, delivered_beats, q_count;\n    reg [PTR_W-1:0] rptr, wptr;\n    reg [1:0] worst_resp;\n\n    reg [DATA_W-1:0] data_mem [0:DEPTH-1];\n    reg [1:0] resp_mem [0:DEPTH-1];\n    reg [CNT_W-1:0] beat_index [0:DEPTH-1];\n    reg [DEPTH-1:0] entry_valid;\n\n    // Arm/start/finish chain recognizer. The scope latch is also a\n    // past-valid guard: it cannot be high at the first sampled edge.\n    reg scope_armed;\n    reg [1:0] order_phase;\n    reg ordered_finish, finish_toggle;\n// Return records cross a bank-read stage before the ring write stage.\nreg [CNT_W-1:0] received_beats;\nreg [RX_PW-1:0] rx_rptr, rx_wptr;\nreg [DATA_W-1:0] rx_data_mem [0:RX_DEPTH-1];\nreg [1:0] rx_resp_mem [0:RX_DEPTH-1];\nreg [1:0] rx_worst_mem [0:RX_DEPTH-1];\nreg [CNT_W-1:0] rx_index_mem [0:RX_DEPTH-1];\nreg [ADDR_W-1:0] rx_addr_mem [0:RX_DEPTH-1];\nreg prefetch_valid;\nreg [DATA_W-1:0] prefetch_data;\nreg [1:0] prefetch_resp, prefetch_worst;\nreg [CNT_W-1:0] prefetch_index;\nreg [ADDR_W-1:0] prefetch_addr;\nreg stage_valid;\nreg [DATA_W-1:0] stage_data;\nreg [1:0] stage_resp, stage_worst;\nreg [CNT_W-1:0] stage_index;\nreg [ADDR_W-1:0] stage_addr;\nwire rx_empty, rx_full;\nwire [RX_PW-1:0] rx_used;\nwire [RX_DEPTH-1:0] rx_head_select;\nwire [RX_AW-1:0] rx_distance [0:RX_DEPTH-1];\nwire rx_push, rx_pop, promote_fire, commit_fire;\nwire [1:0] next_worst_resp;\nreg [DATA_W-1:0] rx_head_data;\nreg [1:0] rx_head_resp, rx_head_worst;\nreg [CNT_W-1:0] rx_head_index;\nreg [ADDR_W-1:0] rx_head_addr;\ninteger rx_scan;\ninteger rx_init;\n\n    wire [DEPTH-1:0] head_select;\n    wire [CNT_W-1:0] slot_distance [0:DEPTH-1];\n    wire [SUM_W-1:0] tail_sum;\n    wire [PTR_W-1:0] expected_wptr;\n    assign tail_sum = SUM_W'(rptr) + SUM_W'(q_count);\n    assign expected_wptr = PTR_W'((tail_sum >= CAPACITY_EXT)\n                                ? tail_sum - CAPACITY_EXT : tail_sum);\n\n    genvar g;\n    generate for (g = 0; g < DEPTH; g = g + 1) begin : slots\n        localparam [PTR_W-1:0] SLOT_PTR = PTR_W'(g);\n        localparam [CNT_W-1:0] SLOT_COUNT = CNT_W'(g);\n        assign slot_distance[g] = (SLOT_COUNT >= CNT_W'(rptr))\n            ? SLOT_COUNT - CNT_W'(rptr)\n            : CAPACITY - CNT_W'(rptr) + SLOT_COUNT;\n        // Only the oldest occupied slot can be presented for retirement.\n        assign head_select[g] = entry_valid[g] && (rptr == SLOT_PTR);\n    end endgenerate\ngenvar rg;\ngenerate for (rg = 0; rg < RX_DEPTH; rg = rg + 1) begin : return_slots\n    localparam [RX_AW-1:0] RX_SLOT = RX_AW'(rg);\n    assign rx_distance[rg] = RX_SLOT - rx_rptr[RX_AW-1:0];\n    assign rx_head_select[rg] = !rx_empty\n        && (rx_rptr[RX_AW-1:0] == RX_SLOT);\nend endgenerate\nalways @(*) begin\n    rx_head_data = {DATA_W{1'b0}};\n    rx_head_resp = 2'd0;\n    rx_head_worst = 2'd0;\n    rx_head_index = CNT_W'(0);\n    rx_head_addr = {ADDR_W{1'b0}};\n    for (rx_scan = 0; rx_scan < RX_DEPTH; rx_scan = rx_scan + 1) begin\n        if (rx_head_select[rx_scan]) begin\n            rx_head_data = rx_data_mem[rx_scan];\n            rx_head_resp = rx_resp_mem[rx_scan];\n            rx_head_worst = rx_worst_mem[rx_scan];\n            rx_head_index = rx_index_mem[rx_scan];\n            rx_head_addr = rx_addr_mem[rx_scan];\n        end\n    end\nend\nassign rx_empty = (rx_wptr == rx_rptr);\nassign rx_full = (rx_wptr[RX_AW-1:0] == rx_rptr[RX_AW-1:0])\n                 && (rx_wptr[RX_AW] != rx_rptr[RX_AW]);\nassign rx_used = rx_wptr - rx_rptr;\n\n    assign s_arready = !active && (q_count == CNT_W'(0))\n&& rx_empty && !prefetch_valid && !stage_valid\n&& ({1'b0, s_arlen} < MAX_BEATS9);\n    assign m_arvalid = active && (beats_remaining != CNT_W'(0))\n&& !ar_sent && !rx_full;\n    assign m_araddr = running_addr;\nassign m_rready = active && ar_sent && !rx_full;\n\n    assign s_rvalid = |head_select;\n    assign s_rid = saved_id;\n    assign s_rdata = data_mem[rptr];\n    assign s_rresp = resp_mem[rptr];\n    assign s_rlast = (beat_index[rptr] == burst_beats - CNT_W'(1));\n    assign burst_worst_resp = worst_resp;\nassign response_commit_valid = commit_fire;\nassign response_commit_addr = stage_addr;\nassign response_commit_worst = stage_worst;\nassign response_buffer_busy = !rx_empty || prefetch_valid || stage_valid;\n\n    wire arm_fire = s_arvalid && s_arready;\n    wire lite_ar_fire = m_arvalid && m_arready;\n    wire lite_r_fire = m_rvalid && m_rready;\n    wire retire_fire = s_rvalid && s_rready;\nwire start_fire = lite_ar_fire && (received_beats == CNT_W'(0));\n    wire finish_fire = retire_fire && s_rlast;\nassign next_worst_resp = (m_rresp > worst_resp)\n                         ? m_rresp : worst_resp;\nassign rx_push = lite_r_fire;\nassign commit_fire = active && stage_valid\n                     && (q_count < CAPACITY);\nassign promote_fire = prefetch_valid\n                      && (!stage_valid || commit_fire);\nassign rx_pop = !rx_empty\n                && (!prefetch_valid || promote_fire);\n\n    integer i;\n    initial begin\n        active = 1'b0;\n        ar_sent = 1'b0;\n        saved_id = {ID_W{1'b0}};\n        base_addr = {ADDR_W{1'b0}};\n        running_addr = {ADDR_W{1'b0}};\n        burst_beats = CNT_W'(0);\n        beats_remaining = CNT_W'(0);\n        returned_beats = CNT_W'(0);\n        delivered_beats = CNT_W'(0);\n        q_count = CNT_W'(0);\n        rptr = PTR_W'(0);\n        wptr = PTR_W'(0);\n        worst_resp = 2'd0;\n        entry_valid = {DEPTH{1'b0}};\n        scope_armed = 1'b0;\n        order_phase = IDLE;\n        ordered_finish = 1'b0;\n        finish_toggle = 1'b0;\n        for (i = 0; i < DEPTH; i = i + 1) begin\n            data_mem[i] = {DATA_W{1'b0}};\n            resp_mem[i] = 2'd0;\n            beat_index[i] = CNT_W'(0);\n        end\n    end\ninitial begin\n    received_beats = CNT_W'(0);\n    rx_rptr = RX_PW'(0);\n    rx_wptr = RX_PW'(0);\n    prefetch_valid = 1'b0;\n    prefetch_data = {DATA_W{1'b0}};\n    prefetch_resp = 2'd0;\n    prefetch_worst = 2'd0;\n    prefetch_index = CNT_W'(0);\n    prefetch_addr = {ADDR_W{1'b0}};\n    stage_valid = 1'b0;\n    stage_data = {DATA_W{1'b0}};\n    stage_resp = 2'd0;\n    stage_worst = 2'd0;\n    stage_index = CNT_W'(0);\n    stage_addr = {ADDR_W{1'b0}};\n    for (rx_init = 0; rx_init < RX_DEPTH; rx_init = rx_init + 1) begin\n        rx_data_mem[rx_init] = {DATA_W{1'b0}};\n        rx_resp_mem[rx_init] = 2'd0;\n        rx_worst_mem[rx_init] = 2'd0;\n        rx_index_mem[rx_init] = CNT_W'(0);\n        rx_addr_mem[rx_init] = {ADDR_W{1'b0}};\n    end\nend\nalways @(posedge clk) begin\n    if (arm_fire)\n        received_beats <= CNT_W'(0);\n    if (lite_r_fire)\n        received_beats <= received_beats + CNT_W'(1);\n    if (rx_push) begin\n        rx_data_mem[rx_wptr[RX_AW-1:0]] <= m_rdata;\n        rx_resp_mem[rx_wptr[RX_AW-1:0]] <= m_rresp;\n        rx_worst_mem[rx_wptr[RX_AW-1:0]] <= next_worst_resp;\n        rx_index_mem[rx_wptr[RX_AW-1:0]] <= received_beats;\n        rx_addr_mem[rx_wptr[RX_AW-1:0]] <= running_addr;\n        rx_wptr <= rx_wptr + RX_PW'(1);\n    end\n    if (rx_pop) begin\n        prefetch_data <= rx_head_data;\n        prefetch_resp <= rx_head_resp;\n        prefetch_worst <= rx_head_worst;\n        prefetch_index <= rx_head_index;\n        prefetch_addr <= rx_head_addr;\n        rx_rptr <= rx_rptr + RX_PW'(1);\n    end\n    if (promote_fire) begin\n        stage_data <= prefetch_data;\n        stage_resp <= prefetch_resp;\n        stage_worst <= prefetch_worst;\n        stage_index <= prefetch_index;\n        stage_addr <= prefetch_addr;\n    end\n    case ({rx_pop, promote_fire})\n        2'b10, 2'b11: prefetch_valid <= 1'b1;\n        2'b01: prefetch_valid <= 1'b0;\n        default: begin end\n    endcase\n    case ({promote_fire, commit_fire})\n        2'b10, 2'b11: stage_valid <= 1'b1;\n        2'b01: stage_valid <= 1'b0;\n        default: begin end\n    endcase\nend\n\n// Lite handshakes advance receipt progress; buffered records can\n// continue to the return ring independently of the Lite bus.\n    always @(posedge clk) begin\n        if (arm_fire) begin\n            active <= 1'b1;\n            ar_sent <= 1'b0;\n            saved_id <= s_arid;\n            base_addr <= s_araddr;\n            running_addr <= s_araddr;\n            burst_beats <= CNT_W'({1'b0, s_arlen} + 9'd1);\n            beats_remaining <= CNT_W'({1'b0, s_arlen} + 9'd1);\n            returned_beats <= CNT_W'(0);\n            delivered_beats <= CNT_W'(0);\n            worst_resp <= 2'd0;\n            scope_armed <= 1'b1;\n        end\n\n        if (lite_ar_fire)\n            ar_sent <= 1'b1;\n\n        if (lite_r_fire) begin\n            ar_sent <= 1'b0;\n            beats_remaining <= beats_remaining - CNT_W'(1);\n            running_addr <= running_addr + BEAT_BYTES;\n            if (m_rresp > worst_resp)\n                worst_resp <= m_rresp;\n        end\nif (commit_fire) begin\n    data_mem[wptr] <= stage_data;\n    resp_mem[wptr] <= stage_resp;\n    beat_index[wptr] <= stage_index;\n    entry_valid[wptr] <= 1'b1;\n    wptr <= (wptr == LAST_PTR) ? PTR_W'(0) : wptr + PTR_W'(1);\n    returned_beats <= returned_beats + CNT_W'(1);\nend\n\n        if (retire_fire) begin\n            entry_valid[rptr] <= 1'b0;\n            rptr <= (rptr == LAST_PTR) ? PTR_W'(0) : rptr + PTR_W'(1);\n            delivered_beats <= delivered_beats + CNT_W'(1);\n            if (finish_fire) begin\n                active <= 1'b0;\n                finish_toggle <= !finish_toggle;\n            end\n        end\n\ncase ({commit_fire, retire_fire})\n            2'b10: q_count <= q_count + CNT_W'(1);\n            2'b01: q_count <= q_count - CNT_W'(1);\n            default: begin end\n        endcase\n\n        case (order_phase)\n            IDLE: if (arm_fire) order_phase <= ARMED;\n            ARMED: if (start_fire) order_phase <= STARTED;\n            STARTED: if (finish_fire) begin\n                order_phase <= IDLE;\n                ordered_finish <= !ordered_finish;\n            end\n            default: begin end\n        endcase\n    end\nalways @(posedge clk)\n    if (response_commit_valid)\n        assert ((stage_index == returned_beats)\n                && (stage_addr == (base_addr\n                    + (ADDR_W'(returned_beats) << BYTE_LG)))\n                && (stage_resp <= stage_worst)\n                && (stage_worst <= worst_resp));\n\n    // After the first accepted burst, an observed finish must have been\n    // recognized by the arm-then-start-then-finish chain machine.\n    always @(posedge clk)\n        if (scope_armed && $stable(ordered_finish))\n            assert ($stable(finish_toggle));\nendmodule\n",
+  "new_inputs": [],
+  "own_property": "(stage_index == returned_beats)\n                && (stage_addr == (base_addr\n                    + (ADDR_W'(returned_beats) << BYTE_LG)))\n                && (stage_resp <= stage_worst)\n                && (stage_worst <= worst_resp)",
+  "p2_new_ids": [
+   "base_addr",
+   "returned_beats",
+   "stage_addr",
+   "stage_index",
+   "stage_resp",
+   "stage_worst",
+   "worst_resp"
+  ],
+  "parent_state_bits": 3341,
+  "child_state_bits": 4400,
+  "state_grew": true,
+  "new_identifiers": [
+   "RX_AW",
+   "RX_CAPACITY",
+   "RX_DEPTH",
+   "RX_PW",
+   "RX_SLOT",
+   "commit_fire",
+   "next_worst_resp",
+   "prefetch_addr",
+   "prefetch_data",
+   "prefetch_index",
+   "prefetch_resp",
+   "prefetch_valid",
+   "prefetch_worst",
+   "promote_fire",
+   "received_beats",
+   "response_buffer_busy",
+   "response_commit_addr",
+   "response_commit_valid",
+   "response_commit_worst",
+   "return_slots",
+   "rg",
+   "rx_addr_mem",
+   "rx_data_mem",
+   "rx_distance",
+   "rx_empty",
+   "rx_full",
+   "rx_head_addr",
+   "rx_head_data",
+   "rx_head_index",
+   "rx_head_resp",
+   "rx_head_select",
+   "rx_head_worst",
+   "rx_index_mem",
+   "rx_init",
+   "rx_pop",
+   "rx_push",
+   "rx_resp_mem",
+   "rx_rptr",
+   "rx_scan",
+   "rx_used",
+   "rx_worst_mem",
+   "rx_wptr",
+   "stage_addr",
+   "stage_data",
+   "stage_index",
+   "stage_resp",
+   "stage_valid",
+   "stage_worst"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2027-01-01_07h55m39s_t014_d0_016_278631",
+  "nothing_lost": {
+   "result": "unfinished",
+   "depth": 48,
+   "seconds": 121.4,
+   "reset": null,
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": 34,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_07h55m39s_t014_d0_016_278631/nothing_lost/nothing_lost_bmc_6fe99c0f/job"
+  },
+  "freeze_check": {
+   "result": "moves",
+   "moved": 1639,
+   "still": 0,
+   "last_move": 1999,
+   "quiet": {
+    "bursts": [
+     1,
+     2,
+     4
+    ],
+    "stuck": false
+   },
+   "channels": [
+    {
+     "name": "m_ar",
+     "valid": "m_arvalid",
+     "ready": "m_arready",
+     "side": "out"
+    },
+    {
+     "name": "m_r",
+     "valid": "m_rvalid",
+     "ready": "m_rready",
+     "side": "in"
+    },
+    {
+     "name": "s_ar",
+     "valid": "s_arvalid",
+     "ready": "s_arready",
+     "side": "in"
+    },
+    {
+     "name": "s_r",
+     "valid": "s_rvalid",
+     "ready": "s_rready",
+     "side": "out"
+    }
+   ]
+  },
+  "p2_unaided_tier": "NOT_INDUCTIVE",
+  "p2_unaided_result": {
+   "tier": 4,
+   "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+   "runs": [
+    {
+     "mode": "prove",
+     "rc": 4,
+     "depth": 20,
+     "engine": "smtbmc yices",
+     "duration_s": 13.981296437999845,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_07h55m39s_t014_d0_016_278631/p2_alone/axi_read_burst_downconverter_prove_55543e7b/job",
+     "log_excerpt": "SBY  8:16:03 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY  8:16:03 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY  8:16:03 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY  8:16:03 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY  8:16:03 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY  8:16:03 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY  8:16:03 [job] engine_0.induction: ##   0:00:00  Assert failed in axi_read_burst_downconverter: axi_read_burst_downconverter.sv:334.9-338.48 (_witness_.check_assert_axi_read_burst_downconverter_sv_334_277)\nSBY  8:16:03 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  8:16:03 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 12..\nSBY  8:16:03 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 12..\nSBY  8:16:03 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  8:16:03 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  8:16:03 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  8:16:03 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY  8:16:03 [job] engine_0.induction: finished (returncode=1)\nSBY  8:16:03 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  8:16:03 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 13..\nSBY  8:16:03 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 13..\nSBY  8:16:04 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 14..\nSBY  8:16:04 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 14..\nSBY  8:16:05 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 15..\nSBY  8:16:05 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 15..\nSBY  8:16:06 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 16..\nSBY  8:16:06 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 16..\nSBY  8:16:07 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 17..\nSBY  8:16:08 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 17..\nSBY  8:16:10 [job] engine_0.basecase: ##   0:00:07  Checking assumptions in step 18..\nSBY  8:16:10 [job] engine_0.basecase: ##   0:00:07  Checking assertions in step 18..\nSBY  8:16:13 [job] engine_0.basecase: ##   0:00:10  Checking assumptions in step 19..\nSBY  8:16:13 [job] engine_0.basecase: ##   0:00:10  Checking assertions in step 19..\nSBY  8:16:16 [job] engine_0.basecase: ##   0:00:13  Status: passed\nSBY  8:16:16 [job] engine_0.basecase: finished (returncode=0)\nSBY  8:16:16 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  8:16:16 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:13 (13)\nSBY  8:16:16 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:14 (14)\nSBY  8:16:16 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  8:16:16 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  8:16:16 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  8:16:16 [job] summary:   failed assertion axi_read_burst_downconverter._witness_.check_assert_axi_read_burst_downconverter_sv_334_277 at axi_read_burst_downconverter.sv:334.9-338.48\nSBY  8:16:16 [job] DONE (UNKNOWN, rc=4)",
+     "trace_paths": [
+      "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_07h55m39s_t014_d0_016_278631/p2_alone/axi_read_burst_downconverter_prove_55543e7b/job/engine_0/trace_induct.vcd"
+     ],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": null,
+     "notes": [
+      "vacuity_check: not_applicable (no antecedent)"
+     ],
+     "failed_assert_lines": [
+      334
+     ],
+     "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    active = 1\n    ar_sent = 0\n    arm_fire = 0\n    base_addr = 32'h80000000\n    beat_index<00> = 5'bxxxxx\n    beat_index<01> = 5'h01\n    beat_index<1d> = 5'bxxxxx\n    beats_remaining = 5'h11\n    burst_beats = 5'h00\n    burst_worst_resp = 2'h0\n    clk = 1\n    commit_fire = 0\n    data_mem<00> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    data_mem<01> = 128'h00000000000000000000000000000000\n    data_mem<1d> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    entry_valid = 24'h000000\n    finish_fire = 0\n    head_select = 24'h000000\n    i = 32'h00000018\n    lite_ar_fire = 0\n    lite_r_fire = 0\n    m_araddr = 32'h00000000\n    m_arready = 0\n    m_arvalid = 1\n    m_rdata = 128'h00000000000000000000000000000000\n    m_rready = 0\n    m_rresp = 2'h2\n    m_rvalid = 0\n    next_worst_resp = 2'h2\n    prefetch_addr = 32'h00000000\n    prefetch_data = 128'h00000000000000000000000000000000\n    prefetch_index = 5'h00\n    prefetch_resp = 2'h0\n    prefetch_valid = 0\n    prefetch_worst = 2'h0\n    promote_fire = 0\n    q_count = 5'h08\n    received_beats = 5'h10\n    resp_mem<00> = 2'bxx\n    resp_mem<01> = 2'h0\n    resp_mem<1d> = 2'bxx\n    response_buffer_busy = 0\n    response_commit_addr = 32'h00000000\n    response_commit_valid = 0\n    response_commit_worst = 2'h2\n    retire_fire = 0\n    returned_beats = 5'h00\n    rptr = 5'h01\n    running_addr = 32'h00000000\n    rx_addr_mem<0> = 32'h00000000\n    rx_addr_mem<1> = 32'h00000000\n    rx_addr_mem<2> = 32'h00000000\n    rx_addr_mem<3> = 32'h00000000\n    rx_data_mem<0> = 128'h00000000000000000000000000000000\n    rx_data_mem<1> = 128'h00000000000000000000000000000000\n    rx_data_mem<2> = 128'h00000000000000000000000000000000\n    rx_data_mem<3> = 128'h00000000000000000000000000000000\n    rx_empty = 1\n    rx_full = 0\n    rx_head_addr = 32'h00000000\n    rx_head_data = 128'h00000000000000000000000000000000\n    rx_head_index = 5'h00\n    rx_head_resp = 2'h0\n    rx_head_select = 4'h0\n    rx_head_worst = 2'h0\n    rx_index_mem<0> = 5'h10\n    rx_index_mem<1> = 5'h15\n    rx_index_mem<2> = 5'h00\n    rx_index_mem<3> = 5'h10\n    rx_init = 32'h00000004\n    rx_pop = 0\n    rx_push = 0\n    rx_resp_mem<0> = 2'h1\n    rx_resp_mem<1> = 2'h1\n    rx_resp_mem<2> = 2'h0\n    rx_resp_mem<3> = 2'h1\n    rx_rptr = 3'h6\n    rx_scan = 32'h00000004\n    rx_worst_mem<0> = 2'h1\n    rx_worst_mem<1> = 2'h0\n    rx_worst_mem<2> = 2'h0\n    rx_worst_mem<3> = 2'h1\n    rx_wptr = 3'h6\n    s_araddr = 32'h00000000\n    s_arid = 4'h0\n    s_arlen = 8'h00\n    s_arready = 0\n    s_arvalid = 0\n    s_rdata = 128'h00000000000000000000000000000000\n    s_rid = 4'h0\n    s_rlast = 0\n    s_rready = 0\n    s_rresp = 2'h0\n    s_rvalid = 0\n    saved_id = 4'h0\n    stage_addr = 32'h00000000\n    stage_data = 128'h00000000000000000000000000000000\n    stage_index = 5'h10\n    stage_resp = 2'h3\n    stage_valid = 0\n    stage_worst = 2'h2\n    worst_resp = 2'h0\n    wptr = 5'h01\n  At failure (step 21):\n    active = 1\n    ar_sent = 0\n    arm_fire = 0\n    base_addr = 32'h80000000\n    beat_index<00> = 5'bxxxxx\n    beat_index<01> = 5'h10\n    beat_index<1d> = 5'bxxxxx\n    beats_remaining = 5'h10\n    burst_beats = 5'h00\n    burst_worst_resp = 2'h1\n    clk = 1\n    commit_fire = 0\n    data_mem<00> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    data_mem<01> = 128'h00000000000000000000000000000000\n    data_mem<1d> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    entry_valid = 24'h000002\n    finish_fire = 0\n    head_select = 24'h000002\n    i = 32'h00000018\n    lite_ar_fire = 0\n    lite_r_fire = 0\n    m_araddr = 32'h00000010\n    m_arready = 0\n    m_arvalid = 1\n    m_rdata = 128'h00000000000000000000000000000000\n    m_rready = 0\n    m_rresp = 2'h0\n    m_rvalid = 0\n    next_worst_resp = 2'h1\n    prefetch_addr = 32'h00000000\n    prefetch_data = 128'h00000000000000000000000000000000\n    prefetch_index = 5'h10\n    prefetch_resp = 2'h1\n    prefetch_valid = 0\n    prefetch_worst = 2'h1\n    promote_fire = 0\n    q_count = 5'h09\n    received_beats = 5'h11\n    resp_mem<00> = 2'bxx\n    resp_mem<01> = 2'h1\n    resp_mem<1d> = 2'bxx\n    response_buffer_busy = 0\n    response_commit_addr = 32'h00000000\n    response_commit_valid = 0\n    response_commit_worst = 2'h1\n    retire_fire = 0\n    returned_beats = 5'h01\n    rptr = 5'h01\n    running_addr = 32'h00000010\n    rx_addr_mem<0> = 32'h00000000\n    rx_addr_mem<1> = 32'h00000000\n    rx_addr_mem<2> = 32'h00000000\n    rx_addr_mem<3> = 32'h00000000\n    rx_data_mem<0> = 128'h00000000000000000000000000000000\n    rx_data_mem<1> = 128'h00000000000000000000000000000000\n    rx_data_mem<2> = 128'h00000000000000000000000000000000\n    rx_data_mem<3> = 128'h00000000000000000000000000000000\n    rx_empty = 1\n    rx_full = 0\n    rx_head_addr = 32'h00000000\n    rx_head_data = 128'h00000000000000000000000000000000\n    rx_head_index = 5'h00\n    rx_head_resp = 2'h0\n    rx_head_select = 4'h0\n    rx_head_worst = 2'h0\n    rx_index_mem<0> = 5'h10\n    rx_index_mem<1> = 5'h15\n    rx_index_mem<2> = 5'h10\n    rx_index_mem<3> = 5'h10\n    rx_init = 32'h00000004\n    rx_pop = 0\n    rx_push = 0\n    rx_resp_mem<0> = 2'h1\n    rx_resp_mem<1> = 2'h1\n    rx_resp_mem<2> = 2'h1\n    rx_resp_mem<3> = 2'h1\n    rx_rptr = 3'h7\n    rx_scan = 32'h00000004\n    rx_worst_mem<0> = 2'h1\n    rx_worst_mem<1> = 2'h0\n    rx_worst_mem<2> = 2'h1\n    rx_worst_mem<3> = 2'h1\n    rx_wptr = 3'h7\n    s_araddr = 32'h00000000\n    s_arid = 4'h0\n    s_arlen = 8'h00\n    s_arready = 0\n    s_arvalid = 0\n    s_rdata = 128'h00000000000000000000000000000000\n    s_rid = 4'h0\n    s_rlast = 0\n    s_rready = 0\n    s_rresp = 2'h1\n    s_rvalid = 1\n    saved_id = 4'h0\n    stage_addr = 32'h00000000\n    stage_data = 128'h00000000000000000000000000000000\n    stage_index = 5'h10\n    stage_resp = 2'h1\n    stage_valid = 0\n    stage_worst = 2'h1\n    worst_resp = 2'h1\n    wptr = 5'h02",
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_07h55m39s_t014_d0_016_278631/p2_alone/axi_read_burst_downconverter_prove_55543e7b/job/logfile.txt"
+    },
+    {
+     "mode": "prove",
+     "rc": 8,
+     "depth": 20,
+     "engine": "abc pdr",
+     "duration_s": 121.15418036699975,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_07h55m39s_t014_d0_016_278631/p2_alone/axi_read_burst_downconverter_pdr2nd_prove_0a922c2d/job",
+     "log_excerpt": "SBY  8:18:14 [job] engine_0: 15 : ... 1 2 4 72 118 875 607 1400 1182 2920 5736 6734 4587 1956 ~50     16   251     34.08 sec  T/O =  0  PRV =  0\nSBY  8:18:14 [job] engine_0: 15 : ... 1 2 4 72 118 875 607 1400 1182 2921 5740 6745 4605 1982 ~50     12   257     34.18 sec  T/O =  0  PRV =  0\nSBY  8:18:14 [job] engine_0: 15 : ... 1 2 4 72 118 875 607 1400 1182 2921 5743 6757 4633 2009 ~50     13   258     34.29 sec  T/O =  0  PRV =  0\nSBY  8:18:14 [job] engine_0: 15 : ... 1 2 4 72 118 875 607 1400 1182 2921 5747 6776 4663 2020 ~50     33   258     34.42 sec  T/O =  0  PRV =  0\nSBY  8:18:14 [job] engine_0: 15 : ... 1 2 4 72 118 875 607 1400 1182 2921 5751 6786 4683 2045 ~50     30   258     34.52 sec  T/O =  0  PRV =  0\nSBY  8:18:14 [job] engine_0: 15 : ... 1 2 4 72 118 875 607 1400 1182 2921 5753 6796 4709 2071 ~50     26   258     34.63 sec  T/O =  0  PRV =  0\nSBY  8:18:14 [job] engine_0: 15 : ... 1 2 4 72 118 875 607 1400 1182 2921 5754 6810 4738 2090 ~50     15   259     34.74 sec  T/O =  0  PRV =  0\nSBY  8:18:15 [job] engine_0: 15 : ... 1 2 4 72 118 875 607 1400 1182 2921 5758 6822 4765 2106 ~50     23   264     34.85 sec  T/O =  0  PRV =  0\nSBY  8:18:15 [job] engine_0: 15 : ... 1 2 4 72 118 875 607 1400 1182 2921 5761 6831 4790 2140 ~50     23   265     34.97 sec  T/O =  0  PRV =  0\nSBY  8:18:15 [job] engine_0: 15 : ... 1 2 4 72 118 875 607 1400 1182 2921 5764 6843 4812 2166 ~50     11   265     35.08 sec  T/O =  0  PRV =  0\nSBY  8:18:15 [job] engine_0: 15 : ... 1 2 4 72 118 875 607 1400 1182 2921 5768 6856 4839 2189 ~50     15   265     35.20 sec  T/O =  0  PRV =  0\nSBY  8:18:15 [job] engine_0: 15 : ... 1 2 4 72 118 875 607 1400 1182 2921 5768 6861 4865 2218 ~50     19   265     35.29 sec  T/O =  0  PRV =  0\nSBY  8:18:15 [job] engine_0: 15 : ... 1 2 4 72 118 875 607 1400 1182 2921 5770 6878 4893 2237 ~50     18   267     35.41 sec  T/O =  0  PRV =  0\nSBY  8:18:15 [job] engine_0: 15 : ... 1 2 4 72 118 875 607 1400 1182 2921 5773 6900 4917 2255 ~50     22   267     35.55 sec  T/O =  0  PRV =  0\nSBY  8:18:15 [job] engine_0: 15 : ... 1 2 4 72 118 875 607 1400 1182 2921 5773 6912 4947 2274 ~50     38   267     35.67 sec  T/O =  0  PRV =  0\nSBY  8:18:15 [job] engine_0: 15 : ... 1 2 4 72 118 875 607 1400 1182 2921 5776 6921 4971 2301 ~50     40   267     35.80 sec  T/O =  0  PRV =  0\nSBY  8:18:16 [job] engine_0: 15 : ... 1 2 4 72 118 875 607 1400 1182 2921 5778 6935 4993 2326 ~50     23   273     35.91 sec  T/O =  0  PRV =  0\nSBY  8:18:16 [job] engine_0: 15 : ... 1 2 4 72 118 875 607 1400 1182 2921 5778 6948 5015 2357 ~50      9   273     36.02 sec  T/O =  0  PRV =  0\nSBY  8:18:16 [job] engine_0: 15 : ... 1 2 4 72 118 875 607 1400 1182 2921 5781 6962 5040 2381 ~50      9   275     36.13 sec  T/O =  0  PRV =  0\nSBY  8:18:16 [job] engine_0: 15 : ... 1 2 4 72 118 875 607 1400 1182 2921 5784 6972 5064 2411 ~50     15   278     36.25 sec  T/O =  0  PRV =  0\nSBY  8:18:16 [job] engine_0: 15 : ... 1 2 4 72 118 875 607 1400 1182 2921 5789 6994 5089 2421 ~50     27   278     36.39 sec  T/O =  0  PRV =  0\nSBY  8:18:16 [job] engine_0: 15 : ... 1 2 4 72 118 875 607 1400 1182 2921 5794 7009 5115 2439 ~50     26   278     36.52 sec  T/O =  0  PRV =  0\nSBY  8:18:16 [job] engine_0: 15 : ... 1 2 4 72 118 875 607 1400 1182 2921 5798 7018 5131 2471 ~50     17   278     36.63 sec  T/O =  0  PRV =  0\nSBY  8:18:16 [job] engine_0: 15 : ... 1 2 4 72 118 875 607 1400 1182 2921 5798 7025 5162 2500 ~50     13   278     36.76 sec  T/O =  0  PRV =  0\nSBY  8:18:17 [job] engine_0: 15 : ... 1 2 4 72 118 875 607 1400 1182 2922 5805 7040 5181 2525 ~50     15   278     36.89 sec  T/O =  0  PRV =  0\nSBY  8:18:17 [job] engine_0: 15 : ... 1 2 4 72 118 875 607 1400 1182 2923 5810 7048 5206 2548 ~50     22   278     37.02 sec  T/O =  0  PRV =  0\nSBY  8:18:17 [job] engine_0: 15 : ... 1 2 4 72 118 875 607 1400 1182 2923 5812 7062 5230 2574 ~50     20   278     37.14 sec  T/O =  0  PRV =  0\nSBY  8:18:17 [job] engine_0: 15 : ... 1 2 4 72 118 875 607 1400 1182 2923 5813 7073 5259 2602 ~50     14   278     37.25 sec  T/O =  0  PRV =  0\nSBY  8:18:17 [job] engine_0: 15 : ... 1 2 4 72 118 875 607 1400 1182 2923 5815 7086 5283 2633 ~50     10   284     37.35 sec  T/O =  0  PRV =  0\nSBY  8:18:17 [job] engine_0: 15 : ... 1 2 4 72 118 875 607 1400 1182 2923 5820 7099 5311 2651 ~50     14   284     37.48 sec  T/O =  0  PRV =  0\nSBY  8:18:17 [job] engine_0: 15 : ... 1 2 4 72 118 875 607 1400 1182 2923 5820 7107 5338 2684 ~50     20   284     37.59 sec  T/O =  0  PRV =  0\nSBY  8:18:17 [job] engine_0: 15 : ... 1 2 4 72 118 875 607 1400 1182 2923 5823 7117 5363 2709 ~50     16   284     37.70 sec  T/O =  0  PRV =  0\nSBY  8:18:18 [job] engine_0: 15 : ... 1 2 4 72 118 875 607 1400 1182 2924 5828 7127 5388 2732 ~50     15   284     37.82 sec  T/O =  0  PRV =  0\nSBY  8:18:18 [job] Reached TIMEOUT (120 seconds). Terminating all subprocesses.\nSBY  8:18:18 [job] engine_0: terminating process\nSBY  8:18:18 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:02:01 (121)\nSBY  8:18:18 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  8:18:18 [job] summary: engine_0 (abc pdr) did not return a status\nSBY  8:18:18 [job] summary: engine_0 did not produce any traces\nSBY  8:18:18 [job] DONE (TIMEOUT, rc=8)",
+     "trace_paths": [],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": null,
+     "notes": [
+      "pdr_second_opinion: inconclusive (rc=8) - NOT_INDUCTIVE retained; safe error direction is yield, not contamination"
+     ],
+     "failed_assert_lines": [],
+     "trace_text": null,
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_07h55m39s_t014_d0_016_278631/p2_alone/axi_read_burst_downconverter_pdr2nd_prove_0a922c2d/job/logfile.txt"
+    }
+   ]
+  },
+  "grade_wall_s": 275.57,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 77.36977666700022,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_07h55m39s_t014_d0_016_278631/with/axi_read_burst_downconverter_prove_d4bd9997/job",
+      "log_excerpt": "SBY  8:18:18 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY  8:18:18 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY  8:18:19 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY  8:18:19 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY  8:18:19 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 9..\nSBY  8:18:19 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 9..\nSBY  8:18:20 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 10..\nSBY  8:18:20 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 10..\nSBY  8:18:22 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 11..\nSBY  8:18:22 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 11..\nSBY  8:18:24 [job] engine_0.basecase: ##   0:00:06  Checking assumptions in step 12..\nSBY  8:18:25 [job] engine_0.basecase: ##   0:00:06  Checking assertions in step 12..\nSBY  8:18:30 [job] engine_0.basecase: ##   0:00:12  Checking assumptions in step 13..\nSBY  8:18:30 [job] engine_0.basecase: ##   0:00:12  Checking assertions in step 13..\nSBY  8:18:35 [job] engine_0.basecase: ##   0:00:17  Checking assumptions in step 14..\nSBY  8:18:35 [job] engine_0.basecase: ##   0:00:17  Checking assertions in step 14..\nSBY  8:18:36 [job] engine_0.induction: ##   0:00:18  Temporal induction successful.\nSBY  8:18:36 [job] engine_0.induction: ##   0:00:18  Status: passed\nSBY  8:18:36 [job] engine_0.induction: finished (returncode=0)\nSBY  8:18:36 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY  8:18:40 [job] engine_0.basecase: ##   0:00:21  Checking assumptions in step 15..\nSBY  8:18:40 [job] engine_0.basecase: ##   0:00:21  Checking assertions in step 15..\nSBY  8:18:46 [job] engine_0.basecase: ##   0:00:28  Checking assumptions in step 16..\nSBY  8:18:46 [job] engine_0.basecase: ##   0:00:28  Checking assertions in step 16..\nSBY  8:18:54 [job] engine_0.basecase: ##   0:00:36  Checking assumptions in step 17..\nSBY  8:18:54 [job] engine_0.basecase: ##   0:00:36  Checking assertions in step 17..\nSBY  8:19:03 [job] engine_0.basecase: ##   0:00:45  Checking assumptions in step 18..\nSBY  8:19:04 [job] engine_0.basecase: ##   0:00:45  Checking assertions in step 18..\nSBY  8:19:16 [job] engine_0.basecase: ##   0:00:57  Checking assumptions in step 19..\nSBY  8:19:16 [job] engine_0.basecase: ##   0:00:58  Checking assertions in step 19..\nSBY  8:19:35 [job] engine_0.basecase: ##   0:01:16  Status: passed\nSBY  8:19:35 [job] engine_0.basecase: finished (returncode=0)\nSBY  8:19:35 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  8:19:35 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:01:17 (77)\nSBY  8:19:35 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:01:35 (95)\nSBY  8:19:35 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  8:19:35 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY  8:19:35 [job] summary: engine_0 did not produce any traces\nSBY  8:19:35 [job] summary: successful proof by k-induction.\nSBY  8:19:35 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_07h55m39s_t014_d0_016_278631/with/axi_read_burst_downconverter_prove_d4bd9997/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.8674851799996759,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_07h55m39s_t014_d0_016_278631/with/axi_read_burst_downconverter_cover_bd7dffd7/job",
+      "log_excerpt": "SBY  8:19:36 [job] engine_0: ##   0:00:00  Checking cover reachability in step 1..\nSBY  8:19:36 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY  8:19:36 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at axi_read_burst_downconverter: axi_read_burst_downconverter.sv:424.5-424.24 (_witness_.check_cover_axi_read_burst_downconverter_sv_424_878)\nSBY  8:19:36 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY  8:19:36 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY  8:19:36 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY  8:19:36 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY  8:19:36 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY  8:19:36 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY  8:19:36 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY  8:19:36 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY  8:19:36 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY  8:19:36 [job] engine_0: ##   0:00:00  Checking cover reachability in step 7..\nSBY  8:19:36 [job] engine_0: ##   0:00:00  Reached cover statement in step 7 at axi_read_burst_downconverter: axi_read_burst_downconverter.sv:426.5-426.75 (_witness_.check_cover_axi_read_burst_downconverter_sv_426_881)\nSBY  8:19:36 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY  8:19:36 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY  8:19:36 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY  8:19:36 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY  8:19:36 [job] engine_0: ##   0:00:00  Checking cover reachability in step 7..\nSBY  8:19:36 [job] engine_0: ##   0:00:00  Checking cover reachability in step 8..\nSBY  8:19:36 [job] engine_0: ##   0:00:00  Reached cover statement in step 8 at axi_read_burst_downconverter: axi_read_burst_downconverter.sv:427.5-427.52 (_witness_.check_cover_axi_read_burst_downconverter_sv_427_886)\nSBY  8:19:36 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace3.vcd\nSBY  8:19:36 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace3_tb.v\nSBY  8:19:36 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace3.smtc\nSBY  8:19:36 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace3.yw\nSBY  8:19:36 [job] engine_0: ##   0:00:00  Status: passed\nSBY  8:19:36 [job] engine_0: finished (returncode=0)\nSBY  8:19:36 [job] engine_0: Status returned by engine: pass\nSBY  8:19:36 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  8:19:36 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  8:19:36 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY  8:19:36 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY  8:19:36 [job] summary:   reached cover statement axi_read_burst_downconverter._witness_.check_cover_axi_read_burst_downconverter_sv_425_879 at axi_read_burst_downconverter.sv:425.5-425.36 step 1\nSBY  8:19:36 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY  8:19:36 [job] summary:   reached cover statement axi_read_burst_downconverter._witness_.check_cover_axi_read_burst_downconverter_sv_424_878 at axi_read_burst_downconverter.sv:424.5-424.24 step 2\nSBY  8:19:36 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY  8:19:36 [job] summary:   reached cover statement axi_read_burst_downconverter._witness_.check_cover_axi_read_burst_downconverter_sv_426_881 at axi_read_burst_downconverter.sv:426.5-426.75 step 7\nSBY  8:19:36 [job] summary: cover trace: job/engine_0/trace3.vcd\nSBY  8:19:36 [job] summary:   reached cover statement axi_read_burst_downconverter._witness_.check_cover_axi_read_burst_downconverter_sv_427_886 at axi_read_burst_downconverter.sv:427.5-427.52 step 8\nSBY  8:19:36 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_07h55m39s_t014_d0_016_278631/with/axi_read_burst_downconverter_cover_bd7dffd7/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_07h55m39s_t014_d0_016_278631/with/axi_read_burst_downconverter_cover_bd7dffd7/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_07h55m39s_t014_d0_016_278631/with/axi_read_burst_downconverter_cover_bd7dffd7/job/engine_0/trace2.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_07h55m39s_t014_d0_016_278631/with/axi_read_burst_downconverter_cover_bd7dffd7/job/engine_0/trace3.vcd"
+      ],
+      "reached_covers": [
+       "scope_armed",
+       "$stable(ordered_finish)",
+       "scope_armed && (order_phase == 2'd2) && (q_count == CNT_W'(1))",
+       "scope_armed && !active && finish_toggle"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    anyinit_procdff_1544 = 0\n    active = 0\n    ar_sent = 0\n    arm_fire = 0\n    beat_index<00> = 5'h00\n    beat_index<01> = 5'h00\n    beat_index<02> = 5'h00\n    beat_index<03> = 5'h00\n    beat_index<04> = 5'h00\n    beat_index<05> = 5'h00\n    beat_index<06> = 5'h00\n    beat_index<07> = 5'h00\n    beat_index<08> = 5'h00\n    beat_index<09> = 5'h00\n    beat_index<0a> = 5'h00\n    beat_index<0b> = 5'h00\n    beat_index<0c> = 5'h00\n    beat_index<0d> = 5'h00\n    beat_index<0e> = 5'h00\n    beat_index<0f> = 5'h00\n    beat_index<10> = 5'h00\n    beat_index<11> = 5'h00\n    beat_index<12> = 5'h00\n    beat_index<13> = 5'h00\n    beat_index<14> = 5'h00\n    beat_index<15> = 5'h00\n    beat_index<16> = 5'h00\n    beat_index<17> = 5'h00\n    beats_remaining = 5'h00\n    burst_beats = 5'h00\n    burst_worst_resp = 2'h0\n    clk = 1\n    commit_fire = 0\n    data_mem<00> = 128'h00000000000000000000000000000000\n    entry_valid = 24'h000000\n    finish_fire = 0\n    finish_toggle = 0\n    head_select = 24'h000000\n    i = 32'h00000018\n    lite_ar_fire = 0\n    lite_r_fire = 0\n    m_araddr = 32'h00000000\n    m_arready = 0\n    m_arvalid = 0\n    m_rdata = 128'h00000000000000000000000000000000\n    m_rready = 0\n    m_rresp = 2'h0\n    m_rvalid = 0\n    next_worst_resp = 2'h0\n    order_phase = 2'h0\n    ordered_finish = 0\n    prefetch_addr = 32'h00000000\n    prefetch_data = 128'h00000000000000000000000000000000\n    prefetch_index = 5'h00\n    prefetch_resp = 2'h0\n    prefetch_valid = 0\n    prefetch_worst = 2'h0\n    promote_fire = 0\n    q_count = 5'h00\n    received_beats = 5'h00\n    resp_mem<00> = 2'h0\n    response_buffer_busy = 0\n    response_commit_addr = 32'h00000000\n    response_commit_valid = 0\n    response_commit_worst = 2'h0\n    retire_fire = 0\n    rptr = 5'h00\n    running_addr = 32'h00000000\n    rx_addr_mem<0> = 32'h00000000\n    rx_addr_mem<1> = 32'h00000000\n    rx_addr_mem<2> = 32'h00000000\n    rx_addr_mem<3> = 32'h00000000\n    rx_data_mem<0> = 128'h00000000000000000000000000000000\n    rx_data_mem<1> = 128'h00000000000000000000000000000000\n    rx_data_mem<2> = 128'h00000000000000000000000000000000\n    rx_data_mem<3> = 128'h00000000000000000000000000000000\n    rx_empty = 1\n    rx_full = 0\n    rx_head_addr = 32'h00000000\n    rx_head_data = 128'h00000000000000000000000000000000\n    rx_head_index = 5'h00\n    rx_head_resp = 2'h0\n    rx_head_select = 4'h0\n    rx_head_worst = 2'h0\n    rx_index_mem<0> = 5'h00\n    rx_index_mem<1> = 5'h00\n    rx_index_mem<2> = 5'h00\n    rx_index_mem<3> = 5'h00\n    rx_init = 32'h00000004\n    rx_pop = 0\n    rx_push = 0\n    rx_resp_mem<0> = 2'h0\n    rx_resp_mem<1> = 2'h0\n    rx_resp_mem<2> = 2'h0\n    rx_resp_mem<3> = 2'h0\n    rx_rptr = 3'h0\n    rx_scan = 32'h00000004\n    rx_worst_mem<0> = 2'h0\n    rx_worst_mem<1> = 2'h0\n    rx_worst_mem<2> = 2'h0\n    rx_worst_mem<3> = 2'h0\n    rx_wptr = 3'h0\n    s_araddr = 32'h00000000\n    s_arid = 4'h0\n    s_arlen = 8'h00\n    s_arready = 1\n    s_arvalid = 0\n    s_rdata = 128'h00000000000000000000000000000000\n    s_rid = 4'h0\n    s_rlast = 0\n    s_rready = 0\n    s_rresp = 2'h0\n    s_rvalid = 0\n    saved_id = 4'h0\n    scope_armed = 0\n    stage_addr = 32'h00000000\n    stage_data = 128'h00000000000000000000000000000000\n    stage_index = 5'h00\n    stage_resp = 2'h0\n    stage_valid = 0\n    stage_worst = 2'h0\n    start_fire = 0\n    worst_resp = 2'h0\n    wptr = 5'h00\n  At cover reached (step 2):\n    anyinit_procdff_1544 = 0\n    active = 0\n    ar_sent = 0\n    arm_fire = 0\n    beat_index<00> = 5'h00\n    beat_index<01> = 5'h00\n    beat_index<02> = 5'h00\n    beat_index<03> = 5'h00\n    beat_index<04> = 5'h00\n    beat_index<05> = 5'h00\n    beat_index<06> = 5'h00\n    beat_index<07> = 5'h00\n    beat_index<08> = 5'h00\n    beat_index<09> = 5'h00\n    beat_index<0a> = 5'h00\n    beat_index<0b> = 5'h00\n    beat_index<0c> = 5'h00\n    beat_index<0d> = 5'h00\n    beat_index<0e> = 5'h00\n    beat_index<0f> = 5'h00\n    beat_index<10> = 5'h00\n    beat_index<11> = 5'h00\n    beat_index<12> = 5'h00\n    beat_index<13> = 5'h00\n    beat_index<14> = 5'h00\n    beat_index<15> = 5'h00\n    beat_index<16> = 5'h00\n    beat_index<17> = 5'h00\n    beats_remaining = 5'h00\n    burst_beats = 5'h00\n    burst_worst_resp = 2'h0\n    clk = 1\n    commit_fire = 0\n    data_mem<00> = 128'h00000000000000000000000000000000\n    entry_valid = 24'h000000\n    finish_fire = 0\n    finish_toggle = 0\n    head_select = 24'h000000\n    i = 32'h00000018\n    lite_ar_fire = 0\n    lite_r_fire = 0\n    m_araddr = 32'h00000000\n    m_arready = 0\n    m_arvalid = 0\n    m_rdata = 128'h00000000000000000000000000000000\n    m_rready = 0\n    m_rresp = 2'h0\n    m_rvalid = 0\n    next_worst_resp = 2'h0\n    order_phase = 2'h0\n    ordered_finish = 0\n    prefetch_addr = 32'h00000000\n    prefetch_data = 128'h00000000000000000000000000000000\n    prefetch_index = 5'h00\n    prefetch_resp = 2'h0\n    prefetch_valid = 0\n    prefetch_worst = 2'h0\n    promote_fire = 0\n    q_count = 5'h00\n    received_beats = 5'h00\n    resp_mem<00> = 2'h0\n    response_buffer_busy = 0\n    response_commit_addr = 32'h00000000\n    response_commit_valid = 0\n    response_commit_worst = 2'h0\n    retire_fire = 0\n    rptr = 5'h00\n    running_addr = 32'h00000000\n    rx_addr_mem<0> = 32'h00000000\n    rx_addr_mem<1> = 32'h00000000\n    rx_addr_mem<2> = 32'h00000000\n    rx_addr_mem<3> = 32'h00000000\n    rx_data_mem<0> = 128'h00000000000000000000000000000000\n    rx_data_mem<1> = 128'h00000000000000000000000000000000\n    rx_data_mem<2> = 128'h00000000000000000000000000000000\n    rx_data_mem<3> = 128'h00000000000000000000000000000000\n    rx_empty = 1\n    rx_full = 0\n    rx_head_addr = 32'h00000000\n    rx_head_data = 128'h00000000000000000000000000000000\n    rx_head_index = 5'h00\n    rx_head_resp = 2'h0\n    rx_head_select = 4'h0\n    rx_head_worst = 2'h0\n    rx_index_mem<0> = 5'h00\n    rx_index_mem<1> = 5'h00\n    rx_index_mem<2> = 5'h00\n    rx_index_mem<3> = 5'h00\n    rx_init = 32'h00000004\n    rx_pop = 0\n    rx_push = 0\n    rx_resp_mem<0> = 2'h0\n    rx_resp_mem<1> = 2'h0\n    rx_resp_mem<2> = 2'h0\n    rx_resp_mem<3> = 2'h0\n    rx_rptr = 3'h0\n    rx_scan = 32'h00000004\n    rx_worst_mem<0> = 2'h0\n    rx_worst_mem<1> = 2'h0\n    rx_worst_mem<2> = 2'h0\n    rx_worst_mem<3> = 2'h0\n    rx_wptr = 3'h0\n    s_araddr = 32'h00000000\n    s_arid = 4'h0\n    s_arlen = 8'h00\n    s_arready = 1\n    s_arvalid = 0\n    s_rdata = 128'h00000000000000000000000000000000\n    s_rid = 4'h0\n    s_rlast = 0\n    s_rready = 0\n    s_rresp = 2'h0\n    s_rvalid = 0\n    saved_id = 4'h0\n    scope_armed = 0\n    stage_addr = 32'h00000000\n    stage_data = 128'h00000000000000000000000000000000\n    stage_index = 5'h00\n    stage_resp = 2'h0\n    stage_valid = 0\n    stage_worst = 2'h0\n    start_fire = 0\n    worst_resp = 2'h0\n    wptr = 5'h00",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_07h55m39s_t014_d0_016_278631/with/axi_read_burst_downconverter_cover_bd7dffd7/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 4,
+    "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 4,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 75.27198193899949,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_07h55m39s_t014_d0_016_278631/without/axi_read_burst_downconverter_prove_b433db39/job",
+      "log_excerpt": "SBY  8:19:37 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 11..\nSBY  8:19:37 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 11..\nSBY  8:19:37 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY  8:19:37 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY  8:19:37 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY  8:19:37 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY  8:19:37 [job] engine_0.induction: ##   0:00:00  Assert failed in axi_read_burst_downconverter: axi_read_burst_downconverter.sv:344.13-344.44 (_witness_.check_assert_axi_read_burst_downconverter_sv_344_293)\nSBY  8:19:37 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  8:19:37 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  8:19:37 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 12..\nSBY  8:19:37 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  8:19:37 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 12..\nSBY  8:19:37 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  8:19:37 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY  8:19:37 [job] engine_0.induction: finished (returncode=1)\nSBY  8:19:37 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  8:19:37 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 13..\nSBY  8:19:37 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 13..\nSBY  8:19:38 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 14..\nSBY  8:19:38 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 14..\nSBY  8:19:40 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 15..\nSBY  8:19:40 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 15..\nSBY  8:19:44 [job] engine_0.basecase: ##   0:00:07  Checking assumptions in step 16..\nSBY  8:19:44 [job] engine_0.basecase: ##   0:00:07  Checking assertions in step 16..\nSBY  8:19:49 [job] engine_0.basecase: ##   0:00:12  Checking assumptions in step 17..\nSBY  8:19:49 [job] engine_0.basecase: ##   0:00:12  Checking assertions in step 17..\nSBY  8:19:59 [job] engine_0.basecase: ##   0:00:22  Checking assumptions in step 18..\nSBY  8:19:59 [job] engine_0.basecase: ##   0:00:22  Checking assertions in step 18..\nSBY  8:20:16 [job] engine_0.basecase: ##   0:00:40  Checking assumptions in step 19..\nSBY  8:20:17 [job] engine_0.basecase: ##   0:00:40  Checking assertions in step 19..\nSBY  8:20:51 [job] engine_0.basecase: ##   0:01:14  Status: passed\nSBY  8:20:51 [job] engine_0.basecase: finished (returncode=0)\nSBY  8:20:51 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  8:20:51 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:01:15 (75)\nSBY  8:20:51 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:01:15 (75)\nSBY  8:20:51 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  8:20:51 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  8:20:51 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  8:20:51 [job] summary:   failed assertion axi_read_burst_downconverter._witness_.check_assert_axi_read_burst_downconverter_sv_344_293 at axi_read_burst_downconverter.sv:344.13-344.44\nSBY  8:20:51 [job] DONE (UNKNOWN, rc=4)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_07h55m39s_t014_d0_016_278631/without/axi_read_burst_downconverter_prove_b433db39/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "vacuity_check: not_applicable (no antecedent)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       344
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    anyinit_procdff_949 = 0\n    anyinit_procdff_950 = 1\n    active = 1\n    ar_sent = 0\n    arm_fire = 0\n    base_addr = 32'h80000000\n    beat_index<00> = 5'bxxxxx\n    beat_index<01> = 5'h10\n    beat_index<02> = 5'h10\n    beat_index<03> = 5'h10\n    beat_index<04> = 5'h10\n    beat_index<05> = 5'h10\n    beat_index<06> = 5'h10\n    beat_index<07> = 5'h10\n    beat_index<08> = 5'h10\n    beat_index<09> = 5'h10\n    beat_index<0a> = 5'h10\n    beat_index<0b> = 5'h10\n    beat_index<0c> = 5'h10\n    beat_index<0d> = 5'h10\n    beat_index<0e> = 5'h10\n    beat_index<0f> = 5'h00\n    beat_index<10> = 5'h00\n    beat_index<11> = 5'h0f\n    beats_remaining = 5'h10\n    burst_beats = 5'h01\n    burst_worst_resp = 2'h0\n    clk = 1\n    commit_fire = 0\n    data_mem<00> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    data_mem<01> = 128'h00000000000000000000000000000000\n    data_mem<02> = 128'h00000000000000000000000000000000\n    data_mem<03> = 128'h00000000000000000000000000000000\n    data_mem<04> = 128'h00000000000000000000000000000000\n    data_mem<05> = 128'h00000000000000000000000000000000\n    data_mem<06> = 128'h00000000000000000000000000000000\n    data_mem<07> = 128'h00000000000000000000000000000000\n    data_mem<08> = 128'h00000000000000000000000000000000\n    data_mem<09> = 128'h00000000000000000000000000000000\n    data_mem<0a> = 128'h00000000000000000000000000000000\n    data_mem<0b> = 128'h00000000000000000000000000000000\n    data_mem<0c> = 128'h00000000000000000000000000000000\n    data_mem<0d> = 128'h00000000000000000000000000000000\n    data_mem<0e> = 128'h00000000000000000000000000000000\n    data_mem<0f> = 128'h00000000000000000000000000000000\n    data_mem<10> = 128'h00000000000000000000000000000000\n    data_mem<11> = 128'h00000000000000000000000000000000\n    entry_valid = 24'h01ffff\n    finish_fire = 0\n    finish_toggle = 0\n    head_select = 24'h000002\n    i = 32'h00000018\n    lite_ar_fire = 0\n    lite_r_fire = 0\n    m_araddr = 32'h00000000\n    m_arready = 0\n    m_arvalid = 1\n    m_rdata = 128'h00000000000000000000000000000000\n    m_rready = 0\n    m_rresp = 2'h2\n    m_rvalid = 0\n    next_worst_resp = 2'h2\n    order_phase = 2'h2\n    ordered_finish = 1\n    prefetch_addr = 32'h00000000\n    prefetch_data = 128'h00000000000000000000000000000000\n    prefetch_index = 5'h00\n    prefetch_resp = 2'h0\n    prefetch_valid = 0\n    prefetch_worst = 2'h0\n    promote_fire = 0\n    q_count = 5'h10\n    received_beats = 5'h00\n    resp_mem<00> = 2'bxx\n    resp_mem<01> = 2'h0\n    resp_mem<02> = 2'h0\n    resp_mem<03> = 2'h0\n    resp_mem<04> = 2'h0\n    resp_mem<05> = 2'h0\n    resp_mem<06> = 2'h0\n    resp_mem<07> = 2'h0\n    resp_mem<08> = 2'h0\n    resp_mem<09> = 2'h0\n    resp_mem<0a> = 2'h0\n    resp_mem<0b> = 2'h0\n    resp_mem<0c> = 2'h0\n    resp_mem<0d> = 2'h0\n    resp_mem<0e> = 2'h0\n    resp_mem<0f> = 2'h0\n    resp_mem<10> = 2'h0\n    resp_mem<11> = 2'h0\n    response_buffer_busy = 0\n    response_commit_addr = 32'h00000000\n    response_commit_valid = 0\n    response_commit_worst = 2'h2\n    retire_fire = 0\n    returned_beats = 5'h00\n    rptr = 5'h01\n    running_addr = 32'h00000000\n    rx_addr_mem<0> = 32'h00000000\n    rx_addr_mem<1> = 32'h00000000\n    rx_addr_mem<2> = 32'h00000000\n    rx_addr_mem<3> = 32'h00000000\n    rx_data_mem<0> = 128'h00000000000000000000000000000000\n    rx_data_mem<1> = 128'h00000000000000000000000000000000\n    rx_data_mem<2> = 128'h00000000000000000000000000000000\n    rx_data_mem<3> = 128'h00000000000000000000000000000000\n    rx_empty = 1\n    rx_full = 0\n    rx_head_addr = 32'h00000000\n    rx_head_data = 128'h00000000000000000000000000000000\n    rx_head_index = 5'h00\n    rx_head_resp = 2'h0\n    rx_head_select = 4'h0\n    rx_head_worst = 2'h0\n    rx_index_mem<0> = 5'h00\n    rx_index_mem<1> = 5'h00\n    rx_index_mem<2> = 5'h00\n    rx_index_mem<3> = 5'h00\n    rx_init = 32'h00000004\n    rx_pop = 0\n    rx_push = 0\n    rx_resp_mem<0> = 2'h0\n    rx_resp_mem<1> = 2'h0\n    rx_resp_mem<2> = 2'h0\n    rx_resp_mem<3> = 2'h0\n    rx_rptr = 3'h2\n    rx_scan = 32'h00000004\n    rx_worst_mem<0> = 2'h0\n    rx_worst_mem<1> = 2'h0\n    rx_worst_mem<2> = 2'h0\n    rx_worst_mem<3> = 2'h0\n    rx_wptr = 3'h2\n    s_araddr = 32'h00000000\n    s_arid = 4'h0\n    s_arlen = 8'h00\n    s_arready = 0\n    s_arvalid = 0\n    s_rdata = 128'h00000000000000000000000000000000\n    s_rid = 4'h0\n    s_rlast = 0\n    s_rready = 0\n    s_rresp = 2'h0\n    s_rvalid = 1\n    saved_id = 4'h0\n    scope_armed = 1\n    stage_addr = 32'h00000000\n    stage_data = 128'h00000000000000000000000000000000\n    stage_index = 5'h10\n    stage_resp = 2'h3\n    stage_valid = 0\n    stage_worst = 2'h2\n    start_fire = 0\n    worst_resp = 2'h0\n    wptr = 5'h00\n  At failure (step 21):\n    anyinit_procdff_949 = 0\n    anyinit_procdff_950 = 0\n    active = 0\n    ar_sent = 0\n    arm_fire = 0\n    base_addr = 32'h80000000\n    beat_index<00> = 5'bxxxxx\n    beat_index<01> = 5'h10\n    beat_index<02> = 5'h10\n    beat_index<03> = 5'h10\n    beat_index<04> = 5'h10\n    beat_index<05> = 5'h10\n    beat_index<06> = 5'h10\n    beat_index<07> = 5'h10\n    beat_index<08> = 5'h10\n    beat_index<09> = 5'h10\n    beat_index<0a> = 5'h10\n    beat_index<0b> = 5'h10\n    beat_index<0c> = 5'h10\n    beat_index<0d> = 5'h10\n    beat_index<0e> = 5'h10\n    beat_index<0f> = 5'h00\n    beat_index<10> = 5'h00\n    beat_index<11> = 5'h0f\n    beats_remaining = 5'h0f\n    burst_beats = 5'h01\n    burst_worst_resp = 2'h0\n    clk = 1\n    commit_fire = 0\n    data_mem<00> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    data_mem<01> = 128'h00000000000000000000000000000000\n    data_mem<02> = 128'h00000000000000000000000000000000\n    data_mem<03> = 128'h00000000000000000000000000000000\n    data_mem<04> = 128'h00000000000000000000000000000000\n    data_mem<05> = 128'h00000000000000000000000000000000\n    data_mem<06> = 128'h00000000000000000000000000000000\n    data_mem<07> = 128'h00000000000000000000000000000000\n    data_mem<08> = 128'h00000000000000000000000000000000\n    data_mem<09> = 128'h00000000000000000000000000000000\n    data_mem<0a> = 128'h00000000000000000000000000000000\n    data_mem<0b> = 128'h00000000000000000000000000000000\n    data_mem<0c> = 128'h00000000000000000000000000000000\n    data_mem<0d> = 128'h00000000000000000000000000000000\n    data_mem<0e> = 128'h00000000000000000000000000000000\n    data_mem<0f> = 128'h00000000000000000000000000000000\n    data_mem<10> = 128'h00000000000000000000000000000000\n    data_mem<11> = 128'h00000000000000000000000000000000\n    entry_valid = 24'h000001\n    finish_fire = 0\n    finish_toggle = 0\n    head_select = 24'h000000\n    i = 32'h00000018\n    lite_ar_fire = 0\n    lite_r_fire = 0\n    m_araddr = 32'h00000010\n    m_arready = 0\n    m_arvalid = 0\n    m_rdata = 128'h00000000000000000000000000000000\n    m_rready = 0\n    m_rresp = 2'h0\n    m_rvalid = 0\n    next_worst_resp = 2'h0\n    order_phase = 2'h0\n    ordered_finish = 0\n    prefetch_addr = 32'h00000000\n    prefetch_data = 128'h00000000000000000000000000000000\n    prefetch_index = 5'h00\n    prefetch_resp = 2'h0\n    prefetch_valid = 0\n    prefetch_worst = 2'h0\n    promote_fire = 0\n    q_count = 5'h00\n    received_beats = 5'h01\n    resp_mem<00> = 2'bxx\n    resp_mem<01> = 2'h0\n    resp_mem<02> = 2'h0\n    resp_mem<03> = 2'h0\n    resp_mem<04> = 2'h0\n    resp_mem<05> = 2'h0\n    resp_mem<06> = 2'h0\n    resp_mem<07> = 2'h0\n    resp_mem<08> = 2'h0\n    resp_mem<09> = 2'h0\n    resp_mem<0a> = 2'h0\n    resp_mem<0b> = 2'h0\n    resp_mem<0c> = 2'h0\n    resp_mem<0d> = 2'h0\n    resp_mem<0e> = 2'h0\n    resp_mem<0f> = 2'h0\n    resp_mem<10> = 2'h0\n    resp_mem<11> = 2'h0\n    response_buffer_busy = 1\n    response_commit_addr = 32'h00000000\n    response_commit_valid = 0\n    response_commit_worst = 2'h0\n    retire_fire = 0\n    returned_beats = 5'h00\n    rptr = 5'h11\n    running_addr = 32'h00000010\n    rx_addr_mem<0> = 32'h00000000\n    rx_addr_mem<1> = 32'h00000000\n    rx_addr_mem<2> = 32'h00000000\n    rx_addr_mem<3> = 32'h00000000\n    rx_data_mem<0> = 128'h00000000000000000000000000000000\n    rx_data_mem<1> = 128'h00000000000000000000000000000000\n    rx_data_mem<2> = 128'h00000000000000000000000000000000\n    rx_data_mem<3> = 128'h00000000000000000000000000000000\n    rx_empty = 1\n    rx_full = 0\n    rx_head_addr = 32'h00000000\n    rx_head_data = 128'h00000000000000000000000000000000\n    rx_head_index = 5'h00\n    rx_head_resp = 2'h0\n    rx_head_select = 4'h0\n    rx_head_worst = 2'h0\n    rx_index_mem<0> = 5'h00\n    rx_index_mem<1> = 5'h00\n    rx_index_mem<2> = 5'h00\n    rx_index_mem<3> = 5'h00\n    rx_init = 32'h00000004\n    rx_pop = 0\n    rx_push = 0\n    rx_resp_mem<0> = 2'h0\n    rx_resp_mem<1> = 2'h0\n    rx_resp_mem<2> = 2'h0\n    rx_resp_mem<3> = 2'h0\n    rx_rptr = 3'h3\n    rx_scan = 32'h00000004\n    rx_worst_mem<0> = 2'h0\n    rx_worst_mem<1> = 2'h0\n    rx_worst_mem<2> = 2'h0\n    rx_worst_mem<3> = 2'h0\n    rx_wptr = 3'h3\n    s_araddr = 32'h00000000\n    s_arid = 4'h0\n    s_arlen = 8'h00\n    s_arready = 0\n    s_arvalid = 0\n    s_rdata = 128'h00000000000000000000000000000000\n    s_rid = 4'h0\n    s_rlast = 0\n    s_rready = 0\n    s_rresp = 2'h0\n    s_rvalid = 0\n    saved_id = 4'h0\n    scope_armed = 1\n    stage_addr = 32'h00000000\n    stage_data = 128'h00000000000000000000000000000000\n    stage_index = 5'h00\n    stage_resp = 2'h0\n    stage_valid = 1\n    stage_worst = 2'h0\n    start_fire = 0\n    worst_resp = 2'h0\n    wptr = 5'h00",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_07h55m39s_t014_d0_016_278631/without/axi_read_burst_downconverter_prove_b433db39/job/logfile.txt"
+     },
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "abc pdr",
+      "duration_s": 121.77989173700007,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_07h55m39s_t014_d0_016_278631/without/axi_read_burst_downconverter_pdr2nd_prove_29cf85cb/job",
+      "log_excerpt": "SBY  8:22:38 [job] engine_0: 21 : ... 3604 3372 1420 319 429 775 1337 2183 3168 2247 412 ~286         39   371     50.81 sec  T/O =  1  PRV =  0\nSBY  8:22:38 [job] engine_0: 21 : ... 3604 3372 1420 319 429 775 1337 2184 3183 2272 437 ~286         47   371     50.93 sec  T/O =  1  PRV =  0\nSBY  8:22:39 [job] engine_0: 21 : ... 3604 3372 1420 319 429 775 1337 2184 3189 2302 471 ~286         42   371     51.06 sec  T/O =  1  PRV =  0\nSBY  8:22:39 [job] engine_0: 21 : ... 3604 3372 1420 319 429 776 1339 2188 3202 2325 494 ~286         41   371     51.17 sec  T/O =  1  PRV =  0\nSBY  8:22:39 [job] engine_0: 21 : ... 3604 3372 1420 319 429 776 1339 2190 3217 2357 515 ~286         56   371     51.29 sec  T/O =  1  PRV =  0\nSBY  8:22:39 [job] engine_0: 21 : ... 3604 3372 1420 319 429 776 1340 2193 3222 2380 548 ~286         52   371     51.40 sec  T/O =  1  PRV =  0\nSBY  8:22:39 [job] engine_0: 21 : ... 3604 3372 1420 319 429 779 1346 2223 3247 2380 552 ~286         68   371     51.56 sec  T/O =  1  PRV =  0\nSBY  8:22:39 [job] engine_0: 21 : ... 3604 3372 1420 319 429 781 1350 2250 3277 2381 552 ~286         97   371     51.70 sec  T/O =  1  PRV =  0\nSBY  8:22:39 [job] engine_0: 21 : ... 3604 3372 1420 319 429 781 1353 2259 3303 2405 555 ~286        120   371     51.86 sec  T/O =  1  PRV =  0\nSBY  8:22:39 [job] engine_0: 21 : ... 3604 3372 1420 319 429 781 1354 2268 3336 2431 556 ~286        145   371     52.04 sec  T/O =  1  PRV =  0\nSBY  8:22:40 [job] engine_0: 21 : ... 3604 3372 1420 319 429 783 1359 2282 3363 2444 560 ~286        171   371     52.20 sec  T/O =  1  PRV =  0\nSBY  8:22:40 [job] engine_0: 21 : ... 3604 3372 1420 319 429 783 1360 2289 3393 2467 564 ~286        197   371     52.36 sec  T/O =  1  PRV =  0\nSBY  8:22:40 [job] engine_0: 21 : ... 3604 3372 1420 319 429 783 1360 2294 3416 2507 568 ~286        213   371     52.53 sec  T/O =  1  PRV =  0\nSBY  8:22:40 [job] engine_0: 21 : ... 3604 3372 1420 319 429 786 1371 2299 3435 2527 568 ~286        226   371     52.68 sec  T/O =  1  PRV =  0\nSBY  8:22:40 [job] engine_0: 21 : ... 3604 3372 1420 319 429 786 1371 2302 3455 2571 568 ~286        232   371     52.86 sec  T/O =  1  PRV =  0\nSBY  8:22:40 [job] engine_0: 21 : ... 3604 3372 1420 319 429 786 1371 2304 3487 2603 569 ~286        264   372     53.03 sec  T/O =  1  PRV =  0\nSBY  8:22:41 [job] engine_0: 21 : ... 3604 3372 1420 319 429 786 1371 2309 3519 2633 569 ~286        297   372     53.20 sec  T/O =  1  PRV =  0\nSBY  8:22:41 [job] engine_0: 21 : ... 3604 3372 1420 319 429 786 1371 2310 3529 2669 587 ~286        311   372     53.34 sec  T/O =  1  PRV =  0\nSBY  8:22:41 [job] engine_0: 21 : ... 3604 3372 1420 319 429 786 1371 2310 3532 2698 624 ~286        313   374     53.48 sec  T/O =  1  PRV =  0\nSBY  8:22:41 [job] engine_0: 21 : ... 3604 3372 1420 319 429 786 1371 2310 3538 2726 656 ~286        306   374     53.62 sec  T/O =  1  PRV =  0\nSBY  8:22:41 [job] engine_0: 21 : ... 3604 3372 1420 319 429 786 1371 2310 3540 2753 693 ~286        305   374     53.76 sec  T/O =  1  PRV =  0\nSBY  8:22:41 [job] engine_0: 21 : ... 3604 3372 1420 319 429 786 1371 2312 3547 2779 726 ~286        304   374     53.88 sec  T/O =  1  PRV =  0\nSBY  8:22:41 [job] engine_0: 21 : ... 3604 3372 1420 319 429 786 1371 2312 3552 2801 763 ~286        274   374     54.01 sec  T/O =  1  PRV =  0\nSBY  8:22:42 [job] engine_0: 21 : ... 3604 3372 1420 319 429 786 1371 2312 3561 2833 789 ~286        266   374     54.16 sec  T/O =  1  PRV =  0\nSBY  8:22:42 [job] engine_0: 21 : ... 3604 3372 1420 319 429 786 1371 2314 3575 2859 813 ~286        268   374     54.33 sec  T/O =  1  PRV =  0\nSBY  8:22:42 [job] engine_0: 21 : ... 3604 3372 1420 319 429 786 1371 2315 3587 2884 841 ~286        269   374     54.47 sec  T/O =  1  PRV =  0\nSBY  8:22:42 [job] engine_0: 21 : ... 3604 3372 1420 319 429 786 1372 2323 3609 2914 847 ~286        281   374     54.64 sec  T/O =  1  PRV =  0\nSBY  8:22:42 [job] engine_0: 21 : ... 3604 3372 1420 319 429 786 1372 2323 3617 2939 882 ~286        285   374     54.80 sec  T/O =  1  PRV =  0\nSBY  8:22:42 [job] engine_0: 21 : ... 3604 3372 1420 319 429 786 1372 2329 3634 2958 900 ~286        272   374     54.95 sec  T/O =  1  PRV =  0\nSBY  8:22:43 [job] engine_0: 21 : ... 3604 3372 1420 319 429 786 1372 2333 3642 2972 923 ~286        272   374     55.06 sec  T/O =  1  PRV =  0\nSBY  8:22:43 [job] engine_0: Timing out on output 1 in frame 21 (retrying in next anytime pass).\nSBY  8:22:43 [job] engine_0: 21 : ... 3604 3372 1420 319 429 786 1372 2333 3642 2972 923 ~286          0   374     55.06 sec  T/O =  2  PRV =  0\nSBY  8:22:46 [job] engine_0: 22 : ... 3604 3191 1414 467 438 773 1270 2129 3141 3031 1056 21 ~341      0   374     58.61 sec  T/O =  2  PRV =  0\nSBY  8:22:53 [job] Reached TIMEOUT (120 seconds). Terminating all subprocesses.\nSBY  8:22:53 [job] engine_0: terminating process\nSBY  8:22:53 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:02:01 (121)\nSBY  8:22:53 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  8:22:53 [job] summary: engine_0 (abc pdr) did not return a status\nSBY  8:22:53 [job] summary: engine_0 did not produce any traces\nSBY  8:22:53 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "pdr_second_opinion: inconclusive (rc=8) - NOT_INDUCTIVE retained; safe error direction is yield, not contamination"
+      ],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run4/grow/proofs/2027-01-01_07h55m39s_t014_d0_016_278631/without/axi_read_burst_downconverter_pdr2nd_prove_29cf85cb/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "new_shapes": [
+   "! ( id [ N ] < id ) || ( ( id [ N ] <= id [ N ] ) && ( id [ N ] <= id ) )",
+   "! ( id [ N ] < id ) || ( id [ N ] == ( id + ( id ' ( id [ N ] ) << id ) ) )",
+   "! ( id [ N ] < id ) || ( id [ N ] == id + id ' ( id ) + id ' ( id ) + id ' ( id [ N ] ) )",
+   "! id || ( ( id <= id ) && ( id <= id ) )",
+   "! id || ( id == ( id + ( id ' ( id ) << id ) ) )",
+   "! id || ( id == id )",
+   "! id || ( id == id + id ' ( id ) )",
+   "( id ' ( id ) + id ' ( id ) + id ' ( id ) + id ' ( id ) ) == id ' ( id )",
+   "id < id",
+   "id [ N ] < id"
+  ],
+  "grew_by": 0.887,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2027-01-01_run4_d1_015",
+  "label": "weak",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 11875,
+   "output": 235
+  },
+  "stop": "ok",
+  "parent_key": "2027-01-01_run4_d0_016",
+  "parent_label": "good",
+  "reason": "The step piles another response buffer onto a path already buffered for an entire burst, adding little distinct function.",
+  "concern": "The added FIFO and pipeline preserve record order and handle simultaneous transfers safely, but duplicate buffering already provided by the return ring.",
+  "stored_data_facts": true,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "AXI4-to-AXI4-Lite downconverter: Breaks full AXI4 bursts into single-beat AXI4-Lite accesses, holding the original ID, a beat-remaining counter, the running address and an accumulated worst-case response register."
+ ],
+ "parents": [
+  {
+   "id": "2027-01-01_run4_d0_016",
+   "invariants": [
+    "burst_beats <= CAPACITY",
+    "beats_remaining <= CAPACITY",
+    "returned_beats <= burst_beats",
+    "delivered_beats <= returned_beats",
+    "q_count <= CAPACITY",
+    "({1'b0, beats_remaining} + {1'b0, returned_beats}) == {1'b0, burst_beats}",
+    "({1'b0, q_count} + {1'b0, delivered_beats}) == {1'b0, returned_beats}",
+    "active == (delivered_beats < burst_beats)",
+    "!active || scope_armed",
+    "!ar_sent || (active && (beats_remaining != CNT_W'(0)) && (q_count < CAPACITY))",
+    "running_addr == (base_addr + (ADDR_W'(returned_beats) << BYTE_LG))",
+    "rptr <= LAST_PTR",
+    "wptr <= LAST_PTR",
+    "wptr == expected_wptr",
+    "order_phase <= 2'd2",
+    "(order_phase == 2'd0) == !active",
+    "(order_phase == 2'd1) == (active && (returned_beats == CNT_W'(0)) && !ar_sent)",
+    "(order_phase == 2'd2) == (active && ((returned_beats != CNT_W'(0)) || ar_sent))",
+    "ordered_finish == finish_toggle",
+    "(q_count == CNT_W'(0)) == (head_select == {DEPTH{1'b0}})",
+    "!s_rvalid || (entry_valid[rptr] && (beat_index[rptr] == delivered_beats))",
+    "(CNT_W'(head_select[0]) + CNT_W'(head_select[1]) + CNT_W'(head_select[2]) + CNT_W'(head_select[3]) + CNT_W'(head_select[4]) + CNT_W'(head_select[5]) + CNT_W'(head_select[6]) + CNT_W'(head_select[7]) + CNT_W'(head_select[8]) + CNT_W'(head_select[9]) + CNT_W'(head_select[10]) + CNT_W'(head_select[11]) + CNT_W'(head_select[12]) + CNT_W'(head_select[13]) + CNT_W'(head_select[14]) + CNT_W'(head_select[15]) + CNT_W'(head_select[16]) + CNT_W'(head_select[17]) + CNT_W'(head_select[18]) + CNT_W'(head_select[19]) + CNT_W'(head_select[20]) + CNT_W'(head_select[21]) + CNT_W'(head_select[22]) + CNT_W'(head_select[23])) <= CNT_W'(1)",
+    "q_count == (CNT_W'(entry_valid[0]) + CNT_W'(entry_valid[1]) + CNT_W'(entry_valid[2]) + CNT_W'(entry_valid[3]) + CNT_W'(entry_valid[4]) + CNT_W'(entry_valid[5]) + CNT_W'(entry_valid[6]) + CNT_W'(entry_valid[7]) + CNT_W'(entry_valid[8]) + CNT_W'(entry_valid[9]) + CNT_W'(entry_valid[10]) + CNT_W'(entry_valid[11]) + CNT_W'(entry_valid[12]) + CNT_W'(entry_valid[13]) + CNT_W'(entry_valid[14]) + CNT_W'(entry_valid[15]) + CNT_W'(entry_valid[16]) + CNT_W'(entry_valid[17]) + CNT_W'(entry_valid[18]) + CNT_W'(entry_valid[19]) + CNT_W'(entry_valid[20]) + CNT_W'(entry_valid[21]) + CNT_W'(entry_valid[22]) + CNT_W'(entry_valid[23]))",
+    "(beat_index[0] < CAPACITY) && (entry_valid[0] == (slot_distance[0] < q_count)) && (!entry_valid[0] || (beat_index[0] == delivered_beats + slot_distance[0]))",
+    "(beat_index[1] < CAPACITY) && (entry_valid[1] == (slot_distance[1] < q_count)) && (!entry_valid[1] || (beat_index[1] == delivered_beats + slot_distance[1]))",
+    "(beat_index[2] < CAPACITY) && (entry_valid[2] == (slot_distance[2] < q_count)) && (!entry_valid[2] || (beat_index[2] == delivered_beats + slot_distance[2]))",
+    "(beat_index[3] < CAPACITY) && (entry_valid[3] == (slot_distance[3] < q_count)) && (!entry_valid[3] || (beat_index[3] == delivered_beats + slot_distance[3]))",
+    "(beat_index[4] < CAPACITY) && (entry_valid[4] == (slot_distance[4] < q_count)) && (!entry_valid[4] || (beat_index[4] == delivered_beats + slot_distance[4]))",
+    "(beat_index[5] < CAPACITY) && (entry_valid[5] == (slot_distance[5] < q_count)) && (!entry_valid[5] || (beat_index[5] == delivered_beats + slot_distance[5]))",
+    "(beat_index[6] < CAPACITY) && (entry_valid[6] == (slot_distance[6] < q_count)) && (!entry_valid[6] || (beat_index[6] == delivered_beats + slot_distance[6]))",
+    "(beat_index[7] < CAPACITY) && (entry_valid[7] == (slot_distance[7] < q_count)) && (!entry_valid[7] || (beat_index[7] == delivered_beats + slot_distance[7]))",
+    "(beat_index[8] < CAPACITY) && (entry_valid[8] == (slot_distance[8] < q_count)) && (!entry_valid[8] || (beat_index[8] == delivered_beats + slot_distance[8]))",
+    "(beat_index[9] < CAPACITY) && (entry_valid[9] == (slot_distance[9] < q_count)) && (!entry_valid[9] || (beat_index[9] == delivered_beats + slot_distance[9]))",
+    "(beat_index[10] < CAPACITY) && (entry_valid[10] == (slot_distance[10] < q_count)) && (!entry_valid[10] || (beat_index[10] == delivered_beats + slot_distance[10]))",
+    "(beat_index[11] < CAPACITY) && (entry_valid[11] == (slot_distance[11] < q_count)) && (!entry_valid[11] || (beat_index[11] == delivered_beats + slot_distance[11]))",
+    "(beat_index[12] < CAPACITY) && (entry_valid[12] == (slot_distance[12] < q_count)) && (!entry_valid[12] || (beat_index[12] == delivered_beats + slot_distance[12]))",
+    "(beat_index[13] < CAPACITY) && (entry_valid[13] == (slot_distance[13] < q_count)) && (!entry_valid[13] || (beat_index[13] == delivered_beats + slot_distance[13]))",
+    "(beat_index[14] < CAPACITY) && (entry_valid[14] == (slot_distance[14] < q_count)) && (!entry_valid[14] || (beat_index[14] == delivered_beats + slot_distance[14]))",
+    "(beat_index[15] < CAPACITY) && (entry_valid[15] == (slot_distance[15] < q_count)) && (!entry_valid[15] || (beat_index[15] == delivered_beats + slot_distance[15]))",
+    "(beat_index[16] < CAPACITY) && (entry_valid[16] == (slot_distance[16] < q_count)) && (!entry_valid[16] || (beat_index[16] == delivered_beats + slot_distance[16]))",
+    "(beat_index[17] < CAPACITY) && (entry_valid[17] == (slot_distance[17] < q_count)) && (!entry_valid[17] || (beat_index[17] == delivered_beats + slot_distance[17]))",
+    "(beat_index[18] < CAPACITY) && (entry_valid[18] == (slot_distance[18] < q_count)) && (!entry_valid[18] || (beat_index[18] == delivered_beats + slot_distance[18]))",
+    "(beat_index[19] < CAPACITY) && (entry_valid[19] == (slot_distance[19] < q_count)) && (!entry_valid[19] || (beat_index[19] == delivered_beats + slot_distance[19]))",
+    "(beat_index[20] < CAPACITY) && (entry_valid[20] == (slot_distance[20] < q_count)) && (!entry_valid[20] || (beat_index[20] == delivered_beats + slot_distance[20]))",
+    "(beat_index[21] < CAPACITY) && (entry_valid[21] == (slot_distance[21] < q_count)) && (!entry_valid[21] || (beat_index[21] == delivered_beats + slot_distance[21]))",
+    "(beat_index[22] < CAPACITY) && (entry_valid[22] == (slot_distance[22] < q_count)) && (!entry_valid[22] || (beat_index[22] == delivered_beats + slot_distance[22]))",
+    "(beat_index[23] < CAPACITY) && (entry_valid[23] == (slot_distance[23] < q_count)) && (!entry_valid[23] || (beat_index[23] == delivered_beats + slot_distance[23]))"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2027-01-01_run4_d0_016",
+  "verilog": "module axi_read_burst_downconverter #(\n    parameter integer DATA_W = 128,\n    parameter integer DEPTH = 24,\n    parameter integer ADDR_W = 32,\n    parameter integer ID_W = 4\n) (\n    input  wire                  clk,\n    input  wire                  s_arvalid,\n    output wire                  s_arready,\n    input  wire [ID_W-1:0]       s_arid,\n    input  wire [ADDR_W-1:0]     s_araddr,\n    input  wire [7:0]            s_arlen,\n    output wire                  s_rvalid,\n    input  wire                  s_rready,\n    output wire [ID_W-1:0]       s_rid,\n    output wire [DATA_W-1:0]     s_rdata,\n    output wire [1:0]            s_rresp,\n    output wire                  s_rlast,\n    output wire                  m_arvalid,\n    input  wire                  m_arready,\n    output wire [ADDR_W-1:0]     m_araddr,\n    input  wire                  m_rvalid,\n    output wire                  m_rready,\n    input  wire [DATA_W-1:0]     m_rdata,\n    input  wire [1:0]            m_rresp,\n    output wire [1:0]            burst_worst_resp\n);\n    // Read-only, fixed-word-size INCR specialization. Each Lite request\n    // is one beat. Supported burst lengths are 1 through DEPTH.\n    // DEPTH is in 1..256; DATA_W/8 is a power of two.\n    localparam integer PTR_W = (DEPTH > 1) ? $clog2(DEPTH) : 1;\n    localparam integer CNT_W = $clog2(DEPTH + 1);\n    localparam integer SUM_W = CNT_W + 1;\n    localparam integer BYTE_LG = $clog2(DATA_W / 8);\n    localparam [CNT_W-1:0] CAPACITY = CNT_W'(DEPTH);\n    localparam [SUM_W-1:0] CAPACITY_EXT = SUM_W'(DEPTH);\n    localparam [8:0] MAX_BEATS9 = 9'(DEPTH);\n    localparam [PTR_W-1:0] LAST_PTR = PTR_W'(DEPTH - 1);\n    localparam [ADDR_W-1:0] BEAT_BYTES = ADDR_W'(DATA_W / 8);\n    localparam [1:0] IDLE = 2'd0, ARMED = 2'd1, STARTED = 2'd2;\n\n    reg active, ar_sent;\n    reg [ID_W-1:0] saved_id;\n    reg [ADDR_W-1:0] base_addr, running_addr;\n    reg [CNT_W-1:0] burst_beats, beats_remaining;\n    reg [CNT_W-1:0] returned_beats, delivered_beats, q_count;\n    reg [PTR_W-1:0] rptr, wptr;\n    reg [1:0] worst_resp;\n\n    reg [DATA_W-1:0] data_mem [0:DEPTH-1];\n    reg [1:0] resp_mem [0:DEPTH-1];\n    reg [CNT_W-1:0] beat_index [0:DEPTH-1];\n    reg [DEPTH-1:0] entry_valid;\n\n    // Arm/start/finish chain recognizer. The scope latch is also a\n    // past-valid guard: it cannot be high at the first sampled edge.\n    reg scope_armed;\n    reg [1:0] order_phase;\n    reg ordered_finish, finish_toggle;\n\n    wire [DEPTH-1:0] head_select;\n    wire [CNT_W-1:0] slot_distance [0:DEPTH-1];\n    wire [SUM_W-1:0] tail_sum;\n    wire [PTR_W-1:0] expected_wptr;\n    assign tail_sum = SUM_W'(rptr) + SUM_W'(q_count);\n    assign expected_wptr = PTR_W'((tail_sum >= CAPACITY_EXT)\n                                ? tail_sum - CAPACITY_EXT : tail_sum);\n\n    genvar g;\n    generate for (g = 0; g < DEPTH; g = g + 1) begin : slots\n        localparam [PTR_W-1:0] SLOT_PTR = PTR_W'(g);\n        localparam [CNT_W-1:0] SLOT_COUNT = CNT_W'(g);\n        assign slot_distance[g] = (SLOT_COUNT >= CNT_W'(rptr))\n            ? SLOT_COUNT - CNT_W'(rptr)\n            : CAPACITY - CNT_W'(rptr) + SLOT_COUNT;\n        // Only the oldest occupied slot can be presented for retirement.\n        assign head_select[g] = entry_valid[g] && (rptr == SLOT_PTR);\n    end endgenerate\n\n    assign s_arready = !active && (q_count == CNT_W'(0))\n                       && ({1'b0, s_arlen} < MAX_BEATS9);\n    assign m_arvalid = active && (beats_remaining != CNT_W'(0))\n                       && !ar_sent && (q_count < CAPACITY);\n    assign m_araddr = running_addr;\n    assign m_rready = active && ar_sent && (q_count < CAPACITY);\n\n    assign s_rvalid = |head_select;\n    assign s_rid = saved_id;\n    assign s_rdata = data_mem[rptr];\n    assign s_rresp = resp_mem[rptr];\n    assign s_rlast = (beat_index[rptr] == burst_beats - CNT_W'(1));\n    assign burst_worst_resp = worst_resp;\n\n    wire arm_fire = s_arvalid && s_arready;\n    wire lite_ar_fire = m_arvalid && m_arready;\n    wire lite_r_fire = m_rvalid && m_rready;\n    wire retire_fire = s_rvalid && s_rready;\n    wire start_fire = lite_ar_fire && (returned_beats == CNT_W'(0));\n    wire finish_fire = retire_fire && s_rlast;\n\n    integer i;\n    initial begin\n        active = 1'b0;\n        ar_sent = 1'b0;\n        saved_id = {ID_W{1'b0}};\n        base_addr = {ADDR_W{1'b0}};\n        running_addr = {ADDR_W{1'b0}};\n        burst_beats = CNT_W'(0);\n        beats_remaining = CNT_W'(0);\n        returned_beats = CNT_W'(0);\n        delivered_beats = CNT_W'(0);\n        q_count = CNT_W'(0);\n        rptr = PTR_W'(0);\n        wptr = PTR_W'(0);\n        worst_resp = 2'd0;\n        entry_valid = {DEPTH{1'b0}};\n        scope_armed = 1'b0;\n        order_phase = IDLE;\n        ordered_finish = 1'b0;\n        finish_toggle = 1'b0;\n        for (i = 0; i < DEPTH; i = i + 1) begin\n            data_mem[i] = {DATA_W{1'b0}};\n            resp_mem[i] = 2'd0;\n            beat_index[i] = CNT_W'(0);\n        end\n    end\n\n    // Every state change is caused by an interface handshake. Holding\n    // all incoming valids and readies low freezes all state and storage.\n    always @(posedge clk) begin\n        if (arm_fire) begin\n            active <= 1'b1;\n            ar_sent <= 1'b0;\n            saved_id <= s_arid;\n            base_addr <= s_araddr;\n            running_addr <= s_araddr;\n            burst_beats <= CNT_W'({1'b0, s_arlen} + 9'd1);\n            beats_remaining <= CNT_W'({1'b0, s_arlen} + 9'd1);\n            returned_beats <= CNT_W'(0);\n            delivered_beats <= CNT_W'(0);\n            worst_resp <= 2'd0;\n            scope_armed <= 1'b1;\n        end\n\n        if (lite_ar_fire)\n            ar_sent <= 1'b1;\n\n        if (lite_r_fire) begin\n            data_mem[wptr] <= m_rdata;\n            resp_mem[wptr] <= m_rresp;\n            beat_index[wptr] <= returned_beats;\n            entry_valid[wptr] <= 1'b1;\n            wptr <= (wptr == LAST_PTR) ? PTR_W'(0) : wptr + PTR_W'(1);\n            ar_sent <= 1'b0;\n            returned_beats <= returned_beats + CNT_W'(1);\n            beats_remaining <= beats_remaining - CNT_W'(1);\n            running_addr <= running_addr + BEAT_BYTES;\n            if (m_rresp > worst_resp)\n                worst_resp <= m_rresp;\n        end\n\n        if (retire_fire) begin\n            entry_valid[rptr] <= 1'b0;\n            rptr <= (rptr == LAST_PTR) ? PTR_W'(0) : rptr + PTR_W'(1);\n            delivered_beats <= delivered_beats + CNT_W'(1);\n            if (finish_fire) begin\n                active <= 1'b0;\n                finish_toggle <= !finish_toggle;\n            end\n        end\n\n        case ({lite_r_fire, retire_fire})\n            2'b10: q_count <= q_count + CNT_W'(1);\n            2'b01: q_count <= q_count - CNT_W'(1);\n            default: begin end\n        endcase\n\n        case (order_phase)\n            IDLE: if (arm_fire) order_phase <= ARMED;\n            ARMED: if (start_fire) order_phase <= STARTED;\n            STARTED: if (finish_fire) begin\n                order_phase <= IDLE;\n                ordered_finish <= !ordered_finish;\n            end\n            default: begin end\n        endcase\n    end\n\n    // After the first accepted burst, an observed finish must have been\n    // recognized by the arm-then-start-then-finish chain machine.\n    always @(posedge clk)\n        if (scope_armed && $stable(ordered_finish))\n            assert ($stable(finish_toggle));\nendmodule\n"
+ },
+ "closest_logic": [
+  {
+   "id": "2027-01-01_run4_d0_016",
+   "verilog": "module axi_read_burst_downconverter #(\n    parameter integer DATA_W = 128,\n    parameter integer DEPTH = 24,\n    parameter integer ADDR_W = 32,\n    parameter integer ID_W = 4\n) (\n    input  wire                  clk,\n    input  wire                  s_arvalid,\n    output wire                  s_arready,\n    input  wire [ID_W-1:0]       s_arid,\n    input  wire [ADDR_W-1:0]     s_araddr,\n    input  wire [7:0]            s_arlen,\n    output wire                  s_rvalid,\n    input  wire                  s_rready,\n    output wire [ID_W-1:0]       s_rid,\n    output wire [DATA_W-1:0]     s_rdata,\n    output wire [1:0]            s_rresp,\n    output wire                  s_rlast,\n    output wire                  m_arvalid,\n    input  wire                  m_arready,\n    output wire [ADDR_W-1:0]     m_araddr,\n    input  wire                  m_rvalid,\n    output wire                  m_rready,\n    input  wire [DATA_W-1:0]     m_rdata,\n    input  wire [1:0]            m_rresp,\n    output wire [1:0]            burst_worst_resp\n);\n    // Read-only, fixed-word-size INCR specialization. Each Lite request\n    // is one beat. Supported burst lengths are 1 through DEPTH.\n    // DEPTH is in 1..256; DATA_W/8 is a power of two.\n    localparam integer PTR_W = (DEPTH > 1) ? $clog2(DEPTH) : 1;\n    localparam integer CNT_W = $clog2(DEPTH + 1);\n    localparam integer SUM_W = CNT_W + 1;\n    localparam integer BYTE_LG = $clog2(DATA_W / 8);\n    localparam [CNT_W-1:0] CAPACITY = CNT_W'(DEPTH);\n    localparam [SUM_W-1:0] CAPACITY_EXT = SUM_W'(DEPTH);\n    localparam [8:0] MAX_BEATS9 = 9'(DEPTH);\n    localparam [PTR_W-1:0] LAST_PTR = PTR_W'(DEPTH - 1);\n    localparam [ADDR_W-1:0] BEAT_BYTES = ADDR_W'(DATA_W / 8);\n    localparam [1:0] IDLE = 2'd0, ARMED = 2'd1, STARTED = 2'd2;\n\n    reg active, ar_sent;\n    reg [ID_W-1:0] saved_id;\n    reg [ADDR_W-1:0] base_addr, running_addr;\n    reg [CNT_W-1:0] burst_beats, beats_remaining;\n    reg [CNT_W-1:0] returned_beats, delivered_beats, q_count;\n    reg [PTR_W-1:0] rptr, wptr;\n    reg [1:0] worst_resp;\n\n    reg [DATA_W-1:0] data_mem [0:DEPTH-1];\n    reg [1:0] resp_mem [0:DEPTH-1];\n    reg [CNT_W-1:0] beat_index [0:DEPTH-1];\n    reg [DEPTH-1:0] entry_valid;\n\n    // Arm/start/finish chain recognizer. The scope latch is also a\n    // past-valid guard: it cannot be high at the first sampled edge.\n    reg scope_armed;\n    reg [1:0] order_phase;\n    reg ordered_finish, finish_toggle;\n\n    wire [DEPTH-1:0] head_select;\n    wire [CNT_W-1:0] slot_distance [0:DEPTH-1];\n    wire [SUM_W-1:0] tail_sum;\n    wire [PTR_W-1:0] expected_wptr;\n    assign tail_sum = SUM_W'(rptr) + SUM_W'(q_count);\n    assign expected_wptr = PTR_W'((tail_sum >= CAPACITY_EXT)\n                                ? tail_sum - CAPACITY_EXT : tail_sum);\n\n    genvar g;\n    generate for (g = 0; g < DEPTH; g = g + 1) begin : slots\n        localparam [PTR_W-1:0] SLOT_PTR = PTR_W'(g);\n        localparam [CNT_W-1:0] SLOT_COUNT = CNT_W'(g);\n        assign slot_distance[g] = (SLOT_COUNT >= CNT_W'(rptr))\n            ? SLOT_COUNT - CNT_W'(rptr)\n            : CAPACITY - CNT_W'(rptr) + SLOT_COUNT;\n        // Only the oldest occupied slot can be presented for retirement.\n        assign head_select[g] = entry_valid[g] && (rptr == SLOT_PTR);\n    end endgenerate\n\n    assign s_arready = !active && (q_count == CNT_W'(0))\n                       && ({1'b0, s_arlen} < MAX_BEATS9);\n    assign m_arvalid = active && (beats_remaining != CNT_W'(0))\n                       && !ar_sent && (q_count < CAPACITY);\n    assign m_araddr = running_addr;\n    assign m_rready = active && ar_sent && (q_count < CAPACITY);\n\n    assign s_rvalid = |head_select;\n    assign s_rid = saved_id;\n    assign s_rdata = data_mem[rptr];\n    assign s_rresp = resp_mem[rptr];\n    assign s_rlast = (beat_index[rptr] == burst_beats - CNT_W'(1));\n    assign burst_worst_resp = worst_resp;\n\n    wire arm_fire = s_arvalid && s_arready;\n    wire lite_ar_fire = m_arvalid && m_arready;\n    wire lite_r_fire = m_rvalid && m_rready;\n    wire retire_fire = s_rvalid && s_rready;\n    wire start_fire = lite_ar_fire && (returned_beats == CNT_W'(0));\n    wire finish_fire = retire_fire && s_rlast;\n\n    integer i;\n    initial begin\n        active = 1'b0;\n        ar_sent = 1'b0;\n        saved_id = {ID_W{1'b0}};\n        base_addr = {ADDR_W{1'b0}};\n        running_addr = {ADDR_W{1'b0}};\n        burst_beats = CNT_W'(0);\n        beats_remaining = CNT_W'(0);\n        returned_beats = CNT_W'(0);\n        delivered_beats = CNT_W'(0);\n        q_count = CNT_W'(0);\n        rptr = PTR_W'(0);\n        wptr = PTR_W'(0);\n        worst_resp = 2'd0;\n        entry_valid = {DEPTH{1'b0}};\n        scope_armed = 1'b0;\n        order_phase = IDLE;\n        ordered_finish = 1'b0;\n        finish_toggle = 1'b0;\n        for (i = 0; i < DEPTH; i = i + 1) begin\n            data_mem[i] = {DATA_W{1'b0}};\n            resp_mem[i] = 2'd0;\n            beat_index[i] = CNT_W'(0);\n        end\n    end\n\n    // Every state change is caused by an interface handshake. Holding\n    // all incoming valids and readies low freezes all state and storage.\n    always @(posedge clk) begin\n        if (arm_fire) begin\n            active <= 1'b1;\n            ar_sent <= 1'b0;\n            saved_id <= s_arid;\n            base_addr <= s_araddr;\n            running_addr <= s_araddr;\n            burst_beats <= CNT_W'({1'b0, s_arlen} + 9'd1);\n            beats_remaining <= CNT_W'({1'b0, s_arlen} + 9'd1);\n            returned_beats <= CNT_W'(0);\n            delivered_beats <= CNT_W'(0);\n            worst_resp <= 2'd0;\n            scope_armed <= 1'b1;\n        end\n\n        if (lite_ar_fire)\n            ar_sent <= 1'b1;\n\n        if (lite_r_fire) begin\n            data_mem[wptr] <= m_rdata;\n            resp_mem[wptr] <= m_rresp;\n            beat_index[wptr] <= returned_beats;\n            entry_valid[wptr] <= 1'b1;\n            wptr <= (wptr == LAST_PTR) ? PTR_W'(0) : wptr + PTR_W'(1);\n            ar_sent <= 1'b0;\n            returned_beats <= returned_beats + CNT_W'(1);\n            beats_remaining <= beats_remaining - CNT_W'(1);\n            running_addr <= running_addr + BEAT_BYTES;\n            if (m_rresp > worst_resp)\n                worst_resp <= m_rresp;\n        end\n\n        if (retire_fire) begin\n            entry_valid[rptr] <= 1'b0;\n            rptr <= (rptr == LAST_PTR) ? PTR_W'(0) : rptr + PTR_W'(1);\n            delivered_beats <= delivered_beats + CNT_W'(1);\n            if (finish_fire) begin\n                active <= 1'b0;\n                finish_toggle <= !finish_toggle;\n            end\n        end\n\n        case ({lite_r_fire, retire_fire})\n            2'b10: q_count <= q_count + CNT_W'(1);\n            2'b01: q_count <= q_count - CNT_W'(1);\n            default: begin end\n        endcase\n\n        case (order_phase)\n            IDLE: if (arm_fire) order_phase <= ARMED;\n            ARMED: if (start_fire) order_phase <= STARTED;\n            STARTED: if (finish_fire) begin\n                order_phase <= IDLE;\n                ordered_finish <= !ordered_finish;\n            end\n            default: begin end\n        endcase\n    end\n\n    // After the first accepted burst, an observed finish must have been\n    // recognized by the arm-then-start-then-finish chain machine.\n    always @(posedge clk)\n        if (scope_armed && $stable(ordered_finish))\n            assert ($stable(finish_toggle));\nendmodule\n",
+   "top_module": "axi_read_burst_downconverter"
+  }
+ ]
+}
