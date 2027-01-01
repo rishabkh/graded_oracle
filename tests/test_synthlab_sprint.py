@@ -55,8 +55,8 @@ class Lab:
 
     def change(self, name, **more):
         sprint._write(self.root / f"synthlab/changes/{name}/change.json",
-                      {"what": "w", "why": "y",
-                       "batch": {"mode": "two-step"}, **more})
+                      {"what": "w", "why": "y", "batch": {"mode": "two-step"},
+                       "initiator": {"extra": f"Mind {name}."}, **more})
 
     def result(self, name, **r):
         sprint._write(self.root / f"synthlab/changes/{name}/results.json",
@@ -306,7 +306,7 @@ def two_baselines(lab):
     ((100, 70, 12, 0.95), True, None),
     ((100, 70, 11, 0.95), False, "hard share"),
     ((100, 65, 12, 0.95), True, None),
-    ((100, 64, 20, 0.95), False, "kept share"),
+    ((100, 64, 16, 0.95), False, "kept share"),
     ((100, 70, 20, 0.90), True, None),
     ((100, 70, 20, 0.89), False, "variety")])
 def test_the_bar(lab, scores, passed, why):
@@ -349,20 +349,20 @@ def test_a_batch_is_compared_with_the_version_it_was_built_on(lab):
 
 
 @pytest.mark.parametrize("scores, passed", [
-    ((100, 65, 30, 0.90), True), ((100, 64, 30, 0.90), False),
-    ((100, 65, 30, 0.89), False)])
+    ((100, 65, 16, 0.90), True), ((100, 64, 16, 0.90), False),
+    ((100, 65, 16, 0.89), False)])
 def test_small_drops_do_not_add_up_over_kept_changes(lab, scores, passed):
     """Kept share and variety are held against the starting setup (70% and
     95%), however low the changes kept since have already gone."""
     two_baselines(lab)
     lab.change("a")
     lab.result("a", kept=True, place=1)
-    lab.claim(at(2), "best", version=["a"], scores=(100, 66, 20, 0.91))
+    lab.claim(at(2), "best", version=["a"], scores=(100, 66, 11, 0.91))
     lab.change("b")
     lab.claim(at(2, 4), "first try", "b", ["a", "b"], scores=scores)
     b = sprint.judge(lab.state, at(2, 10))["b"]["batches"][0]
     assert b["passed"] is passed, b["why_not"]
-    assert b["compared_with"]["hard_share"] == 0.2
+    assert b["compared_with"]["hard_share"] == 0.11
     assert b["starting_setup"]["kept_share"] == 0.7
 
 
@@ -932,9 +932,10 @@ def test_the_changes_rishab_chose_are_in_line_in_his_order():
             for p in ROOT.glob("synthlab/changes/[!z]*/change.json")}
     line = sorted(all_, key=lambda n: all_[n].get("order", 10))
     chosen = [n for n in line if all_[n].get("by") == "Rishab"]
-    first = ["common-reasons-and-quick-proofs", "show-hard-designs",
+    first = ["common-reasons-and-quick-proofs",
+             "quick-proofs-for-the-starts-only", "show-hard-designs",
              "ask-for-bigger-designs"]
-    assert line[:3] == chosen[:3] == first
+    assert line[:4] == chosen[:4] == first
     assert line[-1] == chosen[-1] == "tell-common-reasons"
 
 
