@@ -1,0 +1,444 @@
+{
+ "row": {
+  "id": "2027-01-02_run1_d1_014",
+  "generation": 1,
+  "parent": "2027-01-02_run1_d0_016",
+  "parent2": null,
+  "source_extension_id": "2027-01-01_20h50m42s_t025",
+  "ext_type": "structural",
+  "move": "PEER",
+  "added": "The peer lane accepts relative phase tags into seven-entry peer_word and peer_span arrays. Each response echoes its tag, supplies the endpoint separation captured at acceptance, and supplies two endpoint-hit flags; this metadata is meaningful when out_valid && out_peer.",
+  "content_hash": "736b461d89f4db2af38aa9b4fc60b8f7d51364691caae78fa0a4f2ebb30d53a0",
+  "top_module": "scope_jk_phase_monitor",
+  "clock": "clk",
+  "antecedents": [
+   "window"
+  ],
+  "sanity_covers": [
+   "window && !out_config && phase_hit[0]",
+   "window && !out_config && phase_hit[3]",
+   "window && out_config && spacing == 64'd8"
+  ],
+  "verilog": "module scope_jk_phase_monitor #(\n    parameter integer WORD_W = 64\n) (\n    input  wire                  clk,\n    input  wire                  in_valid,\n    output wire                  in_ready,\n    input  wire                  in_config,\n    input  wire [WORD_W-1:0]     in_data,\n    output wire                  out_valid,\n    input  wire                  out_ready,\n    output wire [WORD_W-1:0]     out_data,\n    output reg                   out_config,\n    output wire [3:0]            phase_hit,\n    input  wire                  peer_valid,\n    output wire                  peer_ready,\n    input  wire [WORD_W-1:0]     peer_data,\n    output wire                  out_peer,\n    output wire [WORD_W-1:0]     out_peer_span,\n    output wire [1:0]            peer_phase_hit\n);\n    localparam [WORD_W-1:0] ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] ONE  = {{(WORD_W-1){1'b0}}, 1'b1};\n    localparam [WORD_W-1:0] TWO  = ONE + ONE;\n    localparam [WORD_W-1:0] THREE = TWO + ONE;\n    localparam integer CHANNELS = 2, PEER_DEPTH = 7;\n    localparam integer PEER_PTR_W = $clog2(PEER_DEPTH);\n    localparam integer PEER_COUNT_W = $clog2(PEER_DEPTH + 1);\n\n    reg window;\n    reg [WORD_W-1:0] sample_word;\n    reg [WORD_W-1:0] spacing;\n    reg [WORD_W-1:0] capture_cursor;\n    reg [WORD_W-1:0] arm_cursor;\n    reg [WORD_W-1:0] tail_cursor;\n    reg [WORD_W-1:0] drain_cursor;\n    reg [WORD_W-1:0] peer_word [0:PEER_DEPTH-1];\n    reg [WORD_W-1:0] peer_span [0:PEER_DEPTH-1];\n    reg [WORD_W-1:0] endpoint_span;\n    reg [PEER_PTR_W-1:0] peer_rd, peer_wr;\n    reg [PEER_COUNT_W-1:0] peer_count;\n    reg [$clog2(CHANNELS)-1:0] turn;\n    reg locked, locked_peer, sample_config;\n    integer entry;\n    wire choose_peer = locked ? locked_peer :\n                       ((peer_count != 0) && (!window || turn == 1'b1));\n\n    assign in_ready = !window;\n    assign out_valid = choose_peer ? (peer_count != 0) : window;\n    assign out_data = choose_peer ? peer_word[peer_rd] : sample_word;\n    assign peer_ready = peer_count < PEER_DEPTH;\n    assign out_peer = choose_peer;\n    assign out_peer_span = peer_span[peer_rd];\n    assign peer_phase_hit[0] = peer_word[peer_rd] == ZERO;\n    assign peer_phase_hit[1] = peer_word[peer_rd] == peer_span[peer_rd];\n    always @(*) out_config = choose_peer ? 1'b0 : sample_config;\n\n    wire take = in_valid && in_ready;\n    wire give = out_valid && out_ready && !choose_peer;\n    wire peer_push = peer_valid && peer_ready;\n    wire peer_pop = out_valid && out_ready && choose_peer;\n\n    // Configuration words select a nonzero phase spacing and are echoed.\n    // Other words are observed tags and advance each phase cursor once.\n    wire [WORD_W-1:0] cfg_spacing = (in_data == ZERO) ? ONE : in_data;\n    wire [WORD_W-1:0] cfg_twice = cfg_spacing + cfg_spacing;\n    wire [WORD_W-1:0] cfg_thrice = cfg_twice + cfg_spacing;\n\n    wire [WORD_W-1:0] capture_toggle;\n    wire [WORD_W-1:0] arm_toggle;\n    wire [WORD_W-1:0] tail_toggle;\n    wire [WORD_W-1:0] drain_toggle;\n\n    // Explicit gated JK excitation: configuration uses set/reset;\n    // ordinary observations use J=K=carry for hold/toggle counting.\n    wire [WORD_W-1:0] capture_j = in_config ? ZERO : capture_toggle;\n    wire [WORD_W-1:0] capture_k = in_config ? ~ZERO : capture_toggle;\n    wire [WORD_W-1:0] arm_j = in_config ? cfg_spacing : arm_toggle;\n    wire [WORD_W-1:0] arm_k = in_config ? ~cfg_spacing : arm_toggle;\n    wire [WORD_W-1:0] tail_j = in_config ? cfg_twice : tail_toggle;\n    wire [WORD_W-1:0] tail_k = in_config ? ~cfg_twice : tail_toggle;\n    wire [WORD_W-1:0] drain_j = in_config ? cfg_thrice : drain_toggle;\n    wire [WORD_W-1:0] drain_k = in_config ? ~cfg_thrice : drain_toggle;\n\n    initial begin\n        window = 1'b0;\n        sample_word = ZERO;\n        sample_config = 1'b0;\n        spacing = ONE;\n        capture_cursor = ZERO;\n        arm_cursor = ONE;\n        tail_cursor = TWO;\n        drain_cursor = THREE;\n        endpoint_span = THREE;\n        peer_rd = 0;\n        peer_wr = 0;\n        peer_count = 0;\n        turn = 0;\n        locked = 1'b0;\n        locked_peer = 1'b0;\n        for (entry = 0; entry < PEER_DEPTH; entry = entry + 1) begin\n            peer_word[entry] = ZERO;\n            peer_span[entry] = ZERO;\n        end\n    end\n\n    always @(posedge clk) begin\n        if (peer_push) begin\n            peer_word[peer_wr] <= peer_data;\n            peer_span[peer_wr] <= endpoint_span;\n            peer_wr <= (peer_wr == PEER_DEPTH-1) ? 0 : peer_wr + 1'b1;\n        end\n        if (peer_pop)\n            peer_rd <= (peer_rd == PEER_DEPTH-1) ? 0 : peer_rd + 1'b1;\n        case ({peer_push, peer_pop})\n            2'b10: peer_count <= peer_count + 1'b1;\n            2'b01: peer_count <= peer_count - 1'b1;\n        endcase\n        if (out_valid && !out_ready && !locked) begin\n            locked <= 1'b1;\n            locked_peer <= choose_peer;\n        end\n        if (out_valid && out_ready) begin\n            locked <= 1'b0;\n            turn <= choose_peer ? 1'b0 : 1'b1;\n        end\n    end\n    always @(*) begin\n        assert (!(out_peer && (peer_count != 0)) ||\n                !((out_data == ZERO) && (out_data == out_peer_span)));\n    end\n\n    genvar bit_index;\n    generate\n        for (bit_index = 0; bit_index < WORD_W; bit_index = bit_index + 1) begin : jk_bank\n            if (bit_index == 0) begin : least_bit\n                assign capture_toggle[bit_index] = 1'b1;\n                assign arm_toggle[bit_index] = 1'b1;\n                assign tail_toggle[bit_index] = 1'b1;\n                assign drain_toggle[bit_index] = 1'b1;\n            end else begin : upper_bit\n                assign capture_toggle[bit_index] = &capture_cursor[bit_index-1:0];\n                assign arm_toggle[bit_index] = &arm_cursor[bit_index-1:0];\n                assign tail_toggle[bit_index] = &tail_cursor[bit_index-1:0];\n                assign drain_toggle[bit_index] = &drain_cursor[bit_index-1:0];\n            end\n\n            always @(posedge clk) begin\n                if (take) begin\n                    capture_cursor[bit_index] <=\n                        (capture_j[bit_index] & ~capture_cursor[bit_index]) |\n                        (~capture_k[bit_index] & capture_cursor[bit_index]);\n                    arm_cursor[bit_index] <=\n                        (arm_j[bit_index] & ~arm_cursor[bit_index]) |\n                        (~arm_k[bit_index] & arm_cursor[bit_index]);\n                    tail_cursor[bit_index] <=\n                        (tail_j[bit_index] & ~tail_cursor[bit_index]) |\n                        (~tail_k[bit_index] & tail_cursor[bit_index]);\n                    drain_cursor[bit_index] <=\n                        (drain_j[bit_index] & ~drain_cursor[bit_index]) |\n                        (~drain_k[bit_index] & drain_cursor[bit_index]);\n                end\n            end\n        end\n    endgenerate\n\n    always @(posedge clk) begin\n        if (take) begin\n            sample_word <= in_data;\n            sample_config <= in_config;\n            window <= 1'b1;\n            if (in_config) begin\n                spacing <= cfg_spacing;\n                endpoint_span <= cfg_thrice;\n            end\n        end else if (give) begin\n            window <= 1'b0;\n        end\n    end\n\n    assign phase_hit[0] = sample_word == capture_cursor;\n    assign phase_hit[1] = sample_word == arm_cursor;\n    assign phase_hit[2] = sample_word == tail_cursor;\n    assign phase_hit[3] = sample_word == drain_cursor;\n\n    // The capture-to-delivery window can open and close repeatedly.\n    // Endpoint separation is three nonzero spacings modulo 2**WORD_W;\n    // multiplication by the odd constant three cannot turn it into zero.\n    assert property (!window || !(phase_hit[0] && phase_hit[3]));\nendmodule",
+  "property": [
+   "!(out_peer && (peer_count != 0)) ||\n                !((out_data == ZERO) && (out_data == out_peer_span))",
+   "!window || !(phase_hit[0] && phase_hit[3])"
+  ],
+  "invariants": [
+   "spacing != ZERO",
+   "arm_cursor == capture_cursor + spacing",
+   "tail_cursor == arm_cursor + spacing",
+   "drain_cursor == tail_cursor + spacing",
+   "endpoint_span == drain_cursor - capture_cursor",
+   "peer_rd < PEER_DEPTH",
+   "peer_wr < PEER_DEPTH",
+   "({1'b0, peer_rd} + {1'b0, peer_count}) == ({1'b0, peer_wr} + (((peer_wr < peer_rd) || (peer_count == PEER_DEPTH)) ? PEER_DEPTH : 0))",
+   "!((peer_rd <= 0 && 0 < ({1'b0, peer_rd} + {1'b0, peer_count})) || (0 + PEER_DEPTH < ({1'b0, peer_rd} + {1'b0, peer_count}))) || peer_span[0] != ZERO",
+   "!((peer_rd <= 1 && 1 < ({1'b0, peer_rd} + {1'b0, peer_count})) || (1 + PEER_DEPTH < ({1'b0, peer_rd} + {1'b0, peer_count}))) || peer_span[1] != ZERO",
+   "!((peer_rd <= 2 && 2 < ({1'b0, peer_rd} + {1'b0, peer_count})) || (2 + PEER_DEPTH < ({1'b0, peer_rd} + {1'b0, peer_count}))) || peer_span[2] != ZERO",
+   "!((peer_rd <= 3 && 3 < ({1'b0, peer_rd} + {1'b0, peer_count})) || (3 + PEER_DEPTH < ({1'b0, peer_rd} + {1'b0, peer_count}))) || peer_span[3] != ZERO",
+   "!((peer_rd <= 4 && 4 < ({1'b0, peer_rd} + {1'b0, peer_count})) || (4 + PEER_DEPTH < ({1'b0, peer_rd} + {1'b0, peer_count}))) || peer_span[4] != ZERO",
+   "!((peer_rd <= 5 && 5 < ({1'b0, peer_rd} + {1'b0, peer_count})) || (5 + PEER_DEPTH < ({1'b0, peer_rd} + {1'b0, peer_count}))) || peer_span[5] != ZERO",
+   "!((peer_rd <= 6 && 6 < ({1'b0, peer_rd} + {1'b0, peer_count})) || (6 + PEER_DEPTH < ({1'b0, peer_rd} + {1'b0, peer_count}))) || peer_span[6] != ZERO"
+  ],
+  "metrics": {
+   "state_bits": 1294,
+   "coi_ratio": 0.228,
+   "pdr_wall_s": null,
+   "engine_alone": "not_tried",
+   "without_main_s": 301.7479789170011,
+   "clause_count": 15,
+   "invariant_templates": [
+    "id != id",
+    "id == id + id",
+    "id == id + id",
+    "id == id + id",
+    "id == id - id",
+    "id < id",
+    "id < id",
+    "( id + id ) == ( id + ( ( ( id < id ) || ( id == id ) ) ? id : N ) )",
+    "! ( ( id <= N && N < ( id + id ) ) || ( N + id < ( id + id ) ) ) || id [ N ] != id",
+    "! ( ( id <= N && N < ( id + id ) ) || ( N + id < ( id + id ) ) ) || id [ N ] != id",
+    "! ( ( id <= N && N < ( id + id ) ) || ( N + id < ( id + id ) ) ) || id [ N ] != id",
+    "! ( ( id <= N && N < ( id + id ) ) || ( N + id < ( id + id ) ) ) || id [ N ] != id",
+    "! ( ( id <= N && N < ( id + id ) ) || ( N + id < ( id + id ) ) ) || id [ N ] != id",
+    "! ( ( id <= N && N < ( id + id ) ) || ( N + id < ( id + id ) ) ) || id [ N ] != id",
+    "! ( ( id <= N && N < ( id + id ) ) || ( N + id < ( id + id ) ) ) || id [ N ] != id"
+   ]
+  },
+  "invariants_compact": [
+   "spacing != ZERO",
+   "arm_cursor == capture_cursor + spacing",
+   "tail_cursor == arm_cursor + spacing",
+   "drain_cursor == tail_cursor + spacing",
+   "endpoint_span == drain_cursor - capture_cursor",
+   "peer_rd < PEER_DEPTH",
+   "peer_wr < PEER_DEPTH",
+   "({1'b0, peer_rd} + {1'b0, peer_count}) == ({1'b0, peer_wr} + (((peer_wr < peer_rd) || (peer_count == PEER_DEPTH)) ? PEER_DEPTH : 0))",
+   "forall k in 0..6: !((peer_rd <= k && k < ({1'b0, peer_rd} + {1'b0, peer_count})) || (k + PEER_DEPTH < ({1'b0, peer_rd} + {1'b0, peer_count}))) || peer_span[k] != ZERO"
+  ]
+ },
+ "record": {
+  "extension_id": "2027-01-01_20h50m42s_t025",
+  "ext_type": "structural",
+  "move": "PEER",
+  "k": 1,
+  "parent_id": "2027-01-02_run1_d0_016",
+  "parent2_id": null,
+  "batch_task": 25,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "95e8cc271ac2",
+  "usage": {
+   "input": 7019,
+   "output": 15682
+  },
+  "new_state": "The peer lane accepts relative phase tags into seven-entry peer_word and peer_span arrays. Each response echoes its tag, supplies the endpoint separation captured at acceptance, and supplies two endpoint-hit flags; this metadata is meaningful when out_valid && out_peer. endpoint_span caches the original monitor's capture-to-drain separation and updates on its configuration acceptance. peer_rd, peer_wr and peer_count manage the peer queue. turn implements round-robin output arbitration; locked and locked_peer preserve the selected output during backpressure. These registers select the existing out_data/out_valid/out_config path and gate the original give event, so a waiting original item remains in window and prevents further original admissions. sample_config replaces the storage formerly held directly in out_config, allowing that unchanged output port to become a combinational mux without losing a waiting original item's configuration flag. The new assertion says that a peer response on the shared output cannot simultaneously match relative offset zero and its captured endpoint separation.",
+  "coupling": "The cached endpoint_span must equal drain_cursor minus capture_cursor, and each occupied peer entry must retain a nonzero snapshot of that span while the round-robin arbiter shares the output with the original lane.",
+  "induction_gap": "Set spacing=ONE, capture_cursor=ZERO, arm_cursor=ONE, tail_cursor=TWO, drain_cursor=THREE, window=0, endpoint_span=ZERO, peer_count=0, peer_rd=0, peer_wr=0, turn=0, locked=0, locked_peer=0, sample_config=0 and sample_word=ZERO, with every peer array entry ZERO. This satisfies the parent facts, the pointer facts and the occupied-entry facts, but violates the new cache coupling. With in_valid=0, peer_valid=0 and out_ready=0, it remains unchanged indefinitely, including throughout a twenty-step induction prefix. Then assert peer_valid with peer_data=ZERO for one accepting edge. The queue captures a zero span; immediately afterward the peer owns the valid shared output and out_data and out_peer_span are both ZERO, violating the new assertion.",
+  "why_parent_insufficient": "All four parent clauses hold in the proposed unreachable state: spacing is ONE and the original cursors are ZERO, ONE, TWO and THREE. None constrains endpoint_span, the queue snapshots, or the queue's circular occupancy. They therefore cannot exclude a zero cached separation being accepted into a peer response. The original assertion remains protected by its parent facts; the permitted new shared-output assertion exposes the additional induction gap.",
+  "patch": "@@     output reg                   out_config, @@\n-     output wire [3:0]            phase_hit\n+     output wire [3:0]            phase_hit,\n+     input  wire                  peer_valid,\n+     output wire                  peer_ready,\n+     input  wire [WORD_W-1:0]     peer_data,\n+     output wire                  out_peer,\n+     output wire [WORD_W-1:0]     out_peer_span,\n+     output wire [1:0]            peer_phase_hit\n@@     localparam [WORD_W-1:0] THREE = TWO + ONE; @@\n+     localparam integer CHANNELS = 2, PEER_DEPTH = 7;\n+     localparam integer PEER_PTR_W = $clog2(PEER_DEPTH);\n+     localparam integer PEER_COUNT_W = $clog2(PEER_DEPTH + 1);\n@@     reg [WORD_W-1:0] drain_cursor; @@\n+     reg [WORD_W-1:0] peer_word [0:PEER_DEPTH-1];\n+     reg [WORD_W-1:0] peer_span [0:PEER_DEPTH-1];\n+     reg [WORD_W-1:0] endpoint_span;\n+     reg [PEER_PTR_W-1:0] peer_rd, peer_wr;\n+     reg [PEER_COUNT_W-1:0] peer_count;\n+     reg [$clog2(CHANNELS)-1:0] turn;\n+     reg locked, locked_peer, sample_config;\n+     integer entry;\n+     wire choose_peer = locked ? locked_peer :\n+                        ((peer_count != 0) && (!window || turn == 1'b1));\n@@     assign in_ready = !window; @@\n-     assign out_valid = window;\n+     assign out_valid = choose_peer ? (peer_count != 0) : window;\n-     assign out_data = sample_word;\n+     assign out_data = choose_peer ? peer_word[peer_rd] : sample_word;\n+     assign peer_ready = peer_count < PEER_DEPTH;\n+     assign out_peer = choose_peer;\n+     assign out_peer_span = peer_span[peer_rd];\n+     assign peer_phase_hit[0] = peer_word[peer_rd] == ZERO;\n+     assign peer_phase_hit[1] = peer_word[peer_rd] == peer_span[peer_rd];\n+     always @(*) out_config = choose_peer ? 1'b0 : sample_config;\n@@     wire take = in_valid && in_ready; @@\n-     wire give = out_valid && out_ready;\n+     wire give = out_valid && out_ready && !choose_peer;\n+     wire peer_push = peer_valid && peer_ready;\n+     wire peer_pop = out_valid && out_ready && choose_peer;\n@@         sample_word = ZERO; @@\n-         out_config = 1'b0;\n+         sample_config = 1'b0;\n@@         drain_cursor = THREE; @@\n+         endpoint_span = THREE;\n+         peer_rd = 0;\n+         peer_wr = 0;\n+         peer_count = 0;\n+         turn = 0;\n+         locked = 1'b0;\n+         locked_peer = 1'b0;\n+         for (entry = 0; entry < PEER_DEPTH; entry = entry + 1) begin\n+             peer_word[entry] = ZERO;\n+             peer_span[entry] = ZERO;\n+         end\n=     end\n+ \n+     always @(posedge clk) begin\n+         if (peer_push) begin\n+             peer_word[peer_wr] <= peer_data;\n+             peer_span[peer_wr] <= endpoint_span;\n+             peer_wr <= (peer_wr == PEER_DEPTH-1) ? 0 : peer_wr + 1'b1;\n+         end\n+         if (peer_pop)\n+             peer_rd <= (peer_rd == PEER_DEPTH-1) ? 0 : peer_rd + 1'b1;\n+         case ({peer_push, peer_pop})\n+             2'b10: peer_count <= peer_count + 1'b1;\n+             2'b01: peer_count <= peer_count - 1'b1;\n+         endcase\n+         if (out_valid && !out_ready && !locked) begin\n+             locked <= 1'b1;\n+             locked_peer <= choose_peer;\n+         end\n+         if (out_valid && out_ready) begin\n+             locked <= 1'b0;\n+             turn <= choose_peer ? 1'b0 : 1'b1;\n+         end\n+     end\n+     always @(*) begin\n+         assert (!(out_peer && (peer_count != 0)) ||\n+                 !((out_data == ZERO) && (out_data == out_peer_span)));\n+     end\n@@             sample_word <= in_data; @@\n-             out_config <= in_config;\n+             sample_config <= in_config;\n=             window <= 1'b1;\n-             if (in_config)\n+             if (in_config) begin\n=                 spacing <= cfg_spacing;\n+                 endpoint_span <= cfg_thrice;\n+             end",
+  "dispositions": [
+   {
+    "reason": "The original configuration path still clamps zero spacing to ONE.",
+    "status": "kept",
+    "clause": "spacing != ZERO",
+    "replaced_by": []
+   },
+   {
+    "reason": "The original cursors retain their unchanged updates on take.",
+    "status": "kept",
+    "clause": "arm_cursor == capture_cursor + spacing",
+    "replaced_by": []
+   },
+   {
+    "reason": "Output arbitration does not change the original cursor update equations.",
+    "status": "kept",
+    "clause": "tail_cursor == arm_cursor + spacing",
+    "replaced_by": []
+   },
+   {
+    "reason": "The peer lane never supplies data or configuration to the original cursor bank.",
+    "status": "kept",
+    "clause": "drain_cursor == tail_cursor + spacing",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "out_valid && out_ready",
+    "held": "{1'b0, peer_count} + window",
+    "inputs": [
+     {
+      "offer": "in_valid",
+      "ready": "in_ready"
+     },
+     {
+      "offer": "peer_valid",
+      "ready": "peer_ready"
+     }
+    ],
+    "flush": "",
+    "name": "Original observations and peer relative tags sharing the output"
+   }
+  ],
+  "invariants": [
+   "spacing != ZERO",
+   "arm_cursor == capture_cursor + spacing",
+   "tail_cursor == arm_cursor + spacing",
+   "drain_cursor == tail_cursor + spacing",
+   "endpoint_span == drain_cursor - capture_cursor",
+   "peer_rd < PEER_DEPTH",
+   "peer_wr < PEER_DEPTH",
+   "({1'b0, peer_rd} + {1'b0, peer_count}) == ({1'b0, peer_wr} + (((peer_wr < peer_rd) || (peer_count == PEER_DEPTH)) ? PEER_DEPTH : 0))",
+   "!((peer_rd <= 0 && 0 < ({1'b0, peer_rd} + {1'b0, peer_count})) || (0 + PEER_DEPTH < ({1'b0, peer_rd} + {1'b0, peer_count}))) || peer_span[0] != ZERO",
+   "!((peer_rd <= 1 && 1 < ({1'b0, peer_rd} + {1'b0, peer_count})) || (1 + PEER_DEPTH < ({1'b0, peer_rd} + {1'b0, peer_count}))) || peer_span[1] != ZERO",
+   "!((peer_rd <= 2 && 2 < ({1'b0, peer_rd} + {1'b0, peer_count})) || (2 + PEER_DEPTH < ({1'b0, peer_rd} + {1'b0, peer_count}))) || peer_span[2] != ZERO",
+   "!((peer_rd <= 3 && 3 < ({1'b0, peer_rd} + {1'b0, peer_count})) || (3 + PEER_DEPTH < ({1'b0, peer_rd} + {1'b0, peer_count}))) || peer_span[3] != ZERO",
+   "!((peer_rd <= 4 && 4 < ({1'b0, peer_rd} + {1'b0, peer_count})) || (4 + PEER_DEPTH < ({1'b0, peer_rd} + {1'b0, peer_count}))) || peer_span[4] != ZERO",
+   "!((peer_rd <= 5 && 5 < ({1'b0, peer_rd} + {1'b0, peer_count})) || (5 + PEER_DEPTH < ({1'b0, peer_rd} + {1'b0, peer_count}))) || peer_span[5] != ZERO",
+   "!((peer_rd <= 6 && 6 < ({1'b0, peer_rd} + {1'b0, peer_count})) || (6 + PEER_DEPTH < ({1'b0, peer_rd} + {1'b0, peer_count}))) || peer_span[6] != ZERO"
+  ],
+  "invariants_compact": [
+   "spacing != ZERO",
+   "arm_cursor == capture_cursor + spacing",
+   "tail_cursor == arm_cursor + spacing",
+   "drain_cursor == tail_cursor + spacing",
+   "endpoint_span == drain_cursor - capture_cursor",
+   "peer_rd < PEER_DEPTH",
+   "peer_wr < PEER_DEPTH",
+   "({1'b0, peer_rd} + {1'b0, peer_count}) == ({1'b0, peer_wr} + (((peer_wr < peer_rd) || (peer_count == PEER_DEPTH)) ? PEER_DEPTH : 0))",
+   "forall k in 0..6: !((peer_rd <= k && k < ({1'b0, peer_rd} + {1'b0, peer_count})) || (k + PEER_DEPTH < ({1'b0, peer_rd} + {1'b0, peer_count}))) || peer_span[k] != ZERO"
+  ],
+  "child_verilog": "module scope_jk_phase_monitor #(\n    parameter integer WORD_W = 64\n) (\n    input  wire                  clk,\n    input  wire                  in_valid,\n    output wire                  in_ready,\n    input  wire                  in_config,\n    input  wire [WORD_W-1:0]     in_data,\n    output wire                  out_valid,\n    input  wire                  out_ready,\n    output wire [WORD_W-1:0]     out_data,\n    output reg                   out_config,\n    output wire [3:0]            phase_hit,\n    input  wire                  peer_valid,\n    output wire                  peer_ready,\n    input  wire [WORD_W-1:0]     peer_data,\n    output wire                  out_peer,\n    output wire [WORD_W-1:0]     out_peer_span,\n    output wire [1:0]            peer_phase_hit\n);\n    localparam [WORD_W-1:0] ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] ONE  = {{(WORD_W-1){1'b0}}, 1'b1};\n    localparam [WORD_W-1:0] TWO  = ONE + ONE;\n    localparam [WORD_W-1:0] THREE = TWO + ONE;\n    localparam integer CHANNELS = 2, PEER_DEPTH = 7;\n    localparam integer PEER_PTR_W = $clog2(PEER_DEPTH);\n    localparam integer PEER_COUNT_W = $clog2(PEER_DEPTH + 1);\n\n    reg window;\n    reg [WORD_W-1:0] sample_word;\n    reg [WORD_W-1:0] spacing;\n    reg [WORD_W-1:0] capture_cursor;\n    reg [WORD_W-1:0] arm_cursor;\n    reg [WORD_W-1:0] tail_cursor;\n    reg [WORD_W-1:0] drain_cursor;\n    reg [WORD_W-1:0] peer_word [0:PEER_DEPTH-1];\n    reg [WORD_W-1:0] peer_span [0:PEER_DEPTH-1];\n    reg [WORD_W-1:0] endpoint_span;\n    reg [PEER_PTR_W-1:0] peer_rd, peer_wr;\n    reg [PEER_COUNT_W-1:0] peer_count;\n    reg [$clog2(CHANNELS)-1:0] turn;\n    reg locked, locked_peer, sample_config;\n    integer entry;\n    wire choose_peer = locked ? locked_peer :\n                       ((peer_count != 0) && (!window || turn == 1'b1));\n\n    assign in_ready = !window;\n    assign out_valid = choose_peer ? (peer_count != 0) : window;\n    assign out_data = choose_peer ? peer_word[peer_rd] : sample_word;\n    assign peer_ready = peer_count < PEER_DEPTH;\n    assign out_peer = choose_peer;\n    assign out_peer_span = peer_span[peer_rd];\n    assign peer_phase_hit[0] = peer_word[peer_rd] == ZERO;\n    assign peer_phase_hit[1] = peer_word[peer_rd] == peer_span[peer_rd];\n    always @(*) out_config = choose_peer ? 1'b0 : sample_config;\n\n    wire take = in_valid && in_ready;\n    wire give = out_valid && out_ready && !choose_peer;\n    wire peer_push = peer_valid && peer_ready;\n    wire peer_pop = out_valid && out_ready && choose_peer;\n\n    // Configuration words select a nonzero phase spacing and are echoed.\n    // Other words are observed tags and advance each phase cursor once.\n    wire [WORD_W-1:0] cfg_spacing = (in_data == ZERO) ? ONE : in_data;\n    wire [WORD_W-1:0] cfg_twice = cfg_spacing + cfg_spacing;\n    wire [WORD_W-1:0] cfg_thrice = cfg_twice + cfg_spacing;\n\n    wire [WORD_W-1:0] capture_toggle;\n    wire [WORD_W-1:0] arm_toggle;\n    wire [WORD_W-1:0] tail_toggle;\n    wire [WORD_W-1:0] drain_toggle;\n\n    // Explicit gated JK excitation: configuration uses set/reset;\n    // ordinary observations use J=K=carry for hold/toggle counting.\n    wire [WORD_W-1:0] capture_j = in_config ? ZERO : capture_toggle;\n    wire [WORD_W-1:0] capture_k = in_config ? ~ZERO : capture_toggle;\n    wire [WORD_W-1:0] arm_j = in_config ? cfg_spacing : arm_toggle;\n    wire [WORD_W-1:0] arm_k = in_config ? ~cfg_spacing : arm_toggle;\n    wire [WORD_W-1:0] tail_j = in_config ? cfg_twice : tail_toggle;\n    wire [WORD_W-1:0] tail_k = in_config ? ~cfg_twice : tail_toggle;\n    wire [WORD_W-1:0] drain_j = in_config ? cfg_thrice : drain_toggle;\n    wire [WORD_W-1:0] drain_k = in_config ? ~cfg_thrice : drain_toggle;\n\n    initial begin\n        window = 1'b0;\n        sample_word = ZERO;\n        sample_config = 1'b0;\n        spacing = ONE;\n        capture_cursor = ZERO;\n        arm_cursor = ONE;\n        tail_cursor = TWO;\n        drain_cursor = THREE;\n        endpoint_span = THREE;\n        peer_rd = 0;\n        peer_wr = 0;\n        peer_count = 0;\n        turn = 0;\n        locked = 1'b0;\n        locked_peer = 1'b0;\n        for (entry = 0; entry < PEER_DEPTH; entry = entry + 1) begin\n            peer_word[entry] = ZERO;\n            peer_span[entry] = ZERO;\n        end\n    end\n\n    always @(posedge clk) begin\n        if (peer_push) begin\n            peer_word[peer_wr] <= peer_data;\n            peer_span[peer_wr] <= endpoint_span;\n            peer_wr <= (peer_wr == PEER_DEPTH-1) ? 0 : peer_wr + 1'b1;\n        end\n        if (peer_pop)\n            peer_rd <= (peer_rd == PEER_DEPTH-1) ? 0 : peer_rd + 1'b1;\n        case ({peer_push, peer_pop})\n            2'b10: peer_count <= peer_count + 1'b1;\n            2'b01: peer_count <= peer_count - 1'b1;\n        endcase\n        if (out_valid && !out_ready && !locked) begin\n            locked <= 1'b1;\n            locked_peer <= choose_peer;\n        end\n        if (out_valid && out_ready) begin\n            locked <= 1'b0;\n            turn <= choose_peer ? 1'b0 : 1'b1;\n        end\n    end\n    always @(*) begin\n        assert (!(out_peer && (peer_count != 0)) ||\n                !((out_data == ZERO) && (out_data == out_peer_span)));\n    end\n\n    genvar bit_index;\n    generate\n        for (bit_index = 0; bit_index < WORD_W; bit_index = bit_index + 1) begin : jk_bank\n            if (bit_index == 0) begin : least_bit\n                assign capture_toggle[bit_index] = 1'b1;\n                assign arm_toggle[bit_index] = 1'b1;\n                assign tail_toggle[bit_index] = 1'b1;\n                assign drain_toggle[bit_index] = 1'b1;\n            end else begin : upper_bit\n                assign capture_toggle[bit_index] = &capture_cursor[bit_index-1:0];\n                assign arm_toggle[bit_index] = &arm_cursor[bit_index-1:0];\n                assign tail_toggle[bit_index] = &tail_cursor[bit_index-1:0];\n                assign drain_toggle[bit_index] = &drain_cursor[bit_index-1:0];\n            end\n\n            always @(posedge clk) begin\n                if (take) begin\n                    capture_cursor[bit_index] <=\n                        (capture_j[bit_index] & ~capture_cursor[bit_index]) |\n                        (~capture_k[bit_index] & capture_cursor[bit_index]);\n                    arm_cursor[bit_index] <=\n                        (arm_j[bit_index] & ~arm_cursor[bit_index]) |\n                        (~arm_k[bit_index] & arm_cursor[bit_index]);\n                    tail_cursor[bit_index] <=\n                        (tail_j[bit_index] & ~tail_cursor[bit_index]) |\n                        (~tail_k[bit_index] & tail_cursor[bit_index]);\n                    drain_cursor[bit_index] <=\n                        (drain_j[bit_index] & ~drain_cursor[bit_index]) |\n                        (~drain_k[bit_index] & drain_cursor[bit_index]);\n                end\n            end\n        end\n    endgenerate\n\n    always @(posedge clk) begin\n        if (take) begin\n            sample_word <= in_data;\n            sample_config <= in_config;\n            window <= 1'b1;\n            if (in_config) begin\n                spacing <= cfg_spacing;\n                endpoint_span <= cfg_thrice;\n            end\n        end else if (give) begin\n            window <= 1'b0;\n        end\n    end\n\n    assign phase_hit[0] = sample_word == capture_cursor;\n    assign phase_hit[1] = sample_word == arm_cursor;\n    assign phase_hit[2] = sample_word == tail_cursor;\n    assign phase_hit[3] = sample_word == drain_cursor;\n\n    // The capture-to-delivery window can open and close repeatedly.\n    // Endpoint separation is three nonzero spacings modulo 2**WORD_W;\n    // multiplication by the odd constant three cannot turn it into zero.\n    assert property (!window || !(phase_hit[0] && phase_hit[3]));\nendmodule",
+  "new_inputs": [
+   "peer_data",
+   "peer_valid"
+  ],
+  "own_property": "!(out_peer && (peer_count != 0)) ||\n                !((out_data == ZERO) && (out_data == out_peer_span))",
+  "p2_new_ids": [
+   "out_data",
+   "out_peer",
+   "out_peer_span",
+   "peer_count"
+  ],
+  "parent_state_bits": 322,
+  "child_state_bits": 1294,
+  "state_grew": true,
+  "new_identifiers": [
+   "CHANNELS",
+   "PEER_COUNT_W",
+   "PEER_DEPTH",
+   "PEER_PTR_W",
+   "choose_peer",
+   "clog2",
+   "endpoint_span",
+   "entry",
+   "locked",
+   "locked_peer",
+   "out_peer",
+   "out_peer_span",
+   "peer_count",
+   "peer_data",
+   "peer_phase_hit",
+   "peer_pop",
+   "peer_push",
+   "peer_rd",
+   "peer_ready",
+   "peer_span",
+   "peer_valid",
+   "peer_word",
+   "peer_wr",
+   "sample_config",
+   "turn"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2027-01-01_20h50m42s_t025_d0_016_3534bf",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 2.0,
+   "reset": null,
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_20h50m42s_t025_d0_016_3534bf/nothing_lost/nothing_lost_bmc_6465d2dc/job"
+  },
+  "freeze_check": {
+   "result": "moves",
+   "moved": 1946,
+   "still": 0,
+   "last_move": 1999,
+   "quiet": {
+    "bursts": [
+     1,
+     2,
+     4
+    ],
+    "stuck": false
+   },
+   "channels": [
+    {
+     "name": "in",
+     "valid": "in_valid",
+     "ready": "in_ready",
+     "side": "in"
+    },
+    {
+     "name": "out",
+     "valid": "out_valid",
+     "ready": "out_ready",
+     "side": "out"
+    },
+    {
+     "name": "peer",
+     "valid": "peer_valid",
+     "ready": "peer_ready",
+     "side": "in"
+    }
+   ]
+  },
+  "p2_unaided_tier": "TIMEOUT",
+  "p2_unaided_result": {
+   "tier": 1,
+   "reason": "prove run hit sby timeout (300s)",
+   "runs": [
+    {
+     "mode": "prove",
+     "rc": 8,
+     "depth": 20,
+     "engine": "smtbmc yices",
+     "duration_s": 301.9664280809993,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_20h50m42s_t025_d0_016_3534bf/p2_alone/scope_jk_phase_monitor_prove_993cc8e9/job",
+     "log_excerpt": "SBY 21:06:50 [job] engine_0.induction: ##   0:00:05  Trying induction in step 5..\nSBY 21:06:50 [job] engine_0.induction: ##   0:00:05  Trying induction in step 4..\nSBY 21:06:50 [job] engine_0.induction: ##   0:00:06  Trying induction in step 3..\nSBY 21:06:50 [job] engine_0.basecase: ##   0:00:06  Checking assumptions in step 10..\nSBY 21:06:50 [job] engine_0.basecase: ##   0:00:06  Checking assertions in step 10..\nSBY 21:06:50 [job] engine_0.induction: ##   0:00:06  Trying induction in step 2..\nSBY 21:06:54 [job] engine_0.basecase: ##   0:00:09  Checking assumptions in step 11..\nSBY 21:06:54 [job] engine_0.basecase: ##   0:00:09  Checking assertions in step 11..\nSBY 21:07:01 [job] engine_0.basecase: ##   0:00:16  Checking assumptions in step 12..\nSBY 21:07:01 [job] engine_0.basecase: ##   0:00:16  Checking assertions in step 12..\nSBY 21:07:23 [job] engine_0.basecase: ##   0:00:38  Checking assumptions in step 13..\nSBY 21:07:23 [job] engine_0.basecase: ##   0:00:38  Checking assertions in step 13..\nSBY 21:07:36 [job] engine_0.induction: ##   0:00:51  Trying induction in step 1..\nSBY 21:07:36 [job] engine_0.induction: ##   0:00:52  Trying induction in step 0..\nSBY 21:07:37 [job] engine_0.induction: ##   0:00:52  Temporal induction failed!\nSBY 21:07:37 [job] engine_0.induction: ##   0:00:52  Assert failed in scope_jk_phase_monitor: scope_jk_phase_monitor.sv:128.9-129.70 (_witness_.check_assert_scope_jk_phase_monitor_sv_128_88)\nSBY 21:07:37 [job] engine_0.induction: ##   0:00:52  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 21:07:38 [job] engine_0.induction: ##   0:00:53  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 21:07:38 [job] engine_0.induction: ##   0:00:53  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 21:07:38 [job] engine_0.induction: ##   0:00:53  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 21:07:38 [job] engine_0.induction: ##   0:00:54  Status: failed\nSBY 21:07:38 [job] engine_0.induction: finished (returncode=1)\nSBY 21:07:38 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 21:07:57 [job] engine_0.basecase: ##   0:01:13  Checking assumptions in step 14..\nSBY 21:07:57 [job] engine_0.basecase: ##   0:01:13  Checking assertions in step 14..\nSBY 21:08:57 [job] engine_0.basecase: ##   0:02:13  waiting for solver (1 minute)\nSBY 21:09:05 [job] engine_0.basecase: ##   0:02:21  Checking assumptions in step 15..\nSBY 21:09:05 [job] engine_0.basecase: ##   0:02:21  Checking assertions in step 15..\nSBY 21:10:05 [job] engine_0.basecase: ##   0:03:21  waiting for solver (1 minute)\nSBY 21:10:16 [job] engine_0.basecase: ##   0:03:31  Checking assumptions in step 16..\nSBY 21:10:16 [job] engine_0.basecase: ##   0:03:32  Checking assertions in step 16..\nSBY 21:11:16 [job] engine_0.basecase: ##   0:04:32  waiting for solver (1 minute)\nSBY 21:11:45 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY 21:11:45 [job] engine_0.basecase: terminating process\nSBY 21:11:45 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY 21:11:45 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:37 (37)\nSBY 21:11:45 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 21:11:45 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 21:11:45 [job] summary:   failed assertion scope_jk_phase_monitor._witness_.check_assert_scope_jk_phase_monitor_sv_128_88 at scope_jk_phase_monitor.sv:128.9-129.70\nSBY 21:11:45 [job] DONE (TIMEOUT, rc=8)",
+     "trace_paths": [
+      "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_20h50m42s_t025_d0_016_3534bf/p2_alone/scope_jk_phase_monitor_prove_993cc8e9/job/engine_0/trace_induct.vcd"
+     ],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": "sby",
+     "notes": [
+      "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)"
+     ],
+     "failed_assert_lines": [
+      128
+     ],
+     "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    arm_cursor = 64'h0000000000000000\n    arm_j = 64'h0000000000000001\n    arm_k = 64'h0000000000000001\n    arm_toggle = 64'h0000000000000001\n    capture_cursor = 64'h0000000000000000\n    capture_j = 64'h0000000000000001\n    capture_k = 64'h0000000000000001\n    capture_toggle = 64'h0000000000000001\n    cfg_spacing = 64'h0000000000000001\n    cfg_thrice = 64'h0000000000000003\n    cfg_twice = 64'h0000000000000002\n    choose_peer = 0\n    clk = 1\n    drain_cursor = 64'h0000000000000000\n    drain_j = 64'h0000000000000001\n    drain_k = 64'h0000000000000001\n    drain_toggle = 64'h0000000000000001\n    endpoint_span = 64'h0000000000000000\n    entry = 32'h00000007\n    give = 0\n    in_config = 0\n    in_data = 64'h0000000000000000\n    in_ready = 1\n    in_valid = 0\n    locked = 1\n    locked_peer = 0\n    out_config = 0\n    out_data = 64'h8000000000000000\n    out_peer = 0\n    out_peer_span = 64'h0000000000000000\n    out_ready = 0\n    out_valid = 0\n    peer_count = 3'h0\n    peer_data = 64'h0000000000000000\n    peer_phase_hit = 2'h3\n    peer_pop = 0\n    peer_push = 0\n    peer_rd = 3'h4\n    peer_ready = 1\n    peer_span<0> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    peer_span<1> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    peer_span<2> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    peer_span<3> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    peer_span<4> = 64'h0000000000000000\n    peer_span<5> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    peer_span<6> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    peer_span<7> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    peer_valid = 0\n    peer_word<0> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    peer_word<1> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    peer_word<2> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    peer_word<3> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    peer_word<4> = 64'h0000000000000000\n    peer_word<5> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    peer_word<6> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    peer_word<7> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    peer_wr = 3'h0\n    phase_hit = 4'h0\n    sample_config = 0\n    sample_word = 64'h8000000000000000\n    tail_cursor = 64'h0000000000000000\n    tail_j = 64'h0000000000000001\n    tail_k = 64'h0000000000000001\n    tail_toggle = 64'h0000000000000001\n    take = 0\n    turn = 0\n    window = 0\n  At failure (step 21):\n    arm_cursor = 64'h0000000000000001\n    arm_j = 64'h0000000000000003\n    arm_k = 64'h0000000000000003\n    arm_toggle = 64'h0000000000000003\n    capture_cursor = 64'h0000000000000001\n    capture_j = 64'h0000000000000003\n    capture_k = 64'h0000000000000003\n    capture_toggle = 64'h0000000000000003\n    cfg_spacing = 64'h0000000000000001\n    cfg_thrice = 64'h0000000000000003\n    cfg_twice = 64'h0000000000000002\n    choose_peer = 1\n    clk = 1\n    drain_cursor = 64'h0000000000000001\n    drain_j = 64'h0000000000000003\n    drain_k = 64'h0000000000000003\n    drain_toggle = 64'h0000000000000003\n    endpoint_span = 64'h0000000000000000\n    entry = 32'h00000007\n    give = 0\n    in_config = 0\n    in_data = 64'h0000000000000000\n    in_ready = 1\n    in_valid = 0\n    locked = 0\n    locked_peer = 0\n    out_config = 0\n    out_data = 64'h0000000000000000\n    out_peer = 1\n    out_peer_span = 64'h0000000000000000\n    out_ready = 0\n    out_valid = 1\n    peer_count = 3'h6\n    peer_data = 64'h0000000000000000\n    peer_phase_hit = 2'h3\n    peer_pop = 0\n    peer_push = 0\n    peer_rd = 3'h4\n    peer_ready = 1\n    peer_span<0> = 64'h0000000000000000\n    peer_span<1> = 64'h0000000000000000\n    peer_span<2> = 64'h0000000000000000\n    peer_span<3> = 64'h0000000000000000\n    peer_span<4> = 64'h0000000000000000\n    peer_span<5> = 64'h0000000000000000\n    peer_span<6> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    peer_span<7> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    peer_valid = 0\n    peer_word<0> = 64'h8000000000000000\n    peer_word<1> = 64'h0000000000000000\n    peer_word<2> = 64'h0000000000000000\n    peer_word<3> = 64'h0000000000000000\n    peer_word<4> = 64'h0000000000000000\n    peer_word<5> = 64'h0000000000000000\n    peer_word<6> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    peer_word<7> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    peer_wr = 3'h6\n    phase_hit = 4'h0\n    sample_config = 0\n    sample_word = 64'h0000000000000000\n    tail_cursor = 64'h0000000000000001\n    tail_j = 64'h0000000000000003\n    tail_k = 64'h0000000000000003\n    tail_toggle = 64'h0000000000000003\n    take = 0\n    turn = 1\n    window = 0",
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_20h50m42s_t025_d0_016_3534bf/p2_alone/scope_jk_phase_monitor_prove_993cc8e9/job/logfile.txt"
+    }
+   ]
+  },
+  "grade_wall_s": 495.89,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 192.17466376000084,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_20h50m42s_t025_d0_016_3534bf/with/scope_jk_phase_monitor_prove_1874bd47/job",
+      "log_excerpt": "SBY 21:11:59 [job] engine_0.induction: finished (returncode=0)\nSBY 21:11:59 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY 21:12:06 [job] engine_0.basecase: ##   0:00:20  Checking assumptions in step 6..\nSBY 21:12:06 [job] engine_0.basecase: ##   0:00:20  Checking assertions in step 6..\nSBY 21:12:18 [job] engine_0.basecase: ##   0:00:31  Checking assumptions in step 7..\nSBY 21:12:18 [job] engine_0.basecase: ##   0:00:31  Checking assertions in step 7..\nSBY 21:12:38 [job] engine_0.basecase: ##   0:00:51  Checking assumptions in step 8..\nSBY 21:12:38 [job] engine_0.basecase: ##   0:00:52  Checking assertions in step 8..\nSBY 21:12:57 [job] engine_0.basecase: ##   0:01:10  Checking assumptions in step 9..\nSBY 21:12:57 [job] engine_0.basecase: ##   0:01:11  Checking assertions in step 9..\nSBY 21:13:22 [job] engine_0.basecase: ##   0:01:36  Checking assumptions in step 10..\nSBY 21:13:22 [job] engine_0.basecase: ##   0:01:36  Checking assertions in step 10..\nSBY 21:13:32 [job] engine_0.basecase: ##   0:01:46  Checking assumptions in step 11..\nSBY 21:13:32 [job] engine_0.basecase: ##   0:01:46  Checking assertions in step 11..\nSBY 21:13:41 [job] engine_0.basecase: ##   0:01:55  Checking assumptions in step 12..\nSBY 21:13:41 [job] engine_0.basecase: ##   0:01:55  Checking assertions in step 12..\nSBY 21:13:50 [job] engine_0.basecase: ##   0:02:03  Checking assumptions in step 13..\nSBY 21:13:50 [job] engine_0.basecase: ##   0:02:03  Checking assertions in step 13..\nSBY 21:13:59 [job] engine_0.basecase: ##   0:02:13  Checking assumptions in step 14..\nSBY 21:14:00 [job] engine_0.basecase: ##   0:02:13  Checking assertions in step 14..\nSBY 21:14:06 [job] engine_0.basecase: ##   0:02:19  Checking assumptions in step 15..\nSBY 21:14:06 [job] engine_0.basecase: ##   0:02:19  Checking assertions in step 15..\nSBY 21:14:12 [job] engine_0.basecase: ##   0:02:25  Checking assumptions in step 16..\nSBY 21:14:13 [job] engine_0.basecase: ##   0:02:26  Checking assertions in step 16..\nSBY 21:14:21 [job] engine_0.basecase: ##   0:02:34  Checking assumptions in step 17..\nSBY 21:14:22 [job] engine_0.basecase: ##   0:02:36  Checking assertions in step 17..\nSBY 21:14:31 [job] engine_0.basecase: ##   0:02:45  Checking assumptions in step 18..\nSBY 21:14:31 [job] engine_0.basecase: ##   0:02:45  Checking assertions in step 18..\nSBY 21:14:46 [job] engine_0.basecase: ##   0:03:00  Checking assumptions in step 19..\nSBY 21:14:48 [job] engine_0.basecase: ##   0:03:02  Checking assertions in step 19..\nSBY 21:14:58 [job] engine_0.basecase: ##   0:03:11  Status: passed\nSBY 21:14:58 [job] engine_0.basecase: finished (returncode=0)\nSBY 21:14:58 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 21:14:58 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:03:12 (192)\nSBY 21:14:58 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:03:22 (202)\nSBY 21:14:58 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 21:14:58 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 21:14:58 [job] summary: engine_0 did not produce any traces\nSBY 21:14:58 [job] summary: successful proof by k-induction.\nSBY 21:14:58 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_20h50m42s_t025_d0_016_3534bf/with/scope_jk_phase_monitor_prove_1874bd47/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 1.5243047140011186,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_20h50m42s_t025_d0_016_3534bf/with/scope_jk_phase_monitor_cover_c41f3c1b/job",
+      "log_excerpt": "SBY 21:14:59 [job] engine_0: ##   0:00:00  Checking cover reachability in step 1..\nSBY 21:14:59 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 21:14:59 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at scope_jk_phase_monitor: scope_jk_phase_monitor.sv:209.5-209.19 (_witness_.check_cover_scope_jk_phase_monitor_sv_209_219)\nSBY 21:14:59 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace0.vcd\nSBY 21:14:59 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace0_tb.v\nSBY 21:14:59 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace0.smtc\nSBY 21:14:59 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace0.yw\nSBY 21:14:59 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 21:14:59 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at scope_jk_phase_monitor: scope_jk_phase_monitor.sv:210.5-210.50 (_witness_.check_cover_scope_jk_phase_monitor_sv_210_220)\nSBY 21:14:59 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY 21:14:59 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY 21:14:59 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY 21:14:59 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY 21:14:59 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 21:14:59 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at scope_jk_phase_monitor: scope_jk_phase_monitor.sv:211.5-211.50 (_witness_.check_cover_scope_jk_phase_monitor_sv_211_224)\nSBY 21:14:59 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY 21:14:59 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY 21:14:59 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY 21:14:59 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY 21:14:59 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 21:14:59 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at scope_jk_phase_monitor: scope_jk_phase_monitor.sv:212.5-212.53 (_witness_.check_cover_scope_jk_phase_monitor_sv_212_228)\nSBY 21:14:59 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace3.vcd\nSBY 21:14:59 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace3_tb.v\nSBY 21:14:59 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace3.smtc\nSBY 21:14:59 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace3.yw\nSBY 21:14:59 [job] engine_0: ##   0:00:00  Status: passed\nSBY 21:15:00 [job] engine_0: finished (returncode=0)\nSBY 21:15:00 [job] engine_0: Status returned by engine: pass\nSBY 21:15:00 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 21:15:00 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 21:15:00 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY 21:15:00 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 21:15:00 [job] summary:   reached cover statement scope_jk_phase_monitor._witness_.check_cover_scope_jk_phase_monitor_sv_209_219 at scope_jk_phase_monitor.sv:209.5-209.19 step 2\nSBY 21:15:00 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 21:15:00 [job] summary:   reached cover statement scope_jk_phase_monitor._witness_.check_cover_scope_jk_phase_monitor_sv_210_220 at scope_jk_phase_monitor.sv:210.5-210.50 step 2\nSBY 21:15:00 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY 21:15:00 [job] summary:   reached cover statement scope_jk_phase_monitor._witness_.check_cover_scope_jk_phase_monitor_sv_211_224 at scope_jk_phase_monitor.sv:211.5-211.50 step 2\nSBY 21:15:00 [job] summary: cover trace: job/engine_0/trace3.vcd\nSBY 21:15:00 [job] summary:   reached cover statement scope_jk_phase_monitor._witness_.check_cover_scope_jk_phase_monitor_sv_212_228 at scope_jk_phase_monitor.sv:212.5-212.53 step 2\nSBY 21:15:00 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_20h50m42s_t025_d0_016_3534bf/with/scope_jk_phase_monitor_cover_c41f3c1b/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_20h50m42s_t025_d0_016_3534bf/with/scope_jk_phase_monitor_cover_c41f3c1b/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_20h50m42s_t025_d0_016_3534bf/with/scope_jk_phase_monitor_cover_c41f3c1b/job/engine_0/trace2.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_20h50m42s_t025_d0_016_3534bf/with/scope_jk_phase_monitor_cover_c41f3c1b/job/engine_0/trace3.vcd"
+      ],
+      "reached_covers": [
+       "window",
+       "window && !out_config && phase_hit[0]",
+       "window && !out_config && phase_hit[3]",
+       "window && out_config && spacing == 64'd8"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    arm_cursor = 64'h0000000000000001\n    arm_j = 64'h0000000000000001\n    arm_k = 64'hfffffffffffffffe\n    arm_toggle = 64'h0000000000000003\n    capture_cursor = 64'h0000000000000000\n    capture_j = 64'h0000000000000000\n    capture_k = 64'hffffffffffffffff\n    capture_toggle = 64'h0000000000000001\n    cfg_spacing = 64'h0000000000000001\n    cfg_thrice = 64'h0000000000000003\n    cfg_twice = 64'h0000000000000002\n    choose_peer = 0\n    clk = 1\n    drain_cursor = 64'h0000000000000003\n    drain_j = 64'h0000000000000003\n    drain_k = 64'hfffffffffffffffc\n    drain_toggle = 64'h0000000000000007\n    endpoint_span = 64'h0000000000000003\n    entry = 32'h00000007\n    give = 0\n    in_config = 1\n    in_data = 64'h0000000000000000\n    in_ready = 1\n    in_valid = 1\n    locked = 0\n    locked_peer = 0\n    out_config = 0\n    out_data = 64'h0000000000000000\n    out_peer = 0\n    out_peer_span = 64'h0000000000000000\n    out_ready = 0\n    out_valid = 0\n    peer_count = 3'h0\n    peer_data = 64'h0000000000000000\n    peer_phase_hit = 2'h3\n    peer_pop = 0\n    peer_push = 0\n    peer_rd = 3'h0\n    peer_ready = 1\n    peer_span<0> = 64'h0000000000000000\n    peer_span<1> = 64'h0000000000000000\n    peer_span<2> = 64'h0000000000000000\n    peer_span<3> = 64'h0000000000000000\n    peer_span<4> = 64'h0000000000000000\n    peer_span<5> = 64'h0000000000000000\n    peer_span<6> = 64'h0000000000000000\n    peer_valid = 0\n    peer_word<0> = 64'h0000000000000000\n    peer_wr = 3'h0\n    phase_hit = 4'h1\n    sample_config = 0\n    sample_word = 64'h0000000000000000\n    spacing = 64'h0000000000000001\n    tail_cursor = 64'h0000000000000002\n    tail_j = 64'h0000000000000002\n    tail_k = 64'hfffffffffffffffd\n    tail_toggle = 64'h0000000000000001\n    take = 1\n    turn = 0\n    window = 0\n  At cover reached (step 3):\n    arm_cursor = 64'h0000000000000001\n    arm_j = 64'h0000000000000003\n    arm_k = 64'h0000000000000003\n    arm_toggle = 64'h0000000000000003\n    capture_cursor = 64'h0000000000000000\n    capture_j = 64'h0000000000000001\n    capture_k = 64'h0000000000000001\n    capture_toggle = 64'h0000000000000001\n    cfg_spacing = 64'h0000000000000001\n    cfg_thrice = 64'h0000000000000003\n    cfg_twice = 64'h0000000000000002\n    choose_peer = 0\n    clk = 1\n    drain_cursor = 64'h0000000000000003\n    drain_j = 64'h0000000000000007\n    drain_k = 64'h0000000000000007\n    drain_toggle = 64'h0000000000000007\n    endpoint_span = 64'h0000000000000003\n    entry = 32'h00000007\n    give = 0\n    in_config = 0\n    in_data = 64'h0000000000000000\n    in_ready = 0\n    in_valid = 0\n    locked = 1\n    locked_peer = 0\n    out_config = 1\n    out_data = 64'h0000000000000000\n    out_peer = 0\n    out_peer_span = 64'h0000000000000000\n    out_ready = 0\n    out_valid = 1\n    peer_count = 3'h0\n    peer_data = 64'h0000000000000000\n    peer_phase_hit = 2'h3\n    peer_pop = 0\n    peer_push = 0\n    peer_rd = 3'h0\n    peer_ready = 1\n    peer_span<0> = 64'h0000000000000000\n    peer_span<1> = 64'h0000000000000000\n    peer_span<2> = 64'h0000000000000000\n    peer_span<3> = 64'h0000000000000000\n    peer_span<4> = 64'h0000000000000000\n    peer_span<5> = 64'h0000000000000000\n    peer_span<6> = 64'h0000000000000000\n    peer_valid = 0\n    peer_word<0> = 64'h0000000000000000\n    peer_wr = 3'h0\n    phase_hit = 4'h1\n    sample_config = 1\n    sample_word = 64'h0000000000000000\n    spacing = 64'h0000000000000001\n    tail_cursor = 64'h0000000000000002\n    tail_j = 64'h0000000000000001\n    tail_k = 64'h0000000000000001\n    tail_toggle = 64'h0000000000000001\n    take = 0\n    turn = 0\n    window = 1",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_20h50m42s_t025_d0_016_3534bf/with/scope_jk_phase_monitor_cover_c41f3c1b/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 1,
+    "reason": "prove run hit sby timeout (300s)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 301.7479789170011,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_20h50m42s_t025_d0_016_3534bf/without/scope_jk_phase_monitor_prove_c04751af/job",
+      "log_excerpt": "SBY 21:15:02 [job] engine_0.induction: ##   0:00:02  Trying induction in step 4..\nSBY 21:15:03 [job] engine_0.induction: ##   0:00:02  Trying induction in step 3..\nSBY 21:15:03 [job] engine_0.induction: ##   0:00:02  Trying induction in step 2..\nSBY 21:15:03 [job] engine_0.induction: ##   0:00:02  Trying induction in step 1..\nSBY 21:15:03 [job] engine_0.induction: ##   0:00:02  Trying induction in step 0..\nSBY 21:15:03 [job] engine_0.induction: ##   0:00:02  Temporal induction failed!\nSBY 21:15:03 [job] engine_0.induction: ##   0:00:02  Assert failed in scope_jk_phase_monitor: scope_jk_phase_monitor.sv:128.9-129.70 (_witness_.check_assert_scope_jk_phase_monitor_sv_128_88)\nSBY 21:15:03 [job] engine_0.induction: ##   0:00:02  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 21:15:03 [job] engine_0.induction: ##   0:00:02  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 21:15:03 [job] engine_0.induction: ##   0:00:02  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 21:15:03 [job] engine_0.induction: ##   0:00:02  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 21:15:03 [job] engine_0.induction: ##   0:00:02  Status: failed\nSBY 21:15:03 [job] engine_0.induction: finished (returncode=1)\nSBY 21:15:03 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 21:15:04 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 9..\nSBY 21:15:04 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 9..\nSBY 21:15:07 [job] engine_0.basecase: ##   0:00:06  Checking assumptions in step 10..\nSBY 21:15:07 [job] engine_0.basecase: ##   0:00:06  Checking assertions in step 10..\nSBY 21:15:10 [job] engine_0.basecase: ##   0:00:10  Checking assumptions in step 11..\nSBY 21:15:10 [job] engine_0.basecase: ##   0:00:10  Checking assertions in step 11..\nSBY 21:15:19 [job] engine_0.basecase: ##   0:00:18  Checking assumptions in step 12..\nSBY 21:15:19 [job] engine_0.basecase: ##   0:00:18  Checking assertions in step 12..\nSBY 21:15:39 [job] engine_0.basecase: ##   0:00:38  Checking assumptions in step 13..\nSBY 21:15:39 [job] engine_0.basecase: ##   0:00:39  Checking assertions in step 13..\nSBY 21:16:04 [job] engine_0.basecase: ##   0:01:03  Checking assumptions in step 14..\nSBY 21:16:04 [job] engine_0.basecase: ##   0:01:03  Checking assertions in step 14..\nSBY 21:17:04 [job] engine_0.basecase: ##   0:02:03  waiting for solver (1 minute)\nSBY 21:17:05 [job] engine_0.basecase: ##   0:02:04  Checking assumptions in step 15..\nSBY 21:17:05 [job] engine_0.basecase: ##   0:02:04  Checking assertions in step 15..\nSBY 21:18:05 [job] engine_0.basecase: ##   0:03:04  waiting for solver (1 minute)\nSBY 21:19:05 [job] engine_0.basecase: ##   0:04:04  Checking assumptions in step 16..\nSBY 21:19:05 [job] engine_0.basecase: ##   0:04:04  Checking assertions in step 16..\nSBY 21:20:01 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY 21:20:01 [job] engine_0.basecase: terminating process\nSBY 21:20:01 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY 21:20:01 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:03 (3)\nSBY 21:20:01 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 21:20:01 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 21:20:01 [job] summary:   failed assertion scope_jk_phase_monitor._witness_.check_assert_scope_jk_phase_monitor_sv_128_88 at scope_jk_phase_monitor.sv:128.9-129.70\nSBY 21:20:01 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_20h50m42s_t025_d0_016_3534bf/without/scope_jk_phase_monitor_prove_c04751af/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": "sby",
+      "notes": [
+       "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       128
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    arm_cursor = 64'h0000000000000000\n    arm_j = 64'h0000000000000001\n    arm_k = 64'h0000000000000001\n    arm_toggle = 64'h0000000000000001\n    capture_cursor = 64'h7ffffffffffffffd\n    capture_j = 64'h0000000000000003\n    capture_k = 64'h0000000000000003\n    capture_toggle = 64'h0000000000000003\n    cfg_spacing = 64'h0000000000000001\n    cfg_thrice = 64'h0000000000000003\n    cfg_twice = 64'h0000000000000002\n    choose_peer = 0\n    clk = 1\n    drain_cursor = 64'hfffffffffffffffd\n    drain_j = 64'h0000000000000003\n    drain_k = 64'h0000000000000003\n    drain_toggle = 64'h0000000000000003\n    endpoint_span = 64'h2000000000000000\n    entry = 32'h00000007\n    give = 0\n    in_config = 0\n    in_data = 64'h0000000000000000\n    in_ready = 1\n    in_valid = 0\n    locked = 1\n    locked_peer = 0\n    out_config = 0\n    out_data = 64'h0000000000000000\n    out_peer = 0\n    out_peer_span = 64'h4000000000000000\n    out_ready = 0\n    out_valid = 0\n    peer_count = 3'h7\n    peer_data = 64'h0000000000000000\n    peer_phase_hit = 2'h0\n    peer_pop = 0\n    peer_push = 0\n    peer_rd = 3'h5\n    peer_ready = 0\n    peer_span<0> = 64'he000000000000000\n    peer_span<1> = 64'h0000000000000000\n    peer_span<2> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    peer_span<4> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    peer_span<5> = 64'h4000000000000000\n    peer_span<6> = 64'h2000000000000000\n    peer_span<7> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    peer_valid = 0\n    peer_word<0> = 64'h2000000000000000\n    peer_word<1> = 64'h0000000000000000\n    peer_word<2> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    peer_word<4> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    peer_word<5> = 64'h2000000000000000\n    peer_word<6> = 64'h4000000000000000\n    peer_word<7> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    peer_wr = 3'h7\n    phase_hit = 4'h6\n    sample_config = 0\n    sample_word = 64'h0000000000000000\n    tail_cursor = 64'h0000000000000000\n    tail_j = 64'h0000000000000001\n    tail_k = 64'h0000000000000001\n    tail_toggle = 64'h0000000000000001\n    take = 0\n    turn = 1\n    window = 0\n  At failure (step 21):\n    arm_cursor = 64'h0000000000000003\n    arm_j = 64'h0000000000000007\n    arm_k = 64'h0000000000000007\n    arm_toggle = 64'h0000000000000007\n    capture_cursor = 64'h8000000000000000\n    capture_j = 64'h0000000000000001\n    capture_k = 64'h0000000000000001\n    capture_toggle = 64'h0000000000000001\n    cfg_spacing = 64'h0000000000000001\n    cfg_thrice = 64'h0000000000000003\n    cfg_twice = 64'h0000000000000002\n    choose_peer = 1\n    clk = 1\n    drain_cursor = 64'h0000000000000000\n    drain_j = 64'h0000000000000001\n    drain_k = 64'h0000000000000001\n    drain_toggle = 64'h0000000000000001\n    endpoint_span = 64'h2000000000000000\n    entry = 32'h00000007\n    give = 0\n    in_config = 0\n    in_data = 64'h0000000000000000\n    in_ready = 1\n    in_valid = 0\n    locked = 0\n    locked_peer = 0\n    out_config = 0\n    out_data = 64'h0000000000000000\n    out_peer = 1\n    out_peer_span = 64'h0000000000000000\n    out_ready = 0\n    out_valid = 1\n    peer_count = 3'h6\n    peer_data = 64'h0000000000000000\n    peer_phase_hit = 2'h3\n    peer_pop = 0\n    peer_push = 0\n    peer_rd = 3'h1\n    peer_ready = 1\n    peer_span<0> = 64'h2000000000000000\n    peer_span<1> = 64'h0000000000000000\n    peer_span<2> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    peer_span<4> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    peer_span<5> = 64'h4000000000000000\n    peer_span<6> = 64'h2000000000000000\n    peer_span<7> = 64'h2000000000000000\n    peer_valid = 0\n    peer_word<0> = 64'h2000000000000000\n    peer_word<1> = 64'h0000000000000000\n    peer_word<2> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    peer_word<4> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    peer_word<5> = 64'h2000000000000000\n    peer_word<6> = 64'h4000000000000000\n    peer_word<7> = 64'h2000000000000000\n    peer_wr = 3'h1\n    phase_hit = 4'h1\n    sample_config = 0\n    sample_word = 64'h8000000000000000\n    tail_cursor = 64'h0000000000000003\n    tail_j = 64'h0000000000000007\n    tail_k = 64'h0000000000000007\n    tail_toggle = 64'h0000000000000007\n    take = 0\n    turn = 1\n    window = 0",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_20h50m42s_t025_d0_016_3534bf/without/scope_jk_phase_monitor_prove_c04751af/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "new_shapes": [
+   "! ( ( id <= N && N < ( id + id ) ) || ( N + id < ( id + id ) ) ) || id [ N ] != id",
+   "( id + id ) == ( id + ( ( ( id < id ) || ( id == id ) ) ? id : N ) )",
+   "id < id",
+   "id == id - id"
+  ],
+  "grew_by": 3.019,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2027-01-02_run1_d1_014",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 6348,
+   "output": 222
+  },
+  "stop": "ok",
+  "parent_key": "2027-01-02_run1_d0_016",
+  "parent_label": "weak",
+  "reason": "The step adds a useful queued peer lane that captures endpoint metadata and fairly shares the output without changing normal responses.",
+  "concern": "Checked full-queue backpressure, simultaneous push/pop accounting, and stalled-output stability; lines 44\u201350 and 107\u2013125 handle these correctly.",
+  "stored_data_facts": true,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "Gated JK latch: A level-enabled latch whose J and K inputs set, reset or invert the stored bit while the enable is asserted, and it holds that bit otherwise."
+ ],
+ "parents": [
+  {
+   "id": "2027-01-02_run1_d0_016",
+   "invariants": [
+    "spacing != ZERO",
+    "arm_cursor == capture_cursor + spacing",
+    "tail_cursor == arm_cursor + spacing",
+    "drain_cursor == tail_cursor + spacing"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2027-01-02_run1_d0_016",
+  "verilog": "module scope_jk_phase_monitor #(\n    parameter integer WORD_W = 64\n) (\n    input  wire                  clk,\n    input  wire                  in_valid,\n    output wire                  in_ready,\n    input  wire                  in_config,\n    input  wire [WORD_W-1:0]     in_data,\n    output wire                  out_valid,\n    input  wire                  out_ready,\n    output wire [WORD_W-1:0]     out_data,\n    output reg                   out_config,\n    output wire [3:0]            phase_hit\n);\n    localparam [WORD_W-1:0] ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] ONE  = {{(WORD_W-1){1'b0}}, 1'b1};\n    localparam [WORD_W-1:0] TWO  = ONE + ONE;\n    localparam [WORD_W-1:0] THREE = TWO + ONE;\n\n    reg window;\n    reg [WORD_W-1:0] sample_word;\n    reg [WORD_W-1:0] spacing;\n    reg [WORD_W-1:0] capture_cursor;\n    reg [WORD_W-1:0] arm_cursor;\n    reg [WORD_W-1:0] tail_cursor;\n    reg [WORD_W-1:0] drain_cursor;\n\n    assign in_ready = !window;\n    assign out_valid = window;\n    assign out_data = sample_word;\n\n    wire take = in_valid && in_ready;\n    wire give = out_valid && out_ready;\n\n    // Configuration words select a nonzero phase spacing and are echoed.\n    // Other words are observed tags and advance each phase cursor once.\n    wire [WORD_W-1:0] cfg_spacing = (in_data == ZERO) ? ONE : in_data;\n    wire [WORD_W-1:0] cfg_twice = cfg_spacing + cfg_spacing;\n    wire [WORD_W-1:0] cfg_thrice = cfg_twice + cfg_spacing;\n\n    wire [WORD_W-1:0] capture_toggle;\n    wire [WORD_W-1:0] arm_toggle;\n    wire [WORD_W-1:0] tail_toggle;\n    wire [WORD_W-1:0] drain_toggle;\n\n    // Explicit gated JK excitation: configuration uses set/reset;\n    // ordinary observations use J=K=carry for hold/toggle counting.\n    wire [WORD_W-1:0] capture_j = in_config ? ZERO : capture_toggle;\n    wire [WORD_W-1:0] capture_k = in_config ? ~ZERO : capture_toggle;\n    wire [WORD_W-1:0] arm_j = in_config ? cfg_spacing : arm_toggle;\n    wire [WORD_W-1:0] arm_k = in_config ? ~cfg_spacing : arm_toggle;\n    wire [WORD_W-1:0] tail_j = in_config ? cfg_twice : tail_toggle;\n    wire [WORD_W-1:0] tail_k = in_config ? ~cfg_twice : tail_toggle;\n    wire [WORD_W-1:0] drain_j = in_config ? cfg_thrice : drain_toggle;\n    wire [WORD_W-1:0] drain_k = in_config ? ~cfg_thrice : drain_toggle;\n\n    initial begin\n        window = 1'b0;\n        sample_word = ZERO;\n        out_config = 1'b0;\n        spacing = ONE;\n        capture_cursor = ZERO;\n        arm_cursor = ONE;\n        tail_cursor = TWO;\n        drain_cursor = THREE;\n    end\n\n    genvar bit_index;\n    generate\n        for (bit_index = 0; bit_index < WORD_W; bit_index = bit_index + 1) begin : jk_bank\n            if (bit_index == 0) begin : least_bit\n                assign capture_toggle[bit_index] = 1'b1;\n                assign arm_toggle[bit_index] = 1'b1;\n                assign tail_toggle[bit_index] = 1'b1;\n                assign drain_toggle[bit_index] = 1'b1;\n            end else begin : upper_bit\n                assign capture_toggle[bit_index] = &capture_cursor[bit_index-1:0];\n                assign arm_toggle[bit_index] = &arm_cursor[bit_index-1:0];\n                assign tail_toggle[bit_index] = &tail_cursor[bit_index-1:0];\n                assign drain_toggle[bit_index] = &drain_cursor[bit_index-1:0];\n            end\n\n            always @(posedge clk) begin\n                if (take) begin\n                    capture_cursor[bit_index] <=\n                        (capture_j[bit_index] & ~capture_cursor[bit_index]) |\n                        (~capture_k[bit_index] & capture_cursor[bit_index]);\n                    arm_cursor[bit_index] <=\n                        (arm_j[bit_index] & ~arm_cursor[bit_index]) |\n                        (~arm_k[bit_index] & arm_cursor[bit_index]);\n                    tail_cursor[bit_index] <=\n                        (tail_j[bit_index] & ~tail_cursor[bit_index]) |\n                        (~tail_k[bit_index] & tail_cursor[bit_index]);\n                    drain_cursor[bit_index] <=\n                        (drain_j[bit_index] & ~drain_cursor[bit_index]) |\n                        (~drain_k[bit_index] & drain_cursor[bit_index]);\n                end\n            end\n        end\n    endgenerate\n\n    always @(posedge clk) begin\n        if (take) begin\n            sample_word <= in_data;\n            out_config <= in_config;\n            window <= 1'b1;\n            if (in_config)\n                spacing <= cfg_spacing;\n        end else if (give) begin\n            window <= 1'b0;\n        end\n    end\n\n    assign phase_hit[0] = sample_word == capture_cursor;\n    assign phase_hit[1] = sample_word == arm_cursor;\n    assign phase_hit[2] = sample_word == tail_cursor;\n    assign phase_hit[3] = sample_word == drain_cursor;\n\n    // The capture-to-delivery window can open and close repeatedly.\n    // Endpoint separation is three nonzero spacings modulo 2**WORD_W;\n    // multiplication by the odd constant three cannot turn it into zero.\n    assert property (!window || !(phase_hit[0] && phase_hit[3]));\nendmodule"
+ },
+ "closest_logic": [
+  {
+   "id": "2027-01-02_run1_d0_016",
+   "verilog": "module scope_jk_phase_monitor #(\n    parameter integer WORD_W = 64\n) (\n    input  wire                  clk,\n    input  wire                  in_valid,\n    output wire                  in_ready,\n    input  wire                  in_config,\n    input  wire [WORD_W-1:0]     in_data,\n    output wire                  out_valid,\n    input  wire                  out_ready,\n    output wire [WORD_W-1:0]     out_data,\n    output reg                   out_config,\n    output wire [3:0]            phase_hit\n);\n    localparam [WORD_W-1:0] ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] ONE  = {{(WORD_W-1){1'b0}}, 1'b1};\n    localparam [WORD_W-1:0] TWO  = ONE + ONE;\n    localparam [WORD_W-1:0] THREE = TWO + ONE;\n\n    reg window;\n    reg [WORD_W-1:0] sample_word;\n    reg [WORD_W-1:0] spacing;\n    reg [WORD_W-1:0] capture_cursor;\n    reg [WORD_W-1:0] arm_cursor;\n    reg [WORD_W-1:0] tail_cursor;\n    reg [WORD_W-1:0] drain_cursor;\n\n    assign in_ready = !window;\n    assign out_valid = window;\n    assign out_data = sample_word;\n\n    wire take = in_valid && in_ready;\n    wire give = out_valid && out_ready;\n\n    // Configuration words select a nonzero phase spacing and are echoed.\n    // Other words are observed tags and advance each phase cursor once.\n    wire [WORD_W-1:0] cfg_spacing = (in_data == ZERO) ? ONE : in_data;\n    wire [WORD_W-1:0] cfg_twice = cfg_spacing + cfg_spacing;\n    wire [WORD_W-1:0] cfg_thrice = cfg_twice + cfg_spacing;\n\n    wire [WORD_W-1:0] capture_toggle;\n    wire [WORD_W-1:0] arm_toggle;\n    wire [WORD_W-1:0] tail_toggle;\n    wire [WORD_W-1:0] drain_toggle;\n\n    // Explicit gated JK excitation: configuration uses set/reset;\n    // ordinary observations use J=K=carry for hold/toggle counting.\n    wire [WORD_W-1:0] capture_j = in_config ? ZERO : capture_toggle;\n    wire [WORD_W-1:0] capture_k = in_config ? ~ZERO : capture_toggle;\n    wire [WORD_W-1:0] arm_j = in_config ? cfg_spacing : arm_toggle;\n    wire [WORD_W-1:0] arm_k = in_config ? ~cfg_spacing : arm_toggle;\n    wire [WORD_W-1:0] tail_j = in_config ? cfg_twice : tail_toggle;\n    wire [WORD_W-1:0] tail_k = in_config ? ~cfg_twice : tail_toggle;\n    wire [WORD_W-1:0] drain_j = in_config ? cfg_thrice : drain_toggle;\n    wire [WORD_W-1:0] drain_k = in_config ? ~cfg_thrice : drain_toggle;\n\n    initial begin\n        window = 1'b0;\n        sample_word = ZERO;\n        out_config = 1'b0;\n        spacing = ONE;\n        capture_cursor = ZERO;\n        arm_cursor = ONE;\n        tail_cursor = TWO;\n        drain_cursor = THREE;\n    end\n\n    genvar bit_index;\n    generate\n        for (bit_index = 0; bit_index < WORD_W; bit_index = bit_index + 1) begin : jk_bank\n            if (bit_index == 0) begin : least_bit\n                assign capture_toggle[bit_index] = 1'b1;\n                assign arm_toggle[bit_index] = 1'b1;\n                assign tail_toggle[bit_index] = 1'b1;\n                assign drain_toggle[bit_index] = 1'b1;\n            end else begin : upper_bit\n                assign capture_toggle[bit_index] = &capture_cursor[bit_index-1:0];\n                assign arm_toggle[bit_index] = &arm_cursor[bit_index-1:0];\n                assign tail_toggle[bit_index] = &tail_cursor[bit_index-1:0];\n                assign drain_toggle[bit_index] = &drain_cursor[bit_index-1:0];\n            end\n\n            always @(posedge clk) begin\n                if (take) begin\n                    capture_cursor[bit_index] <=\n                        (capture_j[bit_index] & ~capture_cursor[bit_index]) |\n                        (~capture_k[bit_index] & capture_cursor[bit_index]);\n                    arm_cursor[bit_index] <=\n                        (arm_j[bit_index] & ~arm_cursor[bit_index]) |\n                        (~arm_k[bit_index] & arm_cursor[bit_index]);\n                    tail_cursor[bit_index] <=\n                        (tail_j[bit_index] & ~tail_cursor[bit_index]) |\n                        (~tail_k[bit_index] & tail_cursor[bit_index]);\n                    drain_cursor[bit_index] <=\n                        (drain_j[bit_index] & ~drain_cursor[bit_index]) |\n                        (~drain_k[bit_index] & drain_cursor[bit_index]);\n                end\n            end\n        end\n    endgenerate\n\n    always @(posedge clk) begin\n        if (take) begin\n            sample_word <= in_data;\n            out_config <= in_config;\n            window <= 1'b1;\n            if (in_config)\n                spacing <= cfg_spacing;\n        end else if (give) begin\n            window <= 1'b0;\n        end\n    end\n\n    assign phase_hit[0] = sample_word == capture_cursor;\n    assign phase_hit[1] = sample_word == arm_cursor;\n    assign phase_hit[2] = sample_word == tail_cursor;\n    assign phase_hit[3] = sample_word == drain_cursor;\n\n    // The capture-to-delivery window can open and close repeatedly.\n    // Endpoint separation is three nonzero spacings modulo 2**WORD_W;\n    // multiplication by the odd constant three cannot turn it into zero.\n    assert property (!window || !(phase_hit[0] && phase_hit[3]));\nendmodule",
+   "top_module": "scope_jk_phase_monitor"
+  },
+  {
+   "id": "before_1928_p0_126",
+   "verilog": "module console_lane_ring_fifo #(\n    parameter integer WORD_BITS = 16,\n    parameter integer DEPTH = 32\n) (\n    input  wire                 i_clk,\n    input  wire                 i_req_valid,\n    output wire                 o_req_ready,\n    output wire                 o_lane_valid,\n    input  wire                 i_lane_ready,\n    output wire [WORD_BITS-1:0]  o_lane_mask\n);\n    localparam [WORD_BITS-1:0] ZERO = {WORD_BITS{1'b0}};\n    localparam [WORD_BITS-1:0] ONE = {{(WORD_BITS-1){1'b0}}, 1'b1};\n    localparam [WORD_BITS-1:0] DEPTH_COUNT = DEPTH;\n    localparam [WORD_BITS-1:0] LANE_COUNT = WORD_BITS;\n    localparam [WORD_BITS-1:0] LAST_SLOT = DEPTH - 32'd1;\n    localparam [WORD_BITS-1:0] LAST_LANE = WORD_BITS - 32'd1;\n\n    reg [WORD_BITS-1:0] rotor;\n    reg [WORD_BITS-1:0] lane_fifo [0:DEPTH-1];\n    reg [WORD_BITS-1:0] read_ptr;\n    reg [WORD_BITS-1:0] write_ptr;\n    reg [WORD_BITS-1:0] fill_count;\n    reg [WORD_BITS-1:0] read_lane;\n    reg armed;\n\n    wire push;\n    wire pop;\n\n    assign o_req_ready = (fill_count < DEPTH_COUNT);\n    assign o_lane_valid = (fill_count != ZERO);\n    assign o_lane_mask = lane_fifo[read_ptr];\n    assign push = i_req_valid && o_req_ready;\n    assign pop = o_lane_valid && i_lane_ready;\n\n    initial begin\n        rotor = ONE;\n        read_ptr = ZERO;\n        write_ptr = ZERO;\n        fill_count = ZERO;\n        read_lane = ZERO;\n        armed = 1'b0;\n    end\n\n    genvar entry;\n    generate\n        for (entry = 0; entry < DEPTH; entry = entry + 1) begin : init_entries\n            initial lane_fifo[entry] = ZERO;\n        end\n    endgenerate\n\n    always @(posedge i_clk) begin\n        if (push) begin\n            // Queue the current scan lane, then circularly rotate left.\n            lane_fifo[write_ptr] <= rotor;\n            rotor <= {rotor[WORD_BITS-2:0], rotor[WORD_BITS-1]};\n            if (write_ptr == LAST_SLOT)\n                write_ptr <= ZERO;\n            else\n                write_ptr <= write_ptr + ONE;\n        end\n\n        if (pop) begin\n            // Q is the first accepted output token; arming is sticky.\n            armed <= 1'b1;\n            if (read_ptr == LAST_SLOT)\n                read_ptr <= ZERO;\n            else\n                read_ptr <= read_ptr + ONE;\n\n            if (read_lane == LAST_LANE)\n                read_lane <= ZERO;\n            else\n                read_lane <= read_lane + ONE;\n        end\n\n        case ({push, pop})\n            2'b10: fill_count <= fill_count + ONE;\n            2'b01: fill_count <= fill_count - ONE;\n            default: fill_count <= fill_count;\n        endcase\n    end\n\n    // After the first transfer, every available token names its expected lane.\n    always @(*) begin\n        if (armed && (fill_count != ZERO))\n            assert (lane_fifo[read_ptr] == (ONE << read_lane));\n    end\nendmodule",
+   "top_module": "console_lane_ring_fifo"
+  }
+ ]
+}

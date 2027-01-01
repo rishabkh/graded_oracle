@@ -1,0 +1,405 @@
+{
+ "row": {
+  "id": "2027-01-02_run1_d1_013",
+  "generation": 1,
+  "parent": "2027-01-02_run1_d0_019",
+  "parent2": null,
+  "source_extension_id": "2027-01-01_20h47m41s_t016",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "added": "Add a six-entry serial audit unit containing key and opcode FIFOs, addition/erasure flags, an occupancy counter, a serializer phase, pending-mutation counters, and wrapping delivered-mutation counters.",
+  "content_hash": "165a00f21fed49095accfa7c093e09fcf3d0be1e84c03282ec4762489015b2ff",
+  "top_module": "banked_key_directory",
+  "clock": "clk",
+  "antecedents": [],
+  "sanity_covers": [
+   "state == REPLY && total_occupancy == 8'd1 && out_bank_count == 8'd1",
+   "total_occupancy == 8'd16"
+  ],
+  "verilog": "module key_directory_audit #(\n    parameter integer DEPTH = 6,\n    parameter integer WORD_W = 8,\n    parameter integer COUNT_W = 8,\n    parameter integer QW = $clog2(DEPTH + 1),\n    parameter integer BIT_W = (WORD_W > 1) ? $clog2(WORD_W) : 1\n) (\n    input wire clk,\n    input wire s_valid,\n    output wire s_ready,\n    input wire [WORD_W-1:0] s_key,\n    input wire [1:0] s_op,\n    input wire s_add, s_erase,\n    output wire serial_valid, serial_last, serial_bit,\n    output wire [1:0] serial_op,\n    output reg [QW-1:0] used, pending_adds, pending_erases,\n    output reg [COUNT_W-1:0] done_adds, done_erases,\n    output reg [DEPTH-1:0] add_flags, erase_flags\n);\n    reg [WORD_W-1:0] key_fifo [0:DEPTH-1];\n    reg [1:0] op_fifo [0:DEPTH-1];\n    reg [BIT_W-1:0] phase;\n    wire pop = serial_valid && serial_last;\n    wire push = s_valid && s_ready;\n    wire [QW-1:0] push_index = used - pop;\n    assign s_ready = (used < DEPTH) || pop;\n    assign serial_valid = (used != 0);\n    assign serial_last = serial_valid && (phase == WORD_W-1);\n    assign serial_bit = key_fifo[0][phase];\n    assign serial_op = op_fifo[0];\n    integer j;\n    initial begin\n        used = {QW{1'b0}};\n        pending_adds = {QW{1'b0}};\n        pending_erases = {QW{1'b0}};\n        done_adds = {COUNT_W{1'b0}};\n        done_erases = {COUNT_W{1'b0}};\n        add_flags = {DEPTH{1'b0}};\n        erase_flags = {DEPTH{1'b0}};\n        phase = {BIT_W{1'b0}};\n        for (j = 0; j < DEPTH; j = j + 1) begin\n            key_fifo[j] = {WORD_W{1'b0}};\n            op_fifo[j] = 2'b00;\n        end\n    end\n    always @(posedge clk) begin\n        case ({push, pop})\n            2'b10: used <= used + 1'b1;\n            2'b01: used <= used - 1'b1;\n            default: used <= used;\n        endcase\n        pending_adds <= pending_adds + (push && s_add) -\n                        (pop && add_flags[0]);\n        pending_erases <= pending_erases + (push && s_erase) -\n                          (pop && erase_flags[0]);\n        if (pop && add_flags[0]) done_adds <= done_adds + 1'b1;\n        if (pop && erase_flags[0]) done_erases <= done_erases + 1'b1;\n        if (serial_valid) begin\n            if (serial_last) phase <= {BIT_W{1'b0}};\n            else phase <= phase + 1'b1;\n        end\n        if (pop) begin\n            for (j = 0; j < DEPTH-1; j = j + 1) begin\n                key_fifo[j] <= key_fifo[j+1];\n                op_fifo[j] <= op_fifo[j+1];\n            end\n            add_flags <= add_flags >> 1;\n            erase_flags <= erase_flags >> 1;\n        end\n        if (push) begin\n            key_fifo[push_index] <= s_key;\n            op_fifo[push_index] <= s_op;\n            add_flags[push_index] <= s_add;\n            erase_flags[push_index] <= s_erase;\n        end\n    end\nendmodule\n\nmodule banked_key_directory #(\n    parameter integer AUDIT_DEPTH = 6,\n    parameter integer ENTRIES = 16,\n    parameter integer BANKS = 4,\n    parameter integer WORD_W = 8,\n    parameter integer COUNT_W = 8\n) (\n    input  wire                   clk,\n    input  wire                   in_valid,\n    output wire                   in_ready,\n    input  wire [1:0]             in_op,\n    input  wire [WORD_W-1:0]      in_key,\n    output wire                   out_valid,\n    input  wire                   out_ready,\n    output reg  [WORD_W-1:0]      out_key,\n    output reg                    out_hit,\n    output reg  [COUNT_W-1:0]     out_bank_count,\n    output reg  [COUNT_W-1:0]     total_occupancy,\n    output wire                   audit_valid, audit_last, audit_bit,\n    output wire [1:0]             audit_op,\n    output wire [$clog2(AUDIT_DEPTH+1)-1:0] audit_used, audit_pending_adds, audit_pending_erases,\n    output wire [COUNT_W-1:0]     audit_done_adds, audit_done_erases\n);\n    // Supported configurations use a power-of-two BANKS >= 2,\n    // ENTRIES divisible by BANKS, and sufficient word/count widths.\n    localparam integer SLOTS = ENTRIES / BANKS;\n    localparam integer BANK_W = $clog2(BANKS);\n    localparam integer SLOT_W = (SLOTS > 1) ? $clog2(SLOTS) : 1;\n    localparam [COUNT_W-1:0] ZERO_COUNT = {COUNT_W{1'b0}};\n    localparam [COUNT_W-1:0] ONE_COUNT = {{(COUNT_W-1){1'b0}}, 1'b1};\n    localparam [COUNT_W-1:0] CAPACITY = ENTRIES;\n    localparam [1:0] CMD_FIND = 2'b00;\n    localparam [1:0] CMD_ADD = 2'b01;\n    localparam [1:0] CMD_ERASE = 2'b10;\n\n    typedef enum logic [0:0] {\n        IDLE = 1'b0,\n        REPLY = 1'b1\n    } state_t;\n    state_t state;\n\n    reg [WORD_W-1:0] key_mem [0:BANKS-1][0:SLOTS-1];\n    reg [SLOTS-1:0] bank_valid [0:BANKS-1];\n    reg [COUNT_W-1:0] bank_occupancy [0:BANKS-1];\n\n    wire [BANK_W-1:0] selected_bank = in_key[BANK_W-1:0];\n    reg match_found;\n    reg free_found;\n    reg [SLOT_W-1:0] match_slot;\n    reg [SLOT_W-1:0] free_slot;\n    integer scan;\n    wire directory_ready = (state == IDLE) &&\n                           ((in_op != CMD_ADD) || match_found || free_found);\n    wire audit_ready;\n    wire [AUDIT_DEPTH-1:0] audit_add_flags, audit_erase_flags;\n    reg [COUNT_W-1:0] audit_add_population, audit_erase_population;\n    integer ai;\n    key_directory_audit #(.DEPTH(AUDIT_DEPTH), .WORD_W(WORD_W),\n                          .COUNT_W(COUNT_W)) audit_unit (\n        .clk(clk),\n        .s_valid(in_valid && directory_ready), .s_ready(audit_ready),\n        .s_key(in_key), .s_op(in_op),\n        .s_add((in_op == CMD_ADD) && !match_found),\n        .s_erase((in_op == CMD_ERASE) && match_found),\n        .serial_valid(audit_valid), .serial_last(audit_last),\n        .serial_bit(audit_bit), .serial_op(audit_op),\n        .used(audit_used), .pending_adds(audit_pending_adds),\n        .pending_erases(audit_pending_erases), .done_adds(audit_done_adds),\n        .done_erases(audit_done_erases), .add_flags(audit_add_flags),\n        .erase_flags(audit_erase_flags)\n    );\n    always @(*) begin\n        audit_add_population = ZERO_COUNT;\n        audit_erase_population = ZERO_COUNT;\n        for (ai = 0; ai < AUDIT_DEPTH; ai = ai + 1) begin\n            if (ai < audit_used) begin\n                audit_add_population = audit_add_population +\n                    {{(COUNT_W-1){1'b0}}, audit_add_flags[ai]};\n                audit_erase_population = audit_erase_population +\n                    {{(COUNT_W-1){1'b0}}, audit_erase_flags[ai]};\n            end\n        end\n    end\n\n    // All slots of only the selected bank are compared in parallel.\n    // Priority selection chooses one matching slot and one vacant slot.\n    always @(*) begin\n        match_found = 1'b0;\n        free_found = 1'b0;\n        match_slot = {SLOT_W{1'b0}};\n        free_slot = {SLOT_W{1'b0}};\n        for (scan = 0; scan < SLOTS; scan = scan + 1) begin\n            if (!free_found && !bank_valid[selected_bank][scan]) begin\n                free_found = 1'b1;\n                free_slot = scan[SLOT_W-1:0];\n            end\n            if (!match_found &&\n                (bank_occupancy[selected_bank] != ZERO_COUNT) &&\n                bank_valid[selected_bank][scan] &&\n                (key_mem[selected_bank][scan] == in_key)) begin\n                match_found = 1'b1;\n                match_slot = scan[SLOT_W-1:0];\n            end\n        end\n    end\n\n    // A full-bank ADD of a missing key is refused through back-pressure.\n    // FIND, ERASE, and duplicate ADD commands can still be accepted.\n    assign in_ready = directory_ready && audit_ready;\n    assign out_valid = (state == REPLY);\n\n    // Combinational views used by the separately supplied structural facts.\n    reg [COUNT_W-1:0] bank_population [0:BANKS-1];\n    reg [COUNT_W-1:0] aggregate_count;\n    integer pb;\n    integer ps;\n    always @(*) begin\n        aggregate_count = ZERO_COUNT;\n        for (pb = 0; pb < BANKS; pb = pb + 1) begin\n            bank_population[pb] = ZERO_COUNT;\n            for (ps = 0; ps < SLOTS; ps = ps + 1) begin\n                bank_population[pb] = bank_population[pb] +\n                    {{(COUNT_W-1){1'b0}}, bank_valid[pb][ps]};\n            end\n            aggregate_count = aggregate_count + bank_occupancy[pb];\n        end\n    end\n\n    integer ib;\n    integer islot;\n    initial begin\n        state = IDLE;\n        out_key = {WORD_W{1'b0}};\n        out_hit = 1'b0;\n        out_bank_count = ZERO_COUNT;\n        total_occupancy = ZERO_COUNT;\n        for (ib = 0; ib < BANKS; ib = ib + 1) begin\n            bank_valid[ib] = {SLOTS{1'b0}};\n            bank_occupancy[ib] = ZERO_COUNT;\n            for (islot = 0; islot < SLOTS; islot = islot + 1)\n                key_mem[ib][islot] = {WORD_W{1'b0}};\n        end\n    end\n\n    // Every accepted command produces a response on the next cycle.\n    // out_hit describes membership before the operation; the returned\n    // bank count describes occupancy after the operation. Opcode 11 is FIND.\n    // The directory can hold while the audit serializer drains independently.\n    always @(posedge clk) begin\n        if (state == IDLE) begin\n            if (in_valid && in_ready) begin\n                out_key <= in_key;\n                out_hit <= match_found;\n                out_bank_count <= bank_occupancy[selected_bank];\n                state <= REPLY;\n\n                if ((in_op == CMD_ADD) && !match_found) begin\n                    key_mem[selected_bank][free_slot] <= in_key;\n                    bank_valid[selected_bank][free_slot] <= 1'b1;\n                    bank_occupancy[selected_bank] <=\n                        bank_occupancy[selected_bank] + ONE_COUNT;\n                    total_occupancy <= total_occupancy + ONE_COUNT;\n                    out_bank_count <=\n                        bank_occupancy[selected_bank] + ONE_COUNT;\n                end else if ((in_op == CMD_ERASE) && match_found) begin\n                    bank_valid[selected_bank][match_slot] <= 1'b0;\n                    bank_occupancy[selected_bank] <=\n                        bank_occupancy[selected_bank] - ONE_COUNT;\n                    total_occupancy <= total_occupancy - ONE_COUNT;\n                    out_bank_count <=\n                        bank_occupancy[selected_bank] - ONE_COUNT;\n                end\n            end\n        end else if (state == REPLY) begin\n            if (out_valid && out_ready)\n                state <= IDLE;\n        end\n    end\n\n    always @(posedge clk) assert (total_occupancy <= CAPACITY);\n    always @(posedge clk) assert (!audit_valid ||\n        (audit_done_adds + audit_add_population ==\n         total_occupancy + audit_done_erases + audit_erase_population));\nendmodule",
+  "property": [
+   "total_occupancy <= CAPACITY",
+   "!audit_valid ||\n        (audit_done_adds + audit_add_population ==\n         total_occupancy + audit_done_erases + audit_erase_population)"
+  ],
+  "invariants": [
+   "bank_occupancy[0] == bank_population[0]",
+   "bank_occupancy[1] == bank_population[1]",
+   "bank_occupancy[2] == bank_population[2]",
+   "bank_occupancy[3] == bank_population[3]",
+   "total_occupancy == aggregate_count",
+   "audit_used <= AUDIT_DEPTH",
+   "(audit_pending_adds <= AUDIT_DEPTH) && (audit_pending_adds == audit_add_population)",
+   "(audit_pending_erases <= AUDIT_DEPTH) && (audit_pending_erases == audit_erase_population)",
+   "audit_done_adds + audit_pending_adds == total_occupancy + audit_done_erases + audit_pending_erases"
+  ],
+  "metrics": {
+   "state_bits": 302,
+   "coi_ratio": 0.176,
+   "pdr_wall_s": null,
+   "engine_alone": "not_tried",
+   "without_main_s": 301.5402768999993,
+   "clause_count": 9,
+   "invariant_templates": [
+    "id [ N ] == id [ N ]",
+    "id [ N ] == id [ N ]",
+    "id [ N ] == id [ N ]",
+    "id [ N ] == id [ N ]",
+    "id == id",
+    "id <= id",
+    "( id <= id ) && ( id == id )",
+    "( id <= id ) && ( id == id )",
+    "id + id == id + id + id"
+   ]
+  }
+ },
+ "record": {
+  "extension_id": "2027-01-01_20h47m41s_t016",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "k": 1,
+  "parent_id": "2027-01-02_run1_d0_019",
+  "parent2_id": null,
+  "batch_task": 16,
+  "batch_attempt": 3,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "95e8cc271ac2",
+  "retry_lesson": "stream 'successful membership changes through the audit log': the offer audit_offer reads the input port(s) in_key, in_op, in_valid. For a sender inside the design, offer is the sender's own valid, which stays true while it waits; put the design's enable in ready instead.",
+  "usage": {
+   "input": 7247,
+   "output": 15184
+  },
+  "new_state": "Add a six-entry serial audit unit containing key and opcode FIFOs, addition/erasure flags, an occupancy counter, a serializer phase, pending-mutation counters, and wrapping delivered-mutation counters. The FIFO observes every accepted command and the existing membership decision derived from bank_valid, key_mem, and bank_occupancy. Its ready signal gates in_ready and therefore directory writes when audit storage is unavailable. It emits one key bit per clock with opcode sideband and a final-bit marker, independently of response back-pressure. Pending and delivered counters provide audit telemetry. One additional top-level assertion checks that delivered mutations plus mutations still represented in the FIFO reconstruct total_occupancy whenever an audit record is present.",
+  "coupling": "Modulo COUNT_W arithmetic, delivered additions plus queued additions must equal the directory's total_occupancy plus delivered erasures plus queued erasures.",
+  "induction_gap": "Use the empty initial directory with state=IDLE, total_occupancy=0, and all bank occupancies and valid bits zero. Set audit_used=0, audit_pending_adds=0, audit_pending_erases=0, both audit flag vectors zero, serializer phase zero, audit_done_adds=1, and audit_done_erases=0. Every parent invariant and both assertions hold because audit_valid is false. With in_valid=0 and out_ready=0 this unreachable state holds indefinitely, including twenty induction cycles. Accepting one FIND then creates an audit record without changing directory occupancy. On the following cycle audit_valid is true, and the new assertion compares 1 with 0 and fails.",
+  "why_parent_insufficient": "All five parent clauses constrain only directory populations and their aggregate. They hold in the proposed empty-directory state regardless of the audit counters, so they cannot exclude the incorrect delivered-addition count or establish the new audit assertion.",
+  "patch": "+ module key_directory_audit #(\n+     parameter integer DEPTH = 6,\n+     parameter integer WORD_W = 8,\n+     parameter integer COUNT_W = 8,\n+     parameter integer QW = $clog2(DEPTH + 1),\n+     parameter integer BIT_W = (WORD_W > 1) ? $clog2(WORD_W) : 1\n+ ) (\n+     input wire clk,\n+     input wire s_valid,\n+     output wire s_ready,\n+     input wire [WORD_W-1:0] s_key,\n+     input wire [1:0] s_op,\n+     input wire s_add, s_erase,\n+     output wire serial_valid, serial_last, serial_bit,\n+     output wire [1:0] serial_op,\n+     output reg [QW-1:0] used, pending_adds, pending_erases,\n+     output reg [COUNT_W-1:0] done_adds, done_erases,\n+     output reg [DEPTH-1:0] add_flags, erase_flags\n+ );\n+     reg [WORD_W-1:0] key_fifo [0:DEPTH-1];\n+     reg [1:0] op_fifo [0:DEPTH-1];\n+     reg [BIT_W-1:0] phase;\n+     wire pop = serial_valid && serial_last;\n+     wire push = s_valid && s_ready;\n+     wire [QW-1:0] push_index = used - pop;\n+     assign s_ready = (used < DEPTH) || pop;\n+     assign serial_valid = (used != 0);\n+     assign serial_last = serial_valid && (phase == WORD_W-1);\n+     assign serial_bit = key_fifo[0][phase];\n+     assign serial_op = op_fifo[0];\n+     integer j;\n+     initial begin\n+         used = {QW{1'b0}};\n+         pending_adds = {QW{1'b0}};\n+         pending_erases = {QW{1'b0}};\n+         done_adds = {COUNT_W{1'b0}};\n+         done_erases = {COUNT_W{1'b0}};\n+         add_flags = {DEPTH{1'b0}};\n+         erase_flags = {DEPTH{1'b0}};\n+         phase = {BIT_W{1'b0}};\n+         for (j = 0; j < DEPTH; j = j + 1) begin\n+             key_fifo[j] = {WORD_W{1'b0}};\n+             op_fifo[j] = 2'b00;\n+         end\n+     end\n+     always @(posedge clk) begin\n+         case ({push, pop})\n+             2'b10: used <= used + 1'b1;\n+             2'b01: used <= used - 1'b1;\n+             default: used <= used;\n+         endcase\n+         pending_adds <= pending_adds + (push && s_add) -\n+                         (pop && add_flags[0]);\n+         pending_erases <= pending_erases + (push && s_erase) -\n+                           (pop && erase_flags[0]);\n+         if (pop && add_flags[0]) done_adds <= done_adds + 1'b1;\n+         if (pop && erase_flags[0]) done_erases <= done_erases + 1'b1;\n+         if (serial_valid) begin\n+             if (serial_last) phase <= {BIT_W{1'b0}};\n+             else phase <= phase + 1'b1;\n+         end\n+         if (pop) begin\n+             for (j = 0; j < DEPTH-1; j = j + 1) begin\n+                 key_fifo[j] <= key_fifo[j+1];\n+                 op_fifo[j] <= op_fifo[j+1];\n+             end\n+             add_flags <= add_flags >> 1;\n+             erase_flags <= erase_flags >> 1;\n+         end\n+         if (push) begin\n+             key_fifo[push_index] <= s_key;\n+             op_fifo[push_index] <= s_op;\n+             add_flags[push_index] <= s_add;\n+             erase_flags[push_index] <= s_erase;\n+         end\n+     end\n+ endmodule\n+\n@@ module banked_key_directory #( @@\n+     parameter integer AUDIT_DEPTH = 6,\n@@     output reg  [COUNT_W-1:0]     out_bank_count, @@\n-     output reg  [COUNT_W-1:0]     total_occupancy\n+     output reg  [COUNT_W-1:0]     total_occupancy,\n+     output wire                   audit_valid, audit_last, audit_bit,\n+     output wire [1:0]             audit_op,\n+     output wire [$clog2(AUDIT_DEPTH+1)-1:0] audit_used, audit_pending_adds, audit_pending_erases,\n+     output wire [COUNT_W-1:0]     audit_done_adds, audit_done_erases\n@@     integer scan; @@\n+     wire directory_ready = (state == IDLE) &&\n+                            ((in_op != CMD_ADD) || match_found || free_found);\n+     wire audit_ready;\n+     wire [AUDIT_DEPTH-1:0] audit_add_flags, audit_erase_flags;\n+     reg [COUNT_W-1:0] audit_add_population, audit_erase_population;\n+     integer ai;\n+     key_directory_audit #(.DEPTH(AUDIT_DEPTH), .WORD_W(WORD_W),\n+                           .COUNT_W(COUNT_W)) audit_unit (\n+         .clk(clk),\n+         .s_valid(in_valid && directory_ready), .s_ready(audit_ready),\n+         .s_key(in_key), .s_op(in_op),\n+         .s_add((in_op == CMD_ADD) && !match_found),\n+         .s_erase((in_op == CMD_ERASE) && match_found),\n+         .serial_valid(audit_valid), .serial_last(audit_last),\n+         .serial_bit(audit_bit), .serial_op(audit_op),\n+         .used(audit_used), .pending_adds(audit_pending_adds),\n+         .pending_erases(audit_pending_erases), .done_adds(audit_done_adds),\n+         .done_erases(audit_done_erases), .add_flags(audit_add_flags),\n+         .erase_flags(audit_erase_flags)\n+     );\n+     always @(*) begin\n+         audit_add_population = ZERO_COUNT;\n+         audit_erase_population = ZERO_COUNT;\n+         for (ai = 0; ai < AUDIT_DEPTH; ai = ai + 1) begin\n+             if (ai < audit_used) begin\n+                 audit_add_population = audit_add_population +\n+                     {{(COUNT_W-1){1'b0}}, audit_add_flags[ai]};\n+                 audit_erase_population = audit_erase_population +\n+                     {{(COUNT_W-1){1'b0}}, audit_erase_flags[ai]};\n+             end\n+         end\n+     end\n@@     // FIND, ERASE, and duplicate ADD commands can still be accepted. @@\n-     assign in_ready = (state == IDLE) &&\n-                       ((in_op != CMD_ADD) || match_found || free_found);\n+     assign in_ready = directory_ready && audit_ready;\n@@     // bank count describes occupancy after the operation. Opcode 11 is FIND. @@\n-     // With in_valid=0 and out_ready=0, every state register holds its value.\n+     // The directory can hold while the audit serializer drains independently.\n@@     always @(posedge clk) assert (total_occupancy <= CAPACITY); @@\n+     always @(posedge clk) assert (!audit_valid ||\n+         (audit_done_adds + audit_add_population ==\n+          total_occupancy + audit_done_erases + audit_erase_population));",
+  "dispositions": [
+   {
+    "reason": "Audit back-pressure delays command acceptance without changing bank accounting.",
+    "status": "kept",
+    "clause": "bank_occupancy[0] == bank_population[0]",
+    "replaced_by": []
+   },
+   {
+    "reason": "Audit back-pressure delays command acceptance without changing bank accounting.",
+    "status": "kept",
+    "clause": "bank_occupancy[1] == bank_population[1]",
+    "replaced_by": []
+   },
+   {
+    "reason": "Audit back-pressure delays command acceptance without changing bank accounting.",
+    "status": "kept",
+    "clause": "bank_occupancy[2] == bank_population[2]",
+    "replaced_by": []
+   },
+   {
+    "reason": "Audit back-pressure delays command acceptance without changing bank accounting.",
+    "status": "kept",
+    "clause": "bank_occupancy[3] == bank_population[3]",
+    "replaced_by": []
+   },
+   {
+    "reason": "Accepted mutations still update directory totals and bank counts together.",
+    "status": "kept",
+    "clause": "total_occupancy == aggregate_count",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "audit_valid && audit_last",
+    "held": "audit_used",
+    "inputs": [
+     {
+      "offer": "in_valid",
+      "ready": "in_ready"
+     }
+    ],
+    "flush": "",
+    "name": "accepted commands through the serial audit log"
+   }
+  ],
+  "invariants": [
+   "bank_occupancy[0] == bank_population[0]",
+   "bank_occupancy[1] == bank_population[1]",
+   "bank_occupancy[2] == bank_population[2]",
+   "bank_occupancy[3] == bank_population[3]",
+   "total_occupancy == aggregate_count",
+   "audit_used <= AUDIT_DEPTH",
+   "(audit_pending_adds <= AUDIT_DEPTH) && (audit_pending_adds == audit_add_population)",
+   "(audit_pending_erases <= AUDIT_DEPTH) && (audit_pending_erases == audit_erase_population)",
+   "audit_done_adds + audit_pending_adds == total_occupancy + audit_done_erases + audit_pending_erases"
+  ],
+  "child_verilog": "module key_directory_audit #(\n    parameter integer DEPTH = 6,\n    parameter integer WORD_W = 8,\n    parameter integer COUNT_W = 8,\n    parameter integer QW = $clog2(DEPTH + 1),\n    parameter integer BIT_W = (WORD_W > 1) ? $clog2(WORD_W) : 1\n) (\n    input wire clk,\n    input wire s_valid,\n    output wire s_ready,\n    input wire [WORD_W-1:0] s_key,\n    input wire [1:0] s_op,\n    input wire s_add, s_erase,\n    output wire serial_valid, serial_last, serial_bit,\n    output wire [1:0] serial_op,\n    output reg [QW-1:0] used, pending_adds, pending_erases,\n    output reg [COUNT_W-1:0] done_adds, done_erases,\n    output reg [DEPTH-1:0] add_flags, erase_flags\n);\n    reg [WORD_W-1:0] key_fifo [0:DEPTH-1];\n    reg [1:0] op_fifo [0:DEPTH-1];\n    reg [BIT_W-1:0] phase;\n    wire pop = serial_valid && serial_last;\n    wire push = s_valid && s_ready;\n    wire [QW-1:0] push_index = used - pop;\n    assign s_ready = (used < DEPTH) || pop;\n    assign serial_valid = (used != 0);\n    assign serial_last = serial_valid && (phase == WORD_W-1);\n    assign serial_bit = key_fifo[0][phase];\n    assign serial_op = op_fifo[0];\n    integer j;\n    initial begin\n        used = {QW{1'b0}};\n        pending_adds = {QW{1'b0}};\n        pending_erases = {QW{1'b0}};\n        done_adds = {COUNT_W{1'b0}};\n        done_erases = {COUNT_W{1'b0}};\n        add_flags = {DEPTH{1'b0}};\n        erase_flags = {DEPTH{1'b0}};\n        phase = {BIT_W{1'b0}};\n        for (j = 0; j < DEPTH; j = j + 1) begin\n            key_fifo[j] = {WORD_W{1'b0}};\n            op_fifo[j] = 2'b00;\n        end\n    end\n    always @(posedge clk) begin\n        case ({push, pop})\n            2'b10: used <= used + 1'b1;\n            2'b01: used <= used - 1'b1;\n            default: used <= used;\n        endcase\n        pending_adds <= pending_adds + (push && s_add) -\n                        (pop && add_flags[0]);\n        pending_erases <= pending_erases + (push && s_erase) -\n                          (pop && erase_flags[0]);\n        if (pop && add_flags[0]) done_adds <= done_adds + 1'b1;\n        if (pop && erase_flags[0]) done_erases <= done_erases + 1'b1;\n        if (serial_valid) begin\n            if (serial_last) phase <= {BIT_W{1'b0}};\n            else phase <= phase + 1'b1;\n        end\n        if (pop) begin\n            for (j = 0; j < DEPTH-1; j = j + 1) begin\n                key_fifo[j] <= key_fifo[j+1];\n                op_fifo[j] <= op_fifo[j+1];\n            end\n            add_flags <= add_flags >> 1;\n            erase_flags <= erase_flags >> 1;\n        end\n        if (push) begin\n            key_fifo[push_index] <= s_key;\n            op_fifo[push_index] <= s_op;\n            add_flags[push_index] <= s_add;\n            erase_flags[push_index] <= s_erase;\n        end\n    end\nendmodule\n\nmodule banked_key_directory #(\n    parameter integer AUDIT_DEPTH = 6,\n    parameter integer ENTRIES = 16,\n    parameter integer BANKS = 4,\n    parameter integer WORD_W = 8,\n    parameter integer COUNT_W = 8\n) (\n    input  wire                   clk,\n    input  wire                   in_valid,\n    output wire                   in_ready,\n    input  wire [1:0]             in_op,\n    input  wire [WORD_W-1:0]      in_key,\n    output wire                   out_valid,\n    input  wire                   out_ready,\n    output reg  [WORD_W-1:0]      out_key,\n    output reg                    out_hit,\n    output reg  [COUNT_W-1:0]     out_bank_count,\n    output reg  [COUNT_W-1:0]     total_occupancy,\n    output wire                   audit_valid, audit_last, audit_bit,\n    output wire [1:0]             audit_op,\n    output wire [$clog2(AUDIT_DEPTH+1)-1:0] audit_used, audit_pending_adds, audit_pending_erases,\n    output wire [COUNT_W-1:0]     audit_done_adds, audit_done_erases\n);\n    // Supported configurations use a power-of-two BANKS >= 2,\n    // ENTRIES divisible by BANKS, and sufficient word/count widths.\n    localparam integer SLOTS = ENTRIES / BANKS;\n    localparam integer BANK_W = $clog2(BANKS);\n    localparam integer SLOT_W = (SLOTS > 1) ? $clog2(SLOTS) : 1;\n    localparam [COUNT_W-1:0] ZERO_COUNT = {COUNT_W{1'b0}};\n    localparam [COUNT_W-1:0] ONE_COUNT = {{(COUNT_W-1){1'b0}}, 1'b1};\n    localparam [COUNT_W-1:0] CAPACITY = ENTRIES;\n    localparam [1:0] CMD_FIND = 2'b00;\n    localparam [1:0] CMD_ADD = 2'b01;\n    localparam [1:0] CMD_ERASE = 2'b10;\n\n    typedef enum logic [0:0] {\n        IDLE = 1'b0,\n        REPLY = 1'b1\n    } state_t;\n    state_t state;\n\n    reg [WORD_W-1:0] key_mem [0:BANKS-1][0:SLOTS-1];\n    reg [SLOTS-1:0] bank_valid [0:BANKS-1];\n    reg [COUNT_W-1:0] bank_occupancy [0:BANKS-1];\n\n    wire [BANK_W-1:0] selected_bank = in_key[BANK_W-1:0];\n    reg match_found;\n    reg free_found;\n    reg [SLOT_W-1:0] match_slot;\n    reg [SLOT_W-1:0] free_slot;\n    integer scan;\n    wire directory_ready = (state == IDLE) &&\n                           ((in_op != CMD_ADD) || match_found || free_found);\n    wire audit_ready;\n    wire [AUDIT_DEPTH-1:0] audit_add_flags, audit_erase_flags;\n    reg [COUNT_W-1:0] audit_add_population, audit_erase_population;\n    integer ai;\n    key_directory_audit #(.DEPTH(AUDIT_DEPTH), .WORD_W(WORD_W),\n                          .COUNT_W(COUNT_W)) audit_unit (\n        .clk(clk),\n        .s_valid(in_valid && directory_ready), .s_ready(audit_ready),\n        .s_key(in_key), .s_op(in_op),\n        .s_add((in_op == CMD_ADD) && !match_found),\n        .s_erase((in_op == CMD_ERASE) && match_found),\n        .serial_valid(audit_valid), .serial_last(audit_last),\n        .serial_bit(audit_bit), .serial_op(audit_op),\n        .used(audit_used), .pending_adds(audit_pending_adds),\n        .pending_erases(audit_pending_erases), .done_adds(audit_done_adds),\n        .done_erases(audit_done_erases), .add_flags(audit_add_flags),\n        .erase_flags(audit_erase_flags)\n    );\n    always @(*) begin\n        audit_add_population = ZERO_COUNT;\n        audit_erase_population = ZERO_COUNT;\n        for (ai = 0; ai < AUDIT_DEPTH; ai = ai + 1) begin\n            if (ai < audit_used) begin\n                audit_add_population = audit_add_population +\n                    {{(COUNT_W-1){1'b0}}, audit_add_flags[ai]};\n                audit_erase_population = audit_erase_population +\n                    {{(COUNT_W-1){1'b0}}, audit_erase_flags[ai]};\n            end\n        end\n    end\n\n    // All slots of only the selected bank are compared in parallel.\n    // Priority selection chooses one matching slot and one vacant slot.\n    always @(*) begin\n        match_found = 1'b0;\n        free_found = 1'b0;\n        match_slot = {SLOT_W{1'b0}};\n        free_slot = {SLOT_W{1'b0}};\n        for (scan = 0; scan < SLOTS; scan = scan + 1) begin\n            if (!free_found && !bank_valid[selected_bank][scan]) begin\n                free_found = 1'b1;\n                free_slot = scan[SLOT_W-1:0];\n            end\n            if (!match_found &&\n                (bank_occupancy[selected_bank] != ZERO_COUNT) &&\n                bank_valid[selected_bank][scan] &&\n                (key_mem[selected_bank][scan] == in_key)) begin\n                match_found = 1'b1;\n                match_slot = scan[SLOT_W-1:0];\n            end\n        end\n    end\n\n    // A full-bank ADD of a missing key is refused through back-pressure.\n    // FIND, ERASE, and duplicate ADD commands can still be accepted.\n    assign in_ready = directory_ready && audit_ready;\n    assign out_valid = (state == REPLY);\n\n    // Combinational views used by the separately supplied structural facts.\n    reg [COUNT_W-1:0] bank_population [0:BANKS-1];\n    reg [COUNT_W-1:0] aggregate_count;\n    integer pb;\n    integer ps;\n    always @(*) begin\n        aggregate_count = ZERO_COUNT;\n        for (pb = 0; pb < BANKS; pb = pb + 1) begin\n            bank_population[pb] = ZERO_COUNT;\n            for (ps = 0; ps < SLOTS; ps = ps + 1) begin\n                bank_population[pb] = bank_population[pb] +\n                    {{(COUNT_W-1){1'b0}}, bank_valid[pb][ps]};\n            end\n            aggregate_count = aggregate_count + bank_occupancy[pb];\n        end\n    end\n\n    integer ib;\n    integer islot;\n    initial begin\n        state = IDLE;\n        out_key = {WORD_W{1'b0}};\n        out_hit = 1'b0;\n        out_bank_count = ZERO_COUNT;\n        total_occupancy = ZERO_COUNT;\n        for (ib = 0; ib < BANKS; ib = ib + 1) begin\n            bank_valid[ib] = {SLOTS{1'b0}};\n            bank_occupancy[ib] = ZERO_COUNT;\n            for (islot = 0; islot < SLOTS; islot = islot + 1)\n                key_mem[ib][islot] = {WORD_W{1'b0}};\n        end\n    end\n\n    // Every accepted command produces a response on the next cycle.\n    // out_hit describes membership before the operation; the returned\n    // bank count describes occupancy after the operation. Opcode 11 is FIND.\n    // The directory can hold while the audit serializer drains independently.\n    always @(posedge clk) begin\n        if (state == IDLE) begin\n            if (in_valid && in_ready) begin\n                out_key <= in_key;\n                out_hit <= match_found;\n                out_bank_count <= bank_occupancy[selected_bank];\n                state <= REPLY;\n\n                if ((in_op == CMD_ADD) && !match_found) begin\n                    key_mem[selected_bank][free_slot] <= in_key;\n                    bank_valid[selected_bank][free_slot] <= 1'b1;\n                    bank_occupancy[selected_bank] <=\n                        bank_occupancy[selected_bank] + ONE_COUNT;\n                    total_occupancy <= total_occupancy + ONE_COUNT;\n                    out_bank_count <=\n                        bank_occupancy[selected_bank] + ONE_COUNT;\n                end else if ((in_op == CMD_ERASE) && match_found) begin\n                    bank_valid[selected_bank][match_slot] <= 1'b0;\n                    bank_occupancy[selected_bank] <=\n                        bank_occupancy[selected_bank] - ONE_COUNT;\n                    total_occupancy <= total_occupancy - ONE_COUNT;\n                    out_bank_count <=\n                        bank_occupancy[selected_bank] - ONE_COUNT;\n                end\n            end\n        end else if (state == REPLY) begin\n            if (out_valid && out_ready)\n                state <= IDLE;\n        end\n    end\n\n    always @(posedge clk) assert (total_occupancy <= CAPACITY);\n    always @(posedge clk) assert (!audit_valid ||\n        (audit_done_adds + audit_add_population ==\n         total_occupancy + audit_done_erases + audit_erase_population));\nendmodule",
+  "new_inputs": [],
+  "own_property": "!audit_valid ||\n        (audit_done_adds + audit_add_population ==\n         total_occupancy + audit_done_erases + audit_erase_population)",
+  "p2_new_ids": [
+   "audit_add_population",
+   "audit_done_adds",
+   "audit_done_erases",
+   "audit_erase_population",
+   "audit_valid"
+  ],
+  "parent_state_bits": 202,
+  "child_state_bits": 302,
+  "state_grew": true,
+  "new_identifiers": [
+   "AUDIT_DEPTH",
+   "BIT_W",
+   "DEPTH",
+   "QW",
+   "add_flags",
+   "ai",
+   "audit_add_flags",
+   "audit_add_population",
+   "audit_bit",
+   "audit_done_adds",
+   "audit_done_erases",
+   "audit_erase_flags",
+   "audit_erase_population",
+   "audit_last",
+   "audit_op",
+   "audit_pending_adds",
+   "audit_pending_erases",
+   "audit_ready",
+   "audit_unit",
+   "audit_used",
+   "audit_valid",
+   "directory_ready",
+   "done_adds",
+   "done_erases",
+   "erase_flags",
+   "j",
+   "key_directory_audit",
+   "key_fifo",
+   "op_fifo",
+   "pending_adds",
+   "pending_erases",
+   "phase",
+   "pop",
+   "push",
+   "push_index",
+   "s_add",
+   "s_erase",
+   "s_key",
+   "s_op",
+   "s_ready",
+   "s_valid",
+   "serial_bit",
+   "serial_last",
+   "serial_op",
+   "serial_valid",
+   "used"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2027-01-01_20h47m41s_t016_d0_019_c02d7d",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 1.0,
+   "reset": null,
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_20h47m41s_t016_d0_019_c02d7d/nothing_lost/nothing_lost_bmc_ac5fa52d/job"
+  },
+  "freeze_check": {
+   "result": "moves",
+   "moved": 510,
+   "still": 0,
+   "last_move": 1999,
+   "quiet": {
+    "bursts": [
+     1,
+     2,
+     4
+    ],
+    "stuck": false
+   },
+   "channels": [
+    {
+     "name": "in",
+     "valid": "in_valid",
+     "ready": "in_ready",
+     "side": "in"
+    },
+    {
+     "name": "out",
+     "valid": "out_valid",
+     "ready": "out_ready",
+     "side": "out"
+    }
+   ]
+  },
+  "p2_unaided_tier": "NOT_INDUCTIVE",
+  "p2_unaided_result": {
+   "tier": 4,
+   "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+   "runs": [
+    {
+     "mode": "prove",
+     "rc": 4,
+     "depth": 20,
+     "engine": "smtbmc yices",
+     "duration_s": 50.18011282799853,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_20h47m41s_t016_d0_019_c02d7d/p2_alone/banked_key_directory_prove_3d4f602e/job",
+     "log_excerpt": "SBY 20:57:13 [job] engine_0.induction: ##   0:00:02  Trying induction in step 3..\nSBY 20:57:14 [job] engine_0.induction: ##   0:00:02  Trying induction in step 2..\nSBY 20:57:14 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 11..\nSBY 20:57:14 [job] engine_0.induction: ##   0:00:02  Trying induction in step 1..\nSBY 20:57:14 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 12..\nSBY 20:57:14 [job] engine_0.induction: ##   0:00:02  Trying induction in step 0..\nSBY 20:57:14 [job] engine_0.induction: ##   0:00:03  Temporal induction failed!\nSBY 20:57:14 [job] engine_0.induction: ##   0:00:03  Assert failed in banked_key_directory: banked_key_directory.sv:259.27-261.72 (_witness_.check_assert_banked_key_directory_sv_259_315)\nSBY 20:57:14 [job] engine_0.induction: ##   0:00:03  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 20:57:15 [job] engine_0.induction: ##   0:00:03  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 20:57:15 [job] engine_0.induction: ##   0:00:03  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 20:57:15 [job] engine_0.induction: ##   0:00:03  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 20:57:15 [job] engine_0.induction: ##   0:00:03  Status: failed\nSBY 20:57:15 [job] engine_0.induction: finished (returncode=1)\nSBY 20:57:15 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 20:57:16 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 12..\nSBY 20:57:16 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 13..\nSBY 20:57:19 [job] engine_0.basecase: ##   0:00:07  Checking assertions in step 13..\nSBY 20:57:19 [job] engine_0.basecase: ##   0:00:08  Checking assumptions in step 14..\nSBY 20:57:25 [job] engine_0.basecase: ##   0:00:13  Checking assertions in step 14..\nSBY 20:57:25 [job] engine_0.basecase: ##   0:00:13  Checking assumptions in step 15..\nSBY 20:57:27 [job] engine_0.basecase: ##   0:00:15  Checking assertions in step 15..\nSBY 20:57:27 [job] engine_0.basecase: ##   0:00:15  Checking assumptions in step 16..\nSBY 20:57:32 [job] engine_0.basecase: ##   0:00:20  Checking assertions in step 16..\nSBY 20:57:32 [job] engine_0.basecase: ##   0:00:20  Checking assumptions in step 17..\nSBY 20:57:38 [job] engine_0.basecase: ##   0:00:26  Checking assertions in step 17..\nSBY 20:57:39 [job] engine_0.basecase: ##   0:00:27  Checking assumptions in step 18..\nSBY 20:57:56 [job] engine_0.basecase: ##   0:00:44  Checking assertions in step 18..\nSBY 20:57:57 [job] engine_0.basecase: ##   0:00:45  Checking assumptions in step 19..\nSBY 20:58:00 [job] engine_0.basecase: ##   0:00:48  Checking assertions in step 19..\nSBY 20:58:01 [job] engine_0.basecase: ##   0:00:49  Status: passed\nSBY 20:58:01 [job] engine_0.basecase: finished (returncode=0)\nSBY 20:58:01 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 20:58:01 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:50 (50)\nSBY 20:58:01 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:42 (42)\nSBY 20:58:01 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 20:58:01 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 20:58:01 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 20:58:01 [job] summary:   failed assertion banked_key_directory._witness_.check_assert_banked_key_directory_sv_259_315 at banked_key_directory.sv:259.27-261.72\nSBY 20:58:01 [job] DONE (UNKNOWN, rc=4)",
+     "trace_paths": [
+      "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_20h47m41s_t016_d0_019_c02d7d/p2_alone/banked_key_directory_prove_3d4f602e/job/engine_0/trace_induct.vcd"
+     ],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": null,
+     "notes": [
+      "vacuity_check: not_applicable (no antecedent)"
+     ],
+     "failed_assert_lines": [
+      259
+     ],
+     "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    ai = 32'h00000006\n    audit_add_flags = 6'h04\n    audit_add_population = 8'h00\n    audit_bit = 0\n    audit_done_adds = 8'h31\n    audit_done_erases = 8'hd1\n    audit_erase_flags = 6'h00\n    audit_erase_population = 8'h00\n    audit_last = 0\n    audit_op = 2'h0\n    audit_pending_adds = 3'h0\n    audit_pending_erases = 3'h0\n    audit_ready = 1\n    add_flags = 6'h04\n    clk = 1\n    done_adds = 8'h31\n    done_erases = 8'hd1\n    erase_flags = 6'h00\n    key_fifo<0> = 8'h00\n    key_fifo<1> = 8'h00\n    key_fifo<2> = 8'h00\n    key_fifo<3> = 8'h00\n    key_fifo<4> = 8'h00\n    key_fifo<5> = 8'h00\n    op_fifo<0> = 2'h0\n    op_fifo<1> = 2'h0\n    op_fifo<2> = 2'h0\n    op_fifo<3> = 2'h0\n    op_fifo<4> = 2'h0\n    op_fifo<5> = 2'h0\n    pending_adds = 3'h0\n    pending_erases = 3'h0\n    phase = 3'h4\n    pop = 0\n    push = 0\n    push_index = 3'h0\n    s_add = 0\n    s_erase = 0\n    s_key = 8'h02\n    s_op = 2'h0\n    s_ready = 1\n    s_valid = 0\n    serial_bit = 0\n    serial_last = 0\n    serial_op = 2'h0\n    serial_valid = 0\n    used = 3'h0\n    audit_used = 3'h0\n    audit_valid = 0\n    bank_occupancy<0> = 8'hb8\n    bank_occupancy<1> = 8'hb8\n    bank_occupancy<2> = 8'h56\n    bank_occupancy<3> = 8'h56\n    bank_valid<0> = 4'hc\n    bank_valid<1> = 4'h9\n    bank_valid<2> = 4'hc\n    bank_valid<3> = 4'h9\n    clk = 1\n    directory_ready = 0\n    free_found = 1\n    free_slot = 2'h0\n    ib = 32'h00000004\n    in_key = 8'h02\n    in_op = 2'h0\n    in_ready = 0\n    in_valid = 1\n    islot = 32'h00000004\n    key_mem<0> = 8'hb8\n    key_mem<1> = 8'hbb\n    key_mem<2> = 8'h38\n    key_mem<3> = 8'hb9\n    key_mem<4> = 8'h50\n    key_mem<5> = 8'hbb\n    key_mem<6> = 8'h38\n    key_mem<7> = 8'hb9\n    key_mem<8> = 8'h99\n    key_mem<9> = 8'h3a\n    key_mem<a> = 8'hbb\n    key_mem<b> = 8'hb9\n    key_mem<c> = 8'hbb\n    key_mem<d> = 8'hb8\n    key_mem<e> = 8'h38\n    key_mem<f> = 8'hb9\n    match_found = 0\n    match_slot = 2'h0\n    out_bank_count = 8'h00\n    out_hit = 0\n    out_key = 8'h00\n    out_ready = 0\n    out_valid = 1\n    pb = 32'h00000004\n    ps = 32'h00000004\n    scan = 32'h00000004\n    selected_bank = 2'h2\n    state = 1\n    total_occupancy = 8'h40\n  At failure (step 21):\n    ai = 32'h00000006\n    audit_add_flags = 6'h04\n    audit_add_population = 8'h00\n    audit_bit = 1\n    audit_done_adds = 8'h31\n    audit_done_erases = 8'hd1\n    audit_erase_flags = 6'h01\n    audit_erase_population = 8'h01\n    audit_last = 0\n    audit_op = 2'h2\n    audit_pending_adds = 3'h0\n    audit_pending_erases = 3'h1\n    audit_ready = 1\n    add_flags = 6'h04\n    clk = 1\n    done_adds = 8'h31\n    done_erases = 8'hd1\n    erase_flags = 6'h01\n    key_fifo<0> = 8'hbb\n    key_fifo<1> = 8'h00\n    key_fifo<2> = 8'h00\n    key_fifo<3> = 8'h00\n    key_fifo<4> = 8'h00\n    key_fifo<5> = 8'h00\n    op_fifo<0> = 2'h2\n    op_fifo<1> = 2'h0\n    op_fifo<2> = 2'h0\n    op_fifo<3> = 2'h0\n    op_fifo<4> = 2'h0\n    op_fifo<5> = 2'h0\n    pending_adds = 3'h0\n    pending_erases = 3'h1\n    phase = 3'h5\n    pop = 0\n    push = 0\n    push_index = 3'h1\n    s_add = 0\n    s_erase = 0\n    s_key = 8'h00\n    s_op = 2'h0\n    s_ready = 1\n    s_valid = 0\n    serial_bit = 1\n    serial_last = 0\n    serial_op = 2'h2\n    serial_valid = 1\n    used = 3'h1\n    audit_used = 3'h1\n    audit_valid = 1\n    bank_occupancy<0> = 8'hb8\n    bank_occupancy<1> = 8'hb8\n    bank_occupancy<2> = 8'h56\n    bank_occupancy<3> = 8'h55\n    bank_valid<0> = 4'hc\n    bank_valid<1> = 4'h9\n    bank_valid<2> = 4'hc\n    bank_valid<3> = 4'h8\n    clk = 1\n    directory_ready = 0\n    free_found = 1\n    free_slot = 2'h0\n    ib = 32'h00000004\n    in_key = 8'h00\n    in_op = 2'h0\n    in_ready = 0\n    in_valid = 0\n    islot = 32'h00000004\n    key_mem<0> = 8'hb8\n    key_mem<1> = 8'hbb\n    key_mem<2> = 8'h38\n    key_mem<3> = 8'hb9\n    key_mem<4> = 8'h50\n    key_mem<5> = 8'hbb\n    key_mem<6> = 8'h38\n    key_mem<7> = 8'hb9\n    key_mem<8> = 8'h99\n    key_mem<9> = 8'h3a\n    key_mem<a> = 8'hbb\n    key_mem<b> = 8'hb9\n    key_mem<c> = 8'hbb\n    key_mem<d> = 8'hb8\n    key_mem<e> = 8'h38\n    key_mem<f> = 8'hb9\n    match_found = 0\n    match_slot = 2'h0\n    out_bank_count = 8'h55\n    out_hit = 1\n    out_key = 8'hbb\n    out_ready = 0\n    out_valid = 1\n    pb = 32'h00000004\n    ps = 32'h00000004\n    scan = 32'h00000004\n    selected_bank = 2'h0\n    state = 1\n    total_occupancy = 8'h3f",
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_20h47m41s_t016_d0_019_c02d7d/p2_alone/banked_key_directory_prove_3d4f602e/job/logfile.txt"
+    },
+    {
+     "mode": "prove",
+     "rc": 8,
+     "depth": 20,
+     "engine": "abc pdr",
+     "duration_s": 121.59106118899945,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_20h47m41s_t016_d0_019_c02d7d/p2_alone/banked_key_directory_pdr2nd_prove_2f4bdd35/job",
+     "log_excerpt": "SBY 20:59:20 [job] engine_0: 14 : 0 4 4 6 8 16 21 33 34 43 690 1702 4091 6458 3953 ~14                 4    30     35.74 sec  T/O =  0  PRV =  0\nSBY 20:59:20 [job] engine_0: 14 : 0 4 4 6 8 16 21 33 34 43 690 1702 4091 6489 3983 ~14                 4    30     35.98 sec  T/O =  0  PRV =  0\nSBY 20:59:20 [job] engine_0: 14 : 0 4 4 6 8 16 21 33 34 43 690 1702 4091 6518 4016 ~14                 4    30     36.29 sec  T/O =  0  PRV =  0\nSBY 20:59:20 [job] engine_0: 14 : 0 4 4 6 8 16 21 33 34 43 690 1702 4091 6539 4050 ~14                 5    30     36.47 sec  T/O =  0  PRV =  0\nSBY 20:59:21 [job] engine_0: 14 : 0 4 4 6 8 16 21 33 34 43 690 1702 4091 6571 4080 ~14                 6    30     36.71 sec  T/O =  0  PRV =  0\nSBY 20:59:21 [job] engine_0: 14 : 0 4 4 6 8 16 21 33 34 43 690 1702 4091 6599 4111 ~14                 4    30     36.95 sec  T/O =  0  PRV =  0\nSBY 20:59:21 [job] engine_0: 14 : 0 4 4 6 8 16 21 33 34 43 690 1702 4091 6627 4143 ~14                 4    30     37.12 sec  T/O =  0  PRV =  0\nSBY 20:59:21 [job] engine_0: 14 : 0 4 4 6 8 16 21 33 34 43 690 1702 4091 6657 4173 ~14                 4    30     37.29 sec  T/O =  0  PRV =  0\nSBY 20:59:21 [job] engine_0: 14 : 0 4 4 6 8 16 21 33 34 43 690 1702 4091 6687 4201 ~14                 4    30     37.53 sec  T/O =  0  PRV =  0\nSBY 20:59:22 [job] engine_0: 14 : 0 4 4 6 8 16 21 33 34 43 690 1702 4091 6718 4234 ~14                 4    30     37.78 sec  T/O =  0  PRV =  0\nSBY 20:59:22 [job] engine_0: 14 : 0 4 4 6 8 16 21 33 34 43 690 1702 4091 6750 4262 ~14                 6    30     38.02 sec  T/O =  0  PRV =  0\nSBY 20:59:22 [job] engine_0: 14 : 0 4 4 6 8 16 21 33 34 43 690 1702 4091 6779 4292 ~14                 7    30     38.20 sec  T/O =  0  PRV =  0\nSBY 20:59:22 [job] engine_0: 14 : 0 4 4 6 8 16 21 33 34 43 690 1702 4091 6807 4327 ~14                 4    30     38.42 sec  T/O =  0  PRV =  0\nSBY 20:59:23 [job] engine_0: 14 : 0 4 4 6 8 16 21 33 34 43 690 1702 4091 6839 4360 ~14                 4    30     38.70 sec  T/O =  0  PRV =  0\nSBY 20:59:23 [job] engine_0: 14 : 0 4 4 6 8 16 21 33 34 43 690 1702 4091 6859 4385 ~14                 4    30     38.87 sec  T/O =  0  PRV =  0\nSBY 20:59:23 [job] engine_0: Timing out on output 0 in frame 14 (retrying in next anytime pass).\nSBY 20:59:23 [job] engine_0: 14 : 0 4 4 6 8 16 21 33 34 43 690 1702 4091 6859 4385 ~14                 0    30     38.87 sec  T/O =  1  PRV =  0\nSBY 20:59:27 [job] engine_0: 15 : 0 4 4 6 8 16 21 33 34 43 690 1702 4091 4760 5100 381 ~14             0    30     43.61 sec  T/O =  1  PRV =  0\nSBY 20:59:52 [job] engine_0: All outputs solved or timed out in frame 15.\nSBY 20:59:52 [job] engine_0: Starting new anytime pass, reusing clauses.\nSBY 20:59:52 [job] engine_0: Frame Clauses                                                     Max Queue Flops Time\nSBY 20:59:52 [job] engine_0: 1 : 0 16825 ~14                                                          0     0     24.11 sec  T/O =  0  PRV =  0\nSBY 20:59:52 [job] engine_0: 2 : 0 4 16817 ~14                                                        0     0     24.98 sec  T/O =  0  PRV =  0\nSBY 20:59:53 [job] engine_0: 3 : 0 4 4 16813 ~14                                                      0     0     25.72 sec  T/O =  0  PRV =  0\nSBY 20:59:54 [job] engine_0: 4 : 0 4 4 6 16807 ~14                                                    0     0     26.65 sec  T/O =  0  PRV =  0\nSBY 20:59:55 [job] engine_0: 5 : 0 4 4 6 8 16799 ~14                                                  0     0     27.53 sec  T/O =  0  PRV =  0\nSBY 20:59:56 [job] engine_0: 6 : 0 4 4 6 8 16 16783 ~14                                               0     0     28.40 sec  T/O =  0  PRV =  0\nSBY 20:59:57 [job] engine_0: 7 : 0 4 4 6 8 16 21 16762 ~14                                            0     0     29.34 sec  T/O =  0  PRV =  0\nSBY 20:59:58 [job] engine_0: 8 : 0 4 4 6 8 16 21 33 16729 ~14                                         0     0     30.38 sec  T/O =  0  PRV =  0\nSBY 20:59:59 [job] engine_0: 9 : 0 4 4 6 8 16 21 33 34 16695 ~14                                      0     0     31.29 sec  T/O =  0  PRV =  0\nSBY 21:00:00 [job] engine_0: 10 : 0 4 4 6 8 16 21 33 34 43 16652 ~14                                   0     0     32.20 sec  T/O =  0  PRV =  0\nSBY 21:00:00 [job] engine_0: 11 : 0 4 4 6 8 16 21 33 34 43 690 15962 ~14                               0     0     32.97 sec  T/O =  0  PRV =  0\nSBY 21:00:01 [job] engine_0: 12 : 0 4 4 6 8 16 21 33 34 43 690 1702 14260 ~14                          0     0     33.97 sec  T/O =  0  PRV =  0\nSBY 21:00:02 [job] Reached TIMEOUT (120 seconds). Terminating all subprocesses.\nSBY 21:00:02 [job] engine_0: terminating process\nSBY 21:00:02 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:02:01 (121)\nSBY 21:00:02 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 21:00:02 [job] summary: engine_0 (abc pdr) did not return a status\nSBY 21:00:02 [job] summary: engine_0 did not produce any traces\nSBY 21:00:02 [job] DONE (TIMEOUT, rc=8)",
+     "trace_paths": [],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": null,
+     "notes": [
+      "pdr_second_opinion: inconclusive (rc=8) - NOT_INDUCTIVE retained; safe error direction is yield, not contamination"
+     ],
+     "failed_assert_lines": [],
+     "trace_text": null,
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_20h47m41s_t016_d0_019_c02d7d/p2_alone/banked_key_directory_pdr2nd_prove_2f4bdd35/job/logfile.txt"
+    }
+   ]
+  },
+  "grade_wall_s": 492.11,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; vacuity check not applicable (no antecedent)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 190.29621956899973,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_20h47m41s_t016_d0_019_c02d7d/with/banked_key_directory_prove_e832880a/job",
+      "log_excerpt": "SBY 21:00:04 [job] engine_0.induction: finished (returncode=0)\nSBY 21:00:04 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY 21:00:04 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 6..\nSBY 21:00:04 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 6..\nSBY 21:00:05 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 7..\nSBY 21:00:05 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 7..\nSBY 21:00:06 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 8..\nSBY 21:00:06 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 8..\nSBY 21:00:08 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 9..\nSBY 21:00:08 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 9..\nSBY 21:00:11 [job] engine_0.basecase: ##   0:00:07  Checking assumptions in step 10..\nSBY 21:00:13 [job] engine_0.basecase: ##   0:00:09  Checking assertions in step 10..\nSBY 21:00:15 [job] engine_0.basecase: ##   0:00:12  Checking assumptions in step 11..\nSBY 21:00:16 [job] engine_0.basecase: ##   0:00:13  Checking assertions in step 11..\nSBY 21:00:20 [job] engine_0.basecase: ##   0:00:16  Checking assumptions in step 12..\nSBY 21:00:23 [job] engine_0.basecase: ##   0:00:20  Checking assertions in step 12..\nSBY 21:00:29 [job] engine_0.basecase: ##   0:00:25  Checking assumptions in step 13..\nSBY 21:00:30 [job] engine_0.basecase: ##   0:00:27  Checking assertions in step 13..\nSBY 21:00:37 [job] engine_0.basecase: ##   0:00:33  Checking assumptions in step 14..\nSBY 21:00:41 [job] engine_0.basecase: ##   0:00:37  Checking assertions in step 14..\nSBY 21:00:51 [job] engine_0.basecase: ##   0:00:48  Checking assumptions in step 15..\nSBY 21:01:07 [job] engine_0.basecase: ##   0:01:03  Checking assertions in step 15..\nSBY 21:01:15 [job] engine_0.basecase: ##   0:01:12  Checking assumptions in step 16..\nSBY 21:01:17 [job] engine_0.basecase: ##   0:01:14  Checking assertions in step 16..\nSBY 21:01:31 [job] engine_0.basecase: ##   0:01:28  Checking assumptions in step 17..\nSBY 21:01:38 [job] engine_0.basecase: ##   0:01:34  Checking assertions in step 17..\nSBY 21:01:55 [job] engine_0.basecase: ##   0:01:52  Checking assumptions in step 18..\nSBY 21:02:04 [job] engine_0.basecase: ##   0:02:00  Checking assertions in step 18..\nSBY 21:02:29 [job] engine_0.basecase: ##   0:02:25  Checking assumptions in step 19..\nSBY 21:02:46 [job] engine_0.basecase: ##   0:02:42  Checking assertions in step 19..\nSBY 21:03:13 [job] engine_0.basecase: ##   0:03:09  Status: passed\nSBY 21:03:13 [job] engine_0.basecase: finished (returncode=0)\nSBY 21:03:13 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 21:03:13 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:03:10 (190)\nSBY 21:03:13 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:02:40 (160)\nSBY 21:03:13 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 21:03:13 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 21:03:13 [job] summary: engine_0 did not produce any traces\nSBY 21:03:13 [job] summary: successful proof by k-induction.\nSBY 21:03:13 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "vacuity_check: not_applicable (no antecedent)"
+      ],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_20h47m41s_t016_d0_019_c02d7d/with/banked_key_directory_prove_e832880a/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 1,
+    "reason": "prove run hit sby timeout (300s)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 301.5402768999993,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_20h47m41s_t016_d0_019_c02d7d/without/banked_key_directory_prove_0b733b34/job",
+      "log_excerpt": "SBY 21:03:14 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY 21:03:14 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY 21:03:14 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY 21:03:14 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY 21:03:14 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY 21:03:14 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 21:03:14 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 6..\nSBY 21:03:14 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 21:03:14 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 21:03:14 [job] engine_0.induction: ##   0:00:00  Assert failed in banked_key_directory: banked_key_directory.sv:259.27-261.72 (_witness_.check_assert_banked_key_directory_sv_259_317)\nSBY 21:03:14 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 21:03:14 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 6..\nSBY 21:03:14 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 21:03:14 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 21:03:14 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 21:03:14 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY 21:03:14 [job] engine_0.induction: finished (returncode=1)\nSBY 21:03:14 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 21:03:15 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY 21:03:15 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY 21:03:16 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 8..\nSBY 21:03:16 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 8..\nSBY 21:03:18 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 9..\nSBY 21:03:18 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 9..\nSBY 21:03:25 [job] engine_0.basecase: ##   0:00:11  Checking assumptions in step 10..\nSBY 21:03:26 [job] engine_0.basecase: ##   0:00:11  Checking assertions in step 10..\nSBY 21:03:45 [job] engine_0.basecase: ##   0:00:31  Checking assumptions in step 11..\nSBY 21:03:46 [job] engine_0.basecase: ##   0:00:32  Checking assertions in step 11..\nSBY 21:04:46 [job] engine_0.basecase: ##   0:01:32  waiting for solver (1 minute)\nSBY 21:04:59 [job] engine_0.basecase: ##   0:01:45  Checking assumptions in step 12..\nSBY 21:05:00 [job] engine_0.basecase: ##   0:01:46  Checking assertions in step 12..\nSBY 21:06:00 [job] engine_0.basecase: ##   0:02:46  waiting for solver (1 minute)\nSBY 21:08:15 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY 21:08:15 [job] engine_0.basecase: terminating process\nSBY 21:08:15 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY 21:08:15 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 21:08:15 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 21:08:15 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 21:08:15 [job] summary:   failed assertion banked_key_directory._witness_.check_assert_banked_key_directory_sv_259_317 at banked_key_directory.sv:259.27-261.72\nSBY 21:08:15 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_20h47m41s_t016_d0_019_c02d7d/without/banked_key_directory_prove_0b733b34/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": "sby",
+      "notes": [
+       "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)"
+      ],
+      "failed_assert_lines": [
+       259
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    ai = 32'h00000006\n    audit_add_flags = 6'h00\n    audit_add_population = 8'h00\n    audit_bit = 0\n    audit_done_adds = 8'h17\n    audit_done_erases = 8'h00\n    audit_erase_flags = 6'h00\n    audit_erase_population = 8'h00\n    audit_last = 0\n    audit_op = 2'h0\n    audit_pending_adds = 3'h0\n    audit_pending_erases = 3'h0\n    audit_ready = 1\n    add_flags = 6'h00\n    clk = 1\n    done_adds = 8'h17\n    done_erases = 8'h00\n    erase_flags = 6'h00\n    key_fifo<0> = 8'h00\n    key_fifo<1> = 8'h00\n    key_fifo<2> = 8'h00\n    key_fifo<3> = 8'h00\n    key_fifo<4> = 8'h00\n    key_fifo<5> = 8'h00\n    op_fifo<0> = 2'h0\n    op_fifo<1> = 2'h0\n    op_fifo<2> = 2'h0\n    op_fifo<3> = 2'h0\n    op_fifo<4> = 2'h0\n    op_fifo<5> = 2'h0\n    pending_adds = 3'h0\n    pending_erases = 3'h0\n    phase = 3'h7\n    pop = 0\n    push = 0\n    push_index = 3'h0\n    s_add = 0\n    s_erase = 0\n    s_key = 8'h00\n    s_op = 2'h0\n    s_ready = 1\n    s_valid = 0\n    serial_bit = 0\n    serial_last = 0\n    serial_op = 2'h0\n    serial_valid = 0\n    used = 3'h0\n    audit_used = 3'h0\n    audit_valid = 0\n    bank_occupancy<0> = 8'ha0\n    bank_occupancy<1> = 8'bxxxxxxxx\n    bank_occupancy<2> = 8'bxxxxxxxx\n    bank_valid<0> = 4'h0\n    bank_valid<1> = 4'bxxxx\n    bank_valid<2> = 4'bxxxx\n    clk = 1\n    directory_ready = 1\n    free_found = 1\n    free_slot = 2'h0\n    ib = 32'h00000004\n    in_key = 8'h00\n    in_op = 2'h0\n    in_ready = 1\n    in_valid = 0\n    islot = 32'h00000004\n    key_mem<0> = 8'ha0\n    key_mem<1> = 8'h80\n    key_mem<2> = 8'h80\n    key_mem<3> = 8'h80\n    key_mem<5> = 8'bxxxxxxxx\n    key_mem<6> = 8'bxxxxxxxx\n    key_mem<8> = 8'bxxxxxxxx\n    match_found = 0\n    match_slot = 2'h0\n    out_bank_count = 8'h00\n    out_hit = 0\n    out_key = 8'h00\n    out_ready = 0\n    out_valid = 0\n    pb = 32'h00000004\n    ps = 32'h00000004\n    scan = 32'h00000004\n    selected_bank = 2'h0\n    state = 0\n    total_occupancy = 8'h07\n  At failure (step 21):\n    ai = 32'h00000006\n    audit_add_flags = 6'h00\n    audit_add_population = 8'h00\n    audit_bit = 0\n    audit_done_adds = 8'h17\n    audit_done_erases = 8'h00\n    audit_erase_flags = 6'h00\n    audit_erase_population = 8'h00\n    audit_last = 0\n    audit_op = 2'h0\n    audit_pending_adds = 3'h0\n    audit_pending_erases = 3'h0\n    audit_ready = 1\n    add_flags = 6'h00\n    clk = 1\n    done_adds = 8'h17\n    done_erases = 8'h00\n    erase_flags = 6'h00\n    key_fifo<0> = 8'h00\n    key_fifo<1> = 8'h00\n    key_fifo<2> = 8'h00\n    key_fifo<3> = 8'h00\n    key_fifo<4> = 8'h00\n    key_fifo<5> = 8'h00\n    op_fifo<0> = 2'h0\n    op_fifo<1> = 2'h0\n    op_fifo<2> = 2'h0\n    op_fifo<3> = 2'h0\n    op_fifo<4> = 2'h0\n    op_fifo<5> = 2'h0\n    pending_adds = 3'h0\n    pending_erases = 3'h0\n    phase = 3'h0\n    pop = 0\n    push = 0\n    push_index = 3'h0\n    s_add = 0\n    s_erase = 0\n    s_key = 8'h00\n    s_op = 2'h0\n    s_ready = 1\n    s_valid = 0\n    serial_bit = 0\n    serial_last = 0\n    serial_op = 2'h0\n    serial_valid = 0\n    used = 3'h0\n    audit_used = 3'h0\n    audit_valid = 0\n    bank_occupancy<0> = 8'ha0\n    bank_occupancy<1> = 8'bxxxxxxxx\n    bank_occupancy<2> = 8'bxxxxxxxx\n    bank_valid<0> = 4'h0\n    bank_valid<1> = 4'bxxxx\n    bank_valid<2> = 4'bxxxx\n    clk = 1\n    directory_ready = 0\n    free_found = 1\n    free_slot = 2'h0\n    ib = 32'h00000004\n    in_key = 8'h00\n    in_op = 2'h0\n    in_ready = 0\n    in_valid = 0\n    islot = 32'h00000004\n    key_mem<0> = 8'ha0\n    key_mem<1> = 8'h80\n    key_mem<2> = 8'h80\n    key_mem<3> = 8'h80\n    key_mem<5> = 8'bxxxxxxxx\n    key_mem<6> = 8'bxxxxxxxx\n    key_mem<8> = 8'bxxxxxxxx\n    match_found = 0\n    match_slot = 2'h0\n    out_bank_count = 8'ha0\n    out_hit = 0\n    out_key = 8'h00\n    out_ready = 0\n    out_valid = 1\n    pb = 32'h00000004\n    ps = 32'h00000004\n    scan = 32'h00000004\n    selected_bank = 2'h0\n    state = 1\n    total_occupancy = 8'h07",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_20h47m41s_t016_d0_019_c02d7d/without/banked_key_directory_prove_0b733b34/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "new_shapes": [
+   "( id <= id ) && ( id == id )",
+   "id + id == id + id + id",
+   "id <= id"
+  ],
+  "grew_by": 0.916,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2027-01-02_run1_d1_013",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 7161,
+   "output": 249
+  },
+  "stop": "ok",
+  "parent_key": "2027-01-02_run1_d0_019",
+  "parent_label": "good",
+  "reason": "The serial audit log is a useful hardware feature, with coordinated back-pressure and facts linking queued mutation flags to directory occupancy.",
+  "concern": "Checked simultaneous audit push/pop: the new entry lands after the shifted entries, and serialization drains independently of out_ready.",
+  "stored_data_facts": true,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "Banked hierarchical CAM: Splits entries into banks chosen by a few key bits and searches only the selected bank in parallel, keeping per-bank key arrays, valid bits and a bank-occupancy register."
+ ],
+ "parents": [
+  {
+   "id": "2027-01-02_run1_d0_019",
+   "invariants": [
+    "bank_occupancy[0] == bank_population[0]",
+    "bank_occupancy[1] == bank_population[1]",
+    "bank_occupancy[2] == bank_population[2]",
+    "bank_occupancy[3] == bank_population[3]",
+    "total_occupancy == aggregate_count"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2027-01-02_run1_d0_019",
+  "verilog": "module banked_key_directory #(\n    parameter integer ENTRIES = 16,\n    parameter integer BANKS = 4,\n    parameter integer WORD_W = 8,\n    parameter integer COUNT_W = 8\n) (\n    input  wire                   clk,\n    input  wire                   in_valid,\n    output wire                   in_ready,\n    input  wire [1:0]             in_op,\n    input  wire [WORD_W-1:0]      in_key,\n    output wire                   out_valid,\n    input  wire                   out_ready,\n    output reg  [WORD_W-1:0]      out_key,\n    output reg                    out_hit,\n    output reg  [COUNT_W-1:0]     out_bank_count,\n    output reg  [COUNT_W-1:0]     total_occupancy\n);\n    // Supported configurations use a power-of-two BANKS >= 2,\n    // ENTRIES divisible by BANKS, and sufficient word/count widths.\n    localparam integer SLOTS = ENTRIES / BANKS;\n    localparam integer BANK_W = $clog2(BANKS);\n    localparam integer SLOT_W = (SLOTS > 1) ? $clog2(SLOTS) : 1;\n    localparam [COUNT_W-1:0] ZERO_COUNT = {COUNT_W{1'b0}};\n    localparam [COUNT_W-1:0] ONE_COUNT = {{(COUNT_W-1){1'b0}}, 1'b1};\n    localparam [COUNT_W-1:0] CAPACITY = ENTRIES;\n    localparam [1:0] CMD_FIND = 2'b00;\n    localparam [1:0] CMD_ADD = 2'b01;\n    localparam [1:0] CMD_ERASE = 2'b10;\n\n    typedef enum logic [0:0] {\n        IDLE = 1'b0,\n        REPLY = 1'b1\n    } state_t;\n    state_t state;\n\n    reg [WORD_W-1:0] key_mem [0:BANKS-1][0:SLOTS-1];\n    reg [SLOTS-1:0] bank_valid [0:BANKS-1];\n    reg [COUNT_W-1:0] bank_occupancy [0:BANKS-1];\n\n    wire [BANK_W-1:0] selected_bank = in_key[BANK_W-1:0];\n    reg match_found;\n    reg free_found;\n    reg [SLOT_W-1:0] match_slot;\n    reg [SLOT_W-1:0] free_slot;\n    integer scan;\n\n    // All slots of only the selected bank are compared in parallel.\n    // Priority selection chooses one matching slot and one vacant slot.\n    always @(*) begin\n        match_found = 1'b0;\n        free_found = 1'b0;\n        match_slot = {SLOT_W{1'b0}};\n        free_slot = {SLOT_W{1'b0}};\n        for (scan = 0; scan < SLOTS; scan = scan + 1) begin\n            if (!free_found && !bank_valid[selected_bank][scan]) begin\n                free_found = 1'b1;\n                free_slot = scan[SLOT_W-1:0];\n            end\n            if (!match_found &&\n                (bank_occupancy[selected_bank] != ZERO_COUNT) &&\n                bank_valid[selected_bank][scan] &&\n                (key_mem[selected_bank][scan] == in_key)) begin\n                match_found = 1'b1;\n                match_slot = scan[SLOT_W-1:0];\n            end\n        end\n    end\n\n    // A full-bank ADD of a missing key is refused through back-pressure.\n    // FIND, ERASE, and duplicate ADD commands can still be accepted.\n    assign in_ready = (state == IDLE) &&\n                      ((in_op != CMD_ADD) || match_found || free_found);\n    assign out_valid = (state == REPLY);\n\n    // Combinational views used by the separately supplied structural facts.\n    reg [COUNT_W-1:0] bank_population [0:BANKS-1];\n    reg [COUNT_W-1:0] aggregate_count;\n    integer pb;\n    integer ps;\n    always @(*) begin\n        aggregate_count = ZERO_COUNT;\n        for (pb = 0; pb < BANKS; pb = pb + 1) begin\n            bank_population[pb] = ZERO_COUNT;\n            for (ps = 0; ps < SLOTS; ps = ps + 1) begin\n                bank_population[pb] = bank_population[pb] +\n                    {{(COUNT_W-1){1'b0}}, bank_valid[pb][ps]};\n            end\n            aggregate_count = aggregate_count + bank_occupancy[pb];\n        end\n    end\n\n    integer ib;\n    integer islot;\n    initial begin\n        state = IDLE;\n        out_key = {WORD_W{1'b0}};\n        out_hit = 1'b0;\n        out_bank_count = ZERO_COUNT;\n        total_occupancy = ZERO_COUNT;\n        for (ib = 0; ib < BANKS; ib = ib + 1) begin\n            bank_valid[ib] = {SLOTS{1'b0}};\n            bank_occupancy[ib] = ZERO_COUNT;\n            for (islot = 0; islot < SLOTS; islot = islot + 1)\n                key_mem[ib][islot] = {WORD_W{1'b0}};\n        end\n    end\n\n    // Every accepted command produces a response on the next cycle.\n    // out_hit describes membership before the operation; the returned\n    // bank count describes occupancy after the operation. Opcode 11 is FIND.\n    // With in_valid=0 and out_ready=0, every state register holds its value.\n    always @(posedge clk) begin\n        if (state == IDLE) begin\n            if (in_valid && in_ready) begin\n                out_key <= in_key;\n                out_hit <= match_found;\n                out_bank_count <= bank_occupancy[selected_bank];\n                state <= REPLY;\n\n                if ((in_op == CMD_ADD) && !match_found) begin\n                    key_mem[selected_bank][free_slot] <= in_key;\n                    bank_valid[selected_bank][free_slot] <= 1'b1;\n                    bank_occupancy[selected_bank] <=\n                        bank_occupancy[selected_bank] + ONE_COUNT;\n                    total_occupancy <= total_occupancy + ONE_COUNT;\n                    out_bank_count <=\n                        bank_occupancy[selected_bank] + ONE_COUNT;\n                end else if ((in_op == CMD_ERASE) && match_found) begin\n                    bank_valid[selected_bank][match_slot] <= 1'b0;\n                    bank_occupancy[selected_bank] <=\n                        bank_occupancy[selected_bank] - ONE_COUNT;\n                    total_occupancy <= total_occupancy - ONE_COUNT;\n                    out_bank_count <=\n                        bank_occupancy[selected_bank] - ONE_COUNT;\n                end\n            end\n        end else if (state == REPLY) begin\n            if (out_valid && out_ready)\n                state <= IDLE;\n        end\n    end\n\n    always @(posedge clk) assert (total_occupancy <= CAPACITY);\nendmodule"
+ },
+ "closest_logic": [
+  {
+   "id": "2027-01-02_run1_d0_019",
+   "verilog": "module banked_key_directory #(\n    parameter integer ENTRIES = 16,\n    parameter integer BANKS = 4,\n    parameter integer WORD_W = 8,\n    parameter integer COUNT_W = 8\n) (\n    input  wire                   clk,\n    input  wire                   in_valid,\n    output wire                   in_ready,\n    input  wire [1:0]             in_op,\n    input  wire [WORD_W-1:0]      in_key,\n    output wire                   out_valid,\n    input  wire                   out_ready,\n    output reg  [WORD_W-1:0]      out_key,\n    output reg                    out_hit,\n    output reg  [COUNT_W-1:0]     out_bank_count,\n    output reg  [COUNT_W-1:0]     total_occupancy\n);\n    // Supported configurations use a power-of-two BANKS >= 2,\n    // ENTRIES divisible by BANKS, and sufficient word/count widths.\n    localparam integer SLOTS = ENTRIES / BANKS;\n    localparam integer BANK_W = $clog2(BANKS);\n    localparam integer SLOT_W = (SLOTS > 1) ? $clog2(SLOTS) : 1;\n    localparam [COUNT_W-1:0] ZERO_COUNT = {COUNT_W{1'b0}};\n    localparam [COUNT_W-1:0] ONE_COUNT = {{(COUNT_W-1){1'b0}}, 1'b1};\n    localparam [COUNT_W-1:0] CAPACITY = ENTRIES;\n    localparam [1:0] CMD_FIND = 2'b00;\n    localparam [1:0] CMD_ADD = 2'b01;\n    localparam [1:0] CMD_ERASE = 2'b10;\n\n    typedef enum logic [0:0] {\n        IDLE = 1'b0,\n        REPLY = 1'b1\n    } state_t;\n    state_t state;\n\n    reg [WORD_W-1:0] key_mem [0:BANKS-1][0:SLOTS-1];\n    reg [SLOTS-1:0] bank_valid [0:BANKS-1];\n    reg [COUNT_W-1:0] bank_occupancy [0:BANKS-1];\n\n    wire [BANK_W-1:0] selected_bank = in_key[BANK_W-1:0];\n    reg match_found;\n    reg free_found;\n    reg [SLOT_W-1:0] match_slot;\n    reg [SLOT_W-1:0] free_slot;\n    integer scan;\n\n    // All slots of only the selected bank are compared in parallel.\n    // Priority selection chooses one matching slot and one vacant slot.\n    always @(*) begin\n        match_found = 1'b0;\n        free_found = 1'b0;\n        match_slot = {SLOT_W{1'b0}};\n        free_slot = {SLOT_W{1'b0}};\n        for (scan = 0; scan < SLOTS; scan = scan + 1) begin\n            if (!free_found && !bank_valid[selected_bank][scan]) begin\n                free_found = 1'b1;\n                free_slot = scan[SLOT_W-1:0];\n            end\n            if (!match_found &&\n                (bank_occupancy[selected_bank] != ZERO_COUNT) &&\n                bank_valid[selected_bank][scan] &&\n                (key_mem[selected_bank][scan] == in_key)) begin\n                match_found = 1'b1;\n                match_slot = scan[SLOT_W-1:0];\n            end\n        end\n    end\n\n    // A full-bank ADD of a missing key is refused through back-pressure.\n    // FIND, ERASE, and duplicate ADD commands can still be accepted.\n    assign in_ready = (state == IDLE) &&\n                      ((in_op != CMD_ADD) || match_found || free_found);\n    assign out_valid = (state == REPLY);\n\n    // Combinational views used by the separately supplied structural facts.\n    reg [COUNT_W-1:0] bank_population [0:BANKS-1];\n    reg [COUNT_W-1:0] aggregate_count;\n    integer pb;\n    integer ps;\n    always @(*) begin\n        aggregate_count = ZERO_COUNT;\n        for (pb = 0; pb < BANKS; pb = pb + 1) begin\n            bank_population[pb] = ZERO_COUNT;\n            for (ps = 0; ps < SLOTS; ps = ps + 1) begin\n                bank_population[pb] = bank_population[pb] +\n                    {{(COUNT_W-1){1'b0}}, bank_valid[pb][ps]};\n            end\n            aggregate_count = aggregate_count + bank_occupancy[pb];\n        end\n    end\n\n    integer ib;\n    integer islot;\n    initial begin\n        state = IDLE;\n        out_key = {WORD_W{1'b0}};\n        out_hit = 1'b0;\n        out_bank_count = ZERO_COUNT;\n        total_occupancy = ZERO_COUNT;\n        for (ib = 0; ib < BANKS; ib = ib + 1) begin\n            bank_valid[ib] = {SLOTS{1'b0}};\n            bank_occupancy[ib] = ZERO_COUNT;\n            for (islot = 0; islot < SLOTS; islot = islot + 1)\n                key_mem[ib][islot] = {WORD_W{1'b0}};\n        end\n    end\n\n    // Every accepted command produces a response on the next cycle.\n    // out_hit describes membership before the operation; the returned\n    // bank count describes occupancy after the operation. Opcode 11 is FIND.\n    // With in_valid=0 and out_ready=0, every state register holds its value.\n    always @(posedge clk) begin\n        if (state == IDLE) begin\n            if (in_valid && in_ready) begin\n                out_key <= in_key;\n                out_hit <= match_found;\n                out_bank_count <= bank_occupancy[selected_bank];\n                state <= REPLY;\n\n                if ((in_op == CMD_ADD) && !match_found) begin\n                    key_mem[selected_bank][free_slot] <= in_key;\n                    bank_valid[selected_bank][free_slot] <= 1'b1;\n                    bank_occupancy[selected_bank] <=\n                        bank_occupancy[selected_bank] + ONE_COUNT;\n                    total_occupancy <= total_occupancy + ONE_COUNT;\n                    out_bank_count <=\n                        bank_occupancy[selected_bank] + ONE_COUNT;\n                end else if ((in_op == CMD_ERASE) && match_found) begin\n                    bank_valid[selected_bank][match_slot] <= 1'b0;\n                    bank_occupancy[selected_bank] <=\n                        bank_occupancy[selected_bank] - ONE_COUNT;\n                    total_occupancy <= total_occupancy - ONE_COUNT;\n                    out_bank_count <=\n                        bank_occupancy[selected_bank] - ONE_COUNT;\n                end\n            end\n        end else if (state == REPLY) begin\n            if (out_valid && out_ready)\n                state <= IDLE;\n        end\n    end\n\n    always @(posedge clk) assert (total_occupancy <= CAPACITY);\nendmodule",
+   "top_module": "banked_key_directory"
+  }
+ ]
+}

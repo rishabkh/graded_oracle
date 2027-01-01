@@ -1,0 +1,489 @@
+{
+ "row": {
+  "id": "2027-01-02_run1_d1_004",
+  "generation": 1,
+  "parent": "2027-01-02_run1_d0_004",
+  "parent2": null,
+  "source_extension_id": "2027-01-01_19h33m01s_t004",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "added": "Add a six-record route-trace serializer submodule containing data_mem, channel_mem, stamp_mem, count, and phase. Each accepted flit produces three unbackpressured trace words: payload, channel, and payload XOR route-allocation watermark.",
+  "content_hash": "1fb6e4dca958d34c97d88a76c6b8ed610b1f8497bda78793d0a013c624852c5d",
+  "top_module": "wormhole_route_dispatch",
+  "clock": "clk",
+  "antecedents": [
+   "past_valid",
+   "window_open",
+   "$rose(out_valid)"
+  ],
+  "sanity_covers": [
+   "past_valid && window_open && out_valid && east_reserved",
+   "past_valid && window_open && out_valid && west_grant"
+  ],
+  "verilog": "module route_trace_serializer #(\n    parameter integer DEPTH = 6,\n    parameter integer WORD_W = 32\n) (\n    input wire clk,\n    input wire push,\n    input wire [WORD_W-1:0] data_i, channel_i, mask_i,\n    output wire ready, valid, last,\n    output reg [WORD_W-1:0] data_o,\n    output reg [$clog2(DEPTH+1)-1:0] count,\n    output reg [1:0] phase,\n    output reg [DEPTH*WORD_W-1:0] words, stamps\n);\n    reg [WORD_W-1:0] data_mem [0:DEPTH-1];\n    reg [WORD_W-1:0] channel_mem [0:DEPTH-1];\n    reg [WORD_W-1:0] stamp_mem [0:DEPTH-1];\n    wire accept = push && ready;\n    wire pop = valid && last;\n    assign ready = count < DEPTH;\n    assign valid = (count != 0) && (phase != 2'd0);\n    assign last = phase == 2'd3;\n    integer init_index;\n    initial begin\n        count = 0;\n        phase = 2'd0;\n        for (init_index = 0; init_index < DEPTH; init_index = init_index + 1) begin\n            data_mem[init_index] = 32'd0;\n            channel_mem[init_index] = 32'd0;\n            stamp_mem[init_index] = 32'd0;\n        end\n    end\n    integer scan;\n    always @(*) begin\n        case (phase)\n            2'd1: data_o = data_mem[0];\n            2'd2: data_o = channel_mem[0];\n            default: data_o = stamp_mem[0];\n        endcase\n        for (scan = 0; scan < DEPTH; scan = scan + 1) begin\n            words[scan*WORD_W +: WORD_W] = data_mem[scan];\n            stamps[scan*WORD_W +: WORD_W] = stamp_mem[scan];\n        end\n    end\n    integer move_index;\n    always @(posedge clk) begin\n        if (phase == 2'd0) begin\n            if (accept) phase <= 2'd1;\n        end else if (valid) begin\n            if (last) begin\n                if ((count == 1) && !accept) phase <= 2'd0;\n                else phase <= 2'd1;\n            end else phase <= phase + 1'b1;\n        end\n        case ({accept, pop})\n            2'b10: count <= count + 1'b1;\n            2'b01: count <= count - 1'b1;\n            default: count <= count;\n        endcase\n        if (pop)\n            for (move_index = 0; move_index < DEPTH-1; move_index = move_index + 1) begin\n                data_mem[move_index] <= data_mem[move_index+1];\n                channel_mem[move_index] <= channel_mem[move_index+1];\n                stamp_mem[move_index] <= stamp_mem[move_index+1];\n            end\n        if (accept) begin\n            data_mem[count-pop] <= data_i;\n            channel_mem[count-pop] <= channel_i;\n            stamp_mem[count-pop] <= data_i ^ mask_i;\n        end\n    end\nendmodule\n\nmodule wormhole_route_dispatch #(\n    parameter integer CHANNELS = 48,\n    parameter integer WORD_W = 32,\n    parameter [WORD_W-1:0] LOCAL_X = 32'd8,\n    parameter [WORD_W-1:0] LOCAL_Y = 32'd8,\n    parameter integer TRACE_DEPTH = 6\n) (\n    input  wire                  clk,\n    input  wire                  in_valid,\n    output wire                  in_ready,\n    input  wire                  in_head,\n    input  wire                  in_tail,\n    input  wire [WORD_W-1:0]     in_channel,\n    input  wire [WORD_W-1:0]     in_dst_x,\n    input  wire [WORD_W-1:0]     in_dst_y,\n    input  wire [WORD_W-1:0]     in_data,\n    output reg                   out_valid,\n    input  wire                  out_ready,\n    output reg                   out_tail,\n    output reg  [WORD_W-1:0]     out_data,\n    output wire [WORD_W-1:0]     out_channel,\n    output wire [WORD_W-1:0]     out_port,\n    output reg  [WORD_W-1:0]     out_mask,\n    output wire                  east_reserved,\n    output wire                  west_grant,\n    output wire [WORD_W-1:0]      trace_data,\n    output wire                  trace_valid, trace_last,\n    output wire [$clog2(TRACE_DEPTH+1)-1:0] trace_count,\n    output wire [1:0]             trace_phase,\n    output wire [TRACE_DEPTH*WORD_W-1:0] trace_words,\n    output wire [TRACE_DEPTH*WORD_W-1:0] trace_stamps\n);\n    localparam [WORD_W-1:0] PORT_LOCAL = 32'd0;\n    localparam [WORD_W-1:0] PORT_EAST  = 32'd1;\n    localparam [WORD_W-1:0] PORT_WEST  = 32'd2;\n    localparam [WORD_W-1:0] PORT_NORTH = 32'd3;\n    localparam [WORD_W-1:0] PORT_SOUTH = 32'd4;\n    localparam [WORD_W-1:0] ONE = {{(WORD_W-1){1'b0}}, 1'b1};\n\n    // A retained route word for each input channel.\n    reg [WORD_W-1:0] route_table [0:CHANNELS-1];\n    reg [WORD_W-1:0] active_channel;\n\n    // Route computation, switch request, and held packet allocation.\n    reg [WORD_W-1:0] route_code;\n    reg [WORD_W-1:0] request_mask;\n    reg [WORD_W-1:0] allocation_mask;\n\n    // Q: accepted head. R: delivered tail. A missing tail leaves it armed.\n    reg window_open;\n    reg past_valid;\n\n    wire [WORD_W-1:0] computed_route =\n        (in_dst_x > LOCAL_X) ? PORT_EAST  :\n        (in_dst_x < LOCAL_X) ? PORT_WEST  :\n        (in_dst_y > LOCAL_Y) ? PORT_NORTH :\n        (in_dst_y < LOCAL_Y) ? PORT_SOUTH : PORT_LOCAL;\n\n    // This serialized allocator permits one open wormhole packet.\n    // Other channels and premature heads receive back-pressure.\n    wire trace_ready;\n    assign in_ready = !out_valid && trace_ready && (in_channel < CHANNELS) &&\n        ((!window_open && in_head && (trace_count == 0)) ||\n         (window_open && !in_head && (in_channel == active_channel)));\n\n    wire take_input  = in_valid && in_ready;\n    wire take_output = out_valid && out_ready;\n\n    route_trace_serializer #(.DEPTH(TRACE_DEPTH), .WORD_W(WORD_W))\n        trace_fifo (\n            .clk(clk), .push(take_input),\n            .data_i(in_data), .channel_i(in_channel),\n            .mask_i(in_head ? (ONE << computed_route) : allocation_mask),\n            .ready(trace_ready), .valid(trace_valid), .last(trace_last),\n            .data_o(trace_data), .count(trace_count), .phase(trace_phase),\n            .words(trace_words), .stamps(trace_stamps)\n        );\n\n    assign out_channel = active_channel;\n    assign out_port = route_table[active_channel];\n    assign east_reserved = window_open && (out_port == PORT_EAST);\n    assign west_grant = out_valid && out_mask[PORT_WEST];\n\n    integer init_index;\n    initial begin\n        active_channel = 32'd0;\n        route_code = PORT_LOCAL;\n        request_mask = ONE << PORT_LOCAL;\n        allocation_mask = ONE << PORT_LOCAL;\n        out_mask = ONE << PORT_LOCAL;\n        out_data = 32'd0;\n        out_tail = 1'b0;\n        out_valid = 1'b0;\n        window_open = 1'b0;\n        past_valid = 1'b0;\n        for (init_index = 32'd0; init_index < CHANNELS;\n             init_index = init_index + 32'd1)\n            route_table[init_index] = PORT_LOCAL;\n    end\n\n    always @(posedge clk) begin\n        // No transaction means every design register holds its value.\n        if (take_input || take_output)\n            past_valid <= 1'b1;\n\n        if (take_output) begin\n            out_valid <= 1'b0;\n            if (out_tail)\n                window_open <= 1'b0;\n        end\n\n        if (take_input) begin\n            // Every accepted flit becomes valid without further input.\n            out_valid <= 1'b1;\n            out_data <= in_data;\n            out_tail <= in_tail;\n\n            if (in_head) begin\n                window_open <= 1'b1;\n                active_channel <= in_channel;\n                route_table[in_channel] <= computed_route;\n                route_code <= computed_route;\n                request_mask <= ONE << computed_route;\n                allocation_mask <= ONE << computed_route;\n                out_mask <= ONE << computed_route;\n            end else begin\n                // Body and tail flits reuse the packet's held allocation.\n                out_mask <= allocation_mask;\n            end\n        end\n    end\n\n    // An east reservation and a west dispatch must never coincide\n    // when a new output flit appears during the packet window.\n    always @(posedge clk)\n        if (past_valid && window_open && $rose(out_valid))\n            assert (!(east_reserved && west_grant));\n\n    // A trace record starts with a watermark for the retained packet route.\n    always @(posedge clk)\n        if (past_valid && trace_valid && (trace_phase == 2'd1))\n            assert ((trace_stamps[0 +: WORD_W] ^ trace_words[0 +: WORD_W]) ==\n                    (ONE << out_port));\nendmodule\n",
+  "property": [
+   "!(east_reserved && west_grant)",
+   "(trace_stamps[0 +: WORD_W] ^ trace_words[0 +: WORD_W]) ==\n                    (ONE << out_port)"
+  ],
+  "invariants": [
+   "active_channel < CHANNELS",
+   "route_code == route_table[active_channel]",
+   "request_mask == (ONE << route_code)",
+   "allocation_mask == request_mask",
+   "route_code <= PORT_SOUTH",
+   "out_mask <= (ONE << PORT_SOUTH)",
+   "trace_count <= TRACE_DEPTH",
+   "(trace_count <= 0) || ((trace_words[0*WORD_W +: WORD_W] ^ trace_stamps[0*WORD_W +: WORD_W]) == allocation_mask)",
+   "(trace_count <= 1) || ((trace_words[1*WORD_W +: WORD_W] ^ trace_stamps[1*WORD_W +: WORD_W]) == allocation_mask)",
+   "(trace_count <= 2) || ((trace_words[2*WORD_W +: WORD_W] ^ trace_stamps[2*WORD_W +: WORD_W]) == allocation_mask)",
+   "(trace_count <= 3) || ((trace_words[3*WORD_W +: WORD_W] ^ trace_stamps[3*WORD_W +: WORD_W]) == allocation_mask)",
+   "(trace_count <= 4) || ((trace_words[4*WORD_W +: WORD_W] ^ trace_stamps[4*WORD_W +: WORD_W]) == allocation_mask)",
+   "(trace_count <= 5) || ((trace_words[5*WORD_W +: WORD_W] ^ trace_stamps[5*WORD_W +: WORD_W]) == allocation_mask)"
+  ],
+  "metrics": {
+   "state_bits": 874,
+   "coi_ratio": 0.199,
+   "pdr_wall_s": 121.28955531100019,
+   "engine_alone": "timed_out",
+   "without_main_s": 733.1756564269999,
+   "clause_count": 13,
+   "invariant_templates": [
+    "id < id",
+    "id == id [ id ]",
+    "id == ( id << id )",
+    "id == id",
+    "id <= id",
+    "id <= ( id << id )",
+    "id <= id",
+    "( id <= N ) || ( ( id [ N * id + : id ] ^ id [ N * id + : id ] ) == id )",
+    "( id <= N ) || ( ( id [ N * id + : id ] ^ id [ N * id + : id ] ) == id )",
+    "( id <= N ) || ( ( id [ N * id + : id ] ^ id [ N * id + : id ] ) == id )",
+    "( id <= N ) || ( ( id [ N * id + : id ] ^ id [ N * id + : id ] ) == id )",
+    "( id <= N ) || ( ( id [ N * id + : id ] ^ id [ N * id + : id ] ) == id )",
+    "( id <= N ) || ( ( id [ N * id + : id ] ^ id [ N * id + : id ] ) == id )"
+   ]
+  },
+  "invariants_compact": [
+   "active_channel < CHANNELS",
+   "route_code == route_table[active_channel]",
+   "request_mask == (ONE << route_code)",
+   "allocation_mask == request_mask",
+   "route_code <= PORT_SOUTH",
+   "out_mask <= (ONE << PORT_SOUTH)",
+   "trace_count <= TRACE_DEPTH",
+   "forall k in 0..5: (trace_count <= k) || ((trace_words[k*WORD_W +: WORD_W] ^ trace_stamps[k*WORD_W +: WORD_W]) == allocation_mask)"
+  ]
+ },
+ "record": {
+  "extension_id": "2027-01-01_19h33m01s_t004",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "k": 1,
+  "parent_id": "2027-01-02_run1_d0_004",
+  "parent2_id": null,
+  "batch_task": 4,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "95e8cc271ac2",
+  "usage": {
+   "input": 6876,
+   "output": 11872
+  },
+  "new_state": "Add a six-record route-trace serializer submodule containing data_mem, channel_mem, stamp_mem, count, and phase. Each accepted flit produces three unbackpressured trace words: payload, channel, and payload XOR route-allocation watermark. The queue's ready signal gates existing in_ready, and nonempty trace storage also blocks acceptance of a new packet head so that the retained route remains available throughout serialization. Payloads and watermarks are exported for observation and facts; all stored fields also appear on trace_data. The new unit reads allocation_mask for body records and the existing computed route for heads. One new top-level assertion checks, when a trace record starts emission, that its watermark decodes to the route retained in out_port. All new clocked state uses initial initialization and posedge clk, matching the original module's reset-free style.",
+  "coupling": "Every queued trace record must decode, by XORing its payload and watermark, to the packet's held allocation_mask, and a new packet cannot change that allocation until the trace queue empties.",
+  "induction_gap": "Use the default parameters. Set active_channel=0, route_table[0]=PORT_EAST, route_code=PORT_EAST, request_mask=2, allocation_mask=2, out_mask=2, window_open=1, past_valid=1, and out_valid=0. Set trace_count=1, trace_phase=0, trace_words[0 +: WORD_W]=0, and trace_stamps[0 +: WORD_W]=4. Other trace slots can be zero. With in_valid=0 and out_ready=0 this unreachable state persists indefinitely: the serializer is idle, trace_valid is false, and neither path transfers anything. Now offer a body flit with in_valid=1, in_head=0, and in_channel=0. It is accepted, appends a second trace record, and starts phase 1 without changing the corrupt oldest record. One transition later the new assertion observes 0 XOR 4, although ONE shifted by out_port is 2, and fails.",
+  "why_parent_insufficient": "All six parent clauses hold in the witness state: the selected channel is legal, its table entry and route_code both name east, and request_mask, allocation_mask, and out_mask are the east mask. None constrains trace storage. In particular, they cannot exclude a queued payload/watermark pair that decodes to west while the retained allocation names east. The new per-entry coupling is needed to connect serialized records to the existing route/request/allocation chain.",
+  "patch": "+ module route_trace_serializer #(\n+     parameter integer DEPTH = 6,\n+     parameter integer WORD_W = 32\n+ ) (\n+     input wire clk,\n+     input wire push,\n+     input wire [WORD_W-1:0] data_i, channel_i, mask_i,\n+     output wire ready, valid, last,\n+     output reg [WORD_W-1:0] data_o,\n+     output reg [$clog2(DEPTH+1)-1:0] count,\n+     output reg [1:0] phase,\n+     output reg [DEPTH*WORD_W-1:0] words, stamps\n+ );\n+     reg [WORD_W-1:0] data_mem [0:DEPTH-1];\n+     reg [WORD_W-1:0] channel_mem [0:DEPTH-1];\n+     reg [WORD_W-1:0] stamp_mem [0:DEPTH-1];\n+     wire accept = push && ready;\n+     wire pop = valid && last;\n+     assign ready = count < DEPTH;\n+     assign valid = (count != 0) && (phase != 2'd0);\n+     assign last = phase == 2'd3;\n+     integer init_index;\n+     initial begin\n+         count = 0;\n+         phase = 2'd0;\n+         for (init_index = 0; init_index < DEPTH; init_index = init_index + 1) begin\n+             data_mem[init_index] = 32'd0;\n+             channel_mem[init_index] = 32'd0;\n+             stamp_mem[init_index] = 32'd0;\n+         end\n+     end\n+     integer scan;\n+     always @(*) begin\n+         case (phase)\n+             2'd1: data_o = data_mem[0];\n+             2'd2: data_o = channel_mem[0];\n+             default: data_o = stamp_mem[0];\n+         endcase\n+         for (scan = 0; scan < DEPTH; scan = scan + 1) begin\n+             words[scan*WORD_W +: WORD_W] = data_mem[scan];\n+             stamps[scan*WORD_W +: WORD_W] = stamp_mem[scan];\n+         end\n+     end\n+     integer move_index;\n+     always @(posedge clk) begin\n+         if (phase == 2'd0) begin\n+             if (accept) phase <= 2'd1;\n+         end else if (valid) begin\n+             if (last) begin\n+                 if ((count == 1) && !accept) phase <= 2'd0;\n+                 else phase <= 2'd1;\n+             end else phase <= phase + 1'b1;\n+         end\n+         case ({accept, pop})\n+             2'b10: count <= count + 1'b1;\n+             2'b01: count <= count - 1'b1;\n+             default: count <= count;\n+         endcase\n+         if (pop)\n+             for (move_index = 0; move_index < DEPTH-1; move_index = move_index + 1) begin\n+                 data_mem[move_index] <= data_mem[move_index+1];\n+                 channel_mem[move_index] <= channel_mem[move_index+1];\n+                 stamp_mem[move_index] <= stamp_mem[move_index+1];\n+             end\n+         if (accept) begin\n+             data_mem[count-pop] <= data_i;\n+             channel_mem[count-pop] <= channel_i;\n+             stamp_mem[count-pop] <= data_i ^ mask_i;\n+         end\n+     end\n+ endmodule\n+\n@@     parameter [WORD_W-1:0] LOCAL_X = 32'd8, @@\n-     parameter [WORD_W-1:0] LOCAL_Y = 32'd8\n+     parameter [WORD_W-1:0] LOCAL_Y = 32'd8,\n+     parameter integer TRACE_DEPTH = 6\n@@     output wire                  east_reserved, @@\n-     output wire                  west_grant\n+     output wire                  west_grant,\n+     output wire [WORD_W-1:0]      trace_data,\n+     output wire                  trace_valid, trace_last,\n+     output wire [$clog2(TRACE_DEPTH+1)-1:0] trace_count,\n+     output wire [1:0]             trace_phase,\n+     output wire [TRACE_DEPTH*WORD_W-1:0] trace_words,\n+     output wire [TRACE_DEPTH*WORD_W-1:0] trace_stamps\n@@     // This serialized allocator permits one open wormhole packet. @@\n=     // Other channels and premature heads receive back-pressure.\n+     wire trace_ready;\n-     assign in_ready = !out_valid && (in_channel < CHANNELS) &&\n+     assign in_ready = !out_valid && trace_ready && (in_channel < CHANNELS) &&\n-         ((!window_open && in_head) ||\n+         ((!window_open && in_head && (trace_count == 0)) ||\n@@     wire take_output = out_valid && out_ready; @@\n+\n+     route_trace_serializer #(.DEPTH(TRACE_DEPTH), .WORD_W(WORD_W))\n+         trace_fifo (\n+             .clk(clk), .push(take_input),\n+             .data_i(in_data), .channel_i(in_channel),\n+             .mask_i(in_head ? (ONE << computed_route) : allocation_mask),\n+             .ready(trace_ready), .valid(trace_valid), .last(trace_last),\n+             .data_o(trace_data), .count(trace_count), .phase(trace_phase),\n+             .words(trace_words), .stamps(trace_stamps)\n+         );\n@@         if (past_valid && window_open && $rose(out_valid)) @@\n=             assert (!(east_reserved && west_grant));\n+\n+     // A trace record starts with a watermark for the retained packet route.\n+     always @(posedge clk)\n+         if (past_valid && trace_valid && (trace_phase == 2'd1))\n+             assert ((trace_stamps[0 +: WORD_W] ^ trace_words[0 +: WORD_W]) ==\n+                     (ONE << out_port));",
+  "dispositions": [
+   {
+    "reason": "Channel selection and its bounds are unchanged.",
+    "status": "kept",
+    "clause": "active_channel < CHANNELS",
+    "replaced_by": []
+   },
+   {
+    "reason": "Accepted heads still update the retained route and route_code together.",
+    "status": "kept",
+    "clause": "route_code == route_table[active_channel]",
+    "replaced_by": []
+   },
+   {
+    "reason": "Route decoding is unchanged.",
+    "status": "kept",
+    "clause": "request_mask == (ONE << route_code)",
+    "replaced_by": []
+   },
+   {
+    "reason": "The packet allocation remains the accepted head's request.",
+    "status": "kept",
+    "clause": "allocation_mask == request_mask",
+    "replaced_by": []
+   },
+   {
+    "reason": "The set of computed routes is unchanged.",
+    "status": "kept",
+    "clause": "route_code <= PORT_SOUTH",
+    "replaced_by": []
+   },
+   {
+    "reason": "The original output-mask assignments are unchanged.",
+    "status": "kept",
+    "clause": "out_mask <= (ONE << PORT_SOUTH)",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "out_valid && out_ready",
+    "held": "out_valid",
+    "inputs": [
+     {
+      "offer": "in_valid",
+      "ready": "in_ready"
+     }
+    ],
+    "flush": "",
+    "name": "accepted flits to the original output"
+   },
+   {
+    "delivered": "trace_valid && trace_last",
+    "held": "trace_count",
+    "inputs": [
+     {
+      "offer": "in_valid",
+      "ready": "in_ready"
+     }
+    ],
+    "flush": "",
+    "name": "accepted flits to serialized trace records"
+   }
+  ],
+  "invariants": [
+   "active_channel < CHANNELS",
+   "route_code == route_table[active_channel]",
+   "request_mask == (ONE << route_code)",
+   "allocation_mask == request_mask",
+   "route_code <= PORT_SOUTH",
+   "out_mask <= (ONE << PORT_SOUTH)",
+   "trace_count <= TRACE_DEPTH",
+   "(trace_count <= 0) || ((trace_words[0*WORD_W +: WORD_W] ^ trace_stamps[0*WORD_W +: WORD_W]) == allocation_mask)",
+   "(trace_count <= 1) || ((trace_words[1*WORD_W +: WORD_W] ^ trace_stamps[1*WORD_W +: WORD_W]) == allocation_mask)",
+   "(trace_count <= 2) || ((trace_words[2*WORD_W +: WORD_W] ^ trace_stamps[2*WORD_W +: WORD_W]) == allocation_mask)",
+   "(trace_count <= 3) || ((trace_words[3*WORD_W +: WORD_W] ^ trace_stamps[3*WORD_W +: WORD_W]) == allocation_mask)",
+   "(trace_count <= 4) || ((trace_words[4*WORD_W +: WORD_W] ^ trace_stamps[4*WORD_W +: WORD_W]) == allocation_mask)",
+   "(trace_count <= 5) || ((trace_words[5*WORD_W +: WORD_W] ^ trace_stamps[5*WORD_W +: WORD_W]) == allocation_mask)"
+  ],
+  "invariants_compact": [
+   "active_channel < CHANNELS",
+   "route_code == route_table[active_channel]",
+   "request_mask == (ONE << route_code)",
+   "allocation_mask == request_mask",
+   "route_code <= PORT_SOUTH",
+   "out_mask <= (ONE << PORT_SOUTH)",
+   "trace_count <= TRACE_DEPTH",
+   "forall k in 0..5: (trace_count <= k) || ((trace_words[k*WORD_W +: WORD_W] ^ trace_stamps[k*WORD_W +: WORD_W]) == allocation_mask)"
+  ],
+  "child_verilog": "module route_trace_serializer #(\n    parameter integer DEPTH = 6,\n    parameter integer WORD_W = 32\n) (\n    input wire clk,\n    input wire push,\n    input wire [WORD_W-1:0] data_i, channel_i, mask_i,\n    output wire ready, valid, last,\n    output reg [WORD_W-1:0] data_o,\n    output reg [$clog2(DEPTH+1)-1:0] count,\n    output reg [1:0] phase,\n    output reg [DEPTH*WORD_W-1:0] words, stamps\n);\n    reg [WORD_W-1:0] data_mem [0:DEPTH-1];\n    reg [WORD_W-1:0] channel_mem [0:DEPTH-1];\n    reg [WORD_W-1:0] stamp_mem [0:DEPTH-1];\n    wire accept = push && ready;\n    wire pop = valid && last;\n    assign ready = count < DEPTH;\n    assign valid = (count != 0) && (phase != 2'd0);\n    assign last = phase == 2'd3;\n    integer init_index;\n    initial begin\n        count = 0;\n        phase = 2'd0;\n        for (init_index = 0; init_index < DEPTH; init_index = init_index + 1) begin\n            data_mem[init_index] = 32'd0;\n            channel_mem[init_index] = 32'd0;\n            stamp_mem[init_index] = 32'd0;\n        end\n    end\n    integer scan;\n    always @(*) begin\n        case (phase)\n            2'd1: data_o = data_mem[0];\n            2'd2: data_o = channel_mem[0];\n            default: data_o = stamp_mem[0];\n        endcase\n        for (scan = 0; scan < DEPTH; scan = scan + 1) begin\n            words[scan*WORD_W +: WORD_W] = data_mem[scan];\n            stamps[scan*WORD_W +: WORD_W] = stamp_mem[scan];\n        end\n    end\n    integer move_index;\n    always @(posedge clk) begin\n        if (phase == 2'd0) begin\n            if (accept) phase <= 2'd1;\n        end else if (valid) begin\n            if (last) begin\n                if ((count == 1) && !accept) phase <= 2'd0;\n                else phase <= 2'd1;\n            end else phase <= phase + 1'b1;\n        end\n        case ({accept, pop})\n            2'b10: count <= count + 1'b1;\n            2'b01: count <= count - 1'b1;\n            default: count <= count;\n        endcase\n        if (pop)\n            for (move_index = 0; move_index < DEPTH-1; move_index = move_index + 1) begin\n                data_mem[move_index] <= data_mem[move_index+1];\n                channel_mem[move_index] <= channel_mem[move_index+1];\n                stamp_mem[move_index] <= stamp_mem[move_index+1];\n            end\n        if (accept) begin\n            data_mem[count-pop] <= data_i;\n            channel_mem[count-pop] <= channel_i;\n            stamp_mem[count-pop] <= data_i ^ mask_i;\n        end\n    end\nendmodule\n\nmodule wormhole_route_dispatch #(\n    parameter integer CHANNELS = 48,\n    parameter integer WORD_W = 32,\n    parameter [WORD_W-1:0] LOCAL_X = 32'd8,\n    parameter [WORD_W-1:0] LOCAL_Y = 32'd8,\n    parameter integer TRACE_DEPTH = 6\n) (\n    input  wire                  clk,\n    input  wire                  in_valid,\n    output wire                  in_ready,\n    input  wire                  in_head,\n    input  wire                  in_tail,\n    input  wire [WORD_W-1:0]     in_channel,\n    input  wire [WORD_W-1:0]     in_dst_x,\n    input  wire [WORD_W-1:0]     in_dst_y,\n    input  wire [WORD_W-1:0]     in_data,\n    output reg                   out_valid,\n    input  wire                  out_ready,\n    output reg                   out_tail,\n    output reg  [WORD_W-1:0]     out_data,\n    output wire [WORD_W-1:0]     out_channel,\n    output wire [WORD_W-1:0]     out_port,\n    output reg  [WORD_W-1:0]     out_mask,\n    output wire                  east_reserved,\n    output wire                  west_grant,\n    output wire [WORD_W-1:0]      trace_data,\n    output wire                  trace_valid, trace_last,\n    output wire [$clog2(TRACE_DEPTH+1)-1:0] trace_count,\n    output wire [1:0]             trace_phase,\n    output wire [TRACE_DEPTH*WORD_W-1:0] trace_words,\n    output wire [TRACE_DEPTH*WORD_W-1:0] trace_stamps\n);\n    localparam [WORD_W-1:0] PORT_LOCAL = 32'd0;\n    localparam [WORD_W-1:0] PORT_EAST  = 32'd1;\n    localparam [WORD_W-1:0] PORT_WEST  = 32'd2;\n    localparam [WORD_W-1:0] PORT_NORTH = 32'd3;\n    localparam [WORD_W-1:0] PORT_SOUTH = 32'd4;\n    localparam [WORD_W-1:0] ONE = {{(WORD_W-1){1'b0}}, 1'b1};\n\n    // A retained route word for each input channel.\n    reg [WORD_W-1:0] route_table [0:CHANNELS-1];\n    reg [WORD_W-1:0] active_channel;\n\n    // Route computation, switch request, and held packet allocation.\n    reg [WORD_W-1:0] route_code;\n    reg [WORD_W-1:0] request_mask;\n    reg [WORD_W-1:0] allocation_mask;\n\n    // Q: accepted head. R: delivered tail. A missing tail leaves it armed.\n    reg window_open;\n    reg past_valid;\n\n    wire [WORD_W-1:0] computed_route =\n        (in_dst_x > LOCAL_X) ? PORT_EAST  :\n        (in_dst_x < LOCAL_X) ? PORT_WEST  :\n        (in_dst_y > LOCAL_Y) ? PORT_NORTH :\n        (in_dst_y < LOCAL_Y) ? PORT_SOUTH : PORT_LOCAL;\n\n    // This serialized allocator permits one open wormhole packet.\n    // Other channels and premature heads receive back-pressure.\n    wire trace_ready;\n    assign in_ready = !out_valid && trace_ready && (in_channel < CHANNELS) &&\n        ((!window_open && in_head && (trace_count == 0)) ||\n         (window_open && !in_head && (in_channel == active_channel)));\n\n    wire take_input  = in_valid && in_ready;\n    wire take_output = out_valid && out_ready;\n\n    route_trace_serializer #(.DEPTH(TRACE_DEPTH), .WORD_W(WORD_W))\n        trace_fifo (\n            .clk(clk), .push(take_input),\n            .data_i(in_data), .channel_i(in_channel),\n            .mask_i(in_head ? (ONE << computed_route) : allocation_mask),\n            .ready(trace_ready), .valid(trace_valid), .last(trace_last),\n            .data_o(trace_data), .count(trace_count), .phase(trace_phase),\n            .words(trace_words), .stamps(trace_stamps)\n        );\n\n    assign out_channel = active_channel;\n    assign out_port = route_table[active_channel];\n    assign east_reserved = window_open && (out_port == PORT_EAST);\n    assign west_grant = out_valid && out_mask[PORT_WEST];\n\n    integer init_index;\n    initial begin\n        active_channel = 32'd0;\n        route_code = PORT_LOCAL;\n        request_mask = ONE << PORT_LOCAL;\n        allocation_mask = ONE << PORT_LOCAL;\n        out_mask = ONE << PORT_LOCAL;\n        out_data = 32'd0;\n        out_tail = 1'b0;\n        out_valid = 1'b0;\n        window_open = 1'b0;\n        past_valid = 1'b0;\n        for (init_index = 32'd0; init_index < CHANNELS;\n             init_index = init_index + 32'd1)\n            route_table[init_index] = PORT_LOCAL;\n    end\n\n    always @(posedge clk) begin\n        // No transaction means every design register holds its value.\n        if (take_input || take_output)\n            past_valid <= 1'b1;\n\n        if (take_output) begin\n            out_valid <= 1'b0;\n            if (out_tail)\n                window_open <= 1'b0;\n        end\n\n        if (take_input) begin\n            // Every accepted flit becomes valid without further input.\n            out_valid <= 1'b1;\n            out_data <= in_data;\n            out_tail <= in_tail;\n\n            if (in_head) begin\n                window_open <= 1'b1;\n                active_channel <= in_channel;\n                route_table[in_channel] <= computed_route;\n                route_code <= computed_route;\n                request_mask <= ONE << computed_route;\n                allocation_mask <= ONE << computed_route;\n                out_mask <= ONE << computed_route;\n            end else begin\n                // Body and tail flits reuse the packet's held allocation.\n                out_mask <= allocation_mask;\n            end\n        end\n    end\n\n    // An east reservation and a west dispatch must never coincide\n    // when a new output flit appears during the packet window.\n    always @(posedge clk)\n        if (past_valid && window_open && $rose(out_valid))\n            assert (!(east_reserved && west_grant));\n\n    // A trace record starts with a watermark for the retained packet route.\n    always @(posedge clk)\n        if (past_valid && trace_valid && (trace_phase == 2'd1))\n            assert ((trace_stamps[0 +: WORD_W] ^ trace_words[0 +: WORD_W]) ==\n                    (ONE << out_port));\nendmodule\n",
+  "new_inputs": [],
+  "own_property": "(trace_stamps[0 +: WORD_W] ^ trace_words[0 +: WORD_W]) ==\n                    (ONE << out_port)",
+  "p2_new_ids": [
+   "trace_stamps",
+   "trace_words"
+  ],
+  "parent_state_bits": 270,
+  "child_state_bits": 874,
+  "state_grew": true,
+  "new_identifiers": [
+   "DEPTH",
+   "TRACE_DEPTH",
+   "accept",
+   "channel_i",
+   "channel_mem",
+   "clog2",
+   "count",
+   "data_i",
+   "data_mem",
+   "data_o",
+   "last",
+   "mask_i",
+   "move_index",
+   "phase",
+   "pop",
+   "push",
+   "ready",
+   "route_trace_serializer",
+   "scan",
+   "stamp_mem",
+   "stamps",
+   "trace_count",
+   "trace_data",
+   "trace_fifo",
+   "trace_last",
+   "trace_phase",
+   "trace_ready",
+   "trace_stamps",
+   "trace_valid",
+   "trace_words",
+   "valid",
+   "words"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2027-01-01_19h33m01s_t004_d0_004_fe95e9",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 0.7,
+   "reset": null,
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_19h33m01s_t004_d0_004_fe95e9/nothing_lost/nothing_lost_bmc_dc7b7ffb/job"
+  },
+  "freeze_check": {
+   "result": "never_moved",
+   "moved": 0,
+   "still": 0,
+   "last_move": -1,
+   "always_ready_moved": 0,
+   "channels": [
+    {
+     "name": "in",
+     "valid": "in_valid",
+     "ready": "in_ready",
+     "side": "in"
+    },
+    {
+     "name": "out",
+     "valid": "out_valid",
+     "ready": "out_ready",
+     "side": "out"
+    }
+   ]
+  },
+  "p2_unaided_tier": "TIMEOUT",
+  "p2_unaided_result": {
+   "tier": 1,
+   "reason": "prove run hit sby timeout (300s)",
+   "runs": [
+    {
+     "mode": "prove",
+     "rc": 8,
+     "depth": 20,
+     "engine": "smtbmc yices",
+     "duration_s": 301.2349999379999,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_19h33m01s_t004_d0_004_fe95e9/p2_alone/wormhole_route_dispatch_prove_532fb301/job",
+     "log_excerpt": "SBY 19:36:46 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 7..\nSBY 19:36:46 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 7..\nSBY 19:36:49 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 8..\nSBY 19:36:49 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 8..\nSBY 19:36:51 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 9..\nSBY 19:36:52 [job] engine_0.basecase: ##   0:00:07  Checking assertions in step 9..\nSBY 19:36:55 [job] engine_0.basecase: ##   0:00:10  Checking assumptions in step 10..\nSBY 19:36:58 [job] engine_0.basecase: ##   0:00:12  Checking assertions in step 10..\nSBY 19:37:03 [job] engine_0.basecase: ##   0:00:17  Checking assumptions in step 11..\nSBY 19:37:05 [job] engine_0.basecase: ##   0:00:20  Checking assertions in step 11..\nSBY 19:37:18 [job] engine_0.basecase: ##   0:00:32  Checking assumptions in step 12..\nSBY 19:37:23 [job] engine_0.basecase: ##   0:00:37  Checking assertions in step 12..\nSBY 19:37:33 [job] engine_0.basecase: ##   0:00:47  Checking assumptions in step 13..\nSBY 19:37:42 [job] engine_0.basecase: ##   0:00:57  Checking assertions in step 13..\nSBY 19:37:46 [job] engine_0.induction: ##   0:01:00  waiting for solver (1 minute)\nSBY 19:38:01 [job] engine_0.basecase: ##   0:01:16  Checking assumptions in step 14..\nSBY 19:38:05 [job] engine_0.basecase: ##   0:01:19  Checking assertions in step 14..\nSBY 19:38:42 [job] engine_0.basecase: ##   0:01:56  Checking assumptions in step 15..\nSBY 19:39:28 [job] engine_0.basecase: ##   0:02:43  Checking assertions in step 15..\nSBY 19:39:58 [job] engine_0.basecase: ##   0:03:12  Checking assumptions in step 16..\nSBY 19:40:40 [job] engine_0.basecase: ##   0:03:55  Checking assertions in step 16..\nSBY 19:40:48 [job] engine_0.induction: ##   0:04:02  Trying induction in step 8..\nSBY 19:41:40 [job] engine_0.basecase: ##   0:04:54  Checking assumptions in step 17..\nSBY 19:41:43 [job] engine_0.induction: ##   0:04:57  Trying induction in step 7..\nSBY 19:41:43 [job] engine_0.induction: ##   0:04:58  Trying induction in step 6..\nSBY 19:41:44 [job] engine_0.induction: ##   0:04:58  Trying induction in step 5..\nSBY 19:41:44 [job] engine_0.induction: ##   0:04:59  Trying induction in step 4..\nSBY 19:41:45 [job] engine_0.induction: ##   0:04:59  Trying induction in step 3..\nSBY 19:41:45 [job] engine_0.induction: ##   0:04:59  Trying induction in step 2..\nSBY 19:41:45 [job] engine_0.induction: ##   0:05:00  Trying induction in step 1..\nSBY 19:41:46 [job] engine_0.induction: ##   0:05:00  Trying induction in step 0..\nSBY 19:41:46 [job] engine_0.induction: ##   0:05:00  Temporal induction failed!\nSBY 19:41:46 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY 19:41:46 [job] engine_0.basecase: terminating process\nSBY 19:41:46 [job] engine_0.induction: terminating process\nSBY 19:41:46 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY 19:41:46 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 19:41:46 [job] summary: engine_0 (smtbmc yices) did not return a status\nSBY 19:41:46 [job] summary: engine_0 did not produce any traces\nSBY 19:41:46 [job] DONE (TIMEOUT, rc=8)",
+     "trace_paths": [],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": "sby",
+     "notes": [],
+     "failed_assert_lines": [],
+     "trace_text": null,
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_19h33m01s_t004_d0_004_fe95e9/p2_alone/wormhole_route_dispatch_prove_532fb301/job/logfile.txt"
+    }
+   ]
+  },
+  "grade_wall_s": 1717.39,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 861.7056687159998,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_19h33m01s_t004_d0_004_fe95e9/recheck/with/wormhole_route_dispatch_prove_9dd40199/job",
+      "log_excerpt": "SBY 19:46:51 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 7..\nSBY 19:46:52 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 7..\nSBY 19:46:53 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 8..\nSBY 19:46:57 [job] engine_0.basecase: ##   0:00:08  Checking assertions in step 8..\nSBY 19:47:00 [job] engine_0.basecase: ##   0:00:12  Checking assumptions in step 9..\nSBY 19:47:03 [job] engine_0.basecase: ##   0:00:15  Checking assertions in step 9..\nSBY 19:47:08 [job] engine_0.basecase: ##   0:00:19  Checking assumptions in step 10..\nSBY 19:47:12 [job] engine_0.basecase: ##   0:00:23  Checking assertions in step 10..\nSBY 19:47:18 [job] engine_0.basecase: ##   0:00:29  Checking assumptions in step 11..\nSBY 19:47:23 [job] engine_0.basecase: ##   0:00:34  Checking assertions in step 11..\nSBY 19:47:33 [job] engine_0.basecase: ##   0:00:44  Checking assumptions in step 12..\nSBY 19:47:36 [job] engine_0.basecase: ##   0:00:47  Checking assertions in step 12..\nSBY 19:47:54 [job] engine_0.basecase: ##   0:01:05  Checking assumptions in step 13..\nSBY 19:47:57 [job] engine_0.basecase: ##   0:01:09  Checking assertions in step 13..\nSBY 19:48:13 [job] engine_0.basecase: ##   0:01:25  Checking assumptions in step 14..\nSBY 19:48:51 [job] engine_0.basecase: ##   0:02:02  Checking assertions in step 14..\nSBY 19:49:21 [job] engine_0.basecase: ##   0:02:32  Checking assumptions in step 15..\nSBY 19:49:52 [job] engine_0.basecase: ##   0:03:03  Checking assertions in step 15..\nSBY 19:50:22 [job] engine_0.basecase: ##   0:03:34  Checking assumptions in step 16..\nSBY 19:51:22 [job] engine_0.basecase: ##   0:04:34  waiting for solver (1 minute)\nSBY 19:52:02 [job] engine_0.basecase: ##   0:05:13  Checking assertions in step 16..\nSBY 19:52:52 [job] engine_0.basecase: ##   0:06:03  Checking assumptions in step 17..\nSBY 19:53:52 [job] engine_0.basecase: ##   0:07:03  waiting for solver (1 minute)\nSBY 19:55:29 [job] engine_0.basecase: ##   0:08:40  Checking assertions in step 17..\nSBY 19:56:28 [job] engine_0.basecase: ##   0:09:39  Checking assumptions in step 18..\nSBY 19:57:14 [job] engine_0.basecase: ##   0:10:25  Checking assertions in step 18..\nSBY 19:58:14 [job] engine_0.basecase: ##   0:11:25  waiting for solver (1 minute)\nSBY 19:58:37 [job] engine_0.basecase: ##   0:11:48  Checking assumptions in step 19..\nSBY 19:59:11 [job] engine_0.basecase: ##   0:12:22  Checking assertions in step 19..\nSBY 20:00:11 [job] engine_0.basecase: ##   0:13:22  waiting for solver (1 minute)\nSBY 20:01:10 [job] engine_0.basecase: ##   0:14:21  Status: passed\nSBY 20:01:10 [job] engine_0.basecase: finished (returncode=0)\nSBY 20:01:10 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 20:01:10 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:14:21 (861)\nSBY 20:01:10 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:13:31 (811)\nSBY 20:01:10 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 20:01:10 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 20:01:10 [job] summary: engine_0 did not produce any traces\nSBY 20:01:10 [job] summary: successful proof by k-induction.\nSBY 20:01:10 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_19h33m01s_t004_d0_004_fe95e9/recheck/with/wormhole_route_dispatch_prove_9dd40199/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.9429877479997231,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_19h33m01s_t004_d0_004_fe95e9/recheck/with/wormhole_route_dispatch_cover_1ffa08a5/job",
+      "log_excerpt": "SBY 20:01:10 [job] smt2: finished (returncode=0)\nSBY 20:01:10 [job] engine_0: starting process \"cd job; yosys-smtbmc -s yices --presat --unroll -c --noprogress -t 20  --append 0 --dump-vcd engine_0/trace%.vcd --dump-yw engine_0/trace%.yw --dump-vlogtb engine_0/trace%_tb.v --dump-smtc engine_0/trace%.smtc model/design_smt2.smt2\"\nSBY 20:01:10 [job] engine_0: ##   0:00:00  Solver: yices\nSBY 20:01:10 [job] engine_0: ##   0:00:00  Checking cover reachability in step 0..\nSBY 20:01:11 [job] engine_0: ##   0:00:00  Checking cover reachability in step 1..\nSBY 20:01:11 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 20:01:11 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at wormhole_route_dispatch: wormhole_route_dispatch.sv:234.5-234.23 (_witness_.check_cover_wormhole_route_dispatch_sv_234_168)\nSBY 20:01:11 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at wormhole_route_dispatch: wormhole_route_dispatch.sv:235.5-235.24 (_witness_.check_cover_wormhole_route_dispatch_sv_235_169)\nSBY 20:01:11 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at wormhole_route_dispatch: wormhole_route_dispatch.sv:236.5-236.29 (_witness_.check_cover_wormhole_route_dispatch_sv_236_170)\nSBY 20:01:11 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace0.vcd\nSBY 20:01:11 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace0_tb.v\nSBY 20:01:11 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace0.smtc\nSBY 20:01:11 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace0.yw\nSBY 20:01:11 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 20:01:11 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at wormhole_route_dispatch: wormhole_route_dispatch.sv:237.5-237.68 (_witness_.check_cover_wormhole_route_dispatch_sv_237_175)\nSBY 20:01:11 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY 20:01:11 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY 20:01:11 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY 20:01:11 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY 20:01:11 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 20:01:11 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at wormhole_route_dispatch: wormhole_route_dispatch.sv:238.5-238.65 (_witness_.check_cover_wormhole_route_dispatch_sv_238_179)\nSBY 20:01:11 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY 20:01:11 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY 20:01:11 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY 20:01:11 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY 20:01:11 [job] engine_0: ##   0:00:00  Status: passed\nSBY 20:01:11 [job] engine_0: finished (returncode=0)\nSBY 20:01:11 [job] engine_0: Status returned by engine: pass\nSBY 20:01:11 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 20:01:11 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 20:01:11 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY 20:01:11 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 20:01:11 [job] summary:   reached cover statement wormhole_route_dispatch._witness_.check_cover_wormhole_route_dispatch_sv_234_168 at wormhole_route_dispatch.sv:234.5-234.23 step 2\nSBY 20:01:11 [job] summary:   reached cover statement wormhole_route_dispatch._witness_.check_cover_wormhole_route_dispatch_sv_235_169 at wormhole_route_dispatch.sv:235.5-235.24 step 2\nSBY 20:01:11 [job] summary:   reached cover statement wormhole_route_dispatch._witness_.check_cover_wormhole_route_dispatch_sv_236_170 at wormhole_route_dispatch.sv:236.5-236.29 step 2\nSBY 20:01:11 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 20:01:11 [job] summary:   reached cover statement wormhole_route_dispatch._witness_.check_cover_wormhole_route_dispatch_sv_237_175 at wormhole_route_dispatch.sv:237.5-237.68 step 2\nSBY 20:01:11 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY 20:01:11 [job] summary:   reached cover statement wormhole_route_dispatch._witness_.check_cover_wormhole_route_dispatch_sv_238_179 at wormhole_route_dispatch.sv:238.5-238.65 step 2\nSBY 20:01:11 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_19h33m01s_t004_d0_004_fe95e9/recheck/with/wormhole_route_dispatch_cover_1ffa08a5/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_19h33m01s_t004_d0_004_fe95e9/recheck/with/wormhole_route_dispatch_cover_1ffa08a5/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_19h33m01s_t004_d0_004_fe95e9/recheck/with/wormhole_route_dispatch_cover_1ffa08a5/job/engine_0/trace2.vcd"
+      ],
+      "reached_covers": [
+       "past_valid",
+       "window_open",
+       "$rose(out_valid)",
+       "past_valid && window_open && out_valid && east_reserved",
+       "past_valid && window_open && out_valid && west_grant"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    anyinit_procdff_748 = 0\n    active_channel = 32'h00000000\n    allocation_mask = 32'h00000001\n    clk = 1\n    computed_route = 3'h3\n    east_reserved = 0\n    in_channel = 32'h0000002f\n    in_data = 32'h00000000\n    in_dst_x = 32'h00000008\n    in_dst_y = 32'h80000000\n    in_head = 1\n    in_ready = 1\n    in_tail = 0\n    in_valid = 1\n    init_index = 32'h00000030\n    out_channel = 32'h00000000\n    out_data = 32'h00000000\n    out_mask = 32'h00000001\n    out_port = 32'h00000000\n    out_ready = 0\n    out_tail = 0\n    out_valid = 0\n    past_valid = 0\n    route_table<00> = 32'h00000000\n    route_table<2f> = 32'h00000003\n    take_input = 1\n    take_output = 0\n    trace_count = 3'h0\n    trace_data = 32'h00000000\n    accept = 1\n    channel_i = 32'h0000002f\n    channel_mem<0> = 32'h00000000\n    channel_mem<1> = 32'h00000000\n    channel_mem<2> = 32'h00000000\n    channel_mem<3> = 32'h00000000\n    channel_mem<4> = 32'h00000000\n    channel_mem<5> = 32'h00000000\n    clk = 1\n    count = 3'h0\n    data_i = 32'h00000000\n    data_mem<0> = 32'h00000000\n    data_mem<1> = 32'h00000000\n    data_mem<2> = 32'h00000000\n    data_mem<3> = 32'h00000000\n    data_mem<4> = 32'h00000000\n    data_mem<5> = 32'h00000000\n    data_o = 32'h00000000\n    init_index = 32'h00000006\n    last = 0\n    mask_i = 32'h00000008\n    phase = 2'h0\n    pop = 0\n    push = 1\n    ready = 1\n    scan = 32'h00000006\n    stamp_mem<0> = 32'h00000000\n    stamp_mem<1> = 32'h00000000\n    stamp_mem<2> = 32'h00000000\n    stamp_mem<3> = 32'h00000000\n    stamp_mem<4> = 32'h00000000\n    stamp_mem<5> = 32'h00000000\n    stamps = 192'h000000000000000000000000000000000000000000000000\n    valid = 0\n    words = 192'h000000000000000000000000000000000000000000000000\n    trace_last = 0\n    trace_phase = 2'h0\n    trace_ready = 1\n    trace_stamps = 192'h000000000000000000000000000000000000000000000000\n    trace_valid = 0\n    trace_words = 192'h000000000000000000000000000000000000000000000000\n    west_grant = 0\n    window_open = 0\n  At cover reached (step 3):\n    anyinit_procdff_748 = 1\n    active_channel = 32'h0000002f\n    allocation_mask = 32'h00000008\n    clk = 1\n    computed_route = 3'h2\n    east_reserved = 0\n    in_channel = 32'h00000000\n    in_data = 32'h00000000\n    in_dst_x = 32'h00000000\n    in_dst_y = 32'h00000000\n    in_head = 0\n    in_ready = 0\n    in_tail = 0\n    in_valid = 0\n    init_index = 32'h00000030\n    out_channel = 32'h0000002f\n    out_data = 32'h00000000\n    out_mask = 32'h00000008\n    out_port = 32'h00000003\n    out_ready = 0\n    out_tail = 0\n    out_valid = 1\n    past_valid = 1\n    route_table<00> = 32'h00000000\n    route_table<2f> = 32'h00000003\n    take_input = 0\n    take_output = 0\n    trace_count = 3'h1\n    trace_data = 32'h0000002f\n    accept = 0\n    channel_i = 32'h00000000\n    channel_mem<0> = 32'h0000002f\n    channel_mem<1> = 32'h00000000\n    channel_mem<2> = 32'h00000000\n    channel_mem<3> = 32'h00000000\n    channel_mem<4> = 32'h00000000\n    channel_mem<5> = 32'h00000000\n    clk = 1\n    count = 3'h1\n    data_i = 32'h00000000\n    data_mem<0> = 32'h00000000\n    data_mem<1> = 32'h00000000\n    data_mem<2> = 32'h00000000\n    data_mem<3> = 32'h00000000\n    data_mem<4> = 32'h00000000\n    data_mem<5> = 32'h00000000\n    data_o = 32'h0000002f\n    init_index = 32'h00000006\n    last = 0\n    mask_i = 32'h00000008\n    phase = 2'h2\n    pop = 0\n    push = 0\n    ready = 1\n    scan = 32'h00000006\n    stamp_mem<0> = 32'h00000008\n    stamp_mem<1> = 32'h00000000\n    stamp_mem<2> = 32'h00000000\n    stamp_mem<3> = 32'h00000000\n    stamp_mem<4> = 32'h00000000\n    stamp_mem<5> = 32'h00000000\n    stamps = 192'h000000000000000000000000000000000000000000000008\n    valid = 1\n    words = 192'h000000000000000000000000000000000000000000000000\n    trace_last = 0\n    trace_phase = 2'h2\n    trace_ready = 1\n    trace_stamps = 192'h000000000000000000000000000000000000000000000008\n    trace_valid = 1\n    trace_words = 192'h000000000000000000000000000000000000000000000000\n    west_grant = 0\n    window_open = 1",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_19h33m01s_t004_d0_004_fe95e9/recheck/with/wormhole_route_dispatch_cover_1ffa08a5/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 4,
+    "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 4,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 733.1756564269999,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_19h33m01s_t004_d0_004_fe95e9/recheck/without/wormhole_route_dispatch_prove_631339ae/job",
+      "log_excerpt": "SBY 20:01:18 [job] engine_0.induction: ##   0:00:06  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 20:01:18 [job] engine_0.induction: ##   0:00:06  Status: failed\nSBY 20:01:18 [job] engine_0.induction: finished (returncode=1)\nSBY 20:01:18 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 20:01:18 [job] engine_0.basecase: ##   0:00:06  Checking assertions in step 9..\nSBY 20:01:20 [job] engine_0.basecase: ##   0:00:08  Checking assumptions in step 10..\nSBY 20:01:22 [job] engine_0.basecase: ##   0:00:10  Checking assertions in step 10..\nSBY 20:01:26 [job] engine_0.basecase: ##   0:00:14  Checking assumptions in step 11..\nSBY 20:01:30 [job] engine_0.basecase: ##   0:00:18  Checking assertions in step 11..\nSBY 20:01:37 [job] engine_0.basecase: ##   0:00:26  Checking assumptions in step 12..\nSBY 20:01:47 [job] engine_0.basecase: ##   0:00:35  Checking assertions in step 12..\nSBY 20:01:58 [job] engine_0.basecase: ##   0:00:46  Checking assumptions in step 13..\nSBY 20:02:07 [job] engine_0.basecase: ##   0:00:55  Checking assertions in step 13..\nSBY 20:02:14 [job] engine_0.basecase: ##   0:01:03  Checking assumptions in step 14..\nSBY 20:02:26 [job] engine_0.basecase: ##   0:01:14  Checking assertions in step 14..\nSBY 20:03:05 [job] engine_0.basecase: ##   0:01:53  Checking assumptions in step 15..\nSBY 20:03:13 [job] engine_0.basecase: ##   0:02:01  Checking assertions in step 15..\nSBY 20:03:52 [job] engine_0.basecase: ##   0:02:41  Checking assumptions in step 16..\nSBY 20:04:47 [job] engine_0.basecase: ##   0:03:36  Checking assertions in step 16..\nSBY 20:05:41 [job] engine_0.basecase: ##   0:04:29  Checking assumptions in step 17..\nSBY 20:06:41 [job] engine_0.basecase: ##   0:05:29  waiting for solver (1 minute)\nSBY 20:06:51 [job] engine_0.basecase: ##   0:05:39  Checking assertions in step 17..\nSBY 20:07:51 [job] engine_0.basecase: ##   0:06:39  waiting for solver (1 minute)\nSBY 20:08:11 [job] engine_0.basecase: ##   0:06:59  Checking assumptions in step 18..\nSBY 20:08:49 [job] engine_0.basecase: ##   0:07:37  Checking assertions in step 18..\nSBY 20:09:49 [job] engine_0.basecase: ##   0:08:37  waiting for solver (1 minute)\nSBY 20:10:15 [job] engine_0.basecase: ##   0:09:03  Checking assumptions in step 19..\nSBY 20:11:15 [job] engine_0.basecase: ##   0:10:03  waiting for solver (1 minute)\nSBY 20:11:57 [job] engine_0.basecase: ##   0:10:45  Checking assertions in step 19..\nSBY 20:12:57 [job] engine_0.basecase: ##   0:11:45  waiting for solver (1 minute)\nSBY 20:13:24 [job] engine_0.basecase: ##   0:12:12  Status: passed\nSBY 20:13:24 [job] engine_0.basecase: finished (returncode=0)\nSBY 20:13:24 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 20:13:24 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:12:13 (733)\nSBY 20:13:24 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:09:39 (579)\nSBY 20:13:24 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 20:13:24 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 20:13:24 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 20:13:24 [job] summary:   failed assertion wormhole_route_dispatch._witness_.check_assert_wormhole_route_dispatch_sv_214_114 at wormhole_route_dispatch.sv:214.13-215.39\nSBY 20:13:24 [job] DONE (UNKNOWN, rc=4)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_19h33m01s_t004_d0_004_fe95e9/recheck/without/wormhole_route_dispatch_prove_631339ae/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "vacuity_check: not_applicable (no antecedent)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       214
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    anyinit_procdff_683 = 0\n    active_channel = 32'h00000021\n    allocation_mask = 32'hbf7fbdfa\n    clk = 1\n    computed_route = 3'h1\n    east_reserved = 0\n    in_channel = 32'h00000000\n    in_data = 32'h00000000\n    in_dst_x = 32'h80000000\n    in_dst_y = 32'h80000000\n    in_head = 0\n    in_ready = 0\n    in_tail = 0\n    in_valid = 0\n    init_index = 32'h00000030\n    out_channel = 32'h00000021\n    out_data = 32'h00000000\n    out_mask = 32'h40810203\n    out_port = 32'h80000001\n    out_ready = 0\n    out_tail = 0\n    out_valid = 1\n    past_valid = 0\n    route_table<00> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    route_table<01> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    route_table<21> = 32'h80000001\n    route_table<31> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    take_input = 0\n    take_output = 0\n    trace_count = 3'h0\n    trace_data = 32'h00000000\n    accept = 0\n    channel_i = 32'h00000000\n    channel_mem<0> = 32'h00000000\n    channel_mem<1> = 32'h00000000\n    channel_mem<2> = 32'h00000000\n    channel_mem<3> = 32'h00000000\n    channel_mem<4> = 32'h00000000\n    channel_mem<5> = 32'h00000000\n    clk = 1\n    count = 3'h0\n    data_i = 32'h00000000\n    data_mem<0> = 32'hb30ab008\n    data_mem<1> = 32'hb30ab00b\n    data_mem<2> = 32'hb30ab00b\n    data_mem<3> = 32'hb30ab00b\n    data_mem<4> = 32'h330ab00b\n    data_mem<5> = 32'hb30ab00b\n    data_o = 32'h00000000\n    init_index = 32'h00000006\n    last = 0\n    mask_i = 32'hbf7fbdfa\n    phase = 2'h2\n    pop = 0\n    push = 0\n    ready = 1\n    scan = 32'h00000006\n    stamp_mem<0> = 32'hb30ab00e\n    stamp_mem<1> = 32'hb30ab00e\n    stamp_mem<2> = 32'hb30ab20e\n    stamp_mem<3> = 32'hb30ab00a\n    stamp_mem<4> = 32'hb30ab00e\n    stamp_mem<5> = 32'hb30ab00e\n    stamps = 192'hb30ab00eb30ab00eb30ab00ab30ab20eb30ab00eb30ab00e\n    valid = 0\n    words = 192'hb30ab00b330ab00bb30ab00bb30ab00bb30ab00bb30ab008\n    trace_last = 0\n    trace_phase = 2'h2\n    trace_ready = 1\n    trace_stamps = 192'hb30ab00eb30ab00eb30ab00ab30ab20eb30ab00eb30ab00e\n    trace_valid = 0\n    trace_words = 192'hb30ab00b330ab00bb30ab00bb30ab00bb30ab00bb30ab008\n    west_grant = 0\n    window_open = 1\n  At failure (step 21):\n    anyinit_procdff_683 = 1\n    active_channel = 32'h00000021\n    allocation_mask = 32'hbf7fbdfa\n    clk = 1\n    computed_route = 3'h2\n    east_reserved = 0\n    in_channel = 32'h00000000\n    in_data = 32'h00000000\n    in_dst_x = 32'h00000000\n    in_dst_y = 32'h00000000\n    in_head = 0\n    in_ready = 0\n    in_tail = 0\n    in_valid = 0\n    init_index = 32'h00000030\n    out_channel = 32'h00000021\n    out_data = 32'h330ab00b\n    out_mask = 32'hbf7fbdfa\n    out_port = 32'h80000001\n    out_ready = 0\n    out_tail = 0\n    out_valid = 1\n    past_valid = 1\n    route_table<00> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    route_table<01> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    route_table<21> = 32'h80000001\n    route_table<31> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    take_input = 0\n    take_output = 0\n    trace_count = 3'h1\n    trace_data = 32'h00000021\n    accept = 0\n    channel_i = 32'h00000000\n    channel_mem<0> = 32'h00000021\n    channel_mem<1> = 32'h00000000\n    channel_mem<2> = 32'h00000000\n    channel_mem<3> = 32'h00000000\n    channel_mem<4> = 32'h00000000\n    channel_mem<5> = 32'h00000000\n    clk = 1\n    count = 3'h1\n    data_i = 32'h00000000\n    data_mem<0> = 32'h330ab00b\n    data_mem<1> = 32'hb30ab00b\n    data_mem<2> = 32'hb30ab00b\n    data_mem<3> = 32'h330ab00b\n    data_mem<4> = 32'hb30ab00b\n    data_mem<5> = 32'hb30ab00b\n    data_o = 32'h00000021\n    init_index = 32'h00000006\n    last = 0\n    mask_i = 32'hbf7fbdfa\n    phase = 2'h2\n    pop = 0\n    push = 0\n    ready = 1\n    scan = 32'h00000006\n    stamp_mem<0> = 32'h8c750df1\n    stamp_mem<1> = 32'hb30ab20e\n    stamp_mem<2> = 32'hb30ab00a\n    stamp_mem<3> = 32'hb30ab00e\n    stamp_mem<4> = 32'hb30ab00e\n    stamp_mem<5> = 32'hb30ab00e\n    stamps = 192'hb30ab00eb30ab00eb30ab00eb30ab00ab30ab20e8c750df1\n    valid = 1\n    words = 192'hb30ab00bb30ab00b330ab00bb30ab00bb30ab00b330ab00b\n    trace_last = 0\n    trace_phase = 2'h2\n    trace_ready = 1\n    trace_stamps = 192'hb30ab00eb30ab00eb30ab00eb30ab00ab30ab20e8c750df1\n    trace_valid = 1\n    trace_words = 192'hb30ab00bb30ab00b330ab00bb30ab00bb30ab00b330ab00b\n    west_grant = 0\n    window_open = 1",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_19h33m01s_t004_d0_004_fe95e9/recheck/without/wormhole_route_dispatch_prove_631339ae/job/logfile.txt"
+     },
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "abc pdr",
+      "duration_s": 121.28955531100019,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_19h33m01s_t004_d0_004_fe95e9/recheck/without/wormhole_route_dispatch_pdr2nd_prove_86c377f8/job",
+      "log_excerpt": "SBY 20:15:18 [job] engine_0: 10 : 0 1259 9 2476 56 29 2 2316 7604 2168 3643 ~2345                      5   341     44.80 sec  T/O =  0  PRV =  1\nSBY 20:15:18 [job] engine_0: 10 : 0 1259 9 2476 56 29 2 2316 7610 2189 3669 ~2345                      5   341     45.00 sec  T/O =  0  PRV =  1\nSBY 20:15:18 [job] engine_0: 10 : 0 1259 9 2476 56 29 2 2316 7615 2204 3700 ~2345                      6   341     45.19 sec  T/O =  0  PRV =  1\nSBY 20:15:18 [job] engine_0: 10 : 0 1259 9 2476 56 29 2 2316 7620 2221 3730 ~2345                      5   341     45.37 sec  T/O =  0  PRV =  1\nSBY 20:15:18 [job] engine_0: 10 : 0 1259 9 2476 56 29 2 2316 7625 2240 3757 ~2345                      5   341     45.52 sec  T/O =  0  PRV =  1\nSBY 20:15:19 [job] engine_0: 10 : 0 1259 9 2476 56 29 2 2316 7631 2262 3782 ~2345                      5   341     45.68 sec  T/O =  0  PRV =  1\nSBY 20:15:19 [job] engine_0: 10 : 0 1259 9 2476 56 29 2 2316 7634 2281 3814 ~2345                      5   341     45.89 sec  T/O =  0  PRV =  1\nSBY 20:15:19 [job] engine_0: 10 : 0 1259 9 2476 56 29 2 2316 7640 2297 3843 ~2345                      6   342     46.14 sec  T/O =  0  PRV =  1\nSBY 20:15:19 [job] engine_0: 10 : 0 1259 9 2476 56 29 2 2316 7647 2313 3867 ~2345                      5   344     46.37 sec  T/O =  0  PRV =  1\nSBY 20:15:20 [job] engine_0: 10 : 0 1259 9 2476 56 29 2 2316 7652 2333 3896 ~2345                      6   344     46.61 sec  T/O =  0  PRV =  1\nSBY 20:15:20 [job] engine_0: 10 : 0 1259 9 2476 56 29 2 2316 7658 2353 3922 ~2345                      5   344     46.86 sec  T/O =  0  PRV =  1\nSBY 20:15:20 [job] engine_0: 10 : 0 1259 9 2476 56 29 2 2316 7663 2374 3949 ~2345                      5   344     47.13 sec  T/O =  0  PRV =  1\nSBY 20:15:20 [job] engine_0: 10 : 0 1259 9 2476 56 29 2 2316 7667 2397 3977 ~2345                      5   344     47.41 sec  T/O =  0  PRV =  1\nSBY 20:15:21 [job] engine_0: 10 : 0 1259 9 2476 56 29 2 2316 7667 2422 4015 ~2345                      2   344     47.74 sec  T/O =  0  PRV =  1\nSBY 20:15:21 [job] engine_0: 10 : 0 1259 9 2476 56 29 2 2316 7674 2439 4040 ~2345                      5   344     48.01 sec  T/O =  0  PRV =  1\nSBY 20:15:21 [job] engine_0: 10 : 0 1259 9 2476 56 29 2 2316 7679 2457 4067 ~2345                      5   344     48.29 sec  T/O =  0  PRV =  1\nSBY 20:15:22 [job] engine_0: 10 : 0 1259 9 2476 56 29 2 2316 7683 2473 4101 ~2345                      5   344     48.56 sec  T/O =  0  PRV =  1\nSBY 20:15:22 [job] engine_0: 10 : 0 1259 9 2476 56 29 2 2316 7687 2494 4130 ~2345                      5   344     48.79 sec  T/O =  0  PRV =  1\nSBY 20:15:22 [job] engine_0: 10 : 0 1259 9 2476 56 29 2 2316 7692 2513 4158 ~2345                      5   344     49.01 sec  T/O =  0  PRV =  1\nSBY 20:15:22 [job] engine_0: 10 : 0 1259 9 2476 56 29 2 2316 7694 2535 4191 ~2345                      5   344     49.24 sec  T/O =  0  PRV =  1\nSBY 20:15:22 [job] engine_0: 10 : 0 1259 9 2476 56 29 2 2316 7694 2555 4231 ~2345                      2   344     49.50 sec  T/O =  0  PRV =  1\nSBY 20:15:23 [job] engine_0: 10 : 0 1259 9 2476 56 29 2 2316 7699 2570 4261 ~2345                      5   344     49.71 sec  T/O =  0  PRV =  1\nSBY 20:15:23 [job] engine_0: 10 : 0 1259 9 2476 56 29 2 2316 7703 2591 4292 ~2345                      5   347     49.96 sec  T/O =  0  PRV =  1\nSBY 20:15:23 [job] engine_0: 10 : 0 1259 9 2476 56 29 2 2316 7710 2606 4315 ~2345                      5   347     50.15 sec  T/O =  0  PRV =  1\nSBY 20:15:23 [job] engine_0: 10 : 0 1259 9 2476 56 29 2 2316 7714 2624 4346 ~2345                      5   347     50.40 sec  T/O =  0  PRV =  1\nSBY 20:15:24 [job] engine_0: 10 : 0 1259 9 2476 56 29 2 2316 7720 2642 4373 ~2345                      5   347     50.64 sec  T/O =  0  PRV =  1\nSBY 20:15:24 [job] engine_0: 10 : 0 1259 9 2476 56 29 2 2316 7726 2661 4398 ~2345                      5   347     50.86 sec  T/O =  0  PRV =  1\nSBY 20:15:24 [job] engine_0: 10 : 0 1259 9 2476 56 29 2 2316 7729 2687 4428 ~2345                      5   347     51.11 sec  T/O =  0  PRV =  1\nSBY 20:15:24 [job] engine_0: 10 : 0 1259 9 2476 56 29 2 2316 7731 2711 4460 ~2345                      5   347     51.37 sec  T/O =  0  PRV =  1\nSBY 20:15:25 [job] engine_0: 10 : 0 1259 9 2476 56 29 2 2316 7738 2731 4484 ~2345                      5   347     51.59 sec  T/O =  0  PRV =  1\nSBY 20:15:25 [job] engine_0: 10 : 0 1259 9 2476 56 29 2 2316 7740 2749 4519 ~2345                      5   347     51.81 sec  T/O =  0  PRV =  1\nSBY 20:15:25 [job] engine_0: 10 : 0 1259 9 2476 56 29 2 2316 7743 2772 4550 ~2345                      5   347     52.07 sec  T/O =  0  PRV =  1\nSBY 20:15:25 [job] engine_0: 10 : 0 1259 9 2476 56 29 2 2316 7746 2796 4581 ~2345                      5   347     52.33 sec  T/O =  0  PRV =  1\nSBY 20:15:25 [job] Reached TIMEOUT (120 seconds). Terminating all subprocesses.\nSBY 20:15:25 [job] engine_0: terminating process\nSBY 20:15:25 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:02:01 (121)\nSBY 20:15:25 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 20:15:25 [job] summary: engine_0 (abc pdr) did not return a status\nSBY 20:15:25 [job] summary: engine_0 did not produce any traces\nSBY 20:15:25 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "pdr_second_opinion: inconclusive (rc=8) - NOT_INDUCTIVE retained; safe error direction is yield, not contamination"
+      ],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_19h33m01s_t004_d0_004_fe95e9/recheck/without/wormhole_route_dispatch_pdr2nd_prove_86c377f8/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "first_result": {
+   "verdict": "NOT_PROVEN",
+   "reason": "with-invariants grade is TIMEOUT, not PROVEN",
+   "grade_wall_s": 301.82,
+   "result": {
+    "verdict": "NecessityVerdict.NOT_PROVEN",
+    "reason": "with-invariants grade is TIMEOUT, not PROVEN",
+    "with_invariants": {
+     "tier": 1,
+     "reason": "prove run hit sby timeout (300s)",
+     "runs": [
+      {
+       "mode": "prove",
+       "rc": 8,
+       "depth": 20,
+       "engine": "smtbmc yices",
+       "duration_s": 301.8151215409998,
+       "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_19h33m01s_t004_d0_004_fe95e9/with/wormhole_route_dispatch_prove_ed9c0090/job",
+       "log_excerpt": "SBY 19:41:47 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 3..\nSBY 19:41:47 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 4..\nSBY 19:41:47 [job] engine_0.induction: ##   0:00:00  Trying induction in step 18..\nSBY 19:41:47 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 4..\nSBY 19:41:47 [job] engine_0.induction: ##   0:00:00  Temporal induction successful.\nSBY 19:41:47 [job] engine_0.induction: ##   0:00:00  Status: passed\nSBY 19:41:47 [job] engine_0.induction: finished (returncode=0)\nSBY 19:41:47 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY 19:41:47 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 5..\nSBY 19:41:47 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 5..\nSBY 19:41:48 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 6..\nSBY 19:41:48 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 6..\nSBY 19:41:49 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 7..\nSBY 19:41:50 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 7..\nSBY 19:41:53 [job] engine_0.basecase: ##   0:00:06  Checking assumptions in step 8..\nSBY 19:41:57 [job] engine_0.basecase: ##   0:00:10  Checking assertions in step 8..\nSBY 19:41:59 [job] engine_0.basecase: ##   0:00:12  Checking assumptions in step 9..\nSBY 19:42:01 [job] engine_0.basecase: ##   0:00:14  Checking assertions in step 9..\nSBY 19:42:05 [job] engine_0.basecase: ##   0:00:18  Checking assumptions in step 10..\nSBY 19:42:08 [job] engine_0.basecase: ##   0:00:21  Checking assertions in step 10..\nSBY 19:42:13 [job] engine_0.basecase: ##   0:00:26  Checking assumptions in step 11..\nSBY 19:42:17 [job] engine_0.basecase: ##   0:00:30  Checking assertions in step 11..\nSBY 19:42:25 [job] engine_0.basecase: ##   0:00:38  Checking assumptions in step 12..\nSBY 19:42:28 [job] engine_0.basecase: ##   0:00:41  Checking assertions in step 12..\nSBY 19:42:48 [job] engine_0.basecase: ##   0:01:01  Checking assumptions in step 13..\nSBY 19:42:52 [job] engine_0.basecase: ##   0:01:05  Checking assertions in step 13..\nSBY 19:43:11 [job] engine_0.basecase: ##   0:01:24  Checking assumptions in step 14..\nSBY 19:43:46 [job] engine_0.basecase: ##   0:01:59  Checking assertions in step 14..\nSBY 19:44:11 [job] engine_0.basecase: ##   0:02:24  Checking assumptions in step 15..\nSBY 19:44:43 [job] engine_0.basecase: ##   0:02:56  Checking assertions in step 15..\nSBY 19:45:15 [job] engine_0.basecase: ##   0:03:28  Checking assumptions in step 16..\nSBY 19:46:15 [job] engine_0.basecase: ##   0:04:28  waiting for solver (1 minute)\nSBY 19:46:47 [job] engine_0.basecase: ##   0:05:00  Checking assertions in step 16..\nSBY 19:46:48 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY 19:46:48 [job] engine_0.basecase: terminating process\nSBY 19:46:48 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY 19:46:48 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 19:46:48 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 19:46:48 [job] summary: engine_0 did not produce any traces\nSBY 19:46:48 [job] DONE (TIMEOUT, rc=8)",
+       "trace_paths": [],
+       "reached_covers": [],
+       "unreached_covers": [],
+       "timeout_source": "sby",
+       "notes": [],
+       "failed_assert_lines": [],
+       "trace_text": null,
+       "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_19h33m01s_t004_d0_004_fe95e9/with/wormhole_route_dispatch_prove_ed9c0090/job/logfile.txt"
+      }
+     ]
+    },
+    "without_invariants": null
+   }
+  },
+  "rechecked": true,
+  "recheck_timeout_s": 900,
+  "recheck_wall_s": 1717.39,
+  "new_shapes": [
+   "( id <= N ) || ( ( id [ N * id + : id ] ^ id [ N * id + : id ] ) == id )"
+  ],
+  "grew_by": 2.237,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2027-01-02_run1_d1_004",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 6064,
+   "output": 320
+  },
+  "stop": "ok",
+  "parent_key": "2027-01-02_run1_d0_004",
+  "parent_label": "weak",
+  "reason": "The trace serializer is a realistic queued output block that preserves accepted flits and uses helper facts relating stored payloads to their route stamps.",
+  "concern": "Simultaneous insertion and removal use the correct queue position, full storage backpressures input, and new packets wait until old route stamps have drained.",
+  "stored_data_facts": true,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "Wormhole route computation unit: Computes the output port for a head flit from destination coordinates, storing the chosen port per input channel."
+ ],
+ "parents": [
+  {
+   "id": "2027-01-02_run1_d0_004",
+   "invariants": [
+    "active_channel < CHANNELS",
+    "route_code == route_table[active_channel]",
+    "request_mask == (ONE << route_code)",
+    "allocation_mask == request_mask",
+    "route_code <= PORT_SOUTH",
+    "out_mask <= (ONE << PORT_SOUTH)"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2027-01-02_run1_d0_004",
+  "verilog": "module wormhole_route_dispatch #(\n    parameter integer CHANNELS = 48,\n    parameter integer WORD_W = 32,\n    parameter [WORD_W-1:0] LOCAL_X = 32'd8,\n    parameter [WORD_W-1:0] LOCAL_Y = 32'd8\n) (\n    input  wire                  clk,\n    input  wire                  in_valid,\n    output wire                  in_ready,\n    input  wire                  in_head,\n    input  wire                  in_tail,\n    input  wire [WORD_W-1:0]     in_channel,\n    input  wire [WORD_W-1:0]     in_dst_x,\n    input  wire [WORD_W-1:0]     in_dst_y,\n    input  wire [WORD_W-1:0]     in_data,\n    output reg                   out_valid,\n    input  wire                  out_ready,\n    output reg                   out_tail,\n    output reg  [WORD_W-1:0]     out_data,\n    output wire [WORD_W-1:0]     out_channel,\n    output wire [WORD_W-1:0]     out_port,\n    output reg  [WORD_W-1:0]     out_mask,\n    output wire                  east_reserved,\n    output wire                  west_grant\n);\n    localparam [WORD_W-1:0] PORT_LOCAL = 32'd0;\n    localparam [WORD_W-1:0] PORT_EAST  = 32'd1;\n    localparam [WORD_W-1:0] PORT_WEST  = 32'd2;\n    localparam [WORD_W-1:0] PORT_NORTH = 32'd3;\n    localparam [WORD_W-1:0] PORT_SOUTH = 32'd4;\n    localparam [WORD_W-1:0] ONE = {{(WORD_W-1){1'b0}}, 1'b1};\n\n    // A retained route word for each input channel.\n    reg [WORD_W-1:0] route_table [0:CHANNELS-1];\n    reg [WORD_W-1:0] active_channel;\n\n    // Route computation, switch request, and held packet allocation.\n    reg [WORD_W-1:0] route_code;\n    reg [WORD_W-1:0] request_mask;\n    reg [WORD_W-1:0] allocation_mask;\n\n    // Q: accepted head. R: delivered tail. A missing tail leaves it armed.\n    reg window_open;\n    reg past_valid;\n\n    wire [WORD_W-1:0] computed_route =\n        (in_dst_x > LOCAL_X) ? PORT_EAST  :\n        (in_dst_x < LOCAL_X) ? PORT_WEST  :\n        (in_dst_y > LOCAL_Y) ? PORT_NORTH :\n        (in_dst_y < LOCAL_Y) ? PORT_SOUTH : PORT_LOCAL;\n\n    // This serialized allocator permits one open wormhole packet.\n    // Other channels and premature heads receive back-pressure.\n    assign in_ready = !out_valid && (in_channel < CHANNELS) &&\n        ((!window_open && in_head) ||\n         (window_open && !in_head && (in_channel == active_channel)));\n\n    wire take_input  = in_valid && in_ready;\n    wire take_output = out_valid && out_ready;\n\n    assign out_channel = active_channel;\n    assign out_port = route_table[active_channel];\n    assign east_reserved = window_open && (out_port == PORT_EAST);\n    assign west_grant = out_valid && out_mask[PORT_WEST];\n\n    integer init_index;\n    initial begin\n        active_channel = 32'd0;\n        route_code = PORT_LOCAL;\n        request_mask = ONE << PORT_LOCAL;\n        allocation_mask = ONE << PORT_LOCAL;\n        out_mask = ONE << PORT_LOCAL;\n        out_data = 32'd0;\n        out_tail = 1'b0;\n        out_valid = 1'b0;\n        window_open = 1'b0;\n        past_valid = 1'b0;\n        for (init_index = 32'd0; init_index < CHANNELS;\n             init_index = init_index + 32'd1)\n            route_table[init_index] = PORT_LOCAL;\n    end\n\n    always @(posedge clk) begin\n        // No transaction means every design register holds its value.\n        if (take_input || take_output)\n            past_valid <= 1'b1;\n\n        if (take_output) begin\n            out_valid <= 1'b0;\n            if (out_tail)\n                window_open <= 1'b0;\n        end\n\n        if (take_input) begin\n            // Every accepted flit becomes valid without further input.\n            out_valid <= 1'b1;\n            out_data <= in_data;\n            out_tail <= in_tail;\n\n            if (in_head) begin\n                window_open <= 1'b1;\n                active_channel <= in_channel;\n                route_table[in_channel] <= computed_route;\n                route_code <= computed_route;\n                request_mask <= ONE << computed_route;\n                allocation_mask <= ONE << computed_route;\n                out_mask <= ONE << computed_route;\n            end else begin\n                // Body and tail flits reuse the packet's held allocation.\n                out_mask <= allocation_mask;\n            end\n        end\n    end\n\n    // An east reservation and a west dispatch must never coincide\n    // when a new output flit appears during the packet window.\n    always @(posedge clk)\n        if (past_valid && window_open && $rose(out_valid))\n            assert (!(east_reserved && west_grant));\nendmodule\n"
+ },
+ "closest_logic": [
+  {
+   "id": "2027-01-02_run1_d0_004",
+   "verilog": "module wormhole_route_dispatch #(\n    parameter integer CHANNELS = 48,\n    parameter integer WORD_W = 32,\n    parameter [WORD_W-1:0] LOCAL_X = 32'd8,\n    parameter [WORD_W-1:0] LOCAL_Y = 32'd8\n) (\n    input  wire                  clk,\n    input  wire                  in_valid,\n    output wire                  in_ready,\n    input  wire                  in_head,\n    input  wire                  in_tail,\n    input  wire [WORD_W-1:0]     in_channel,\n    input  wire [WORD_W-1:0]     in_dst_x,\n    input  wire [WORD_W-1:0]     in_dst_y,\n    input  wire [WORD_W-1:0]     in_data,\n    output reg                   out_valid,\n    input  wire                  out_ready,\n    output reg                   out_tail,\n    output reg  [WORD_W-1:0]     out_data,\n    output wire [WORD_W-1:0]     out_channel,\n    output wire [WORD_W-1:0]     out_port,\n    output reg  [WORD_W-1:0]     out_mask,\n    output wire                  east_reserved,\n    output wire                  west_grant\n);\n    localparam [WORD_W-1:0] PORT_LOCAL = 32'd0;\n    localparam [WORD_W-1:0] PORT_EAST  = 32'd1;\n    localparam [WORD_W-1:0] PORT_WEST  = 32'd2;\n    localparam [WORD_W-1:0] PORT_NORTH = 32'd3;\n    localparam [WORD_W-1:0] PORT_SOUTH = 32'd4;\n    localparam [WORD_W-1:0] ONE = {{(WORD_W-1){1'b0}}, 1'b1};\n\n    // A retained route word for each input channel.\n    reg [WORD_W-1:0] route_table [0:CHANNELS-1];\n    reg [WORD_W-1:0] active_channel;\n\n    // Route computation, switch request, and held packet allocation.\n    reg [WORD_W-1:0] route_code;\n    reg [WORD_W-1:0] request_mask;\n    reg [WORD_W-1:0] allocation_mask;\n\n    // Q: accepted head. R: delivered tail. A missing tail leaves it armed.\n    reg window_open;\n    reg past_valid;\n\n    wire [WORD_W-1:0] computed_route =\n        (in_dst_x > LOCAL_X) ? PORT_EAST  :\n        (in_dst_x < LOCAL_X) ? PORT_WEST  :\n        (in_dst_y > LOCAL_Y) ? PORT_NORTH :\n        (in_dst_y < LOCAL_Y) ? PORT_SOUTH : PORT_LOCAL;\n\n    // This serialized allocator permits one open wormhole packet.\n    // Other channels and premature heads receive back-pressure.\n    assign in_ready = !out_valid && (in_channel < CHANNELS) &&\n        ((!window_open && in_head) ||\n         (window_open && !in_head && (in_channel == active_channel)));\n\n    wire take_input  = in_valid && in_ready;\n    wire take_output = out_valid && out_ready;\n\n    assign out_channel = active_channel;\n    assign out_port = route_table[active_channel];\n    assign east_reserved = window_open && (out_port == PORT_EAST);\n    assign west_grant = out_valid && out_mask[PORT_WEST];\n\n    integer init_index;\n    initial begin\n        active_channel = 32'd0;\n        route_code = PORT_LOCAL;\n        request_mask = ONE << PORT_LOCAL;\n        allocation_mask = ONE << PORT_LOCAL;\n        out_mask = ONE << PORT_LOCAL;\n        out_data = 32'd0;\n        out_tail = 1'b0;\n        out_valid = 1'b0;\n        window_open = 1'b0;\n        past_valid = 1'b0;\n        for (init_index = 32'd0; init_index < CHANNELS;\n             init_index = init_index + 32'd1)\n            route_table[init_index] = PORT_LOCAL;\n    end\n\n    always @(posedge clk) begin\n        // No transaction means every design register holds its value.\n        if (take_input || take_output)\n            past_valid <= 1'b1;\n\n        if (take_output) begin\n            out_valid <= 1'b0;\n            if (out_tail)\n                window_open <= 1'b0;\n        end\n\n        if (take_input) begin\n            // Every accepted flit becomes valid without further input.\n            out_valid <= 1'b1;\n            out_data <= in_data;\n            out_tail <= in_tail;\n\n            if (in_head) begin\n                window_open <= 1'b1;\n                active_channel <= in_channel;\n                route_table[in_channel] <= computed_route;\n                route_code <= computed_route;\n                request_mask <= ONE << computed_route;\n                allocation_mask <= ONE << computed_route;\n                out_mask <= ONE << computed_route;\n            end else begin\n                // Body and tail flits reuse the packet's held allocation.\n                out_mask <= allocation_mask;\n            end\n        end\n    end\n\n    // An east reservation and a west dispatch must never coincide\n    // when a new output flit appears during the packet window.\n    always @(posedge clk)\n        if (past_valid && window_open && $rose(out_valid))\n            assert (!(east_reserved && west_grant));\nendmodule\n",
+   "top_module": "wormhole_route_dispatch"
+  }
+ ]
+}

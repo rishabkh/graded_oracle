@@ -1,0 +1,415 @@
+{
+ "row": {
+  "id": "2027-01-02_run1_d1_002",
+  "generation": 1,
+  "parent": "2027-01-02_run1_d0_000",
+  "parent2": null,
+  "source_extension_id": "2027-01-01_19h33m01s_t001",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "added": "A separate five-entry snapshot queue adds WORD_BITS-wide words and inverses arrays, read and write pointers, and an occupancy count. It prepares both drive polarities when accepting i_status.",
+  "content_hash": "bb32df0fed6df3d1a48db6e88cfbd4bcc2941260be9a12d361dd018a9a7d5114",
+  "top_module": "status_snapshot_serializer",
+  "clock": "clk",
+  "antecedents": [
+   "pv",
+   "window",
+   "$stable(frame_number)"
+  ],
+  "sanity_covers": [
+   "window && remaining == WORD_COUNT",
+   "window && remaining == (WORD_COUNT >> COUNT_ONE)",
+   "!window && frame_number == 64'd1",
+   "window && frame_number == 64'd2"
+  ],
+  "verilog": "module snapshot_frame_queue #(\n    parameter integer WORD_BITS = 64, DEPTH = 5\n) (\n    input wire clk, push, pop,\n    input wire [WORD_BITS-1:0] data,\n    output wire ready,\n    output wire [WORD_BITS-1:0] head_word, head_inverse,\n    output reg [$clog2(DEPTH)-1:0] read_ptr, write_ptr,\n    output reg [$clog2(DEPTH+1)-1:0] count,\n    output reg [DEPTH*WORD_BITS-1:0] words_flat, inverses_flat\n);\n    localparam integer PTR_BITS = $clog2(DEPTH);\n    reg [WORD_BITS-1:0] words [0:DEPTH-1];\n    reg [WORD_BITS-1:0] inverses [0:DEPTH-1];\n    integer j, k;\n    assign ready = (count < DEPTH);\n    assign head_word = words[read_ptr];\n    assign head_inverse = inverses[read_ptr];\n    always @(*) begin\n        for (k = 0; k < DEPTH; k = k + 1) begin\n            words_flat[k*WORD_BITS +: WORD_BITS] = words[k];\n            inverses_flat[k*WORD_BITS +: WORD_BITS] = inverses[k];\n        end\n    end\n    initial begin\n        read_ptr = {PTR_BITS{1'b0}};\n        write_ptr = {PTR_BITS{1'b0}};\n        count = {$clog2(DEPTH+1){1'b0}};\n        for (j = 0; j < DEPTH; j = j + 1) begin\n            words[j] = {WORD_BITS{1'b0}};\n            inverses[j] = {WORD_BITS{1'b1}};\n        end\n    end\n    always @(posedge clk) begin\n        if (push) begin\n            words[write_ptr] <= data;\n            inverses[write_ptr] <= ~data;\n            write_ptr <= (write_ptr == DEPTH-1) ? {PTR_BITS{1'b0}} : write_ptr + 1'b1;\n        end\n        if (pop)\n            read_ptr <= (read_ptr == DEPTH-1) ? {PTR_BITS{1'b0}} : read_ptr + 1'b1;\n        case ({push, pop})\n            2'b10: count <= count + 1'b1;\n            2'b01: count <= count - 1'b1;\n        endcase\n    end\nendmodule\nmodule status_snapshot_serializer #(\n    parameter integer WORD_BITS = 64,\n    parameter integer COUNT_BITS = 64,\n    parameter integer QUEUE_DEPTH = 5\n) (\n    input  wire                  clk,\n    input  wire                  i_ce,\n    input  wire [WORD_BITS-1:0]  i_status,\n    output wire                  o_busy,\n    output wire                  o_capture,\n    output wire                  o_bit_strobe,\n    output wire                  o_mark,\n    output wire                  o_space,\n    output reg  [COUNT_BITS-1:0] frame_number,\n    output wire [QUEUE_DEPTH*WORD_BITS-1:0] q_words, q_inverses,\n    output wire [$clog2(QUEUE_DEPTH)-1:0] q_read, q_write,\n    output wire [$clog2(QUEUE_DEPTH+1)-1:0] q_count\n);\n    localparam [COUNT_BITS-1:0] WORD_COUNT = WORD_BITS;\n    localparam [COUNT_BITS-1:0] COUNT_ONE =\n        {{(COUNT_BITS-1){1'b0}}, 1'b1};\n    localparam [WORD_BITS-1:0] ALL_BITS = {WORD_BITS{1'b1}};\n\n    reg [WORD_BITS-1:0] shift_word;\n    reg [WORD_BITS-1:0] shift_inverse;\n    reg [WORD_BITS-1:0] live_mask;\n    reg [COUNT_BITS-1:0] sent_count;\n    reg [COUNT_BITS-1:0] remaining;\n    reg window;\n    reg pv;\n    wire [WORD_BITS-1:0] q_word, q_inverse;\n    wire q_ready, q_retire;\n    assign q_retire = i_ce && window && (remaining == {COUNT_BITS{1'b0}})\n                      && (q_count != 0);\n    snapshot_frame_queue #(.WORD_BITS(WORD_BITS), .DEPTH(QUEUE_DEPTH)) sample_queue (\n        .clk(clk), .push(o_capture), .pop(q_retire), .data(i_status),\n        .ready(q_ready), .head_word(q_word), .head_inverse(q_inverse),\n        .read_ptr(q_read), .write_ptr(q_write), .count(q_count),\n        .words_flat(q_words), .inverses_flat(q_inverses)\n    );\n\n    wire active;\n    assign active = window && (remaining != {COUNT_BITS{1'b0}});\n\n    // Accepted status samples wait in the dual-rail frame queue.\n    // o_capture identifies acceptance; frame_number counts these captures.\n    // Each frame retains its queue head through the trailing cycle.\n    assign o_capture = i_ce && q_ready;\n    assign o_busy = !o_capture;\n    assign o_bit_strobe = i_ce && active;\n    assign o_mark = active && shift_word[0];\n    assign o_space = active && shift_inverse[0];\n\n    initial begin\n        shift_word = {WORD_BITS{1'b0}};\n        shift_inverse = {WORD_BITS{1'b0}};\n        live_mask = {WORD_BITS{1'b0}};\n        sent_count = WORD_COUNT;\n        remaining = {COUNT_BITS{1'b0}};\n        frame_number = {COUNT_BITS{1'b0}};\n        window = 1'b0;\n        pv = 1'b0;\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            if (o_capture) frame_number <= frame_number + COUNT_ONE;\n            pv <= 1'b1;\n            if (!window && (q_count != 0)) begin\n                // Q: start the oldest snapshot without releasing its slot.\n                shift_word <= q_word;\n                shift_inverse <= q_inverse;\n                live_mask <= ALL_BITS;\n                sent_count <= {COUNT_BITS{1'b0}};\n                remaining <= WORD_COUNT;\n                window <= 1'b1;\n            end else if (remaining != {COUNT_BITS{1'b0}}) begin\n                // The low bit is transmitted on this edge. All three\n                // chains retain their partly shifted contents.\n                shift_word <= shift_word >> COUNT_ONE;\n                shift_inverse <= shift_inverse >> COUNT_ONE;\n                live_mask <= live_mask >> COUNT_ONE;\n                sent_count <= sent_count + COUNT_ONE;\n                remaining <= remaining - COUNT_ONE;\n            end else begin\n                // R: close after the final bit, retaining a trailing cycle\n                // inside the window so the last shift is also checked.\n                window <= 1'b0;\n            end\n        end\n    end\n\n    // Within an established frame, the forbidden simultaneous-drive\n    // condition must remain unchanged and inactive.\n    always @(posedge clk) begin\n        if (pv && window && $stable(frame_number))\n            assert ($stable(o_mark && o_space) && !(o_mark && o_space));\n    end\nendmodule\n",
+  "property": [
+   "$stable(o_mark && o_space) && !(o_mark && o_space)"
+  ],
+  "invariants": [
+   "(shift_word ^ shift_inverse ^ live_mask) == ((q_word ^ q_inverse ^ ALL_BITS) >> sent_count)",
+   "(q_words[0*WORD_BITS +: WORD_BITS] ^ q_inverses[0*WORD_BITS +: WORD_BITS]) == ALL_BITS",
+   "(q_words[1*WORD_BITS +: WORD_BITS] ^ q_inverses[1*WORD_BITS +: WORD_BITS]) == ALL_BITS",
+   "(q_words[2*WORD_BITS +: WORD_BITS] ^ q_inverses[2*WORD_BITS +: WORD_BITS]) == ALL_BITS",
+   "(q_words[3*WORD_BITS +: WORD_BITS] ^ q_inverses[3*WORD_BITS +: WORD_BITS]) == ALL_BITS",
+   "(q_words[4*WORD_BITS +: WORD_BITS] ^ q_inverses[4*WORD_BITS +: WORD_BITS]) == ALL_BITS",
+   "live_mask == (ALL_BITS >> sent_count)",
+   "(sent_count + remaining) == WORD_COUNT",
+   "(sent_count <= WORD_COUNT) && (remaining <= WORD_COUNT)",
+   "q_count <= QUEUE_DEPTH",
+   "(q_read < QUEUE_DEPTH) && (q_write < QUEUE_DEPTH)"
+  ],
+  "metrics": {
+   "state_bits": 1356,
+   "coi_ratio": 0.164,
+   "pdr_wall_s": 121.15366094699993,
+   "engine_alone": "timed_out",
+   "without_main_s": 55.122356040999875,
+   "clause_count": 11,
+   "invariant_templates": [
+    "( id ^ id ^ id ) == ( ( id ^ id ^ id ) >> id )",
+    "( id [ N * id + : id ] ^ id [ N * id + : id ] ) == id",
+    "( id [ N * id + : id ] ^ id [ N * id + : id ] ) == id",
+    "( id [ N * id + : id ] ^ id [ N * id + : id ] ) == id",
+    "( id [ N * id + : id ] ^ id [ N * id + : id ] ) == id",
+    "( id [ N * id + : id ] ^ id [ N * id + : id ] ) == id",
+    "id == ( id >> id )",
+    "( id + id ) == id",
+    "( id <= id ) && ( id <= id )",
+    "id <= id",
+    "( id < id ) && ( id < id )"
+   ]
+  },
+  "invariants_compact": [
+   "(shift_word ^ shift_inverse ^ live_mask) == ((q_word ^ q_inverse ^ ALL_BITS) >> sent_count)",
+   "forall k in 0..4: (q_words[k*WORD_BITS +: WORD_BITS] ^ q_inverses[k*WORD_BITS +: WORD_BITS]) == ALL_BITS",
+   "live_mask == (ALL_BITS >> sent_count)",
+   "(sent_count + remaining) == WORD_COUNT",
+   "(sent_count <= WORD_COUNT) && (remaining <= WORD_COUNT)",
+   "q_count <= QUEUE_DEPTH",
+   "(q_read < QUEUE_DEPTH) && (q_write < QUEUE_DEPTH)"
+  ]
+ },
+ "record": {
+  "extension_id": "2027-01-01_19h33m01s_t001",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "k": 1,
+  "parent_id": "2027-01-02_run1_d0_000",
+  "parent2_id": null,
+  "batch_task": 1,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "95e8cc271ac2",
+  "usage": {
+   "input": 6421,
+   "output": 12519
+  },
+  "new_state": "A separate five-entry snapshot queue adds WORD_BITS-wide words and inverses arrays, read and write pointers, and an occupancy count. It prepares both drive polarities when accepting i_status. Its head writes shift_word and shift_inverse when a frame starts, and remains allocated until that frame's trailing cycle retires. Queue readiness gates o_capture; frame_number continues to count accepted snapshots, now at queue acceptance. Packed data outputs, pointer outputs, and q_count expose all queue state.",
+  "coupling": "The serializer's shifted dual-rail residual must equal the corresponding residual of the retained queue head, shifted by sent_count.",
+  "induction_gap": "Use pv=1, window=0, sent_count=WORD_COUNT, remaining=0, shift_word=0, shift_inverse=0, live_mask=0, q_count=5, and q_read=q_write=0. Let queue slot zero contain ALL_BITS in both polarities; other slots can contain valid complementary pairs. Every parent invariant holds. With i_ce=0 this state persists indefinitely and the assertion guard remains false. One enabled edge loads both all-one words and opens the window. Because the queue was full, o_capture is false and frame_number does not change. At the immediately following assertion sampling edge, window is set, frame_number is stable, and both drive outputs are high, so the existing assertion fails.",
+  "why_parent_insufficient": "All four parent clauses constrain only the serializer registers. They allow a full queue whose head contains identical, rather than complementary, drive words. None checks the prepared queue encoding or connects it to the serializer's next load.",
+  "patch": "+ module snapshot_frame_queue #(\n+     parameter integer WORD_BITS = 64, DEPTH = 5\n+ ) (\n+     input wire clk, push, pop,\n+     input wire [WORD_BITS-1:0] data,\n+     output wire ready,\n+     output wire [WORD_BITS-1:0] head_word, head_inverse,\n+     output reg [$clog2(DEPTH)-1:0] read_ptr, write_ptr,\n+     output reg [$clog2(DEPTH+1)-1:0] count,\n+     output reg [DEPTH*WORD_BITS-1:0] words_flat, inverses_flat\n+ );\n+     localparam integer PTR_BITS = $clog2(DEPTH);\n+     reg [WORD_BITS-1:0] words [0:DEPTH-1];\n+     reg [WORD_BITS-1:0] inverses [0:DEPTH-1];\n+     integer j, k;\n+     assign ready = (count < DEPTH);\n+     assign head_word = words[read_ptr];\n+     assign head_inverse = inverses[read_ptr];\n+     always @(*) begin\n+         for (k = 0; k < DEPTH; k = k + 1) begin\n+             words_flat[k*WORD_BITS +: WORD_BITS] = words[k];\n+             inverses_flat[k*WORD_BITS +: WORD_BITS] = inverses[k];\n+         end\n+     end\n+     initial begin\n+         read_ptr = {PTR_BITS{1'b0}};\n+         write_ptr = {PTR_BITS{1'b0}};\n+         count = {$clog2(DEPTH+1){1'b0}};\n+         for (j = 0; j < DEPTH; j = j + 1) begin\n+             words[j] = {WORD_BITS{1'b0}};\n+             inverses[j] = {WORD_BITS{1'b1}};\n+         end\n+     end\n+     always @(posedge clk) begin\n+         if (push) begin\n+             words[write_ptr] <= data;\n+             inverses[write_ptr] <= ~data;\n+             write_ptr <= (write_ptr == DEPTH-1) ? {PTR_BITS{1'b0}} : write_ptr + 1'b1;\n+         end\n+         if (pop)\n+             read_ptr <= (read_ptr == DEPTH-1) ? {PTR_BITS{1'b0}} : read_ptr + 1'b1;\n+         case ({push, pop})\n+             2'b10: count <= count + 1'b1;\n+             2'b01: count <= count - 1'b1;\n+         endcase\n+     end\n+ endmodule\n@@ module status_snapshot_serializer #( @@\n=     parameter integer WORD_BITS = 64,\n-     parameter integer COUNT_BITS = 64\n+     parameter integer COUNT_BITS = 64,\n+     parameter integer QUEUE_DEPTH = 5\n@@     output wire                  o_space, @@\n-     output reg  [COUNT_BITS-1:0] frame_number\n+     output reg  [COUNT_BITS-1:0] frame_number,\n+     output wire [QUEUE_DEPTH*WORD_BITS-1:0] q_words, q_inverses,\n+     output wire [$clog2(QUEUE_DEPTH)-1:0] q_read, q_write,\n+     output wire [$clog2(QUEUE_DEPTH+1)-1:0] q_count\n@@     reg pv; @@\n+     wire [WORD_BITS-1:0] q_word, q_inverse;\n+     wire q_ready, q_retire;\n+     assign q_retire = i_ce && window && (remaining == {COUNT_BITS{1'b0}})\n+                       && (q_count != 0);\n+     snapshot_frame_queue #(.WORD_BITS(WORD_BITS), .DEPTH(QUEUE_DEPTH)) sample_queue (\n+         .clk(clk), .push(o_capture), .pop(q_retire), .data(i_status),\n+         .ready(q_ready), .head_word(q_word), .head_inverse(q_inverse),\n+         .read_ptr(q_read), .write_ptr(q_write), .count(q_count),\n+         .words_flat(q_words), .inverses_flat(q_inverses)\n+     );\n@@     assign active = window && (remaining != {COUNT_BITS{1'b0}}); @@\n-     // This is a periodically sampled status bus, not a request stream.\n-     // o_capture identifies the edge accepting a snapshot; o_busy is high\n-     // whenever a new snapshot would not be accepted. There is no receiver\n-     // handshake: every accepted snapshot advances on enabled clock edges.\n+     // Accepted status samples wait in the dual-rail frame queue.\n+     // o_capture identifies acceptance; frame_number counts these captures.\n+     // Each frame retains its queue head through the trailing cycle.\n-     assign o_capture = i_ce && !window;\n+     assign o_capture = i_ce && q_ready;\n@@     always @(posedge clk) begin @@\n=         if (i_ce) begin\n+             if (o_capture) frame_number <= frame_number + COUNT_ONE;\n=             pv <= 1'b1;\n-             if (!window) begin\n+             if (!window && (q_count != 0)) begin\n-                 // Q: capture a parallel snapshot and open its frame window.\n+                 // Q: start the oldest snapshot without releasing its slot.\n-                 shift_word <= i_status;\n+                 shift_word <= q_word;\n-                 shift_inverse <= ~i_status;\n+                 shift_inverse <= q_inverse;\n-                 frame_number <= frame_number + COUNT_ONE;\n",
+  "dispositions": [
+   {
+    "reason": "The queued-source residual relation, complementary queue entries, and legal queue pointers jointly imply the original relation.",
+    "status": "superseded",
+    "clause": "(shift_word ^ shift_inverse) == live_mask",
+    "replaced_by": [
+     "(shift_word ^ shift_inverse ^ live_mask) == ((q_word ^ q_inverse ^ ALL_BITS) >> sent_count)",
+     "forall k in 0..4: (q_words[k*WORD_BITS +: WORD_BITS] ^ q_inverses[k*WORD_BITS +: WORD_BITS]) == ALL_BITS",
+     "(q_read < QUEUE_DEPTH) && (q_write < QUEUE_DEPTH)"
+    ]
+   },
+   {
+    "reason": "The live-mask shifting behavior is unchanged.",
+    "status": "kept",
+    "clause": "live_mask == (ALL_BITS >> sent_count)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Each frame still contains exactly WORD_COUNT enabled bit transfers.",
+    "status": "kept",
+    "clause": "(sent_count + remaining) == WORD_COUNT",
+    "replaced_by": []
+   },
+   {
+    "reason": "The serializer counters retain their original ranges.",
+    "status": "kept",
+    "clause": "(sent_count <= WORD_COUNT) && (remaining <= WORD_COUNT)",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "q_retire",
+    "held": "q_count",
+    "inputs": [
+     {
+      "offer": "i_ce",
+      "ready": "!o_busy"
+     }
+    ],
+    "flush": "",
+    "name": "accepted snapshots through frame retirement"
+   }
+  ],
+  "invariants": [
+   "(shift_word ^ shift_inverse ^ live_mask) == ((q_word ^ q_inverse ^ ALL_BITS) >> sent_count)",
+   "(q_words[0*WORD_BITS +: WORD_BITS] ^ q_inverses[0*WORD_BITS +: WORD_BITS]) == ALL_BITS",
+   "(q_words[1*WORD_BITS +: WORD_BITS] ^ q_inverses[1*WORD_BITS +: WORD_BITS]) == ALL_BITS",
+   "(q_words[2*WORD_BITS +: WORD_BITS] ^ q_inverses[2*WORD_BITS +: WORD_BITS]) == ALL_BITS",
+   "(q_words[3*WORD_BITS +: WORD_BITS] ^ q_inverses[3*WORD_BITS +: WORD_BITS]) == ALL_BITS",
+   "(q_words[4*WORD_BITS +: WORD_BITS] ^ q_inverses[4*WORD_BITS +: WORD_BITS]) == ALL_BITS",
+   "live_mask == (ALL_BITS >> sent_count)",
+   "(sent_count + remaining) == WORD_COUNT",
+   "(sent_count <= WORD_COUNT) && (remaining <= WORD_COUNT)",
+   "q_count <= QUEUE_DEPTH",
+   "(q_read < QUEUE_DEPTH) && (q_write < QUEUE_DEPTH)"
+  ],
+  "invariants_compact": [
+   "(shift_word ^ shift_inverse ^ live_mask) == ((q_word ^ q_inverse ^ ALL_BITS) >> sent_count)",
+   "forall k in 0..4: (q_words[k*WORD_BITS +: WORD_BITS] ^ q_inverses[k*WORD_BITS +: WORD_BITS]) == ALL_BITS",
+   "live_mask == (ALL_BITS >> sent_count)",
+   "(sent_count + remaining) == WORD_COUNT",
+   "(sent_count <= WORD_COUNT) && (remaining <= WORD_COUNT)",
+   "q_count <= QUEUE_DEPTH",
+   "(q_read < QUEUE_DEPTH) && (q_write < QUEUE_DEPTH)"
+  ],
+  "child_verilog": "module snapshot_frame_queue #(\n    parameter integer WORD_BITS = 64, DEPTH = 5\n) (\n    input wire clk, push, pop,\n    input wire [WORD_BITS-1:0] data,\n    output wire ready,\n    output wire [WORD_BITS-1:0] head_word, head_inverse,\n    output reg [$clog2(DEPTH)-1:0] read_ptr, write_ptr,\n    output reg [$clog2(DEPTH+1)-1:0] count,\n    output reg [DEPTH*WORD_BITS-1:0] words_flat, inverses_flat\n);\n    localparam integer PTR_BITS = $clog2(DEPTH);\n    reg [WORD_BITS-1:0] words [0:DEPTH-1];\n    reg [WORD_BITS-1:0] inverses [0:DEPTH-1];\n    integer j, k;\n    assign ready = (count < DEPTH);\n    assign head_word = words[read_ptr];\n    assign head_inverse = inverses[read_ptr];\n    always @(*) begin\n        for (k = 0; k < DEPTH; k = k + 1) begin\n            words_flat[k*WORD_BITS +: WORD_BITS] = words[k];\n            inverses_flat[k*WORD_BITS +: WORD_BITS] = inverses[k];\n        end\n    end\n    initial begin\n        read_ptr = {PTR_BITS{1'b0}};\n        write_ptr = {PTR_BITS{1'b0}};\n        count = {$clog2(DEPTH+1){1'b0}};\n        for (j = 0; j < DEPTH; j = j + 1) begin\n            words[j] = {WORD_BITS{1'b0}};\n            inverses[j] = {WORD_BITS{1'b1}};\n        end\n    end\n    always @(posedge clk) begin\n        if (push) begin\n            words[write_ptr] <= data;\n            inverses[write_ptr] <= ~data;\n            write_ptr <= (write_ptr == DEPTH-1) ? {PTR_BITS{1'b0}} : write_ptr + 1'b1;\n        end\n        if (pop)\n            read_ptr <= (read_ptr == DEPTH-1) ? {PTR_BITS{1'b0}} : read_ptr + 1'b1;\n        case ({push, pop})\n            2'b10: count <= count + 1'b1;\n            2'b01: count <= count - 1'b1;\n        endcase\n    end\nendmodule\nmodule status_snapshot_serializer #(\n    parameter integer WORD_BITS = 64,\n    parameter integer COUNT_BITS = 64,\n    parameter integer QUEUE_DEPTH = 5\n) (\n    input  wire                  clk,\n    input  wire                  i_ce,\n    input  wire [WORD_BITS-1:0]  i_status,\n    output wire                  o_busy,\n    output wire                  o_capture,\n    output wire                  o_bit_strobe,\n    output wire                  o_mark,\n    output wire                  o_space,\n    output reg  [COUNT_BITS-1:0] frame_number,\n    output wire [QUEUE_DEPTH*WORD_BITS-1:0] q_words, q_inverses,\n    output wire [$clog2(QUEUE_DEPTH)-1:0] q_read, q_write,\n    output wire [$clog2(QUEUE_DEPTH+1)-1:0] q_count\n);\n    localparam [COUNT_BITS-1:0] WORD_COUNT = WORD_BITS;\n    localparam [COUNT_BITS-1:0] COUNT_ONE =\n        {{(COUNT_BITS-1){1'b0}}, 1'b1};\n    localparam [WORD_BITS-1:0] ALL_BITS = {WORD_BITS{1'b1}};\n\n    reg [WORD_BITS-1:0] shift_word;\n    reg [WORD_BITS-1:0] shift_inverse;\n    reg [WORD_BITS-1:0] live_mask;\n    reg [COUNT_BITS-1:0] sent_count;\n    reg [COUNT_BITS-1:0] remaining;\n    reg window;\n    reg pv;\n    wire [WORD_BITS-1:0] q_word, q_inverse;\n    wire q_ready, q_retire;\n    assign q_retire = i_ce && window && (remaining == {COUNT_BITS{1'b0}})\n                      && (q_count != 0);\n    snapshot_frame_queue #(.WORD_BITS(WORD_BITS), .DEPTH(QUEUE_DEPTH)) sample_queue (\n        .clk(clk), .push(o_capture), .pop(q_retire), .data(i_status),\n        .ready(q_ready), .head_word(q_word), .head_inverse(q_inverse),\n        .read_ptr(q_read), .write_ptr(q_write), .count(q_count),\n        .words_flat(q_words), .inverses_flat(q_inverses)\n    );\n\n    wire active;\n    assign active = window && (remaining != {COUNT_BITS{1'b0}});\n\n    // Accepted status samples wait in the dual-rail frame queue.\n    // o_capture identifies acceptance; frame_number counts these captures.\n    // Each frame retains its queue head through the trailing cycle.\n    assign o_capture = i_ce && q_ready;\n    assign o_busy = !o_capture;\n    assign o_bit_strobe = i_ce && active;\n    assign o_mark = active && shift_word[0];\n    assign o_space = active && shift_inverse[0];\n\n    initial begin\n        shift_word = {WORD_BITS{1'b0}};\n        shift_inverse = {WORD_BITS{1'b0}};\n        live_mask = {WORD_BITS{1'b0}};\n        sent_count = WORD_COUNT;\n        remaining = {COUNT_BITS{1'b0}};\n        frame_number = {COUNT_BITS{1'b0}};\n        window = 1'b0;\n        pv = 1'b0;\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            if (o_capture) frame_number <= frame_number + COUNT_ONE;\n            pv <= 1'b1;\n            if (!window && (q_count != 0)) begin\n                // Q: start the oldest snapshot without releasing its slot.\n                shift_word <= q_word;\n                shift_inverse <= q_inverse;\n                live_mask <= ALL_BITS;\n                sent_count <= {COUNT_BITS{1'b0}};\n                remaining <= WORD_COUNT;\n                window <= 1'b1;\n            end else if (remaining != {COUNT_BITS{1'b0}}) begin\n                // The low bit is transmitted on this edge. All three\n                // chains retain their partly shifted contents.\n                shift_word <= shift_word >> COUNT_ONE;\n                shift_inverse <= shift_inverse >> COUNT_ONE;\n                live_mask <= live_mask >> COUNT_ONE;\n                sent_count <= sent_count + COUNT_ONE;\n                remaining <= remaining - COUNT_ONE;\n            end else begin\n                // R: close after the final bit, retaining a trailing cycle\n                // inside the window so the last shift is also checked.\n                window <= 1'b0;\n            end\n        end\n    end\n\n    // Within an established frame, the forbidden simultaneous-drive\n    // condition must remain unchanged and inactive.\n    always @(posedge clk) begin\n        if (pv && window && $stable(frame_number))\n            assert ($stable(o_mark && o_space) && !(o_mark && o_space));\n    end\nendmodule\n",
+  "new_inputs": [],
+  "parent_state_bits": 323,
+  "child_state_bits": 1356,
+  "state_grew": true,
+  "new_identifiers": [
+   "DEPTH",
+   "PTR_BITS",
+   "QUEUE_DEPTH",
+   "clog2",
+   "count",
+   "data",
+   "for",
+   "head_inverse",
+   "head_word",
+   "inverses",
+   "inverses_flat",
+   "j",
+   "k",
+   "pop",
+   "push",
+   "q_count",
+   "q_inverse",
+   "q_inverses",
+   "q_read",
+   "q_ready",
+   "q_retire",
+   "q_word",
+   "q_words",
+   "q_write",
+   "read_ptr",
+   "ready",
+   "sample_queue",
+   "snapshot_frame_queue",
+   "words",
+   "words_flat",
+   "write_ptr"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2027-01-01_19h33m01s_t001_d0_000_585f2a",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 1.1,
+   "reset": null,
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_19h33m01s_t001_d0_000_585f2a/nothing_lost/nothing_lost_bmc_f3f142d6/job"
+  },
+  "freeze_check": {
+   "result": "not_checked",
+   "why": "no valid/ready pair"
+  },
+  "grade_wall_s": 398.61,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 218.50183280600004,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_19h33m01s_t001_d0_000_585f2a/with/status_snapshot_serializer_prove_508f91d1/job",
+      "log_excerpt": "SBY 19:37:14 [job] engine_0.basecase: ##   0:00:07  Checking assumptions in step 7..\nSBY 19:37:14 [job] engine_0.basecase: ##   0:00:08  Checking assertions in step 7..\nSBY 19:37:15 [job] engine_0.induction: ##   0:00:08  Temporal induction successful.\nSBY 19:37:15 [job] engine_0.induction: ##   0:00:08  Status: passed\nSBY 19:37:15 [job] engine_0.induction: finished (returncode=0)\nSBY 19:37:15 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY 19:37:19 [job] engine_0.basecase: ##   0:00:12  Checking assumptions in step 8..\nSBY 19:37:19 [job] engine_0.basecase: ##   0:00:12  Checking assertions in step 8..\nSBY 19:37:24 [job] engine_0.basecase: ##   0:00:17  Checking assumptions in step 9..\nSBY 19:37:24 [job] engine_0.basecase: ##   0:00:17  Checking assertions in step 9..\nSBY 19:37:28 [job] engine_0.basecase: ##   0:00:22  Checking assumptions in step 10..\nSBY 19:37:28 [job] engine_0.basecase: ##   0:00:22  Checking assertions in step 10..\nSBY 19:37:36 [job] engine_0.basecase: ##   0:00:30  Checking assumptions in step 11..\nSBY 19:37:36 [job] engine_0.basecase: ##   0:00:30  Checking assertions in step 11..\nSBY 19:37:43 [job] engine_0.basecase: ##   0:00:37  Checking assumptions in step 12..\nSBY 19:37:43 [job] engine_0.basecase: ##   0:00:37  Checking assertions in step 12..\nSBY 19:37:53 [job] engine_0.basecase: ##   0:00:46  Checking assumptions in step 13..\nSBY 19:37:53 [job] engine_0.basecase: ##   0:00:46  Checking assertions in step 13..\nSBY 19:38:01 [job] engine_0.basecase: ##   0:00:55  Checking assumptions in step 14..\nSBY 19:38:01 [job] engine_0.basecase: ##   0:00:55  Checking assertions in step 14..\nSBY 19:38:16 [job] engine_0.basecase: ##   0:01:09  Checking assumptions in step 15..\nSBY 19:38:16 [job] engine_0.basecase: ##   0:01:09  Checking assertions in step 15..\nSBY 19:38:30 [job] engine_0.basecase: ##   0:01:24  Checking assumptions in step 16..\nSBY 19:38:31 [job] engine_0.basecase: ##   0:01:24  Checking assertions in step 16..\nSBY 19:38:51 [job] engine_0.basecase: ##   0:01:44  Checking assumptions in step 17..\nSBY 19:38:51 [job] engine_0.basecase: ##   0:01:44  Checking assertions in step 17..\nSBY 19:39:25 [job] engine_0.basecase: ##   0:02:18  Checking assumptions in step 18..\nSBY 19:39:25 [job] engine_0.basecase: ##   0:02:19  Checking assertions in step 18..\nSBY 19:39:55 [job] engine_0.basecase: ##   0:02:48  Checking assumptions in step 19..\nSBY 19:39:55 [job] engine_0.basecase: ##   0:02:48  Checking assertions in step 19..\nSBY 19:40:44 [job] engine_0.basecase: ##   0:03:38  Status: passed\nSBY 19:40:44 [job] engine_0.basecase: finished (returncode=0)\nSBY 19:40:44 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 19:40:44 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:03:38 (218)\nSBY 19:40:44 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:02:55 (175)\nSBY 19:40:44 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 19:40:44 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 19:40:44 [job] summary: engine_0 did not produce any traces\nSBY 19:40:44 [job] summary: successful proof by k-induction.\nSBY 19:40:44 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_19h33m01s_t001_d0_000_585f2a/with/status_snapshot_serializer_prove_508f91d1/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 2,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 1.1159589629996844,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_19h33m01s_t001_d0_000_585f2a/with/status_snapshot_serializer_cover_e35d56a8/job",
+      "log_excerpt": "SBY 19:40:45 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY 19:40:45 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY 19:40:45 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY 19:40:45 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY 19:40:45 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY 19:40:45 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY 19:40:45 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY 19:40:45 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY 19:40:45 [job] engine_0: ##   0:00:00  Checking cover reachability in step 7..\nSBY 19:40:45 [job] engine_0: ##   0:00:00  Checking cover reachability in step 8..\nSBY 19:40:45 [job] engine_0: ##   0:00:00  Checking cover reachability in step 9..\nSBY 19:40:45 [job] engine_0: ##   0:00:00  Checking cover reachability in step 10..\nSBY 19:40:45 [job] engine_0: ##   0:00:00  Checking cover reachability in step 11..\nSBY 19:40:45 [job] engine_0: ##   0:00:00  Checking cover reachability in step 12..\nSBY 19:40:45 [job] engine_0: ##   0:00:00  Checking cover reachability in step 13..\nSBY 19:40:45 [job] engine_0: ##   0:00:00  Checking cover reachability in step 14..\nSBY 19:40:45 [job] engine_0: ##   0:00:00  Checking cover reachability in step 15..\nSBY 19:40:45 [job] engine_0: ##   0:00:00  Checking cover reachability in step 16..\nSBY 19:40:45 [job] engine_0: ##   0:00:00  Checking cover reachability in step 17..\nSBY 19:40:45 [job] engine_0: ##   0:00:00  Checking cover reachability in step 18..\nSBY 19:40:45 [job] engine_0: ##   0:00:00  Checking cover reachability in step 19..\nSBY 19:40:45 [job] engine_0: ##   0:00:00  Unreached cover statement at status_snapshot_serializer: status_snapshot_serializer.sv:166.5-166.61 (_witness_.check_cover_status_snapshot_serializer_sv_166_90)\nSBY 19:40:45 [job] engine_0: ##   0:00:00  Status: failed\nSBY 19:40:45 [job] engine_0: finished (returncode=1)\nSBY 19:40:45 [job] engine_0: Status returned by engine: FAIL\nSBY 19:40:45 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 19:40:45 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 19:40:45 [job] summary: engine_0 (smtbmc yices) returned FAIL\nSBY 19:40:45 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 19:40:45 [job] summary:   reached cover statement status_snapshot_serializer._witness_.check_cover_status_snapshot_serializer_sv_164_85 at status_snapshot_serializer.sv:164.5-164.34 step 1\nSBY 19:40:45 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 19:40:45 [job] summary:   reached cover statement status_snapshot_serializer._witness_.check_cover_status_snapshot_serializer_sv_162_83 at status_snapshot_serializer.sv:162.5-162.15 step 2\nSBY 19:40:45 [job] summary:   reached cover statement status_snapshot_serializer._witness_.check_cover_status_snapshot_serializer_sv_167_93 at status_snapshot_serializer.sv:167.5-167.45 step 2\nSBY 19:40:45 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY 19:40:45 [job] summary:   reached cover statement status_snapshot_serializer._witness_.check_cover_status_snapshot_serializer_sv_163_84 at status_snapshot_serializer.sv:163.5-163.19 step 3\nSBY 19:40:45 [job] summary:   reached cover statement status_snapshot_serializer._witness_.check_cover_status_snapshot_serializer_sv_165_87 at status_snapshot_serializer.sv:165.5-165.46 step 3\nSBY 19:40:45 [job] summary:   reached cover statement status_snapshot_serializer._witness_.check_cover_status_snapshot_serializer_sv_168_97 at status_snapshot_serializer.sv:168.5-168.44 step 3\nSBY 19:40:45 [job] summary: unreached cover statements:\nSBY 19:40:45 [job] summary:   status_snapshot_serializer._witness_.check_cover_status_snapshot_serializer_sv_166_90 at status_snapshot_serializer.sv:166.5-166.61\nSBY 19:40:45 [job] DONE (FAIL, rc=2)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_19h33m01s_t001_d0_000_585f2a/with/status_snapshot_serializer_cover_e35d56a8/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_19h33m01s_t001_d0_000_585f2a/with/status_snapshot_serializer_cover_e35d56a8/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_19h33m01s_t001_d0_000_585f2a/with/status_snapshot_serializer_cover_e35d56a8/job/engine_0/trace2.vcd"
+      ],
+      "reached_covers": [
+       "pv",
+       "window",
+       "$stable(frame_number)",
+       "window && remaining == WORD_COUNT",
+       "!window && frame_number == 64'd1",
+       "window && frame_number == 64'd2"
+      ],
+      "unreached_covers": [
+       "window && remaining == (WORD_COUNT >> COUNT_ONE)"
+      ],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    anyinit_procdff_261 = 64'h0000000000000000\n    active = 0\n    clk = 1\n    frame_number = 64'h0000000000000000\n    i_ce = 0\n    i_status = 64'h0000000000000000\n    o_bit_strobe = 0\n    o_busy = 1\n    o_capture = 0\n    o_mark = 0\n    o_space = 0\n    pv = 0\n    q_count = 3'h0\n    q_inverse = 64'hffffffffffffffff\n    q_inverses = 320'hffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\n    q_read = 3'h0\n    q_ready = 1\n    q_retire = 0\n    q_word = 64'h0000000000000000\n    q_words = 320'h00000000000000000000000000000000000000000000000000000000000000000000000000000000\n    q_write = 3'h0\n    remaining = 64'h0000000000000000\n    clk = 1\n    count = 3'h0\n    data = 64'h0000000000000000\n    head_inverse = 64'hffffffffffffffff\n    head_word = 64'h0000000000000000\n    inverses<0> = 64'hffffffffffffffff\n    inverses<1> = 64'hffffffffffffffff\n    inverses<2> = 64'hffffffffffffffff\n    inverses<3> = 64'hffffffffffffffff\n    inverses<4> = 64'hffffffffffffffff\n    inverses_flat = 320'hffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\n    j = 32'h00000005\n    k = 32'h00000005\n    pop = 0\n    push = 0\n    read_ptr = 3'h0\n    ready = 1\n    words<0> = 64'h0000000000000000\n    words<1> = 64'h0000000000000000\n    words<2> = 64'h0000000000000000\n    words<3> = 64'h0000000000000000\n    words<4> = 64'h0000000000000000\n    words_flat = 320'h00000000000000000000000000000000000000000000000000000000000000000000000000000000\n    write_ptr = 3'h0\n    shift_inverse = 64'h0000000000000000\n    shift_word = 64'h0000000000000000\n    window = 0\n  At cover reached (step 2):\n    anyinit_procdff_261 = 64'h0000000000000000\n    active = 0\n    clk = 1\n    frame_number = 64'h0000000000000000\n    i_ce = 0\n    i_status = 64'h0000000000000000\n    o_bit_strobe = 0\n    o_busy = 1\n    o_capture = 0\n    o_mark = 0\n    o_space = 0\n    pv = 0\n    q_count = 3'h0\n    q_inverse = 64'hffffffffffffffff\n    q_inverses = 320'hffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\n    q_read = 3'h0\n    q_ready = 1\n    q_retire = 0\n    q_word = 64'h0000000000000000\n    q_words = 320'h00000000000000000000000000000000000000000000000000000000000000000000000000000000\n    q_write = 3'h0\n    remaining = 64'h0000000000000000\n    clk = 1\n    count = 3'h0\n    data = 64'h0000000000000000\n    head_inverse = 64'hffffffffffffffff\n    head_word = 64'h0000000000000000\n    inverses<0> = 64'hffffffffffffffff\n    inverses<1> = 64'hffffffffffffffff\n    inverses<2> = 64'hffffffffffffffff\n    inverses<3> = 64'hffffffffffffffff\n    inverses<4> = 64'hffffffffffffffff\n    inverses_flat = 320'hffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\n    j = 32'h00000005\n    k = 32'h00000005\n    pop = 0\n    push = 0\n    read_ptr = 3'h0\n    ready = 1\n    words<0> = 64'h0000000000000000\n    words<1> = 64'h0000000000000000\n    words<2> = 64'h0000000000000000\n    words<3> = 64'h0000000000000000\n    words<4> = 64'h0000000000000000\n    words_flat = 320'h00000000000000000000000000000000000000000000000000000000000000000000000000000000\n    write_ptr = 3'h0\n    shift_inverse = 64'h0000000000000000\n    shift_word = 64'h0000000000000000\n    window = 0",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_19h33m01s_t001_d0_000_585f2a/with/status_snapshot_serializer_cover_e35d56a8/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 84,
+      "engine": "smtbmc yices",
+      "duration_s": 2.5202934200001437,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_19h33m01s_t001_d0_000_585f2a/with/status_snapshot_serializer_deep_cover_52a2fd2c/job",
+      "log_excerpt": "SBY 19:40:46 [job] engine_0: ##   0:00:00  Checking cover reachability in step 19..\nSBY 19:40:46 [job] engine_0: ##   0:00:00  Checking cover reachability in step 20..\nSBY 19:40:46 [job] engine_0: ##   0:00:00  Checking cover reachability in step 21..\nSBY 19:40:46 [job] engine_0: ##   0:00:00  Checking cover reachability in step 22..\nSBY 19:40:46 [job] engine_0: ##   0:00:00  Checking cover reachability in step 23..\nSBY 19:40:46 [job] engine_0: ##   0:00:00  Checking cover reachability in step 24..\nSBY 19:40:46 [job] engine_0: ##   0:00:00  Checking cover reachability in step 25..\nSBY 19:40:46 [job] engine_0: ##   0:00:00  Checking cover reachability in step 26..\nSBY 19:40:46 [job] engine_0: ##   0:00:00  Checking cover reachability in step 27..\nSBY 19:40:47 [job] engine_0: ##   0:00:00  Checking cover reachability in step 28..\nSBY 19:40:47 [job] engine_0: ##   0:00:00  Checking cover reachability in step 29..\nSBY 19:40:47 [job] engine_0: ##   0:00:00  Checking cover reachability in step 30..\nSBY 19:40:47 [job] engine_0: ##   0:00:00  Checking cover reachability in step 31..\nSBY 19:40:47 [job] engine_0: ##   0:00:01  Checking cover reachability in step 32..\nSBY 19:40:47 [job] engine_0: ##   0:00:01  Checking cover reachability in step 33..\nSBY 19:40:47 [job] engine_0: ##   0:00:01  Checking cover reachability in step 34..\nSBY 19:40:47 [job] engine_0: ##   0:00:01  Checking cover reachability in step 35..\nSBY 19:40:48 [job] engine_0: ##   0:00:01  Reached cover statement in step 35 at status_snapshot_serializer: status_snapshot_serializer.sv:166.5-166.61 (_witness_.check_cover_status_snapshot_serializer_sv_166_90)\nSBY 19:40:48 [job] engine_0: ##   0:00:01  Writing trace to VCD file: engine_0/trace3.vcd\nSBY 19:40:48 [job] engine_0: ##   0:00:01  Writing trace to Verilog testbench: engine_0/trace3_tb.v\nSBY 19:40:48 [job] engine_0: ##   0:00:01  Writing trace to constraints file: engine_0/trace3.smtc\nSBY 19:40:48 [job] engine_0: ##   0:00:02  Writing trace to Yosys witness file: engine_0/trace3.yw\nSBY 19:40:48 [job] engine_0: ##   0:00:02  Status: passed\nSBY 19:40:48 [job] engine_0: finished (returncode=0)\nSBY 19:40:48 [job] engine_0: Status returned by engine: pass\nSBY 19:40:48 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:02 (2)\nSBY 19:40:48 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 19:40:48 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY 19:40:48 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 19:40:48 [job] summary:   reached cover statement status_snapshot_serializer._witness_.check_cover_status_snapshot_serializer_sv_164_85 at status_snapshot_serializer.sv:164.5-164.34 step 1\nSBY 19:40:48 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 19:40:48 [job] summary:   reached cover statement status_snapshot_serializer._witness_.check_cover_status_snapshot_serializer_sv_162_83 at status_snapshot_serializer.sv:162.5-162.15 step 2\nSBY 19:40:48 [job] summary:   reached cover statement status_snapshot_serializer._witness_.check_cover_status_snapshot_serializer_sv_167_93 at status_snapshot_serializer.sv:167.5-167.45 step 2\nSBY 19:40:48 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY 19:40:48 [job] summary:   reached cover statement status_snapshot_serializer._witness_.check_cover_status_snapshot_serializer_sv_163_84 at status_snapshot_serializer.sv:163.5-163.19 step 3\nSBY 19:40:48 [job] summary:   reached cover statement status_snapshot_serializer._witness_.check_cover_status_snapshot_serializer_sv_165_87 at status_snapshot_serializer.sv:165.5-165.46 step 3\nSBY 19:40:48 [job] summary:   reached cover statement status_snapshot_serializer._witness_.check_cover_status_snapshot_serializer_sv_168_97 at status_snapshot_serializer.sv:168.5-168.44 step 3\nSBY 19:40:48 [job] summary: cover trace: job/engine_0/trace3.vcd\nSBY 19:40:48 [job] summary:   reached cover statement status_snapshot_serializer._witness_.check_cover_status_snapshot_serializer_sv_166_90 at status_snapshot_serializer.sv:166.5-166.61 step 35\nSBY 19:40:48 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_19h33m01s_t001_d0_000_585f2a/with/status_snapshot_serializer_deep_cover_52a2fd2c/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_19h33m01s_t001_d0_000_585f2a/with/status_snapshot_serializer_deep_cover_52a2fd2c/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_19h33m01s_t001_d0_000_585f2a/with/status_snapshot_serializer_deep_cover_52a2fd2c/job/engine_0/trace2.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_19h33m01s_t001_d0_000_585f2a/with/status_snapshot_serializer_deep_cover_52a2fd2c/job/engine_0/trace3.vcd"
+      ],
+      "reached_covers": [
+       "pv",
+       "window",
+       "$stable(frame_number)",
+       "window && remaining == WORD_COUNT",
+       "window && remaining == (WORD_COUNT >> COUNT_ONE)",
+       "!window && frame_number == 64'd1",
+       "window && frame_number == 64'd2"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "deep_cover: looked to depth 84; reached 1 condition(s) unreached at depth 20"
+      ],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    anyinit_procdff_261 = 64'h0000000000000000\n    active = 0\n    clk = 1\n    frame_number = 64'h0000000000000000\n    i_ce = 0\n    i_status = 64'h0000000000000000\n    o_bit_strobe = 0\n    o_busy = 1\n    o_capture = 0\n    o_mark = 0\n    o_space = 0\n    pv = 0\n    q_count = 3'h0\n    q_inverse = 64'hffffffffffffffff\n    q_inverses = 320'hffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\n    q_read = 3'h0\n    q_ready = 1\n    q_retire = 0\n    q_word = 64'h0000000000000000\n    q_words = 320'h00000000000000000000000000000000000000000000000000000000000000000000000000000000\n    q_write = 3'h0\n    remaining = 64'h0000000000000000\n    clk = 1\n    count = 3'h0\n    data = 64'h0000000000000000\n    head_inverse = 64'hffffffffffffffff\n    head_word = 64'h0000000000000000\n    inverses<0> = 64'hffffffffffffffff\n    inverses<1> = 64'hffffffffffffffff\n    inverses<2> = 64'hffffffffffffffff\n    inverses<3> = 64'hffffffffffffffff\n    inverses<4> = 64'hffffffffffffffff\n    inverses_flat = 320'hffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\n    j = 32'h00000005\n    k = 32'h00000005\n    pop = 0\n    push = 0\n    read_ptr = 3'h0\n    ready = 1\n    words<0> = 64'h0000000000000000\n    words<1> = 64'h0000000000000000\n    words<2> = 64'h0000000000000000\n    words<3> = 64'h0000000000000000\n    words<4> = 64'h0000000000000000\n    words_flat = 320'h00000000000000000000000000000000000000000000000000000000000000000000000000000000\n    write_ptr = 3'h0\n    shift_inverse = 64'h0000000000000000\n    shift_word = 64'h0000000000000000\n    window = 0\n  At cover reached (step 2):\n    anyinit_procdff_261 = 64'h0000000000000000\n    active = 0\n    clk = 1\n    frame_number = 64'h0000000000000000\n    i_ce = 0\n    i_status = 64'h0000000000000000\n    o_bit_strobe = 0\n    o_busy = 1\n    o_capture = 0\n    o_mark = 0\n    o_space = 0\n    pv = 0\n    q_count = 3'h0\n    q_inverse = 64'hffffffffffffffff\n    q_inverses = 320'hffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\n    q_read = 3'h0\n    q_ready = 1\n    q_retire = 0\n    q_word = 64'h0000000000000000\n    q_words = 320'h00000000000000000000000000000000000000000000000000000000000000000000000000000000\n    q_write = 3'h0\n    remaining = 64'h0000000000000000\n    clk = 1\n    count = 3'h0\n    data = 64'h0000000000000000\n    head_inverse = 64'hffffffffffffffff\n    head_word = 64'h0000000000000000\n    inverses<0> = 64'hffffffffffffffff\n    inverses<1> = 64'hffffffffffffffff\n    inverses<2> = 64'hffffffffffffffff\n    inverses<3> = 64'hffffffffffffffff\n    inverses<4> = 64'hffffffffffffffff\n    inverses_flat = 320'hffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\n    j = 32'h00000005\n    k = 32'h00000005\n    pop = 0\n    push = 0\n    read_ptr = 3'h0\n    ready = 1\n    words<0> = 64'h0000000000000000\n    words<1> = 64'h0000000000000000\n    words<2> = 64'h0000000000000000\n    words<3> = 64'h0000000000000000\n    words<4> = 64'h0000000000000000\n    words_flat = 320'h00000000000000000000000000000000000000000000000000000000000000000000000000000000\n    write_ptr = 3'h0\n    shift_inverse = 64'h0000000000000000\n    shift_word = 64'h0000000000000000\n    window = 0",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_19h33m01s_t001_d0_000_585f2a/with/status_snapshot_serializer_deep_cover_52a2fd2c/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 4,
+    "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 4,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 55.122356040999875,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_19h33m01s_t001_d0_000_585f2a/without/status_snapshot_serializer_prove_2f99a633/job",
+      "log_excerpt": "SBY 19:40:49 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY 19:40:49 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 19:40:49 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 19:40:49 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 11..\nSBY 19:40:49 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 19:40:49 [job] engine_0.induction: ##   0:00:00  Assert failed in status_snapshot_serializer: status_snapshot_serializer.sv:144.13-144.72 (_witness_.check_assert_status_snapshot_serializer_sv_144_34)\nSBY 19:40:49 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 19:40:49 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 11..\nSBY 19:40:49 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 19:40:49 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 19:40:49 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 19:40:49 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY 19:40:49 [job] engine_0.induction: finished (returncode=1)\nSBY 19:40:49 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 19:40:49 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 12..\nSBY 19:40:50 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 12..\nSBY 19:40:50 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 13..\nSBY 19:40:50 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 13..\nSBY 19:40:51 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 14..\nSBY 19:40:51 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 14..\nSBY 19:40:53 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 15..\nSBY 19:40:53 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 15..\nSBY 19:40:56 [job] engine_0.basecase: ##   0:00:07  Checking assumptions in step 16..\nSBY 19:40:57 [job] engine_0.basecase: ##   0:00:08  Checking assertions in step 16..\nSBY 19:41:00 [job] engine_0.basecase: ##   0:00:11  Checking assumptions in step 17..\nSBY 19:41:00 [job] engine_0.basecase: ##   0:00:11  Checking assertions in step 17..\nSBY 19:41:04 [job] engine_0.basecase: ##   0:00:15  Checking assumptions in step 18..\nSBY 19:41:04 [job] engine_0.basecase: ##   0:00:15  Checking assertions in step 18..\nSBY 19:41:12 [job] engine_0.basecase: ##   0:00:23  Checking assumptions in step 19..\nSBY 19:41:12 [job] engine_0.basecase: ##   0:00:23  Checking assertions in step 19..\nSBY 19:41:43 [job] engine_0.basecase: ##   0:00:54  Status: passed\nSBY 19:41:43 [job] engine_0.basecase: finished (returncode=0)\nSBY 19:41:43 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 19:41:43 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:54 (54)\nSBY 19:41:43 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:44 (44)\nSBY 19:41:43 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 19:41:43 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 19:41:43 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 19:41:43 [job] summary:   failed assertion status_snapshot_serializer._witness_.check_assert_status_snapshot_serializer_sv_144_34 at status_snapshot_serializer.sv:144.13-144.72\nSBY 19:41:43 [job] DONE (UNKNOWN, rc=4)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_19h33m01s_t001_d0_000_585f2a/without/status_snapshot_serializer_prove_2f99a633/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "vacuity_check: not_applicable (no antecedent)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       144
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    anyinit_procdff_202 = 64'h0000000000000000\n    anyinit_procdff_203 = 0\n    active = 1\n    clk = 1\n    frame_number = 64'hffffffffffffffff\n    i_ce = 0\n    i_status = 64'h0000000000000000\n    o_bit_strobe = 0\n    o_busy = 1\n    o_capture = 0\n    o_mark = 1\n    o_space = 1\n    pv = 0\n    q_count = 3'h6\n    q_inverse = 64'h0000000000000000\n    q_inverses = 320'h00000000000000000000000000000001000000000000000100000000000000010000000000000000\n    q_read = 3'h0\n    q_ready = 0\n    q_retire = 0\n    q_word = 64'h0000000000000000\n    q_words = 320'h00000000000000000000000000000000000000000000000000000000000000000000000000000000\n    q_write = 3'h0\n    remaining = 64'h8000000000000001\n    clk = 1\n    count = 3'h6\n    data = 64'h0000000000000000\n    head_inverse = 64'h0000000000000000\n    head_word = 64'h0000000000000000\n    inverses<0> = 64'h0000000000000000\n    inverses<1> = 64'h0000000000000001\n    inverses<2> = 64'h0000000000000001\n    inverses<3> = 64'h0000000000000001\n    inverses<4> = 64'h0000000000000000\n    inverses_flat = 320'h00000000000000000000000000000001000000000000000100000000000000010000000000000000\n    j = 32'h00000005\n    k = 32'h00000005\n    pop = 0\n    push = 0\n    read_ptr = 3'h0\n    ready = 0\n    words<0> = 64'h0000000000000000\n    words<1> = 64'h0000000000000000\n    words<2> = 64'h0000000000000000\n    words<3> = 64'h0000000000000000\n    words<4> = 64'h0000000000000000\n    words_flat = 320'h00000000000000000000000000000000000000000000000000000000000000000000000000000000\n    write_ptr = 3'h0\n    shift_inverse = 64'h0000000000000001\n    shift_word = 64'h0000000000000001\n    window = 1\n  At failure (step 21):\n    anyinit_procdff_202 = 64'hffffffffffffffff\n    anyinit_procdff_203 = 0\n    active = 1\n    clk = 1\n    frame_number = 64'hffffffffffffffff\n    i_ce = 0\n    i_status = 64'h0000000000000000\n    o_bit_strobe = 0\n    o_busy = 1\n    o_capture = 0\n    o_mark = 0\n    o_space = 0\n    pv = 1\n    q_count = 3'h6\n    q_inverse = 64'h0000000000000000\n    q_inverses = 320'h00000000000000000000000000000001000000000000000100000000000000010000000000000000\n    q_read = 3'h0\n    q_ready = 0\n    q_retire = 0\n    q_word = 64'h0000000000000000\n    q_words = 320'h00000000000000000000000000000000000000000000000000000000000000000000000000000000\n    q_write = 3'h0\n    remaining = 64'h8000000000000000\n    clk = 1\n    count = 3'h6\n    data = 64'h0000000000000000\n    head_inverse = 64'h0000000000000000\n    head_word = 64'h0000000000000000\n    inverses<0> = 64'h0000000000000000\n    inverses<1> = 64'h0000000000000001\n    inverses<2> = 64'h0000000000000001\n    inverses<3> = 64'h0000000000000001\n    inverses<4> = 64'h0000000000000000\n    inverses_flat = 320'h00000000000000000000000000000001000000000000000100000000000000010000000000000000\n    j = 32'h00000005\n    k = 32'h00000005\n    pop = 0\n    push = 0\n    read_ptr = 3'h0\n    ready = 0\n    words<0> = 64'h0000000000000000\n    words<1> = 64'h0000000000000000\n    words<2> = 64'h0000000000000000\n    words<3> = 64'h0000000000000000\n    words<4> = 64'h0000000000000000\n    words_flat = 320'h00000000000000000000000000000000000000000000000000000000000000000000000000000000\n    write_ptr = 3'h0\n    shift_inverse = 64'h0000000000000000\n    shift_word = 64'h0000000000000000\n    window = 1",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_19h33m01s_t001_d0_000_585f2a/without/status_snapshot_serializer_prove_2f99a633/job/logfile.txt"
+     },
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "abc pdr",
+      "duration_s": 121.15366094699993,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_19h33m01s_t001_d0_000_585f2a/without/status_snapshot_serializer_pdr2nd_prove_cf286e69/job",
+      "log_excerpt": "SBY 19:43:42 [job] engine_0: 132 : ... 63 53 45 39 49 41 43 43 48 40 41 36 37 130 326 284 169 ~391      7   197     40.47 sec  T/O =  0  PRV =  0\nSBY 19:43:42 [job] engine_0: 132 : ... 63 53 45 39 49 41 43 43 48 40 41 36 37 130 337 298 189 ~391     34   197     40.54 sec  T/O =  0  PRV =  0\nSBY 19:43:42 [job] engine_0: 132 : ... 63 53 45 39 49 41 43 43 48 40 43 38 39 132 362 333 200 ~391     44   197     40.64 sec  T/O =  0  PRV =  0\nSBY 19:43:42 [job] engine_0: 132 : ... 63 53 45 39 49 41 43 43 48 40 43 38 39 132 366 346 256 ~391     55   197     40.71 sec  T/O =  0  PRV =  0\nSBY 19:43:42 [job] engine_0: 132 : ... 63 53 45 39 49 41 43 43 48 40 43 38 39 132 366 349 262 ~391     90   197     40.79 sec  T/O =  0  PRV =  0\nSBY 19:43:42 [job] engine_0: 132 : ... 63 53 45 39 49 41 43 43 48 40 43 38 39 132 366 349 263 ~391    131   199     40.88 sec  T/O =  0  PRV =  0\nSBY 19:43:43 [job] engine_0: 132 : ... 63 53 45 39 49 41 43 43 48 40 43 38 39 134 368 351 328 ~391     34   201     41.11 sec  T/O =  0  PRV =  0\nSBY 19:43:43 [job] engine_0: 133 : ... 2 4 2 7 2 4 2 8 2 3 2 4 2 5 2 7 2 3 2 6 9 23 34 24 165 ~403      0   201     41.33 sec  T/O =  0  PRV =  0\nSBY 19:43:43 [job] engine_0: 134 : ... 4 2 7 2 4 2 8 2 3 2 4 2 5 2 7 2 3 2 6 9 23 32 19 71 76 ~403      0   201     41.38 sec  T/O =  0  PRV =  0\nSBY 19:43:43 [job] engine_0: 135 : ... 8 2 3 2 4 2 5 2 7 2 3 2 6 9 23 32 18 69 139 -53 ~403      4   203     41.44 sec  T/O =  0  PRV =  0\nSBY 19:43:43 [job] engine_0: 136 : ... 3 2 4 2 5 2 7 2 3 2 6 9 23 32 18 65 111 29 -66 ~395       0   203     41.51 sec  T/O =  0  PRV =  0\nSBY 19:43:43 [job] engine_0: 137 : ... 2 4 2 5 2 7 2 3 2 6 9 23 32 18 65 105 23 3 -69 ~395       0   203     41.56 sec  T/O =  0  PRV =  0\nSBY 19:43:43 [job] engine_0: 138 : ... 2 5 2 7 2 3 2 6 9 23 32 18 65 106 29 13 24 -56 ~395      11   205     41.65 sec  T/O =  0  PRV =  0\nSBY 19:43:43 [job] engine_0: 138 : ... 2 5 2 7 2 3 2 6 9 23 32 18 65 111 49 29 36 -43 ~395      30   205     41.69 sec  T/O =  0  PRV =  0\nSBY 19:43:43 [job] engine_0: 138 : ... 2 5 2 7 2 3 2 6 9 23 32 19 69 122 65 41 47 -38 ~395      41   205     41.74 sec  T/O =  0  PRV =  0\nSBY 19:43:43 [job] engine_0: 138 : ... 2 5 2 7 2 3 2 6 9 23 32 19 69 126 83 61 66 -23 ~395      50   205     41.80 sec  T/O =  0  PRV =  0\nSBY 19:43:43 [job] engine_0: 138 : ... 2 5 2 7 2 3 2 6 9 23 32 19 69 131 100 76 83 -8 ~395     67   205     41.85 sec  T/O =  0  PRV =  0\nSBY 19:43:43 [job] engine_0: 138 : ... 2 3 2 4 2 5 2 7 2 3 2 6 9 23 32 19 69 133 105 82 92 42 ~395     68   205     41.90 sec  T/O =  0  PRV =  0\nSBY 19:43:43 [job] engine_0: 138 : ... 3 2 4 2 5 2 7 2 3 2 6 9 23 32 21 73 138 113 91 103 72 ~395      19   205     41.96 sec  T/O =  0  PRV =  0\nSBY 19:43:44 [job] engine_0: 138 : ... 3 2 4 2 5 2 7 2 3 2 6 9 23 32 21 74 149 127 104 118 87 ~395     14   205     42.01 sec  T/O =  0  PRV =  0\nSBY 19:43:44 [job] engine_0: 138 : ... 3 2 4 2 5 2 7 2 3 2 6 9 23 32 21 74 150 129 108 127 98 ~395     69   205     42.09 sec  T/O =  0  PRV =  0\nSBY 19:43:44 [job] engine_0: 138 : ... 2 4 2 5 2 7 2 3 2 6 9 23 32 21 74 150 129 108 127 100 ~395     136   207     42.16 sec  T/O =  0  PRV =  0\nSBY 19:43:44 [job] engine_0: 138 : ... 2 4 2 5 2 7 2 3 2 6 9 23 32 21 74 151 130 108 127 101 ~395       5   207     42.18 sec  T/O =  0  PRV =  0\nSBY 19:43:44 [job] engine_0: 138 : ... 2 4 2 5 2 7 2 3 2 6 9 23 32 21 74 151 131 108 127 101 ~395     104   207     42.25 sec  T/O =  0  PRV =  0\nSBY 19:43:44 [job] engine_0: 138 : ... 2 4 2 5 2 7 2 3 2 6 9 23 32 21 74 151 131 108 127 101 ~395     136   209     42.29 sec  T/O =  0  PRV =  0\nSBY 19:43:44 [job] engine_0: 138 : ... 2 4 2 5 2 7 2 3 2 6 9 23 32 21 74 151 131 108 127 103 ~395     139   209     42.34 sec  T/O =  0  PRV =  0\nSBY 19:43:44 [job] engine_0: 138 : ... 2 4 2 5 2 7 2 3 2 6 9 23 32 21 74 152 132 108 128 104 ~395      12   209     42.36 sec  T/O =  0  PRV =  0\nSBY 19:43:44 [job] engine_0: 138 : ... 2 4 2 5 2 7 2 3 2 6 9 23 32 21 74 152 132 108 128 104 ~395     112   209     42.44 sec  T/O =  0  PRV =  0\nSBY 19:43:44 [job] engine_0: 138 : ... 2 4 2 5 2 7 2 3 2 6 9 23 32 21 74 152 132 108 128 104 ~395     138   211     42.48 sec  T/O =  0  PRV =  0\nSBY 19:43:44 [job] engine_0: 138 : ... 2 4 2 5 2 7 2 3 2 6 9 23 32 21 74 152 132 108 128 106 ~395     141   211     42.53 sec  T/O =  0  PRV =  0\nSBY 19:43:44 [job] engine_0: 138 : ... 2 4 2 5 2 7 2 3 2 6 9 23 32 21 74 152 133 110 135 109 ~395       9   211     42.55 sec  T/O =  0  PRV =  0\nSBY 19:43:44 [job] engine_0: 138 : ... 2 4 2 5 2 7 2 3 2 6 9 23 32 21 74 152 133 113 136 120 ~395      11   211     42.56 sec  T/O =  0  PRV =  0\nSBY 19:43:44 [job] engine_0: 139 : ... 3 2 4 2 5 2 7 2 3 2 6 9 21 32 15 67 113 83 81 64 71 17 ~409      0   211     42.71 sec  T/O =  0  PRV =  0\nSBY 19:43:44 [job] Reached TIMEOUT (120 seconds). Terminating all subprocesses.\nSBY 19:43:44 [job] engine_0: terminating process\nSBY 19:43:44 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:02:01 (121)\nSBY 19:43:44 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 19:43:44 [job] summary: engine_0 (abc pdr) did not return a status\nSBY 19:43:44 [job] summary: engine_0 did not produce any traces\nSBY 19:43:44 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "pdr_second_opinion: inconclusive (rc=8) - NOT_INDUCTIVE retained; safe error direction is yield, not contamination"
+      ],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_19h33m01s_t001_d0_000_585f2a/without/status_snapshot_serializer_pdr2nd_prove_cf286e69/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "new_shapes": [
+   "( id < id ) && ( id < id )",
+   "( id [ N * id + : id ] ^ id [ N * id + : id ] ) == id",
+   "( id ^ id ^ id ) == ( ( id ^ id ^ id ) >> id )",
+   "id <= id"
+  ],
+  "grew_by": 3.198,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2027-01-02_run1_d1_002",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 4625,
+   "output": 246
+  },
+  "stop": "ok",
+  "parent_key": "2027-01-02_run1_d0_000",
+  "parent_label": "weak",
+  "reason": "The snapshot queue adds useful burst buffering with proper backpressure and facts relating each stored word to its inverse.",
+  "concern": "Full queues block captures, simultaneous capture and retirement preserve occupancy, and each snapshot stays queued until its final bit has been sent.",
+  "stored_data_facts": true,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "Parallel-in serial-out shift register: Loads a full word in parallel and then shifts it out one bit per clock on a serial output, keeping the partly shifted word in its flip-flop chain."
+ ],
+ "parents": [
+  {
+   "id": "2027-01-02_run1_d0_000",
+   "invariants": [
+    "(shift_word ^ shift_inverse) == live_mask",
+    "live_mask == (ALL_BITS >> sent_count)",
+    "(sent_count + remaining) == WORD_COUNT",
+    "(sent_count <= WORD_COUNT) && (remaining <= WORD_COUNT)"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2027-01-02_run1_d0_000",
+  "verilog": "module status_snapshot_serializer #(\n    parameter integer WORD_BITS = 64,\n    parameter integer COUNT_BITS = 64\n) (\n    input  wire                  clk,\n    input  wire                  i_ce,\n    input  wire [WORD_BITS-1:0]  i_status,\n    output wire                  o_busy,\n    output wire                  o_capture,\n    output wire                  o_bit_strobe,\n    output wire                  o_mark,\n    output wire                  o_space,\n    output reg  [COUNT_BITS-1:0] frame_number\n);\n    localparam [COUNT_BITS-1:0] WORD_COUNT = WORD_BITS;\n    localparam [COUNT_BITS-1:0] COUNT_ONE =\n        {{(COUNT_BITS-1){1'b0}}, 1'b1};\n    localparam [WORD_BITS-1:0] ALL_BITS = {WORD_BITS{1'b1}};\n\n    reg [WORD_BITS-1:0] shift_word;\n    reg [WORD_BITS-1:0] shift_inverse;\n    reg [WORD_BITS-1:0] live_mask;\n    reg [COUNT_BITS-1:0] sent_count;\n    reg [COUNT_BITS-1:0] remaining;\n    reg window;\n    reg pv;\n\n    wire active;\n    assign active = window && (remaining != {COUNT_BITS{1'b0}});\n\n    // This is a periodically sampled status bus, not a request stream.\n    // o_capture identifies the edge accepting a snapshot; o_busy is high\n    // whenever a new snapshot would not be accepted. There is no receiver\n    // handshake: every accepted snapshot advances on enabled clock edges.\n    assign o_capture = i_ce && !window;\n    assign o_busy = !o_capture;\n    assign o_bit_strobe = i_ce && active;\n    assign o_mark = active && shift_word[0];\n    assign o_space = active && shift_inverse[0];\n\n    initial begin\n        shift_word = {WORD_BITS{1'b0}};\n        shift_inverse = {WORD_BITS{1'b0}};\n        live_mask = {WORD_BITS{1'b0}};\n        sent_count = WORD_COUNT;\n        remaining = {COUNT_BITS{1'b0}};\n        frame_number = {COUNT_BITS{1'b0}};\n        window = 1'b0;\n        pv = 1'b0;\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            pv <= 1'b1;\n            if (!window) begin\n                // Q: capture a parallel snapshot and open its frame window.\n                shift_word <= i_status;\n                shift_inverse <= ~i_status;\n                live_mask <= ALL_BITS;\n                sent_count <= {COUNT_BITS{1'b0}};\n                remaining <= WORD_COUNT;\n                frame_number <= frame_number + COUNT_ONE;\n                window <= 1'b1;\n            end else if (remaining != {COUNT_BITS{1'b0}}) begin\n                // The low bit is transmitted on this edge. All three\n                // chains retain their partly shifted contents.\n                shift_word <= shift_word >> COUNT_ONE;\n                shift_inverse <= shift_inverse >> COUNT_ONE;\n                live_mask <= live_mask >> COUNT_ONE;\n                sent_count <= sent_count + COUNT_ONE;\n                remaining <= remaining - COUNT_ONE;\n            end else begin\n                // R: close after the final bit, retaining a trailing cycle\n                // inside the window so the last shift is also checked.\n                window <= 1'b0;\n            end\n        end\n    end\n\n    // Within an established frame, the forbidden simultaneous-drive\n    // condition must remain unchanged and inactive.\n    always @(posedge clk) begin\n        if (pv && window && $stable(frame_number))\n            assert ($stable(o_mark && o_space) && !(o_mark && o_space));\n    end\nendmodule\n"
+ },
+ "closest_logic": [
+  {
+   "id": "2027-01-02_run1_d0_000",
+   "verilog": "module status_snapshot_serializer #(\n    parameter integer WORD_BITS = 64,\n    parameter integer COUNT_BITS = 64\n) (\n    input  wire                  clk,\n    input  wire                  i_ce,\n    input  wire [WORD_BITS-1:0]  i_status,\n    output wire                  o_busy,\n    output wire                  o_capture,\n    output wire                  o_bit_strobe,\n    output wire                  o_mark,\n    output wire                  o_space,\n    output reg  [COUNT_BITS-1:0] frame_number\n);\n    localparam [COUNT_BITS-1:0] WORD_COUNT = WORD_BITS;\n    localparam [COUNT_BITS-1:0] COUNT_ONE =\n        {{(COUNT_BITS-1){1'b0}}, 1'b1};\n    localparam [WORD_BITS-1:0] ALL_BITS = {WORD_BITS{1'b1}};\n\n    reg [WORD_BITS-1:0] shift_word;\n    reg [WORD_BITS-1:0] shift_inverse;\n    reg [WORD_BITS-1:0] live_mask;\n    reg [COUNT_BITS-1:0] sent_count;\n    reg [COUNT_BITS-1:0] remaining;\n    reg window;\n    reg pv;\n\n    wire active;\n    assign active = window && (remaining != {COUNT_BITS{1'b0}});\n\n    // This is a periodically sampled status bus, not a request stream.\n    // o_capture identifies the edge accepting a snapshot; o_busy is high\n    // whenever a new snapshot would not be accepted. There is no receiver\n    // handshake: every accepted snapshot advances on enabled clock edges.\n    assign o_capture = i_ce && !window;\n    assign o_busy = !o_capture;\n    assign o_bit_strobe = i_ce && active;\n    assign o_mark = active && shift_word[0];\n    assign o_space = active && shift_inverse[0];\n\n    initial begin\n        shift_word = {WORD_BITS{1'b0}};\n        shift_inverse = {WORD_BITS{1'b0}};\n        live_mask = {WORD_BITS{1'b0}};\n        sent_count = WORD_COUNT;\n        remaining = {COUNT_BITS{1'b0}};\n        frame_number = {COUNT_BITS{1'b0}};\n        window = 1'b0;\n        pv = 1'b0;\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            pv <= 1'b1;\n            if (!window) begin\n                // Q: capture a parallel snapshot and open its frame window.\n                shift_word <= i_status;\n                shift_inverse <= ~i_status;\n                live_mask <= ALL_BITS;\n                sent_count <= {COUNT_BITS{1'b0}};\n                remaining <= WORD_COUNT;\n                frame_number <= frame_number + COUNT_ONE;\n                window <= 1'b1;\n            end else if (remaining != {COUNT_BITS{1'b0}}) begin\n                // The low bit is transmitted on this edge. All three\n                // chains retain their partly shifted contents.\n                shift_word <= shift_word >> COUNT_ONE;\n                shift_inverse <= shift_inverse >> COUNT_ONE;\n                live_mask <= live_mask >> COUNT_ONE;\n                sent_count <= sent_count + COUNT_ONE;\n                remaining <= remaining - COUNT_ONE;\n            end else begin\n                // R: close after the final bit, retaining a trailing cycle\n                // inside the window so the last shift is also checked.\n                window <= 1'b0;\n            end\n        end\n    end\n\n    // Within an established frame, the forbidden simultaneous-drive\n    // condition must remain unchanged and inactive.\n    always @(posedge clk) begin\n        if (pv && window && $stable(frame_number))\n            assert ($stable(o_mark && o_space) && !(o_mark && o_space));\n    end\nendmodule\n",
+   "top_module": "status_snapshot_serializer"
+  }
+ ]
+}

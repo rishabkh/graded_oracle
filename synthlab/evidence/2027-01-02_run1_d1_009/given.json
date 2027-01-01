@@ -1,0 +1,474 @@
+{
+ "row": {
+  "id": "2027-01-02_run1_d1_009",
+  "generation": 1,
+  "parent": "2027-01-02_run1_d0_024",
+  "parent2": null,
+  "source_extension_id": "2027-01-01_20h25m32s_t019",
+  "ext_type": "structural",
+  "move": "STORAGE",
+  "added": "Add a five-entry landing-command FIFO, wrapping read/write pointers, next_target for the constant-stride target generator, and a target_mark/target_valid presentation stage. The stage gates the existing depart signal and remains presented throughout travel.",
+  "content_hash": "3b2d1a9d16c0981d5003809124951d98193229fde791590b9923794bb660087b",
+  "top_module": "elevator_landing_interlock16",
+  "clock": "clk",
+  "antecedents": [
+   "armed"
+  ],
+  "sanity_covers": [
+   "armed && door_open && !motor_on",
+   "armed && motor_on && (current_floor == 16'd0)",
+   "armed && door_open && (current_floor == 16'd1)"
+  ],
+  "verilog": "module elevator_landing_interlock16 #(\n    parameter integer FLOORS = 2,\n    parameter [15:0] TRAVEL_TICKS = 16'd7,\nparameter [15:0] ENCODER_OFFSET = 16'h6d39,\nparameter integer PLAN_DEPTH = 5\n) (\n    input  wire clk,\n    input  wire i_ce,\n    input  wire [FLOORS-1:0] calls,\n    output reg  [15:0] current_floor,\n    output reg  direction,\n    output reg  [FLOORS-1:0] pending,\n    output reg  door_open,\noutput reg  motor_on,\noutput wire plan_ready,\noutput reg  target_valid,\noutput reg  [15:0] target_mark,\noutput wire [$clog2(PLAN_DEPTH + 2)-1:0] target_held\n);\n    // Configuration: 2 <= FLOORS <= 16 and TRAVEL_TICKS >= 1.\n    // Calls are coalescing hall-button demands, not queued data words.\n    // Every high bit sampled on an enabled edge is retained until its\n    // floor receives an open door. Repeated calls may share that service.\n    // With i_ce low, every state register holds its value.\n    localparam [15:0] LAST_FLOOR = FLOORS - 16'd1;\n    localparam integer PLAN_AW = $clog2(PLAN_DEPTH);\n\n    // Prepare absolute encoder commands ahead of motor dispatch.\n    reg [15:0] plan_mem [0:PLAN_DEPTH-1];\n    reg [15:0] next_target;\n    reg [PLAN_AW:0] plan_rd;\n    reg [PLAN_AW:0] plan_wr;\n    wire plan_empty;\n    wire plan_full;\n    wire [PLAN_AW:0] plan_span;\n    wire plan_offer;\n    wire plan_push;\n    wire target_load;\n    wire target_retire;\n    integer plan_i;\n\n    reg armed;\n    reg [15:0] drive_ticks;\n    reg [15:0] landing_ticks;\n    reg [15:0] stop_mark;\n    reg [15:0] landing_mark;\n    reg [15:0] remaining;\n\n    wire [FLOORS-1:0] requested;\n    wire [FLOORS-1:0] floor_mask;\n    wire here_call;\n    wire elsewhere_call;\n    wire depart;\n    wire landing_contact;\n    wire open_event;\n    wire [15:0] next_floor;\n\n    assign requested = pending | calls;\n    assign floor_mask = {{(FLOORS-1){1'b0}}, 1'b1} << current_floor;\n    assign here_call = |(requested & floor_mask);\n    assign elsewhere_call = |(requested & ~floor_mask);\n\n    assign plan_empty = (plan_wr == plan_rd);\n    assign plan_full =\n        (plan_wr[PLAN_AW-1:0] == plan_rd[PLAN_AW-1:0]) &&\n        (plan_wr[PLAN_AW] != plan_rd[PLAN_AW]);\n    assign plan_span =\n        (plan_wr[PLAN_AW] == plan_rd[PLAN_AW])\n        ? ({1'b0, plan_wr[PLAN_AW-1:0]} -\n           {1'b0, plan_rd[PLAN_AW-1:0]})\n        : (PLAN_DEPTH + {1'b0, plan_wr[PLAN_AW-1:0]} -\n           {1'b0, plan_rd[PLAN_AW-1:0]});\n    assign plan_offer = 1'b1;\n    assign plan_ready = i_ce && !plan_full;\n    assign plan_push = plan_offer && plan_ready;\n    assign target_retire =\n        i_ce && motor_on && (remaining == 16'd1);\n    assign target_load =\n        i_ce && !plan_empty && (!target_valid || target_retire);\n    assign target_held = plan_span + target_valid;\n\n    // An open door services the current floor before departure. Otherwise,\n    // a current-floor call gets one enabled cycle of open-door service.\n    assign depart = !motor_on && elsewhere_call &&\n                    (door_open || !here_call) && target_valid;\n\n    // Independent landing and motor-stop mechanisms use separate state.\n    assign landing_contact =\n        ((landing_ticks + 16'd1) == landing_mark);\n    assign open_event = (motor_on && landing_contact) ||\n                        (!motor_on && !door_open && here_call);\n    assign next_floor = direction ? (current_floor + 16'd1)\n                                  : (current_floor - 16'd1);\n\n    initial begin\n        current_floor = 16'd0;\n        direction = 1'b1;\n        pending = {FLOORS{1'b0}};\n        door_open = 1'b0;\n        motor_on = 1'b0;\n        armed = 1'b0;\n        drive_ticks = 16'd0;\n        landing_ticks = ENCODER_OFFSET;\n        stop_mark = 16'd0;\n        landing_mark = ENCODER_OFFSET;\n        remaining = 16'd0;\n        plan_rd = {(PLAN_AW+1){1'b0}};\n        plan_wr = {(PLAN_AW+1){1'b0}};\n        next_target = ENCODER_OFFSET + TRAVEL_TICKS;\n        target_mark = 16'd0;\n        target_valid = 1'b0;\n        for (plan_i = 0; plan_i < PLAN_DEPTH; plan_i = plan_i + 1) begin\n            plan_mem[plan_i] = 16'd0;\n        end\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            if (plan_push) begin\n                plan_mem[plan_wr[PLAN_AW-1:0]] <= next_target;\n                next_target <= next_target + TRAVEL_TICKS;\n                if (plan_wr[PLAN_AW-1:0] == PLAN_DEPTH - 1) begin\n                    plan_wr[PLAN_AW-1:0] <= {PLAN_AW{1'b0}};\n                    plan_wr[PLAN_AW] <= !plan_wr[PLAN_AW];\n                end else begin\n                    plan_wr <= plan_wr + 1'b1;\n                end\n            end\n\n            // Keep the presented command stable until its landing completes.\n            if (target_load) begin\n                target_mark <= plan_mem[plan_rd[PLAN_AW-1:0]];\n                target_valid <= 1'b1;\n                if (plan_rd[PLAN_AW-1:0] == PLAN_DEPTH - 1) begin\n                    plan_rd[PLAN_AW-1:0] <= {PLAN_AW{1'b0}};\n                    plan_rd[PLAN_AW] <= !plan_rd[PLAN_AW];\n                end else begin\n                    plan_rd <= plan_rd + 1'b1;\n                end\n            end else if (target_retire) begin\n                target_valid <= 1'b0;\n            end\n        end\n    end\n\n    always @(*) begin\n        if (motor_on)\n            assert (target_valid && (target_mark == landing_mark));\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            pending <= requested;\n\n            // Q is the first door-opening command; the scope never disarms.\n            if (open_event)\n                armed <= 1'b1;\n\n            if (motor_on) begin\n                drive_ticks <= drive_ticks + 16'd1;\n                landing_ticks <= landing_ticks + 16'd1;\n                remaining <= remaining - 16'd1;\n\n                // Motor stopping uses the remaining-distance counter.\n                motor_on <= (remaining != 16'd1);\n                // Door opening instead uses the landing encoder target.\n                door_open <= landing_contact;\n\n                if (remaining == 16'd1)\n                    current_floor <= next_floor;\n            end else begin\n                door_open <= 1'b0;\n\n                if (door_open || here_call)\n                    pending <= requested & ~floor_mask;\n\n                if (depart) begin\n                    motor_on <= 1'b1;\n                    remaining <= TRAVEL_TICKS;\n                    stop_mark <= drive_ticks + TRAVEL_TICKS;\n                    landing_mark <= landing_ticks + TRAVEL_TICKS;\n\n                    // Sweep between endpoints, stopping at each landing.\n                    if (current_floor == 16'd0)\n                        direction <= 1'b1;\n                    else if (current_floor == LAST_FLOOR)\n                        direction <= 1'b0;\n                end else if (!door_open && here_call) begin\n                    door_open <= 1'b1;\n                end\n            end\n        end\n    end\n\n    always @(*) begin\n        if (armed)\n            assert (!(door_open && motor_on));\n    end\nendmodule\n",
+  "property": [
+   "target_valid && (target_mark == landing_mark)",
+   "!(door_open && motor_on)"
+  ],
+  "invariants": [
+   "stop_mark == drive_ticks + remaining",
+   "landing_ticks == drive_ticks + ENCODER_OFFSET",
+   "landing_mark == stop_mark + ENCODER_OFFSET",
+   "motor_on == (remaining != 16'd0)",
+   "remaining <= TRAVEL_TICKS",
+   "current_floor <= LAST_FLOOR",
+   "!motor_on || (direction ? (current_floor < LAST_FLOOR) : (current_floor > 16'd0))",
+   "plan_rd[PLAN_AW-1:0] < PLAN_DEPTH",
+   "plan_wr[PLAN_AW-1:0] < PLAN_DEPTH",
+   "plan_span <= PLAN_DEPTH",
+   "!motor_on || target_valid",
+   "!target_valid || (target_mark == stop_mark + ENCODER_OFFSET + (motor_on ? 16'd0 : TRAVEL_TICKS))",
+   "next_target == ((stop_mark + ENCODER_OFFSET + (plan_span + target_valid - motor_on + 16'd1) * TRAVEL_TICKS) & 16'hffff)",
+   "(((0 >= plan_rd[PLAN_AW-1:0]) ? (0 - plan_rd[PLAN_AW-1:0]) : (PLAN_DEPTH + 0 - plan_rd[PLAN_AW-1:0])) >= plan_span) || (plan_mem[0] == ((stop_mark + ENCODER_OFFSET + (16'd1 + target_valid - motor_on + ((0 >= plan_rd[PLAN_AW-1:0]) ? (0 - plan_rd[PLAN_AW-1:0]) : (PLAN_DEPTH + 0 - plan_rd[PLAN_AW-1:0]))) * TRAVEL_TICKS) & 16'hffff))",
+   "(((1 >= plan_rd[PLAN_AW-1:0]) ? (1 - plan_rd[PLAN_AW-1:0]) : (PLAN_DEPTH + 1 - plan_rd[PLAN_AW-1:0])) >= plan_span) || (plan_mem[1] == ((stop_mark + ENCODER_OFFSET + (16'd1 + target_valid - motor_on + ((1 >= plan_rd[PLAN_AW-1:0]) ? (1 - plan_rd[PLAN_AW-1:0]) : (PLAN_DEPTH + 1 - plan_rd[PLAN_AW-1:0]))) * TRAVEL_TICKS) & 16'hffff))",
+   "(((2 >= plan_rd[PLAN_AW-1:0]) ? (2 - plan_rd[PLAN_AW-1:0]) : (PLAN_DEPTH + 2 - plan_rd[PLAN_AW-1:0])) >= plan_span) || (plan_mem[2] == ((stop_mark + ENCODER_OFFSET + (16'd1 + target_valid - motor_on + ((2 >= plan_rd[PLAN_AW-1:0]) ? (2 - plan_rd[PLAN_AW-1:0]) : (PLAN_DEPTH + 2 - plan_rd[PLAN_AW-1:0]))) * TRAVEL_TICKS) & 16'hffff))",
+   "(((3 >= plan_rd[PLAN_AW-1:0]) ? (3 - plan_rd[PLAN_AW-1:0]) : (PLAN_DEPTH + 3 - plan_rd[PLAN_AW-1:0])) >= plan_span) || (plan_mem[3] == ((stop_mark + ENCODER_OFFSET + (16'd1 + target_valid - motor_on + ((3 >= plan_rd[PLAN_AW-1:0]) ? (3 - plan_rd[PLAN_AW-1:0]) : (PLAN_DEPTH + 3 - plan_rd[PLAN_AW-1:0]))) * TRAVEL_TICKS) & 16'hffff))",
+   "(((4 >= plan_rd[PLAN_AW-1:0]) ? (4 - plan_rd[PLAN_AW-1:0]) : (PLAN_DEPTH + 4 - plan_rd[PLAN_AW-1:0])) >= plan_span) || (plan_mem[4] == ((stop_mark + ENCODER_OFFSET + (16'd1 + target_valid - motor_on + ((4 >= plan_rd[PLAN_AW-1:0]) ? (4 - plan_rd[PLAN_AW-1:0]) : (PLAN_DEPTH + 4 - plan_rd[PLAN_AW-1:0]))) * TRAVEL_TICKS) & 16'hffff))"
+  ],
+  "metrics": {
+   "state_bits": 191,
+   "coi_ratio": 0.241,
+   "pdr_wall_s": 121.60307088599984,
+   "engine_alone": "timed_out",
+   "without_main_s": 84.64567853199969,
+   "clause_count": 18,
+   "invariant_templates": [
+    "id == id + id",
+    "id == id + id",
+    "id == id + id",
+    "id == ( id != N )",
+    "id <= id",
+    "id <= id",
+    "! id || ( id ? ( id < id ) : ( id > N ) )",
+    "id [ id - N : N ] < id",
+    "id [ id - N : N ] < id",
+    "id <= id",
+    "! id || id",
+    "! id || ( id == id + id + ( id ? N : id ) )",
+    "id == ( ( id + id + ( id + id - id + N ) * id ) & N )",
+    "( ( ( N >= id [ id - N : N ] ) ? ( N - id [ id - N : N ] ) : ( id + N - id [ id - N : N ] ) ) >= id ) || ( id [ N ] == ( ( id + id + ( N + id - id + ( ( N >= id [ id - N : N ] ) ? ( N - id [ id - N : N ] ) : ( id + N - id [ id - N : N ] ) ) ) * id ) & N ) )",
+    "( ( ( N >= id [ id - N : N ] ) ? ( N - id [ id - N : N ] ) : ( id + N - id [ id - N : N ] ) ) >= id ) || ( id [ N ] == ( ( id + id + ( N + id - id + ( ( N >= id [ id - N : N ] ) ? ( N - id [ id - N : N ] ) : ( id + N - id [ id - N : N ] ) ) ) * id ) & N ) )",
+    "( ( ( N >= id [ id - N : N ] ) ? ( N - id [ id - N : N ] ) : ( id + N - id [ id - N : N ] ) ) >= id ) || ( id [ N ] == ( ( id + id + ( N + id - id + ( ( N >= id [ id - N : N ] ) ? ( N - id [ id - N : N ] ) : ( id + N - id [ id - N : N ] ) ) ) * id ) & N ) )",
+    "( ( ( N >= id [ id - N : N ] ) ? ( N - id [ id - N : N ] ) : ( id + N - id [ id - N : N ] ) ) >= id ) || ( id [ N ] == ( ( id + id + ( N + id - id + ( ( N >= id [ id - N : N ] ) ? ( N - id [ id - N : N ] ) : ( id + N - id [ id - N : N ] ) ) ) * id ) & N ) )",
+    "( ( ( N >= id [ id - N : N ] ) ? ( N - id [ id - N : N ] ) : ( id + N - id [ id - N : N ] ) ) >= id ) || ( id [ N ] == ( ( id + id + ( N + id - id + ( ( N >= id [ id - N : N ] ) ? ( N - id [ id - N : N ] ) : ( id + N - id [ id - N : N ] ) ) ) * id ) & N ) )"
+   ]
+  },
+  "invariants_compact": [
+   "stop_mark == drive_ticks + remaining",
+   "landing_ticks == drive_ticks + ENCODER_OFFSET",
+   "landing_mark == stop_mark + ENCODER_OFFSET",
+   "motor_on == (remaining != 16'd0)",
+   "remaining <= TRAVEL_TICKS",
+   "current_floor <= LAST_FLOOR",
+   "!motor_on || (direction ? (current_floor < LAST_FLOOR) : (current_floor > 16'd0))",
+   "plan_rd[PLAN_AW-1:0] < PLAN_DEPTH",
+   "plan_wr[PLAN_AW-1:0] < PLAN_DEPTH",
+   "plan_span <= PLAN_DEPTH",
+   "!motor_on || target_valid",
+   "!target_valid || (target_mark == stop_mark + ENCODER_OFFSET + (motor_on ? 16'd0 : TRAVEL_TICKS))",
+   "next_target == ((stop_mark + ENCODER_OFFSET + (plan_span + target_valid - motor_on + 16'd1) * TRAVEL_TICKS) & 16'hffff)",
+   "forall k in 0..4: (((k >= plan_rd[PLAN_AW-1:0]) ? (k - plan_rd[PLAN_AW-1:0]) : (PLAN_DEPTH + k - plan_rd[PLAN_AW-1:0])) >= plan_span) || (plan_mem[k] == ((stop_mark + ENCODER_OFFSET + (16'd1 + target_valid - motor_on + ((k >= plan_rd[PLAN_AW-1:0]) ? (k - plan_rd[PLAN_AW-1:0]) : (PLAN_DEPTH + k - plan_rd[PLAN_AW-1:0]))) * TRAVEL_TICKS) & 16'hffff))"
+  ]
+ },
+ "record": {
+  "extension_id": "2027-01-01_20h25m32s_t019",
+  "ext_type": "structural",
+  "move": "STORAGE",
+  "k": 1,
+  "parent_id": "2027-01-02_run1_d0_024",
+  "parent2_id": null,
+  "batch_task": 19,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "95e8cc271ac2",
+  "usage": {
+   "input": 6544,
+   "output": 13828
+  },
+  "new_state": "Add a five-entry landing-command FIFO, wrapping read/write pointers, next_target for the constant-stride target generator, and a target_mark/target_valid presentation stage. The stage gates the existing depart signal and remains presented throughout travel. The FIFO reads existing motor_on and remaining to retire a command when its landing completes. Outputs expose the presented command, its validity, planner readiness, and total commands held. One new assertion checks that, during motion, the presented command is valid and matches the independently calculated existing landing_mark.",
+  "coupling": "The presented command and all occupied FIFO entries must describe consecutive future landing targets relative to stop_mark, with motor_on distinguishing an active target from an idle preview.",
+  "induction_gap": "For the default parameters, take armed=1, current_floor=0, direction=1, pending=2'b10, door_open=0, motor_on=0, remaining=0, drive_ticks=0, stop_mark=0, landing_ticks=16'h6d39, and landing_mark=16'h6d39. Set plan_rd=plan_wr=0, next_target=16'h6d47, target_valid=1, and target_mark=16'h6d3f; the FIFO is empty. With i_ce=0 this state holds indefinitely and both assertions hold, so it can survive twenty disabled induction steps. On one enabled edge, departure sets motor_on=1 and landing_mark=16'h6d40, while target_mark remains 16'h6d3f. The new assertion then fails. This state is unreachable because a valid idle command must contain 16'h6d40.",
+  "why_parent_insufficient": "All seven parent clauses hold in the stated starting state: they constrain only the original registers. In particular, landing_mark equals stop_mark plus ENCODER_OFFSET, but nothing relates the idle presented target to the next landing. On departure the original target advances correctly while the corrupt presented command remains unchanged, violating the new assertion.",
+  "patch": "@@ parameter [15:0] TRAVEL_TICKS = 16'd7, @@\n- parameter [15:0] ENCODER_OFFSET = 16'h6d39\n+ parameter [15:0] ENCODER_OFFSET = 16'h6d39,\n+ parameter integer PLAN_DEPTH = 5\n@@ output reg  door_open, @@\n- output reg  motor_on\n+ output reg  motor_on,\n+ output wire plan_ready,\n+ output reg  target_valid,\n+ output reg  [15:0] target_mark,\n+ output wire [$clog2(PLAN_DEPTH + 2)-1:0] target_held\n@@ localparam [15:0] LAST_FLOOR = FLOORS - 16'd1; @@\n+     localparam integer PLAN_AW = $clog2(PLAN_DEPTH);\n+\n+     // Prepare absolute encoder commands ahead of motor dispatch.\n+     reg [15:0] plan_mem [0:PLAN_DEPTH-1];\n+     reg [15:0] next_target;\n+     reg [PLAN_AW:0] plan_rd;\n+     reg [PLAN_AW:0] plan_wr;\n+     wire plan_empty;\n+     wire plan_full;\n+     wire [PLAN_AW:0] plan_span;\n+     wire plan_offer;\n+     wire plan_push;\n+     wire target_load;\n+     wire target_retire;\n+     integer plan_i;\n@@ assign elsewhere_call = |(requested & ~floor_mask); @@\n+\n+     assign plan_empty = (plan_wr == plan_rd);\n+     assign plan_full =\n+         (plan_wr[PLAN_AW-1:0] == plan_rd[PLAN_AW-1:0]) &&\n+         (plan_wr[PLAN_AW] != plan_rd[PLAN_AW]);\n+     assign plan_span =\n+         (plan_wr[PLAN_AW] == plan_rd[PLAN_AW])\n+         ? ({1'b0, plan_wr[PLAN_AW-1:0]} -\n+            {1'b0, plan_rd[PLAN_AW-1:0]})\n+         : (PLAN_DEPTH + {1'b0, plan_wr[PLAN_AW-1:0]} -\n+            {1'b0, plan_rd[PLAN_AW-1:0]});\n+     assign plan_offer = 1'b1;\n+     assign plan_ready = i_ce && !plan_full;\n+     assign plan_push = plan_offer && plan_ready;\n+     assign target_retire =\n+         i_ce && motor_on && (remaining == 16'd1);\n+     assign target_load =\n+         i_ce && !plan_empty && (!target_valid || target_retire);\n+     assign target_held = plan_span + target_valid;\n= assign depart = !motor_on && elsewhere_call &&\n- (door_open || !here_call);\n+                     (door_open || !here_call) && target_valid;\n@@ remaining = 16'd0; @@\n+         plan_rd = {(PLAN_AW+1){1'b0}};\n+         plan_wr = {(PLAN_AW+1){1'b0}};\n+         next_target = ENCODER_OFFSET + TRAVEL_TICKS;\n+         target_mark = 16'd0;\n+         target_valid = 1'b0;\n+         for (plan_i = 0; plan_i < PLAN_DEPTH; plan_i = plan_i + 1) begin\n+             plan_mem[plan_i] = 16'd0;\n+         end\n= end\n+\n+     always @(posedge clk) begin\n+         if (i_ce) begin\n+             if (plan_push) begin\n+                 plan_mem[plan_wr[PLAN_AW-1:0]] <= next_target;\n+                 next_target <= next_target + TRAVEL_TICKS;\n+                 if (plan_wr[PLAN_AW-1:0] == PLAN_DEPTH - 1) begin\n+                     plan_wr[PLAN_AW-1:0] <= {PLAN_AW{1'b0}};\n+                     plan_wr[PLAN_AW] <= !plan_wr[PLAN_AW];\n+                 end else begin\n+                     plan_wr <= plan_wr + 1'b1;\n+                 end\n+             end\n+\n+             // Keep the presented command stable until its landing completes.\n+             if (target_load) begin\n+                 target_mark <= plan_mem[plan_rd[PLAN_AW-1:0]];\n+                 target_valid <= 1'b1;\n+                 if (plan_rd[PLAN_AW-1:0] == PLAN_DEPTH - 1) begin\n+                     plan_rd[PLAN_AW-1:0] <= {PLAN_AW{1'b0}};\n+                     plan_rd[PLAN_AW] <= !plan_rd[PLAN_AW];\n+                 end else begin\n+                     plan_rd <= plan_rd + 1'b1;\n+                 end\n+             end else if (target_retire) begin\n+                 target_valid <= 1'b0;\n+             end\n+         end\n+     end\n+\n+     always @(*) begin\n+         if (motor_on)\n+             assert (target_valid && (target_mark == landing_mark));\n+     end\n",
+  "dispositions": [
+   {
+    "reason": "Departure still loads the original remaining-distance and motor-stop state together.",
+    "status": "kept",
+    "clause": "stop_mark == drive_ticks + remaining",
+    "replaced_by": []
+   },
+   {
+    "reason": "Both encoders retain their original updates.",
+    "status": "kept",
+    "clause": "landing_ticks == drive_ticks + ENCODER_OFFSET",
+    "replaced_by": []
+   },
+   {
+    "reason": "The independent landing target retains its original calculation.",
+    "status": "kept",
+    "clause": "landing_mark == stop_mark + ENCODER_OFFSET",
+    "replaced_by": []
+   },
+   {
+    "reason": "Waiting for a presented command only delays departure.",
+    "status": "kept",
+    "clause": "motor_on == (remaining != 16'd0)",
+    "replaced_by": []
+   },
+   {
+    "reason": "The travel counter's loading and countdown are unchanged.",
+    "status": "kept",
+    "clause": "remaining <= TRAVEL_TICKS",
+    "replaced_by": []
+   },
+   {
+    "reason": "Floor updates are unchanged.",
+    "status": "kept",
+    "clause": "current_floor <= LAST_FLOOR",
+    "replaced_by": []
+   },
+   {
+    "reason": "The command-availability gate does not change endpoint direction selection.",
+    "status": "kept",
+    "clause": "!motor_on || (direction ? (current_floor < LAST_FLOOR) : (current_floor > 16'd0))",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "target_retire",
+    "held": "target_held",
+    "inputs": [
+     {
+      "offer": "plan_offer",
+      "ready": "plan_ready"
+     }
+    ],
+    "flush": "",
+    "name": "look-ahead landing commands"
+   }
+  ],
+  "invariants": [
+   "stop_mark == drive_ticks + remaining",
+   "landing_ticks == drive_ticks + ENCODER_OFFSET",
+   "landing_mark == stop_mark + ENCODER_OFFSET",
+   "motor_on == (remaining != 16'd0)",
+   "remaining <= TRAVEL_TICKS",
+   "current_floor <= LAST_FLOOR",
+   "!motor_on || (direction ? (current_floor < LAST_FLOOR) : (current_floor > 16'd0))",
+   "plan_rd[PLAN_AW-1:0] < PLAN_DEPTH",
+   "plan_wr[PLAN_AW-1:0] < PLAN_DEPTH",
+   "plan_span <= PLAN_DEPTH",
+   "!motor_on || target_valid",
+   "!target_valid || (target_mark == stop_mark + ENCODER_OFFSET + (motor_on ? 16'd0 : TRAVEL_TICKS))",
+   "next_target == ((stop_mark + ENCODER_OFFSET + (plan_span + target_valid - motor_on + 16'd1) * TRAVEL_TICKS) & 16'hffff)",
+   "(((0 >= plan_rd[PLAN_AW-1:0]) ? (0 - plan_rd[PLAN_AW-1:0]) : (PLAN_DEPTH + 0 - plan_rd[PLAN_AW-1:0])) >= plan_span) || (plan_mem[0] == ((stop_mark + ENCODER_OFFSET + (16'd1 + target_valid - motor_on + ((0 >= plan_rd[PLAN_AW-1:0]) ? (0 - plan_rd[PLAN_AW-1:0]) : (PLAN_DEPTH + 0 - plan_rd[PLAN_AW-1:0]))) * TRAVEL_TICKS) & 16'hffff))",
+   "(((1 >= plan_rd[PLAN_AW-1:0]) ? (1 - plan_rd[PLAN_AW-1:0]) : (PLAN_DEPTH + 1 - plan_rd[PLAN_AW-1:0])) >= plan_span) || (plan_mem[1] == ((stop_mark + ENCODER_OFFSET + (16'd1 + target_valid - motor_on + ((1 >= plan_rd[PLAN_AW-1:0]) ? (1 - plan_rd[PLAN_AW-1:0]) : (PLAN_DEPTH + 1 - plan_rd[PLAN_AW-1:0]))) * TRAVEL_TICKS) & 16'hffff))",
+   "(((2 >= plan_rd[PLAN_AW-1:0]) ? (2 - plan_rd[PLAN_AW-1:0]) : (PLAN_DEPTH + 2 - plan_rd[PLAN_AW-1:0])) >= plan_span) || (plan_mem[2] == ((stop_mark + ENCODER_OFFSET + (16'd1 + target_valid - motor_on + ((2 >= plan_rd[PLAN_AW-1:0]) ? (2 - plan_rd[PLAN_AW-1:0]) : (PLAN_DEPTH + 2 - plan_rd[PLAN_AW-1:0]))) * TRAVEL_TICKS) & 16'hffff))",
+   "(((3 >= plan_rd[PLAN_AW-1:0]) ? (3 - plan_rd[PLAN_AW-1:0]) : (PLAN_DEPTH + 3 - plan_rd[PLAN_AW-1:0])) >= plan_span) || (plan_mem[3] == ((stop_mark + ENCODER_OFFSET + (16'd1 + target_valid - motor_on + ((3 >= plan_rd[PLAN_AW-1:0]) ? (3 - plan_rd[PLAN_AW-1:0]) : (PLAN_DEPTH + 3 - plan_rd[PLAN_AW-1:0]))) * TRAVEL_TICKS) & 16'hffff))",
+   "(((4 >= plan_rd[PLAN_AW-1:0]) ? (4 - plan_rd[PLAN_AW-1:0]) : (PLAN_DEPTH + 4 - plan_rd[PLAN_AW-1:0])) >= plan_span) || (plan_mem[4] == ((stop_mark + ENCODER_OFFSET + (16'd1 + target_valid - motor_on + ((4 >= plan_rd[PLAN_AW-1:0]) ? (4 - plan_rd[PLAN_AW-1:0]) : (PLAN_DEPTH + 4 - plan_rd[PLAN_AW-1:0]))) * TRAVEL_TICKS) & 16'hffff))"
+  ],
+  "invariants_compact": [
+   "stop_mark == drive_ticks + remaining",
+   "landing_ticks == drive_ticks + ENCODER_OFFSET",
+   "landing_mark == stop_mark + ENCODER_OFFSET",
+   "motor_on == (remaining != 16'd0)",
+   "remaining <= TRAVEL_TICKS",
+   "current_floor <= LAST_FLOOR",
+   "!motor_on || (direction ? (current_floor < LAST_FLOOR) : (current_floor > 16'd0))",
+   "plan_rd[PLAN_AW-1:0] < PLAN_DEPTH",
+   "plan_wr[PLAN_AW-1:0] < PLAN_DEPTH",
+   "plan_span <= PLAN_DEPTH",
+   "!motor_on || target_valid",
+   "!target_valid || (target_mark == stop_mark + ENCODER_OFFSET + (motor_on ? 16'd0 : TRAVEL_TICKS))",
+   "next_target == ((stop_mark + ENCODER_OFFSET + (plan_span + target_valid - motor_on + 16'd1) * TRAVEL_TICKS) & 16'hffff)",
+   "forall k in 0..4: (((k >= plan_rd[PLAN_AW-1:0]) ? (k - plan_rd[PLAN_AW-1:0]) : (PLAN_DEPTH + k - plan_rd[PLAN_AW-1:0])) >= plan_span) || (plan_mem[k] == ((stop_mark + ENCODER_OFFSET + (16'd1 + target_valid - motor_on + ((k >= plan_rd[PLAN_AW-1:0]) ? (k - plan_rd[PLAN_AW-1:0]) : (PLAN_DEPTH + k - plan_rd[PLAN_AW-1:0]))) * TRAVEL_TICKS) & 16'hffff))"
+  ],
+  "child_verilog": "module elevator_landing_interlock16 #(\n    parameter integer FLOORS = 2,\n    parameter [15:0] TRAVEL_TICKS = 16'd7,\nparameter [15:0] ENCODER_OFFSET = 16'h6d39,\nparameter integer PLAN_DEPTH = 5\n) (\n    input  wire clk,\n    input  wire i_ce,\n    input  wire [FLOORS-1:0] calls,\n    output reg  [15:0] current_floor,\n    output reg  direction,\n    output reg  [FLOORS-1:0] pending,\n    output reg  door_open,\noutput reg  motor_on,\noutput wire plan_ready,\noutput reg  target_valid,\noutput reg  [15:0] target_mark,\noutput wire [$clog2(PLAN_DEPTH + 2)-1:0] target_held\n);\n    // Configuration: 2 <= FLOORS <= 16 and TRAVEL_TICKS >= 1.\n    // Calls are coalescing hall-button demands, not queued data words.\n    // Every high bit sampled on an enabled edge is retained until its\n    // floor receives an open door. Repeated calls may share that service.\n    // With i_ce low, every state register holds its value.\n    localparam [15:0] LAST_FLOOR = FLOORS - 16'd1;\n    localparam integer PLAN_AW = $clog2(PLAN_DEPTH);\n\n    // Prepare absolute encoder commands ahead of motor dispatch.\n    reg [15:0] plan_mem [0:PLAN_DEPTH-1];\n    reg [15:0] next_target;\n    reg [PLAN_AW:0] plan_rd;\n    reg [PLAN_AW:0] plan_wr;\n    wire plan_empty;\n    wire plan_full;\n    wire [PLAN_AW:0] plan_span;\n    wire plan_offer;\n    wire plan_push;\n    wire target_load;\n    wire target_retire;\n    integer plan_i;\n\n    reg armed;\n    reg [15:0] drive_ticks;\n    reg [15:0] landing_ticks;\n    reg [15:0] stop_mark;\n    reg [15:0] landing_mark;\n    reg [15:0] remaining;\n\n    wire [FLOORS-1:0] requested;\n    wire [FLOORS-1:0] floor_mask;\n    wire here_call;\n    wire elsewhere_call;\n    wire depart;\n    wire landing_contact;\n    wire open_event;\n    wire [15:0] next_floor;\n\n    assign requested = pending | calls;\n    assign floor_mask = {{(FLOORS-1){1'b0}}, 1'b1} << current_floor;\n    assign here_call = |(requested & floor_mask);\n    assign elsewhere_call = |(requested & ~floor_mask);\n\n    assign plan_empty = (plan_wr == plan_rd);\n    assign plan_full =\n        (plan_wr[PLAN_AW-1:0] == plan_rd[PLAN_AW-1:0]) &&\n        (plan_wr[PLAN_AW] != plan_rd[PLAN_AW]);\n    assign plan_span =\n        (plan_wr[PLAN_AW] == plan_rd[PLAN_AW])\n        ? ({1'b0, plan_wr[PLAN_AW-1:0]} -\n           {1'b0, plan_rd[PLAN_AW-1:0]})\n        : (PLAN_DEPTH + {1'b0, plan_wr[PLAN_AW-1:0]} -\n           {1'b0, plan_rd[PLAN_AW-1:0]});\n    assign plan_offer = 1'b1;\n    assign plan_ready = i_ce && !plan_full;\n    assign plan_push = plan_offer && plan_ready;\n    assign target_retire =\n        i_ce && motor_on && (remaining == 16'd1);\n    assign target_load =\n        i_ce && !plan_empty && (!target_valid || target_retire);\n    assign target_held = plan_span + target_valid;\n\n    // An open door services the current floor before departure. Otherwise,\n    // a current-floor call gets one enabled cycle of open-door service.\n    assign depart = !motor_on && elsewhere_call &&\n                    (door_open || !here_call) && target_valid;\n\n    // Independent landing and motor-stop mechanisms use separate state.\n    assign landing_contact =\n        ((landing_ticks + 16'd1) == landing_mark);\n    assign open_event = (motor_on && landing_contact) ||\n                        (!motor_on && !door_open && here_call);\n    assign next_floor = direction ? (current_floor + 16'd1)\n                                  : (current_floor - 16'd1);\n\n    initial begin\n        current_floor = 16'd0;\n        direction = 1'b1;\n        pending = {FLOORS{1'b0}};\n        door_open = 1'b0;\n        motor_on = 1'b0;\n        armed = 1'b0;\n        drive_ticks = 16'd0;\n        landing_ticks = ENCODER_OFFSET;\n        stop_mark = 16'd0;\n        landing_mark = ENCODER_OFFSET;\n        remaining = 16'd0;\n        plan_rd = {(PLAN_AW+1){1'b0}};\n        plan_wr = {(PLAN_AW+1){1'b0}};\n        next_target = ENCODER_OFFSET + TRAVEL_TICKS;\n        target_mark = 16'd0;\n        target_valid = 1'b0;\n        for (plan_i = 0; plan_i < PLAN_DEPTH; plan_i = plan_i + 1) begin\n            plan_mem[plan_i] = 16'd0;\n        end\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            if (plan_push) begin\n                plan_mem[plan_wr[PLAN_AW-1:0]] <= next_target;\n                next_target <= next_target + TRAVEL_TICKS;\n                if (plan_wr[PLAN_AW-1:0] == PLAN_DEPTH - 1) begin\n                    plan_wr[PLAN_AW-1:0] <= {PLAN_AW{1'b0}};\n                    plan_wr[PLAN_AW] <= !plan_wr[PLAN_AW];\n                end else begin\n                    plan_wr <= plan_wr + 1'b1;\n                end\n            end\n\n            // Keep the presented command stable until its landing completes.\n            if (target_load) begin\n                target_mark <= plan_mem[plan_rd[PLAN_AW-1:0]];\n                target_valid <= 1'b1;\n                if (plan_rd[PLAN_AW-1:0] == PLAN_DEPTH - 1) begin\n                    plan_rd[PLAN_AW-1:0] <= {PLAN_AW{1'b0}};\n                    plan_rd[PLAN_AW] <= !plan_rd[PLAN_AW];\n                end else begin\n                    plan_rd <= plan_rd + 1'b1;\n                end\n            end else if (target_retire) begin\n                target_valid <= 1'b0;\n            end\n        end\n    end\n\n    always @(*) begin\n        if (motor_on)\n            assert (target_valid && (target_mark == landing_mark));\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            pending <= requested;\n\n            // Q is the first door-opening command; the scope never disarms.\n            if (open_event)\n                armed <= 1'b1;\n\n            if (motor_on) begin\n                drive_ticks <= drive_ticks + 16'd1;\n                landing_ticks <= landing_ticks + 16'd1;\n                remaining <= remaining - 16'd1;\n\n                // Motor stopping uses the remaining-distance counter.\n                motor_on <= (remaining != 16'd1);\n                // Door opening instead uses the landing encoder target.\n                door_open <= landing_contact;\n\n                if (remaining == 16'd1)\n                    current_floor <= next_floor;\n            end else begin\n                door_open <= 1'b0;\n\n                if (door_open || here_call)\n                    pending <= requested & ~floor_mask;\n\n                if (depart) begin\n                    motor_on <= 1'b1;\n                    remaining <= TRAVEL_TICKS;\n                    stop_mark <= drive_ticks + TRAVEL_TICKS;\n                    landing_mark <= landing_ticks + TRAVEL_TICKS;\n\n                    // Sweep between endpoints, stopping at each landing.\n                    if (current_floor == 16'd0)\n                        direction <= 1'b1;\n                    else if (current_floor == LAST_FLOOR)\n                        direction <= 1'b0;\n                end else if (!door_open && here_call) begin\n                    door_open <= 1'b1;\n                end\n            end\n        end\n    end\n\n    always @(*) begin\n        if (armed)\n            assert (!(door_open && motor_on));\n    end\nendmodule\n",
+  "new_inputs": [],
+  "own_property": "target_valid && (target_mark == landing_mark)",
+  "p2_new_ids": [
+   "landing_mark",
+   "target_mark",
+   "target_valid"
+  ],
+  "parent_state_bits": 70,
+  "child_state_bits": 191,
+  "state_grew": true,
+  "new_identifiers": [
+   "PLAN_AW",
+   "PLAN_DEPTH",
+   "clog2",
+   "for",
+   "next_target",
+   "plan_empty",
+   "plan_full",
+   "plan_i",
+   "plan_mem",
+   "plan_offer",
+   "plan_push",
+   "plan_rd",
+   "plan_ready",
+   "plan_span",
+   "plan_wr",
+   "target_held",
+   "target_load",
+   "target_mark",
+   "target_retire",
+   "target_valid"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2027-01-01_20h25m32s_t019_d0_024_eee880",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 5.3,
+   "reset": null,
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_20h25m32s_t019_d0_024_eee880/nothing_lost/nothing_lost_bmc_3b4a6ef9/job"
+  },
+  "freeze_check": {
+   "result": "not_checked",
+   "why": "no valid/ready pair"
+  },
+  "p2_unaided_tier": "NOT_INDUCTIVE",
+  "p2_unaided_result": {
+   "tier": 4,
+   "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+   "runs": [
+    {
+     "mode": "prove",
+     "rc": 4,
+     "depth": 20,
+     "engine": "smtbmc yices",
+     "duration_s": 26.11580186500032,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_20h25m32s_t019_d0_024_eee880/p2_alone/elevator_landing_interlock16_prove_50d69c33/job",
+     "log_excerpt": "SBY 20:37:47 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 10..\nSBY 20:37:47 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 20:37:47 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 20:37:47 [job] engine_0.induction: ##   0:00:00  Assert failed in elevator_landing_interlock16: elevator_landing_interlock16.sv:148.13-148.67 (_witness_.check_assert_elevator_landing_interlock16_sv_148_72)\nSBY 20:37:47 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 20:37:47 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 10..\nSBY 20:37:47 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 20:37:47 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 20:37:47 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 20:37:47 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 11..\nSBY 20:37:47 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY 20:37:47 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 11..\nSBY 20:37:47 [job] engine_0.induction: finished (returncode=1)\nSBY 20:37:47 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 20:37:47 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 12..\nSBY 20:37:47 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 12..\nSBY 20:37:47 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 13..\nSBY 20:37:47 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 13..\nSBY 20:37:48 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 14..\nSBY 20:37:48 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 14..\nSBY 20:37:49 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 15..\nSBY 20:37:49 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 15..\nSBY 20:37:49 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 16..\nSBY 20:37:49 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 16..\nSBY 20:37:53 [job] engine_0.basecase: ##   0:00:06  Checking assumptions in step 17..\nSBY 20:37:53 [job] engine_0.basecase: ##   0:00:06  Checking assertions in step 17..\nSBY 20:38:01 [job] engine_0.basecase: ##   0:00:14  Checking assumptions in step 18..\nSBY 20:38:01 [job] engine_0.basecase: ##   0:00:14  Checking assertions in step 18..\nSBY 20:38:07 [job] engine_0.basecase: ##   0:00:19  Checking assumptions in step 19..\nSBY 20:38:07 [job] engine_0.basecase: ##   0:00:19  Checking assertions in step 19..\nSBY 20:38:13 [job] engine_0.basecase: ##   0:00:25  Status: passed\nSBY 20:38:13 [job] engine_0.basecase: finished (returncode=0)\nSBY 20:38:13 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 20:38:13 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:26 (26)\nSBY 20:38:13 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:26 (26)\nSBY 20:38:13 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 20:38:13 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 20:38:13 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 20:38:13 [job] summary:   failed assertion elevator_landing_interlock16._witness_.check_assert_elevator_landing_interlock16_sv_148_72 at elevator_landing_interlock16.sv:148.13-148.67\nSBY 20:38:13 [job] DONE (UNKNOWN, rc=4)",
+     "trace_paths": [
+      "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_20h25m32s_t019_d0_024_eee880/p2_alone/elevator_landing_interlock16_prove_50d69c33/job/engine_0/trace_induct.vcd"
+     ],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": null,
+     "notes": [
+      "vacuity_check: not_applicable (no antecedent)"
+     ],
+     "failed_assert_lines": [
+      148
+     ],
+     "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    calls = 2'h0\n    clk = 1\n    current_floor = 16'h8000\n    depart = 0\n    direction = 0\n    door_open = 0\n    elsewhere_call = 0\n    floor_mask = 2'h0\n    here_call = 0\n    i_ce = 0\n    landing_contact = 0\n    landing_mark = 16'h0000\n    landing_ticks = 16'hfffb\n    motor_on = 0\n    next_floor = 16'h7fff\n    next_target = 16'h0000\n    pending = 2'h0\n    plan_empty = 0\n    plan_full = 1\n    plan_i = 32'h00000005\n    plan_mem<0> = 16'h0000\n    plan_offer = 1\n    plan_push = 0\n    plan_rd = 4'h8\n    plan_ready = 0\n    plan_span = 3'h5\n    plan_wr = 4'h0\n    remaining = 16'h8001\n    requested = 2'h0\n    target_held = 3'h6\n    target_load = 0\n    target_mark = 16'h0000\n    target_retire = 0\n    target_valid = 1\n  At failure (step 21):\n    calls = 2'h0\n    clk = 1\n    current_floor = 16'h8000\n    depart = 0\n    direction = 0\n    door_open = 0\n    elsewhere_call = 1\n    floor_mask = 2'h0\n    here_call = 0\n    i_ce = 0\n    landing_contact = 0\n    landing_mark = 16'h0002\n    landing_ticks = 16'hfffb\n    motor_on = 1\n    next_floor = 16'h7fff\n    next_target = 16'h0000\n    pending = 2'h2\n    plan_empty = 0\n    plan_full = 1\n    plan_i = 32'h00000005\n    plan_mem<0> = 16'h0000\n    plan_offer = 1\n    plan_push = 0\n    plan_rd = 4'h8\n    plan_ready = 0\n    plan_span = 3'h5\n    plan_wr = 4'h0\n    remaining = 16'h0007\n    requested = 2'h2\n    target_held = 3'h6\n    target_load = 0\n    target_mark = 16'h0000\n    target_retire = 0\n    target_valid = 1",
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_20h25m32s_t019_d0_024_eee880/p2_alone/elevator_landing_interlock16_prove_50d69c33/job/logfile.txt"
+    },
+    {
+     "mode": "prove",
+     "rc": 8,
+     "depth": 20,
+     "engine": "abc pdr",
+     "duration_s": 121.17445266600043,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_20h25m32s_t019_d0_024_eee880/p2_alone/elevator_landing_interlock16_pdr2nd_prove_3a76b659/job",
+     "log_excerpt": "SBY 20:40:08 [job] engine_0: 64 : ... 361 339 310 342 294 299 363 540 737 782 688 792 672 521 ~36     17   146     46.38 sec  T/O =  0  PRV =  0\nSBY 20:40:08 [job] engine_0: 64 : ... 361 339 310 342 294 299 365 544 744 791 698 804 688 532 ~36     28   148     46.45 sec  T/O =  0  PRV =  0\nSBY 20:40:08 [job] engine_0: 64 : ... 361 339 310 345 298 304 368 546 747 798 711 820 704 532 ~36     35   149     46.53 sec  T/O =  0  PRV =  0\nSBY 20:40:08 [job] engine_0: 64 : ... 361 339 310 345 298 304 368 546 748 800 716 833 728 554 ~36     45   150     46.60 sec  T/O =  0  PRV =  0\nSBY 20:40:09 [job] engine_0: 64 : ... 361 339 310 345 298 304 368 546 749 806 731 862 757 613 ~36     35   150     46.74 sec  T/O =  0  PRV =  0\nSBY 20:40:09 [job] engine_0: 64 : ... 361 339 310 345 298 304 368 553 758 814 735 872 781 636 ~36     21   150     46.84 sec  T/O =  0  PRV =  0\nSBY 20:40:09 [job] engine_0: 64 : ... 361 339 310 345 298 307 371 556 762 821 749 891 794 639 ~36     27   150     46.94 sec  T/O =  0  PRV =  0\nSBY 20:40:09 [job] engine_0: 64 : ... 361 339 310 345 298 307 371 556 763 827 764 920 835 694 ~36     23   150     47.13 sec  T/O =  0  PRV =  0\nSBY 20:40:09 [job] engine_0: 64 : ... 361 339 311 345 300 310 376 559 766 831 767 926 847 711 ~36     17   150     47.21 sec  T/O =  0  PRV =  0\nSBY 20:40:09 [job] engine_0: 64 : ... 361 339 311 345 300 310 376 559 769 832 776 942 874 754 ~36     11   150     47.31 sec  T/O =  0  PRV =  0\nSBY 20:40:11 [job] engine_0: 65 : ... 331 309 339 290 300 355 536 713 764 697 823 712 632 393 ~36     20   154     48.65 sec  T/O =  0  PRV =  0\nSBY 20:40:11 [job] engine_0: 65 : ... 331 309 339 290 300 355 536 713 766 705 845 732 640 393 ~36     29   154     48.72 sec  T/O =  0  PRV =  0\nSBY 20:40:11 [job] engine_0: 65 : ... 331 309 339 290 300 355 536 713 766 706 851 745 658 418 ~36     34   154     48.78 sec  T/O =  0  PRV =  0\nSBY 20:40:11 [job] engine_0: 65 : ... 331 309 339 290 300 355 536 713 766 707 856 755 683 443 ~36     11   154     48.84 sec  T/O =  0  PRV =  0\nSBY 20:40:11 [job] engine_0: 65 : ... 331 309 339 290 300 355 536 713 767 709 860 771 704 466 ~36     20   154     48.91 sec  T/O =  0  PRV =  0\nSBY 20:40:11 [job] engine_0: 65 : ... 331 309 339 290 300 355 536 714 769 718 870 784 723 490 ~36     17   154     48.97 sec  T/O =  0  PRV =  0\nSBY 20:40:11 [job] engine_0: 65 : ... 331 309 339 290 300 355 536 714 769 718 875 794 746 515 ~36     10   154     49.04 sec  T/O =  0  PRV =  0\nSBY 20:40:11 [job] engine_0: 65 : ... 331 309 339 290 301 356 540 718 776 724 882 803 756 528 ~36     17   154     49.12 sec  T/O =  0  PRV =  0\nSBY 20:40:11 [job] engine_0: 65 : ... 331 309 339 290 301 356 540 718 776 728 890 822 776 536 ~36     26   154     49.19 sec  T/O =  0  PRV =  0\nSBY 20:40:11 [job] engine_0: 65 : ... 331 309 339 290 301 356 540 718 776 731 896 838 813 584 ~36     29   156     49.27 sec  T/O =  0  PRV =  0\nSBY 20:40:11 [job] engine_0: 65 : ... 331 309 339 293 305 359 550 724 780 732 898 841 818 592 ~36     27   156     49.33 sec  T/O =  0  PRV =  0\nSBY 20:40:11 [job] engine_0: 65 : ... 332 311 341 294 306 362 553 726 783 738 906 848 826 594 ~36     37   156     49.40 sec  T/O =  0  PRV =  0\nSBY 20:40:11 [job] engine_0: 65 : ... 332 311 341 294 306 362 553 726 785 746 914 862 837 615 ~36     25   157     49.47 sec  T/O =  0  PRV =  0\nSBY 20:40:11 [job] engine_0: 65 : ... 332 311 341 294 306 362 553 727 788 755 932 882 858 628 ~36     23   158     49.56 sec  T/O =  0  PRV =  0\nSBY 20:40:12 [job] engine_0: 65 : ... 332 311 342 296 306 362 556 734 791 760 947 915 891 671 ~36     28   158     49.70 sec  T/O =  0  PRV =  0\nSBY 20:40:12 [job] engine_0: 65 : ... 332 311 342 296 307 364 564 744 802 771 954 932 910 689 ~36     26   158     49.81 sec  T/O =  0  PRV =  0\nSBY 20:40:12 [job] engine_0: 65 : ... 332 311 342 296 307 364 565 744 806 776 963 944 921 693 ~36     28   158     49.88 sec  T/O =  0  PRV =  0\nSBY 20:40:12 [job] engine_0: 65 : ... 332 311 342 296 307 364 566 749 812 785 973 956 931 709 ~36     44   158     49.95 sec  T/O =  0  PRV =  0\nSBY 20:40:12 [job] engine_0: 65 : ... 332 311 342 296 307 364 566 750 814 791 986 979 974 784 ~36     27   160     50.10 sec  T/O =  0  PRV =  0\nSBY 20:40:14 [job] engine_0: 66 : ... 324 274 285 332 492 497 450 404 525 510 604 757 1506 ~36        21   161     51.75 sec  T/O =  0  PRV =  0\nSBY 20:40:14 [job] engine_0: 66 : ... 324 274 285 332 492 497 451 408 533 526 620 790 1548 ~36        15   161     51.89 sec  T/O =  0  PRV =  0\nSBY 20:40:14 [job] engine_0: 66 : ... 324 274 285 332 492 498 453 409 534 531 628 801 1571 ~36        10   161     51.95 sec  T/O =  0  PRV =  0\nSBY 20:40:14 [job] engine_0: 66 : ... 324 274 285 332 492 499 455 415 540 538 644 823 1594 ~36        16   161     52.04 sec  T/O =  0  PRV =  0\nSBY 20:40:14 [job] Reached TIMEOUT (120 seconds). Terminating all subprocesses.\nSBY 20:40:14 [job] engine_0: terminating process\nSBY 20:40:14 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:02:01 (121)\nSBY 20:40:14 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 20:40:14 [job] summary: engine_0 (abc pdr) did not return a status\nSBY 20:40:14 [job] summary: engine_0 did not produce any traces\nSBY 20:40:14 [job] DONE (TIMEOUT, rc=8)",
+     "trace_paths": [],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": null,
+     "notes": [
+      "pdr_second_opinion: inconclusive (rc=8) - NOT_INDUCTIVE retained; safe error direction is yield, not contamination"
+     ],
+     "failed_assert_lines": [],
+     "trace_text": null,
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_20h25m32s_t019_d0_024_eee880/p2_alone/elevator_landing_interlock16_pdr2nd_prove_3a76b659/job/logfile.txt"
+    }
+   ]
+  },
+  "grade_wall_s": 244.51,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 37.615706390000014,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_20h25m32s_t019_d0_024_eee880/with/elevator_landing_interlock16_prove_160db718/job",
+      "log_excerpt": "SBY 20:40:15 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY 20:40:15 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY 20:40:15 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY 20:40:15 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY 20:40:15 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY 20:40:15 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 9..\nSBY 20:40:15 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 10..\nSBY 20:40:15 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 10..\nSBY 20:40:16 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 11..\nSBY 20:40:16 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 11..\nSBY 20:40:17 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 12..\nSBY 20:40:17 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 12..\nSBY 20:40:18 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 13..\nSBY 20:40:18 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 13..\nSBY 20:40:21 [job] engine_0.basecase: ##   0:00:06  Checking assumptions in step 14..\nSBY 20:40:21 [job] engine_0.basecase: ##   0:00:06  Checking assertions in step 14..\nSBY 20:40:22 [job] engine_0.basecase: ##   0:00:08  Checking assumptions in step 15..\nSBY 20:40:22 [job] engine_0.basecase: ##   0:00:08  Checking assertions in step 15..\nSBY 20:40:25 [job] engine_0.basecase: ##   0:00:10  Checking assumptions in step 16..\nSBY 20:40:25 [job] engine_0.basecase: ##   0:00:10  Checking assertions in step 16..\nSBY 20:40:27 [job] engine_0.basecase: ##   0:00:12  Checking assumptions in step 17..\nSBY 20:40:27 [job] engine_0.basecase: ##   0:00:13  Checking assertions in step 17..\nSBY 20:40:31 [job] engine_0.basecase: ##   0:00:16  Checking assumptions in step 18..\nSBY 20:40:31 [job] engine_0.basecase: ##   0:00:16  Checking assertions in step 18..\nSBY 20:40:35 [job] engine_0.basecase: ##   0:00:20  Checking assumptions in step 19..\nSBY 20:40:35 [job] engine_0.basecase: ##   0:00:20  Checking assertions in step 19..\nSBY 20:40:40 [job] engine_0.basecase: ##   0:00:25  Status: passed\nSBY 20:40:40 [job] engine_0.basecase: finished (returncode=0)\nSBY 20:40:40 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 20:40:52 [job] engine_0.induction: ##   0:00:37  Temporal induction successful.\nSBY 20:40:52 [job] engine_0.induction: ##   0:00:37  Status: passed\nSBY 20:40:52 [job] engine_0.induction: finished (returncode=0)\nSBY 20:40:52 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY 20:40:52 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:37 (37)\nSBY 20:40:52 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:52 (52)\nSBY 20:40:52 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 20:40:52 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 20:40:52 [job] summary: engine_0 did not produce any traces\nSBY 20:40:52 [job] summary: successful proof by k-induction.\nSBY 20:40:52 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_20h25m32s_t019_d0_024_eee880/with/elevator_landing_interlock16_prove_160db718/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.5251545139999507,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_20h25m32s_t019_d0_024_eee880/with/elevator_landing_interlock16_cover_014930d4/job",
+      "log_excerpt": "SBY 20:40:52 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at elevator_landing_interlock16: elevator_landing_interlock16.sv:223.5-223.44 (_witness_.check_cover_elevator_landing_interlock16_sv_223_244)\nSBY 20:40:52 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace0.vcd\nSBY 20:40:52 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace0_tb.v\nSBY 20:40:52 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace0.smtc\nSBY 20:40:52 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace0.yw\nSBY 20:40:52 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 20:40:52 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY 20:40:52 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY 20:40:52 [job] engine_0: ##   0:00:00  Reached cover statement in step 4 at elevator_landing_interlock16: elevator_landing_interlock16.sv:224.5-224.58 (_witness_.check_cover_elevator_landing_interlock16_sv_224_248)\nSBY 20:40:52 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY 20:40:52 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY 20:40:52 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY 20:40:52 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY 20:40:52 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY 20:40:52 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY 20:40:52 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY 20:40:52 [job] engine_0: ##   0:00:00  Checking cover reachability in step 7..\nSBY 20:40:52 [job] engine_0: ##   0:00:00  Checking cover reachability in step 8..\nSBY 20:40:52 [job] engine_0: ##   0:00:00  Checking cover reachability in step 9..\nSBY 20:40:52 [job] engine_0: ##   0:00:00  Checking cover reachability in step 10..\nSBY 20:40:52 [job] engine_0: ##   0:00:00  Checking cover reachability in step 11..\nSBY 20:40:52 [job] engine_0: ##   0:00:00  Reached cover statement in step 11 at elevator_landing_interlock16: elevator_landing_interlock16.sv:225.5-225.59 (_witness_.check_cover_elevator_landing_interlock16_sv_225_252)\nSBY 20:40:52 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY 20:40:52 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY 20:40:52 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY 20:40:52 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY 20:40:52 [job] engine_0: ##   0:00:00  Status: passed\nSBY 20:40:52 [job] engine_0: finished (returncode=0)\nSBY 20:40:52 [job] engine_0: Status returned by engine: pass\nSBY 20:40:52 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 20:40:52 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 20:40:52 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY 20:40:52 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 20:40:52 [job] summary:   reached cover statement elevator_landing_interlock16._witness_.check_cover_elevator_landing_interlock16_sv_222_243 at elevator_landing_interlock16.sv:222.5-222.18 step 2\nSBY 20:40:52 [job] summary:   reached cover statement elevator_landing_interlock16._witness_.check_cover_elevator_landing_interlock16_sv_223_244 at elevator_landing_interlock16.sv:223.5-223.44 step 2\nSBY 20:40:52 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 20:40:52 [job] summary:   reached cover statement elevator_landing_interlock16._witness_.check_cover_elevator_landing_interlock16_sv_224_248 at elevator_landing_interlock16.sv:224.5-224.58 step 4\nSBY 20:40:52 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY 20:40:52 [job] summary:   reached cover statement elevator_landing_interlock16._witness_.check_cover_elevator_landing_interlock16_sv_225_252 at elevator_landing_interlock16.sv:225.5-225.59 step 11\nSBY 20:40:52 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_20h25m32s_t019_d0_024_eee880/with/elevator_landing_interlock16_cover_014930d4/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_20h25m32s_t019_d0_024_eee880/with/elevator_landing_interlock16_cover_014930d4/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_20h25m32s_t019_d0_024_eee880/with/elevator_landing_interlock16_cover_014930d4/job/engine_0/trace2.vcd"
+      ],
+      "reached_covers": [
+       "armed",
+       "armed && door_open && !motor_on",
+       "armed && motor_on && (current_floor == 16'd0)",
+       "armed && door_open && (current_floor == 16'd1)"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    armed = 0\n    calls = 2'h1\n    clk = 1\n    current_floor = 16'h0000\n    depart = 0\n    direction = 1\n    door_open = 0\n    elsewhere_call = 0\n    floor_mask = 2'h1\n    here_call = 1\n    i_ce = 1\n    landing_contact = 0\n    landing_mark = 16'h6d39\n    landing_ticks = 16'h6d39\n    motor_on = 0\n    next_floor = 16'h0001\n    next_target = 16'h6d40\n    open_event = 1\n    pending = 2'h0\n    plan_empty = 1\n    plan_full = 0\n    plan_i = 32'h00000005\n    plan_mem<0> = 16'h0000\n    plan_mem<1> = 16'h0000\n    plan_mem<2> = 16'h0000\n    plan_mem<3> = 16'h0000\n    plan_mem<4> = 16'h0000\n    plan_offer = 1\n    plan_push = 1\n    plan_rd = 4'h0\n    plan_ready = 1\n    plan_span = 4'h0\n    plan_wr = 4'h0\n    remaining = 16'h0000\n    requested = 2'h1\n    target_held = 3'h0\n    target_load = 0\n    target_mark = 16'h0000\n    target_retire = 0\n    target_valid = 0\n  At cover reached (step 3):\n    armed = 1\n    calls = 2'h0\n    clk = 1\n    current_floor = 16'h0000\n    depart = 0\n    direction = 1\n    door_open = 1\n    elsewhere_call = 0\n    floor_mask = 2'h1\n    here_call = 0\n    i_ce = 0\n    landing_contact = 0\n    landing_mark = 16'h6d39\n    landing_ticks = 16'h6d39\n    motor_on = 0\n    next_floor = 16'h0001\n    next_target = 16'h6d47\n    open_event = 0\n    pending = 2'h0\n    plan_empty = 0\n    plan_full = 0\n    plan_i = 32'h00000005\n    plan_mem<0> = 16'h6d40\n    plan_mem<1> = 16'h0000\n    plan_mem<2> = 16'h0000\n    plan_mem<3> = 16'h0000\n    plan_mem<4> = 16'h0000\n    plan_offer = 1\n    plan_push = 0\n    plan_rd = 4'h0\n    plan_ready = 0\n    plan_span = 4'h1\n    plan_wr = 4'h1\n    remaining = 16'h0000\n    requested = 2'h0\n    target_held = 3'h1\n    target_load = 0\n    target_mark = 16'h0000\n    target_retire = 0\n    target_valid = 0",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_20h25m32s_t019_d0_024_eee880/with/elevator_landing_interlock16_cover_014930d4/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 4,
+    "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 4,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 84.64567853199969,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_20h25m32s_t019_d0_024_eee880/without/elevator_landing_interlock16_prove_e2801687/job",
+      "log_excerpt": "SBY 20:40:53 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 20:40:53 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 20:40:53 [job] engine_0.induction: ##   0:00:00  Assert failed in elevator_landing_interlock16: elevator_landing_interlock16.sv:197.13-197.46 (_witness_.check_assert_elevator_landing_interlock16_sv_197_91)\nSBY 20:40:53 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 20:40:53 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 10..\nSBY 20:40:53 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 10..\nSBY 20:40:53 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 11..\nSBY 20:40:53 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 11..\nSBY 20:40:53 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 20:40:53 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 20:40:53 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 20:40:53 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY 20:40:53 [job] engine_0.induction: finished (returncode=1)\nSBY 20:40:53 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 20:40:53 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 12..\nSBY 20:40:53 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 12..\nSBY 20:40:53 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 13..\nSBY 20:40:53 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 13..\nSBY 20:40:54 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 14..\nSBY 20:40:54 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 14..\nSBY 20:40:54 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 15..\nSBY 20:40:54 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 15..\nSBY 20:40:56 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 16..\nSBY 20:40:56 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 16..\nSBY 20:41:00 [job] engine_0.basecase: ##   0:00:07  Checking assumptions in step 17..\nSBY 20:41:00 [job] engine_0.basecase: ##   0:00:07  Checking assertions in step 17..\nSBY 20:41:08 [job] engine_0.basecase: ##   0:00:15  Checking assumptions in step 18..\nSBY 20:41:08 [job] engine_0.basecase: ##   0:00:15  Checking assertions in step 18..\nSBY 20:41:34 [job] engine_0.basecase: ##   0:00:41  Checking assumptions in step 19..\nSBY 20:41:34 [job] engine_0.basecase: ##   0:00:41  Checking assertions in step 19..\nSBY 20:42:17 [job] engine_0.basecase: ##   0:01:24  Status: passed\nSBY 20:42:17 [job] engine_0.basecase: finished (returncode=0)\nSBY 20:42:17 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 20:42:17 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:01:24 (84)\nSBY 20:42:17 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:01:17 (77)\nSBY 20:42:17 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 20:42:17 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 20:42:17 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 20:42:17 [job] summary:   failed assertion elevator_landing_interlock16._witness_.check_assert_elevator_landing_interlock16_sv_197_91 at elevator_landing_interlock16.sv:197.13-197.46\nSBY 20:42:17 [job] DONE (UNKNOWN, rc=4)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_20h25m32s_t019_d0_024_eee880/without/elevator_landing_interlock16_prove_e2801687/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "vacuity_check: not_applicable (no antecedent)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       197
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    armed = 0\n    calls = 2'h0\n    clk = 1\n    current_floor = 16'h8000\n    depart = 0\n    direction = 0\n    door_open = 1\n    elsewhere_call = 0\n    floor_mask = 2'h0\n    here_call = 0\n    i_ce = 0\n    landing_contact = 1\n    landing_mark = 16'h0000\n    landing_ticks = 16'hffff\n    motor_on = 1\n    next_floor = 16'h7fff\n    next_target = 16'h0000\n    open_event = 1\n    pending = 2'h0\n    plan_empty = 0\n    plan_full = 1\n    plan_i = 32'h00000005\n    plan_mem<0> = 16'h0000\n    plan_offer = 1\n    plan_push = 0\n    plan_rd = 4'h8\n    plan_ready = 0\n    plan_span = 3'h5\n    plan_wr = 4'h0\n    remaining = 16'h0000\n    requested = 2'h0\n    target_held = 3'h6\n    target_load = 0\n    target_mark = 16'h0000\n    target_retire = 0\n    target_valid = 1\n  At failure (step 21):\n    armed = 1\n    calls = 2'h0\n    clk = 1\n    current_floor = 16'h8000\n    depart = 0\n    direction = 0\n    door_open = 1\n    elsewhere_call = 0\n    floor_mask = 2'h0\n    here_call = 0\n    i_ce = 0\n    landing_contact = 0\n    landing_mark = 16'h0000\n    landing_ticks = 16'h0000\n    motor_on = 1\n    next_floor = 16'h7fff\n    next_target = 16'h0000\n    open_event = 0\n    pending = 2'h0\n    plan_empty = 0\n    plan_full = 1\n    plan_i = 32'h00000005\n    plan_mem<0> = 16'h0000\n    plan_offer = 1\n    plan_push = 0\n    plan_rd = 4'h8\n    plan_ready = 0\n    plan_span = 3'h5\n    plan_wr = 4'h0\n    remaining = 16'hffff\n    requested = 2'h0\n    target_held = 3'h6\n    target_load = 0\n    target_mark = 16'h0000\n    target_retire = 0\n    target_valid = 1",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_20h25m32s_t019_d0_024_eee880/without/elevator_landing_interlock16_prove_e2801687/job/logfile.txt"
+     },
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "abc pdr",
+      "duration_s": 121.60307088599984,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_20h25m32s_t019_d0_024_eee880/without/elevator_landing_interlock16_pdr2nd_prove_5acbd774/job",
+      "log_excerpt": "SBY 20:44:09 [job] engine_0: 82 : ... 87 82 80 204 165 380 292 289 302 381 359 434 577 2380 ~151      38   113     40.40 sec  T/O =  0  PRV =  1\nSBY 20:44:10 [job] engine_0: 82 : ... 87 82 80 204 165 380 292 289 302 386 372 457 601 2398 ~151      26   113     40.62 sec  T/O =  0  PRV =  1\nSBY 20:44:10 [job] engine_0: 82 : ... 87 82 80 204 165 380 294 294 311 395 377 461 608 2406 ~151      29   114     40.73 sec  T/O =  0  PRV =  1\nSBY 20:44:10 [job] engine_0: 82 : ... 87 82 80 204 167 381 300 306 318 401 382 465 612 2414 ~151      25   114     40.88 sec  T/O =  0  PRV =  1\nSBY 20:44:10 [job] engine_0: 82 : ... 87 82 80 204 167 381 301 310 323 408 390 474 616 2428 ~151      18   115     41.02 sec  T/O =  0  PRV =  1\nSBY 20:44:10 [job] engine_0: 82 : ... 87 82 80 204 167 383 305 316 331 414 399 480 618 2430 ~151      36   117     41.09 sec  T/O =  0  PRV =  1\nSBY 20:44:10 [job] engine_0: 82 : ... 87 82 80 204 168 384 306 317 334 421 405 490 628 2451 ~151      29   119     41.18 sec  T/O =  0  PRV =  1\nSBY 20:44:12 [job] engine_0: 83 : ... 80 69 187 135 337 255 239 242 299 295 362 471 596 2277 ~151     49   120     42.76 sec  T/O =  0  PRV =  1\nSBY 20:44:12 [job] engine_0: 83 : ... 80 69 187 135 337 256 240 243 302 299 370 474 596 2278 ~151     31   120     42.87 sec  T/O =  0  PRV =  1\nSBY 20:44:12 [job] engine_0: 83 : ... 80 69 187 135 337 260 244 248 307 305 374 485 601 2280 ~151     31   120     42.97 sec  T/O =  0  PRV =  1\nSBY 20:44:12 [job] engine_0: 83 : ... 80 69 187 135 337 260 244 249 307 305 374 488 614 2299 ~151     42   120     43.08 sec  T/O =  0  PRV =  1\nSBY 20:44:12 [job] engine_0: 83 : ... 83 74 191 139 337 260 244 249 307 305 374 488 615 2299 ~151     30   120     43.20 sec  T/O =  0  PRV =  1\nSBY 20:44:12 [job] engine_0: 83 : ... 83 74 191 142 343 266 248 251 310 308 379 491 621 2308 ~151     23   120     43.37 sec  T/O =  0  PRV =  1\nSBY 20:44:13 [job] engine_0: 83 : ... 83 74 191 142 343 266 249 255 326 318 396 499 628 2316 ~151     19   120     43.48 sec  T/O =  0  PRV =  1\nSBY 20:44:13 [job] engine_0: 83 : ... 83 74 191 142 343 270 256 266 338 327 399 501 632 2328 ~151     25   121     43.57 sec  T/O =  0  PRV =  1\nSBY 20:44:13 [job] engine_0: 83 : ... 83 74 191 142 343 270 256 266 338 327 402 506 641 2337 ~151     41   121     43.66 sec  T/O =  0  PRV =  1\nSBY 20:44:13 [job] engine_0: 83 : ... 88 78 197 147 345 270 256 266 338 327 402 506 641 2337 ~151     38   121     43.73 sec  T/O =  0  PRV =  1\nSBY 20:44:13 [job] engine_0: 83 : ... 88 78 198 151 352 277 260 273 345 333 406 510 642 2338 ~151     23   121     43.80 sec  T/O =  0  PRV =  1\nSBY 20:44:13 [job] engine_0: 83 : ... 88 78 202 156 357 280 261 275 347 335 407 512 647 2349 ~151     26   121     43.87 sec  T/O =  0  PRV =  1\nSBY 20:44:13 [job] engine_0: 83 : ... 88 78 202 156 357 280 261 278 351 337 410 519 656 2364 ~151     41   123     44.09 sec  T/O =  0  PRV =  1\nSBY 20:44:13 [job] engine_0: 83 : ... 93 83 207 159 360 285 265 284 355 337 410 519 656 2364 ~151     29   123     44.25 sec  T/O =  0  PRV =  1\nSBY 20:44:13 [job] engine_0: 83 : ... 93 83 207 159 360 285 265 284 355 340 412 522 662 2371 ~151     49   123     44.42 sec  T/O =  0  PRV =  1\nSBY 20:44:14 [job] engine_0: 83 : ... 88 210 160 360 285 265 284 355 340 412 523 662 2373 ~151        29   123     44.51 sec  T/O =  0  PRV =  1\nSBY 20:44:14 [job] engine_0: 83 : ... 91 212 165 364 289 269 291 359 346 416 524 662 2373 ~151        29   123     44.61 sec  T/O =  0  PRV =  1\nSBY 20:44:14 [job] engine_0: 83 : ... 91 212 165 364 289 269 292 361 347 419 529 668 2379 ~151        42   123     44.72 sec  T/O =  0  PRV =  1\nSBY 20:44:14 [job] engine_0: 83 : ... 91 212 165 364 289 269 292 361 347 419 531 668 2384 ~151        48   123     44.79 sec  T/O =  0  PRV =  1\nSBY 20:44:14 [job] engine_0: 83 : ... 94 221 175 373 297 273 296 363 347 419 531 670 2393 ~151        32   124     44.89 sec  T/O =  0  PRV =  1\nSBY 20:44:14 [job] engine_0: 83 : ... 94 221 176 375 298 273 296 364 349 423 543 682 2400 ~151        28   124     44.97 sec  T/O =  0  PRV =  1\nSBY 20:44:14 [job] engine_0: 83 : ... 94 221 176 376 302 282 311 385 374 457 581 720 2451 ~151        26   128     45.35 sec  T/O =  0  PRV =  1\nSBY 20:44:14 [job] engine_0: 83 : ... 94 221 176 377 306 285 315 389 377 463 590 734 2462 ~151        30   128     45.43 sec  T/O =  0  PRV =  1\nSBY 20:44:16 [job] engine_0: 84 : ... 40 35 65 204 128 117 100 131 124 144 217 315 302 2796 ~151      25   128     47.34 sec  T/O =  0  PRV =  1\nSBY 20:44:17 [job] engine_0: 84 : ... 40 35 65 204 128 120 102 135 125 146 225 330 320 2824 ~151      15   129     47.50 sec  T/O =  0  PRV =  1\nSBY 20:44:18 [job] engine_0: 85 : ... 35 65 204 116 103 88 120 113 144 221 325 300 464 2416 ~151      18   129     49.37 sec  T/O =  0  PRV =  1\nSBY 20:44:18 [job] Reached TIMEOUT (120 seconds). Terminating all subprocesses.\nSBY 20:44:18 [job] engine_0: terminating process\nSBY 20:44:18 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:02:01 (121)\nSBY 20:44:18 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 20:44:18 [job] summary: engine_0 (abc pdr) did not return a status\nSBY 20:44:18 [job] summary: engine_0 did not produce any traces\nSBY 20:44:18 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "pdr_second_opinion: inconclusive (rc=8) - NOT_INDUCTIVE retained; safe error direction is yield, not contamination"
+      ],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run1/grow/proofs/2027-01-01_20h25m32s_t019_d0_024_eee880/without/elevator_landing_interlock16_pdr2nd_prove_5acbd774/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "new_shapes": [
+   "! id || ( id == id + id + ( id ? N : id ) )",
+   "! id || id",
+   "( ( ( N >= id [ id - N : N ] ) ? ( N - id [ id - N : N ] ) : ( id + N - id [ id - N : N ] ) ) >= id ) || ( id [ N ] == ( ( id + id + ( N + id - id + ( ( N >= id [ id - N : N ] ) ? ( N - id [ id - N : N ] ) : ( id + N - id [ id - N : N ] ) ) ) * id ) & N ) )",
+   "id == ( ( id + id + ( id + id - id + N ) * id ) & N )",
+   "id [ id - N : N ] < id"
+  ],
+  "grew_by": 1.729,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2027-01-02_run1_d1_009",
+  "label": "weak",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 6092,
+   "output": 292
+  },
+  "stop": "ok",
+  "parent_key": "2027-01-02_run1_d0_024",
+  "parent_label": "weak",
+  "reason": "The FIFO buffers predictable targets that never drive landing control, adding mostly redundant storage rather than a useful command queue.",
+  "concern": "Full-queue backpressure and pointer wrapping are sound, but target_mark is used only by the assertion; departure checks only target_valid.",
+  "stored_data_facts": true,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "Elevator controller: Moves a car between floors by serving pending calls, keeping a current-floor register, a direction bit, a pending-request bit vector and a door-state register."
+ ],
+ "parents": [
+  {
+   "id": "2027-01-02_run1_d0_024",
+   "invariants": [
+    "stop_mark == drive_ticks + remaining",
+    "landing_ticks == drive_ticks + ENCODER_OFFSET",
+    "landing_mark == stop_mark + ENCODER_OFFSET",
+    "motor_on == (remaining != 16'd0)",
+    "remaining <= TRAVEL_TICKS",
+    "current_floor <= LAST_FLOOR",
+    "!motor_on || (direction ? (current_floor < LAST_FLOOR) : (current_floor > 16'd0))"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2027-01-02_run1_d0_024",
+  "verilog": "module elevator_landing_interlock16 #(\n    parameter integer FLOORS = 2,\n    parameter [15:0] TRAVEL_TICKS = 16'd7,\n    parameter [15:0] ENCODER_OFFSET = 16'h6d39\n) (\n    input  wire clk,\n    input  wire i_ce,\n    input  wire [FLOORS-1:0] calls,\n    output reg  [15:0] current_floor,\n    output reg  direction,\n    output reg  [FLOORS-1:0] pending,\n    output reg  door_open,\n    output reg  motor_on\n);\n    // Configuration: 2 <= FLOORS <= 16 and TRAVEL_TICKS >= 1.\n    // Calls are coalescing hall-button demands, not queued data words.\n    // Every high bit sampled on an enabled edge is retained until its\n    // floor receives an open door. Repeated calls may share that service.\n    // With i_ce low, every state register holds its value.\n    localparam [15:0] LAST_FLOOR = FLOORS - 16'd1;\n\n    reg armed;\n    reg [15:0] drive_ticks;\n    reg [15:0] landing_ticks;\n    reg [15:0] stop_mark;\n    reg [15:0] landing_mark;\n    reg [15:0] remaining;\n\n    wire [FLOORS-1:0] requested;\n    wire [FLOORS-1:0] floor_mask;\n    wire here_call;\n    wire elsewhere_call;\n    wire depart;\n    wire landing_contact;\n    wire open_event;\n    wire [15:0] next_floor;\n\n    assign requested = pending | calls;\n    assign floor_mask = {{(FLOORS-1){1'b0}}, 1'b1} << current_floor;\n    assign here_call = |(requested & floor_mask);\n    assign elsewhere_call = |(requested & ~floor_mask);\n\n    // An open door services the current floor before departure. Otherwise,\n    // a current-floor call gets one enabled cycle of open-door service.\n    assign depart = !motor_on && elsewhere_call &&\n                    (door_open || !here_call);\n\n    // Independent landing and motor-stop mechanisms use separate state.\n    assign landing_contact =\n        ((landing_ticks + 16'd1) == landing_mark);\n    assign open_event = (motor_on && landing_contact) ||\n                        (!motor_on && !door_open && here_call);\n    assign next_floor = direction ? (current_floor + 16'd1)\n                                  : (current_floor - 16'd1);\n\n    initial begin\n        current_floor = 16'd0;\n        direction = 1'b1;\n        pending = {FLOORS{1'b0}};\n        door_open = 1'b0;\n        motor_on = 1'b0;\n        armed = 1'b0;\n        drive_ticks = 16'd0;\n        landing_ticks = ENCODER_OFFSET;\n        stop_mark = 16'd0;\n        landing_mark = ENCODER_OFFSET;\n        remaining = 16'd0;\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            pending <= requested;\n\n            // Q is the first door-opening command; the scope never disarms.\n            if (open_event)\n                armed <= 1'b1;\n\n            if (motor_on) begin\n                drive_ticks <= drive_ticks + 16'd1;\n                landing_ticks <= landing_ticks + 16'd1;\n                remaining <= remaining - 16'd1;\n\n                // Motor stopping uses the remaining-distance counter.\n                motor_on <= (remaining != 16'd1);\n                // Door opening instead uses the landing encoder target.\n                door_open <= landing_contact;\n\n                if (remaining == 16'd1)\n                    current_floor <= next_floor;\n            end else begin\n                door_open <= 1'b0;\n\n                if (door_open || here_call)\n                    pending <= requested & ~floor_mask;\n\n                if (depart) begin\n                    motor_on <= 1'b1;\n                    remaining <= TRAVEL_TICKS;\n                    stop_mark <= drive_ticks + TRAVEL_TICKS;\n                    landing_mark <= landing_ticks + TRAVEL_TICKS;\n\n                    // Sweep between endpoints, stopping at each landing.\n                    if (current_floor == 16'd0)\n                        direction <= 1'b1;\n                    else if (current_floor == LAST_FLOOR)\n                        direction <= 1'b0;\n                end else if (!door_open && here_call) begin\n                    door_open <= 1'b1;\n                end\n            end\n        end\n    end\n\n    always @(*) begin\n        if (armed)\n            assert (!(door_open && motor_on));\n    end\nendmodule\n"
+ },
+ "closest_logic": [
+  {
+   "id": "2027-01-02_run1_d0_024",
+   "verilog": "module elevator_landing_interlock16 #(\n    parameter integer FLOORS = 2,\n    parameter [15:0] TRAVEL_TICKS = 16'd7,\n    parameter [15:0] ENCODER_OFFSET = 16'h6d39\n) (\n    input  wire clk,\n    input  wire i_ce,\n    input  wire [FLOORS-1:0] calls,\n    output reg  [15:0] current_floor,\n    output reg  direction,\n    output reg  [FLOORS-1:0] pending,\n    output reg  door_open,\n    output reg  motor_on\n);\n    // Configuration: 2 <= FLOORS <= 16 and TRAVEL_TICKS >= 1.\n    // Calls are coalescing hall-button demands, not queued data words.\n    // Every high bit sampled on an enabled edge is retained until its\n    // floor receives an open door. Repeated calls may share that service.\n    // With i_ce low, every state register holds its value.\n    localparam [15:0] LAST_FLOOR = FLOORS - 16'd1;\n\n    reg armed;\n    reg [15:0] drive_ticks;\n    reg [15:0] landing_ticks;\n    reg [15:0] stop_mark;\n    reg [15:0] landing_mark;\n    reg [15:0] remaining;\n\n    wire [FLOORS-1:0] requested;\n    wire [FLOORS-1:0] floor_mask;\n    wire here_call;\n    wire elsewhere_call;\n    wire depart;\n    wire landing_contact;\n    wire open_event;\n    wire [15:0] next_floor;\n\n    assign requested = pending | calls;\n    assign floor_mask = {{(FLOORS-1){1'b0}}, 1'b1} << current_floor;\n    assign here_call = |(requested & floor_mask);\n    assign elsewhere_call = |(requested & ~floor_mask);\n\n    // An open door services the current floor before departure. Otherwise,\n    // a current-floor call gets one enabled cycle of open-door service.\n    assign depart = !motor_on && elsewhere_call &&\n                    (door_open || !here_call);\n\n    // Independent landing and motor-stop mechanisms use separate state.\n    assign landing_contact =\n        ((landing_ticks + 16'd1) == landing_mark);\n    assign open_event = (motor_on && landing_contact) ||\n                        (!motor_on && !door_open && here_call);\n    assign next_floor = direction ? (current_floor + 16'd1)\n                                  : (current_floor - 16'd1);\n\n    initial begin\n        current_floor = 16'd0;\n        direction = 1'b1;\n        pending = {FLOORS{1'b0}};\n        door_open = 1'b0;\n        motor_on = 1'b0;\n        armed = 1'b0;\n        drive_ticks = 16'd0;\n        landing_ticks = ENCODER_OFFSET;\n        stop_mark = 16'd0;\n        landing_mark = ENCODER_OFFSET;\n        remaining = 16'd0;\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            pending <= requested;\n\n            // Q is the first door-opening command; the scope never disarms.\n            if (open_event)\n                armed <= 1'b1;\n\n            if (motor_on) begin\n                drive_ticks <= drive_ticks + 16'd1;\n                landing_ticks <= landing_ticks + 16'd1;\n                remaining <= remaining - 16'd1;\n\n                // Motor stopping uses the remaining-distance counter.\n                motor_on <= (remaining != 16'd1);\n                // Door opening instead uses the landing encoder target.\n                door_open <= landing_contact;\n\n                if (remaining == 16'd1)\n                    current_floor <= next_floor;\n            end else begin\n                door_open <= 1'b0;\n\n                if (door_open || here_call)\n                    pending <= requested & ~floor_mask;\n\n                if (depart) begin\n                    motor_on <= 1'b1;\n                    remaining <= TRAVEL_TICKS;\n                    stop_mark <= drive_ticks + TRAVEL_TICKS;\n                    landing_mark <= landing_ticks + TRAVEL_TICKS;\n\n                    // Sweep between endpoints, stopping at each landing.\n                    if (current_floor == 16'd0)\n                        direction <= 1'b1;\n                    else if (current_floor == LAST_FLOOR)\n                        direction <= 1'b0;\n                end else if (!door_open && here_call) begin\n                    door_open <= 1'b1;\n                end\n            end\n        end\n    end\n\n    always @(*) begin\n        if (armed)\n            assert (!(door_open && motor_on));\n    end\nendmodule\n",
+   "top_module": "elevator_landing_interlock16"
+  }
+ ]
+}
