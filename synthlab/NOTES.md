@@ -469,3 +469,72 @@ entries are in the branch `synthlab-first-three-runs`.
   repeat or lose what the parent did (aimed at the 6 steps labeled "wrong").
 - For the time: making the batch took 2 hours 46 minutes and scoring 14 minutes. The last
   steps were slow: 3 proofs ran out after 15 minutes or more.
+
+## 2027-01-01_run2
+- Changed: second try of `common-reasons-and-quick-proofs`: GPT is told the most common
+  reasons why earlier designs did not count, and is also asked for few facts whose proof
+  finishes quickly.
+- Before: the starting setup, its three batches together (176 tries): 13.6% hard, 73.3%
+  kept, variety 100%.
+- After: 64 tries (32 starts, 32 steps): 34.4% hard (22), 62.5% kept (40), variety 100%. Of
+  the starts 13 of 32 came out HARD (before: 5 of 88), of the extender's steps 9 of 32
+  (before: 19 of 88). The change's two batches together are 148 tries: 36.5% hard (54),
+  67.6% kept (100).
+- Kept: no. The kept share is more than 5 points under the starting setup's (62.5% against
+  73.3%). It would have passed with 44 kept designs, 4 more. HARD was far over its bar in
+  both batches.
+- Memory designs: `status` can't say the memory share, of the HARD or of the kept designs:
+  "not known yet", as run6 of 2026-12-31 explained. What is known: the HARD ones began as 16
+  kinds, the biggest family is storage blocks (41%), and at most 2 grew from one start; the
+  kept ones began as 29 kinds, 42% of them storage blocks, at most 3 from one start. Asked to
+  be about a memory: 31 tried, 20 kept, 11 hard. By what the design really holds: with an
+  array 16 hard of 28 kept, without one 6 of 12.
+- Why designs failed: 24 of the 64 tries were not kept, and of the 40 kept ones 18 are not
+  HARD.
+  - The kept share was lost in the steps: 29 of 32 starts were kept (before: 73 of 88), but
+    only 11 of 32 steps (before: 56 of 88; in run6 21 of 42).
+  - 13 tries ran out of time in their own proof, 20% of them: 3 starts and 10 steps. The
+    first batch had 13 of 84, the starting setup 26 of 176 (both 15%). All 10 steps add
+    something that stores words: a queue, a journal or a history. The run read the facts of
+    all 10. In 9 of them the facts still go over every stored place, without a `forall`:
+    either one fact is written out for each place, or one fact adds up all the stored words
+    (4 words in the step on d0_014, 8 in the one on d0_020, 5 in the one on d1_001). Most had
+    11 to 20 facts, but the one on d0_020 had only 5, so the number of facts alone does not
+    keep a proof quick.
+  - The other 11 tries are all steps: 3 in a row on d0_005 whose new property read no register
+    the old ones did not, 2 whose facts do not hold up in the proof, 2 with an array as a
+    port, which the tool does not read, and one each that could not be put into the parent's
+    text, stands still, keeps a second copy of a register, or has an invalid stream rule.
+  - 13 kept designs were solved by pdr: 12 starts and 1 step. The run opened three in full
+    and read the property and facts of all 13. Mostly the property is about a small count,
+    a few control bits or a state, and the stored words play no part. In d0_014 (3166 bits)
+    it is about 3-bit countdowns, and the 128-bit words are not in the facts. In d0_023
+    (66520 bits) it compares two counts of bundles, and no fact is about the 256 places for
+    each input. In d0_022 (8653 bits) only one fixed address of 256 is watched. d1_005 grew
+    from d0_012 and kept its property word for word. 7 of the 12 starts were already solved
+    in under 15 seconds when they were made.
+  - 4 kept designs were labeled "wrong": 3 starts and 1 step; the run read the reason for
+    all 4. d0_010 and d0_011 lose a result while they are paused, the fault run1 saw in both
+    of its wrong starts. d0_002 can shut out one requester forever. In the step d1_002 the
+    added audit queue makes the design skip commands that its parent always took.
+  - The last one, d0_021, got no answer in the search for a run that changes an output.
+  - None needed fewer than 3 of its facts. That was the biggest reason in the starting setup
+    (46 of 129 kept), so telling GPT about it works, as in the first batch.
+  - By kind of step: a memory 5 hard of 14 tried, a sub-unit 2 of 13, a second lane 2 of 5.
+- Spent: $9.39, $0.15 per try, of the $11.23 it could spend. All 107 calls to GPT were
+  answered.
+- Next: the change that is next in line. No new change was written, since more than 4 are
+  waiting. The idea to write first when there is room: the same words for the starts only,
+  with the extender as in the starting setup. In both batches together 33 of 74 starts came
+  out HARD (before: 5 of 88) and 68 were kept, while of the steps 21 of 74 came out HARD
+  (before: 19 of 88) and only 32 were kept, so nearly all of the gain is in the starts and
+  all of the loss in the steps. It needs no change to the scripts: the words go into the
+  `extra` of the initiator, in place of `common_reasons`, which speaks to both. Another idea,
+  for the steps: no fact for each place of the added queue and no fact that adds up its
+  words, written out or not (aimed at the 10 steps that ran out of time).
+- For Rishab: this change gave 54 HARD designs in 148 tries, and the starting setup 24 in
+  176. It was dropped for the kept share alone, 4 designs short in one batch of 64. With so
+  few tries the kept share can be 6 points off by luck. The rule was followed as it
+  stands, and the best version is still the starting setup. Whether a change that more than
+  doubles HARD should fall for this is for you to say.
+- For the time: making the batch took 2 hours 33 minutes and scoring 27 minutes.
