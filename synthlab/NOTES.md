@@ -734,16 +734,17 @@ entries are in the branch `synthlab-first-three-runs`.
   It is tried in place of `common-reasons-and-quick-proofs`, where both get them.
 - Before: the best version, its two batches together (148 tries): 36.5% hard, 67.6% kept,
   variety 100%.
-- After: 64 tries (32 starts, 32 steps): 37.5% hard (24), 76.6% kept (49), variety 100%. Of
-  the starts 14 of 32 came out HARD (before: 33 of 74) and 28 were kept (before: 68 of 74).
+- After: 64 tries (32 starts, 32 steps): 35.9% hard (23), 76.6% kept (49), variety 100%. Of
+  the starts 13 of 32 came out HARD (before: 33 of 74) and 28 were kept (before: 68 of 74).
   Of the extender's steps 10 of 32 came out HARD (before: 21 of 74) and 21 were kept (before:
-  32 of 74).
-- Kept: needs its second batch. It cleared the first: as many HARD as the version it would
-  replace, and more designs kept. What the change is aimed at is what moved: the share of
+  32 of 74). It was 24 HARD at first: pdr solved the start d0_008 when it was asked again, so
+  that claim is withdrawn.
+- Kept: needs its second batch. It cleared the first: about as many HARD as the version it
+  would replace (0.6 points fewer), and 9 points more designs kept. What the change is aimed at is what moved: the share of
   the steps that were kept went from 43% to 66%, about what the starting setup gives (56 of
   88). With 32 steps a part of that can be luck.
-- Memory designs: 4 of the 24 HARD ones (17%) and 5 of the 49 kept ones (10%), far under 30
-  to 40%. The HARD ones began as 16 kinds, the biggest family is storage blocks (62%), and at
+- Memory designs: 4 of the 23 HARD ones (17%) and 5 of the 49 kept ones (10%), far under 30
+  to 40%. The HARD ones began as 16 kinds, the biggest family is storage blocks (65%), and at
   most 4 grew from one start; the kept ones began as 28 kinds, 47% of them storage blocks, at
   most 4 from one start. Asked to be about a memory: 27 tried, 22 kept, 14 hard.
   - So many HARD designs begin as a memory and then rest on something else. The run counted
@@ -752,16 +753,17 @@ entries are in the branch `synthlab-first-three-runs`.
     on the memory. In the others the property is about a phase, a countdown or items counted
     along a pipeline. The 12 came out HARD about as often (6) as the other 33 (18). These
     are small counts of what the initiator chose to do, not a test.
-- Why designs failed: 15 of the 64 tries were not kept, and of the 49 kept ones 25 are not
+- Why designs failed: 15 of the 64 tries were not kept, and of the 49 kept ones 26 are not
   HARD.
-  - 8 kept designs were solved by pdr: 7 starts and 1 step. That is the biggest reason among
-    the kept ones. The run read the property and facts of all 8, and three in full. In those
+  - 9 kept designs were solved by pdr: 8 starts and 1 step. That is the biggest reason among
+    the kept ones. The run read the property and facts of all 9, and three in full. In those
     three only one thing is under way at a time. d0_013 (1735 bits) has a queue, but its
     property is about the request and busy bits of one transfer. d0_024 (563 bits, 64
     places) passes one pixel at a time and compares it with a copy. d0_009 compares one
     address with its copy from two steps before. d0_023 rests on counts that stop at a small
     limit, d0_014 on one table lookup. The step d1_008 kept the property of its parent d0_012,
-    which pdr had solved too, word for word, with a second lane beside it.
+    which pdr had solved too, word for word, with a second lane beside it. d0_008, the one found when it was asked again, compares
+    tags that are copied from phase to phase.
   - 7 kept designs were labeled "wrong": 4 starts and 3 steps. The run read the reason for
     all 7, and the handshake lines of three. d0_006, d0_019 and d0_020 lose a finished result
     during a pause, and so does the step d1_003. All three starts have the same fault: the
@@ -783,7 +785,7 @@ entries are in the branch `synthlab-first-three-runs`.
     whose facts do not hold up in the proof, whose new property needs no facts, or that the
     tool does not read.
   - By kind of step: a memory 1 hard of 6 tried, a sub-unit 3 of 13, a second lane 6 of 13. Of
-    the 10 HARD steps 8 grew from a HARD start or step.
+    the 10 HARD steps 7 grew from a HARD start or step.
 - Spent: $10.99, $0.17 per try, of the $14.09 it could spend. All 170 calls to GPT were
   answered.
 - Next: the second batch of this change. 3 untried changes were waiting, so the run wrote one:
