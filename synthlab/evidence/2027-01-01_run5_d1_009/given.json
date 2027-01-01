@@ -1,0 +1,543 @@
+{
+ "row": {
+  "id": "2027-01-01_run5_d1_009",
+  "generation": 1,
+  "parent": "2027-01-01_run5_d0_021",
+  "parent2": null,
+  "source_extension_id": "2027-01-01_13h17m49s_t019",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "added": "Add one four-entry interrupt_trace_serializer subunit. Its saved_source and saved_priority arrays hold accepted poll records; read/write pointers and a count manage their lifetime; a phase register emits source, priority, and their XOR check on three consecutive valid beats.",
+  "content_hash": "566deca4a5bc9fda5f7b12b38f9219aad7874b78781edb08f1dc23872d4191e2",
+  "top_module": "interrupt_priority_monitor",
+  "clock": "clk",
+  "antecedents": [
+   "history_valid",
+   "window_active",
+   "o_valid",
+   "o_is_decision",
+   "$rose(o_valid)"
+  ],
+  "sanity_covers": [
+   "window_active && o_valid && o_is_decision && o_source == 8'd1 && o_priority == 8'd9",
+   "window_active && !o_valid"
+  ],
+  "verilog": "module interrupt_trace_serializer #(\n    parameter integer WORD_W = 8,\n    parameter integer DEPTH = 4,\n    parameter integer PTR_W = (DEPTH > 1) ? $clog2(DEPTH) : 1,\n    parameter integer COUNT_W = $clog2(DEPTH + 1)\n) (\n    input  wire                         clk,\n    input  wire                         i_valid,\n    output wire                         o_ready,\n    input  wire [WORD_W-1:0]             i_source,\n    input  wire [WORD_W-1:0]             i_priority,\n    output wire                         o_valid,\n    output reg  [WORD_W-1:0]             o_data,\n    output reg  [1:0]                    o_phase,\n    output reg  [PTR_W-1:0]              o_read_ptr,\n    output reg  [PTR_W-1:0]              o_write_ptr,\n    output reg  [COUNT_W-1:0]            o_count,\n    output reg  [WORD_W-1:0]             o_input_check,\n    output reg  [WORD_W-1:0]             o_output_check,\n    output reg  [DEPTH*WORD_W-1:0]       o_sources,\n    output reg  [DEPTH*WORD_W-1:0]       o_priorities\n);\n    // Supported trace depths are powers of two, with at least four entries.\n    localparam [WORD_W-1:0] ZERO = {WORD_W{1'b0}};\n    localparam [PTR_W-1:0] PTR_ZERO = {PTR_W{1'b0}};\n    localparam [PTR_W-1:0] PTR_ONE = PTR_W'(1);\n    localparam [PTR_W-1:0] LAST_SLOT = PTR_W'(DEPTH - 1);\n    localparam [COUNT_W-1:0] COUNT_ZERO = {COUNT_W{1'b0}};\n    localparam [COUNT_W-1:0] COUNT_ONE = COUNT_W'(1);\n    localparam [COUNT_W-1:0] CAPACITY = COUNT_W'(DEPTH);\n    localparam [1:0] FIELD_SOURCE = 2'd0;\n    localparam [1:0] FIELD_PRIORITY = 2'd1;\n    localparam [1:0] FIELD_CHECK = 2'd2;\n    reg [WORD_W-1:0] saved_source [0:DEPTH-1];\n    reg [WORD_W-1:0] saved_priority [0:DEPTH-1];\n    wire push = i_valid && o_ready;\n    wire pop = o_valid && (o_phase == FIELD_CHECK);\n    wire [WORD_W-1:0] head_source = saved_source[o_read_ptr];\n    wire [WORD_W-1:0] head_priority = saved_priority[o_read_ptr];\n\n    assign o_valid = (o_count != COUNT_ZERO);\n    assign o_ready = (o_count < CAPACITY) || pop;\n\n    initial begin\n        o_read_ptr = PTR_ZERO;\n        o_write_ptr = PTR_ZERO;\n        o_count = COUNT_ZERO;\n        o_phase = FIELD_SOURCE;\n        o_input_check = ZERO;\n        o_output_check = ZERO;\n        for (integer n = 0; n < DEPTH; n = n + 1) begin\n            saved_source[n] = ZERO;\n            saved_priority[n] = ZERO;\n        end\n    end\n\n    always @(*) begin\n        for (integer n = 0; n < DEPTH; n = n + 1) begin\n            o_sources[n*WORD_W +: WORD_W] = saved_source[n];\n            o_priorities[n*WORD_W +: WORD_W] = saved_priority[n];\n        end\n        case (o_phase)\n            FIELD_SOURCE: o_data = head_source;\n            FIELD_PRIORITY: o_data = head_priority;\n            default: o_data = head_source ^ head_priority;\n        endcase\n    end\n\n    // The trace sink samples every valid beat; records retire on their check.\n    always @(posedge clk) begin\n        if (push) begin\n            saved_source[o_write_ptr] <= i_source;\n            saved_priority[o_write_ptr] <= i_priority;\n            o_input_check <= o_input_check ^ i_source ^ i_priority;\n            o_write_ptr <= (o_write_ptr == LAST_SLOT)\n                ? PTR_ZERO : o_write_ptr + PTR_ONE;\n        end\n        if (pop) begin\n            o_read_ptr <= (o_read_ptr == LAST_SLOT)\n                ? PTR_ZERO : o_read_ptr + PTR_ONE;\n            o_output_check <= o_output_check ^ head_source ^ head_priority;\n        end\n        if (push && !pop)\n            o_count <= o_count + COUNT_ONE;\n        else if (!push && pop)\n            o_count <= o_count - COUNT_ONE;\n\n        if (o_valid) begin\n            case (o_phase)\n                FIELD_SOURCE: begin\n                    o_phase <= FIELD_PRIORITY;\n                end\n                FIELD_PRIORITY: begin\n                    o_phase <= FIELD_CHECK;\n                end\n                default: begin\n                    o_phase <= FIELD_SOURCE;\n                end\n            endcase\n        end\n    end\nendmodule\n\nmodule interrupt_priority_monitor #(\n    parameter integer WORD_W = 8,\n    parameter integer SOURCES = 16,\n    parameter integer TRACE_DEPTH = 4\n) (\n    input  wire                  clk,\n    input  wire                  i_valid,\n    output wire                  o_ready,\n    input  wire [1:0]            i_command,\n    input  wire [WORD_W-1:0]     i_index,\n    input  wire [WORD_W-1:0]     i_priority,\n    input  wire [WORD_W-1:0]     i_source_a,\n    input  wire [WORD_W-1:0]     i_source_b,\n    input  wire [WORD_W-1:0]     i_source_c,\n    input  wire [WORD_W-1:0]     i_age_a,\n    input  wire [WORD_W-1:0]     i_age_b,\n    input  wire [WORD_W-1:0]     i_age_c,\n    input  wire                  i_begin_window,\n    input  wire                  i_end_window,\n    output reg                   o_valid,\n    input  wire                  i_ready,\n    output reg                   o_is_decision,\n    output reg  [WORD_W-1:0]     o_source,\n    output reg  [WORD_W-1:0]     o_priority,\n    output wire                  o_trace_valid,\n    output wire [1:0]            o_trace_field,\n    output wire [WORD_W-1:0]     o_trace_data,\n    output wire [$clog2(TRACE_DEPTH+1)-1:0] o_trace_pending,\n    output wire [WORD_W-1:0]     o_trace_enqueued_check,\n    output wire [WORD_W-1:0]     o_trace_retired_check\n);\n    // Supported configurations have at least three sources, with the source\n    // count representable in WORD_W bits.\n    localparam [WORD_W-1:0] ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] ONE = WORD_W'(8'd1);\n    localparam [WORD_W-1:0] SOURCE_LIMIT = WORD_W'(SOURCES);\n    localparam [1:0] CMD_WRITE  = 2'd0;\n    localparam [1:0] CMD_SELECT = 2'd1;\n    localparam [1:0] CMD_TICK   = 2'd2;\n    localparam [1:0] CMD_POLL   = 2'd3;\n\n    // Software-programmed interrupt priority levels.\n    reg [WORD_W-1:0] priority_level [0:SOURCES-1];\n\n    // Three subscribed interrupt candidates and their cached effective levels.\n    // Effective levels and age adjustments use modular WORD_W-bit arithmetic.\n    reg [WORD_W-1:0] source_a, source_b, source_c;\n    reg [WORD_W-1:0] age_a, age_b, age_c;\n    reg [WORD_W-1:0] effective_a, effective_b, effective_c;\n\n    reg window_active;\n    reg history_valid;\n    reg [WORD_W-1:0] accepted_source;\n    reg [WORD_W-1:0] accepted_priority;\n\n    localparam integer TRACE_PTR_W =\n        (TRACE_DEPTH > 1) ? $clog2(TRACE_DEPTH) : 1;\n    localparam integer TRACE_COUNT_W = $clog2(TRACE_DEPTH + 1);\n    wire trace_ready;\n    wire trace_offer;\n    wire trace_pop;\n    wire [TRACE_PTR_W-1:0] trace_read_ptr, trace_write_ptr;\n    wire [TRACE_COUNT_W-1:0] trace_count;\n    wire [1:0] trace_phase;\n    wire [TRACE_DEPTH*WORD_W-1:0] trace_sources, trace_priorities;\n\n    wire [WORD_W-1:0] reference_a;\n    wire [WORD_W-1:0] reference_b;\n    wire [WORD_W-1:0] reference_c;\n    assign reference_a = priority_level[source_a] + age_a;\n    assign reference_b = priority_level[source_b] + age_b;\n    assign reference_c = priority_level[source_c] + age_c;\n\n    reg [WORD_W-1:0] cached_choice, cached_level;\n    reg [WORD_W-1:0] reference_choice, reference_level;\n\n    // Highest effective priority wins; equal priorities favor A, then B.\n    always @(*) begin\n        cached_choice = source_a;\n        cached_level = effective_a;\n        if (effective_b > cached_level) begin\n            cached_choice = source_b;\n            cached_level = effective_b;\n        end\n        if (effective_c > cached_level) begin\n            cached_choice = source_c;\n            cached_level = effective_c;\n        end\n\n        reference_choice = source_a;\n        reference_level = reference_a;\n        if (reference_b > reference_level) begin\n            reference_choice = source_b;\n            reference_level = reference_b;\n        end\n        if (reference_c > reference_level) begin\n            reference_choice = source_c;\n            reference_level = reference_c;\n        end\n    end\n\n    wire command_legal;\n    wire accept_command;\n    assign command_legal =\n        ((i_command != CMD_WRITE) || (i_index < SOURCE_LIMIT)) &&\n        ((i_command != CMD_SELECT) ||\n         ((i_source_a < SOURCE_LIMIT) &&\n          (i_source_b < SOURCE_LIMIT) &&\n          (i_source_c < SOURCE_LIMIT)));\n\n    // Every command receives one response, including configuration commands.\n    // Illegal addresses are refused and a stalled response blocks acceptance.\n    assign o_ready = (!o_valid || i_ready) && command_legal &&\n                     ((i_command != CMD_POLL) || trace_ready);\n    assign accept_command = i_valid && o_ready;\n\n    // Polls also produce an independent, unthrottled three-beat trace record.\n    // A full trace queue stalls polls, but does not stall programming traffic.\n    assign trace_offer = i_valid && (i_command == CMD_POLL) &&\n                         command_legal && (!o_valid || i_ready);\n    assign trace_pop = o_trace_valid && (trace_phase == 2'd2);\n    assign o_trace_field = trace_phase;\n    assign o_trace_pending = trace_count;\n\n    interrupt_trace_serializer #(\n        .WORD_W(WORD_W),\n        .DEPTH(TRACE_DEPTH)\n    ) trace_buffer (\n        .clk(clk),\n        .i_valid(trace_offer),\n        .o_ready(trace_ready),\n        .i_source(cached_choice),\n        .i_priority(cached_level),\n        .o_valid(o_trace_valid),\n        .o_data(o_trace_data),\n        .o_phase(trace_phase),\n        .o_read_ptr(trace_read_ptr),\n        .o_write_ptr(trace_write_ptr),\n        .o_count(trace_count),\n        .o_input_check(o_trace_enqueued_check),\n        .o_output_check(o_trace_retired_check),\n        .o_sources(trace_sources),\n        .o_priorities(trace_priorities)\n    );\n\n    always @(posedge clk) begin\n        if (o_trace_valid && (trace_count == 1))\n            assert ((o_trace_enqueued_check ^ o_trace_retired_check) ==\n                    (accepted_source ^ accepted_priority));\n    end\n\n    initial begin\n        for (integer n = 0; n < SOURCES; n = n + 1)\n            priority_level[n] = ZERO;\n        source_a = ZERO;\n        source_b = ONE;\n        source_c = WORD_W'(8'd2);\n        age_a = ZERO;\n        age_b = ZERO;\n        age_c = ZERO;\n        effective_a = ZERO;\n        effective_b = ZERO;\n        effective_c = ZERO;\n        window_active = 1'b0;\n        history_valid = 1'b0;\n        accepted_source = ZERO;\n        accepted_priority = ZERO;\n        o_valid = 1'b0;\n        o_is_decision = 1'b0;\n        o_source = ZERO;\n        o_priority = ZERO;\n    end\n\n    // With i_valid and i_ready low, every state register holds.\n    always @(posedge clk) begin\n        if (o_valid && i_ready)\n            o_valid <= 1'b0;\n\n        if (accept_command) begin\n            history_valid <= 1'b1;\n            o_valid <= 1'b1;\n            o_is_decision <= (i_command == CMD_POLL);\n            o_source <= ZERO;\n            o_priority <= ZERO;\n\n            case (i_command)\n                CMD_WRITE: begin\n                    priority_level[i_index] <= i_priority;\n\n                    // Patch each subscribed cache by the programming delta.\n                    if (source_a == i_index)\n                        effective_a <= effective_a + i_priority\n                                     - priority_level[i_index];\n                    if (source_b == i_index)\n                        effective_b <= effective_b + i_priority\n                                     - priority_level[i_index];\n                    if (source_c == i_index)\n                        effective_c <= effective_c + i_priority\n                                     - priority_level[i_index];\n\n                    o_source <= i_index;\n                    o_priority <= i_priority;\n                end\n\n                CMD_SELECT: begin\n                    source_a <= i_source_a;\n                    source_b <= i_source_b;\n                    source_c <= i_source_c;\n                    age_a <= i_age_a;\n                    age_b <= i_age_b;\n                    age_c <= i_age_c;\n                    effective_a <= priority_level[i_source_a] + i_age_a;\n                    effective_b <= priority_level[i_source_b] + i_age_b;\n                    effective_c <= priority_level[i_source_c] + i_age_c;\n                end\n\n                CMD_TICK: begin\n                    age_a <= age_a + ONE;\n                    age_b <= age_b + ONE;\n                    age_c <= age_c + ONE;\n                    effective_a <= effective_a + ONE;\n                    effective_b <= effective_b + ONE;\n                    effective_c <= effective_c + ONE;\n                end\n\n                CMD_POLL: begin\n                    o_source <= cached_choice;\n                    o_priority <= cached_level;\n\n                    // Acceptance history uses the programmed array directly.\n                    accepted_source <= reference_choice;\n                    accepted_priority <= reference_level;\n\n                    // Q opens the monitoring interval; R closes it.\n                    // Both events are accepted poll commands, and R wins ties.\n                    if (i_end_window)\n                        window_active <= 1'b0;\n                    else if (i_begin_window)\n                        window_active <= 1'b1;\n                end\n            endcase\n        end\n    end\n\n    // A newly visible decision must match the earlier accepted poll snapshot.\n    // history_valid stays low until a command has actually been accepted.\n    always @(posedge clk) begin\n        if (history_valid && window_active && o_valid &&\n            o_is_decision && $rose(o_valid))\n            assert ((o_source == accepted_source) &&\n                    (o_priority == accepted_priority));\n    end\nendmodule\n",
+  "property": [
+   "(o_trace_enqueued_check ^ o_trace_retired_check) ==\n                    (accepted_source ^ accepted_priority)",
+   "(o_source == accepted_source) &&\n                    (o_priority == accepted_priority)"
+  ],
+  "invariants": [
+   "source_a < SOURCE_LIMIT",
+   "source_b < SOURCE_LIMIT",
+   "source_c < SOURCE_LIMIT",
+   "effective_a == WORD_W'(priority_level[source_a] + age_a)",
+   "effective_b == WORD_W'(priority_level[source_b] + age_b)",
+   "effective_c == WORD_W'(priority_level[source_c] + age_c)",
+   "o_source < SOURCE_LIMIT",
+   "accepted_source < SOURCE_LIMIT",
+   "trace_count <= TRACE_DEPTH",
+   "trace_phase <= 2'd2",
+   "trace_write_ptr == ((trace_read_ptr + trace_count) % TRACE_DEPTH)",
+   "(trace_count == 0) || (trace_write_ptr != ((0 + 1) % TRACE_DEPTH)) || ((trace_sources[0*WORD_W +: WORD_W] == accepted_source) && (trace_priorities[0*WORD_W +: WORD_W] == accepted_priority))",
+   "(trace_count == 0) || (trace_write_ptr != ((1 + 1) % TRACE_DEPTH)) || ((trace_sources[1*WORD_W +: WORD_W] == accepted_source) && (trace_priorities[1*WORD_W +: WORD_W] == accepted_priority))",
+   "(trace_count == 0) || (trace_write_ptr != ((2 + 1) % TRACE_DEPTH)) || ((trace_sources[2*WORD_W +: WORD_W] == accepted_source) && (trace_priorities[2*WORD_W +: WORD_W] == accepted_priority))",
+   "(trace_count == 0) || (trace_write_ptr != ((3 + 1) % TRACE_DEPTH)) || ((trace_sources[3*WORD_W +: WORD_W] == accepted_source) && (trace_priorities[3*WORD_W +: WORD_W] == accepted_priority))",
+   "(o_trace_enqueued_check ^ o_trace_retired_check) == (((((0 + TRACE_DEPTH - trace_read_ptr) % TRACE_DEPTH) < trace_count) ? (trace_sources[0*WORD_W +: WORD_W] ^ trace_priorities[0*WORD_W +: WORD_W]) : ZERO) ^ ((((1 + TRACE_DEPTH - trace_read_ptr) % TRACE_DEPTH) < trace_count) ? (trace_sources[1*WORD_W +: WORD_W] ^ trace_priorities[1*WORD_W +: WORD_W]) : ZERO) ^ ((((2 + TRACE_DEPTH - trace_read_ptr) % TRACE_DEPTH) < trace_count) ? (trace_sources[2*WORD_W +: WORD_W] ^ trace_priorities[2*WORD_W +: WORD_W]) : ZERO) ^ ((((3 + TRACE_DEPTH - trace_read_ptr) % TRACE_DEPTH) < trace_count) ? (trace_sources[3*WORD_W +: WORD_W] ^ trace_priorities[3*WORD_W +: WORD_W]) : ZERO))"
+  ],
+  "metrics": {
+   "state_bits": 326,
+   "coi_ratio": 0.205,
+   "pdr_wall_s": null,
+   "engine_alone": "not_tried",
+   "without_main_s": 901.2186751789995,
+   "clause_count": 16,
+   "invariant_templates": [
+    "id < id",
+    "id < id",
+    "id < id",
+    "id == id ' ( id [ id ] + id )",
+    "id == id ' ( id [ id ] + id )",
+    "id == id ' ( id [ id ] + id )",
+    "id < id",
+    "id < id",
+    "id <= id",
+    "id <= N",
+    "id == ( ( id + id ) % id )",
+    "( id == N ) || ( id != ( ( N + N ) % id ) ) || ( ( id [ N * id + : id ] == id ) && ( id [ N * id + : id ] == id ) )",
+    "( id == N ) || ( id != ( ( N + N ) % id ) ) || ( ( id [ N * id + : id ] == id ) && ( id [ N * id + : id ] == id ) )",
+    "( id == N ) || ( id != ( ( N + N ) % id ) ) || ( ( id [ N * id + : id ] == id ) && ( id [ N * id + : id ] == id ) )",
+    "( id == N ) || ( id != ( ( N + N ) % id ) ) || ( ( id [ N * id + : id ] == id ) && ( id [ N * id + : id ] == id ) )",
+    "( id ^ id ) == ( ( ( ( ( N + id - id ) % id ) < id ) ? ( id [ N * id + : id ] ^ id [ N * id + : id ] ) : id ) ^ ( ( ( ( N + id - id ) % id ) < id ) ? ( id [ N * id + : id ] ^ id [ N * id + : id ] ) : id ) ^ ( ( ( ( N + id - id ) % id ) < id ) ? ( id [ N * id + : id ] ^ id [ N * id + : id ] ) : id ) ^ ( ( ( ( N + id - id ) % id ) < id ) ? ( id [ N * id + : id ] ^ id [ N * id + : id ] ) : id ) )"
+   ]
+  },
+  "invariants_compact": [
+   "source_a < SOURCE_LIMIT",
+   "source_b < SOURCE_LIMIT",
+   "source_c < SOURCE_LIMIT",
+   "effective_a == WORD_W'(priority_level[source_a] + age_a)",
+   "effective_b == WORD_W'(priority_level[source_b] + age_b)",
+   "effective_c == WORD_W'(priority_level[source_c] + age_c)",
+   "o_source < SOURCE_LIMIT",
+   "accepted_source < SOURCE_LIMIT",
+   "trace_count <= TRACE_DEPTH",
+   "trace_phase <= 2'd2",
+   "trace_write_ptr == ((trace_read_ptr + trace_count) % TRACE_DEPTH)",
+   "forall k in 0..3: (trace_count == 0) || (trace_write_ptr != ((k + 1) % TRACE_DEPTH)) || ((trace_sources[k*WORD_W +: WORD_W] == accepted_source) && (trace_priorities[k*WORD_W +: WORD_W] == accepted_priority))",
+   "(o_trace_enqueued_check ^ o_trace_retired_check) == (((((0 + TRACE_DEPTH - trace_read_ptr) % TRACE_DEPTH) < trace_count) ? (trace_sources[0*WORD_W +: WORD_W] ^ trace_priorities[0*WORD_W +: WORD_W]) : ZERO) ^ ((((1 + TRACE_DEPTH - trace_read_ptr) % TRACE_DEPTH) < trace_count) ? (trace_sources[1*WORD_W +: WORD_W] ^ trace_priorities[1*WORD_W +: WORD_W]) : ZERO) ^ ((((2 + TRACE_DEPTH - trace_read_ptr) % TRACE_DEPTH) < trace_count) ? (trace_sources[2*WORD_W +: WORD_W] ^ trace_priorities[2*WORD_W +: WORD_W]) : ZERO) ^ ((((3 + TRACE_DEPTH - trace_read_ptr) % TRACE_DEPTH) < trace_count) ? (trace_sources[3*WORD_W +: WORD_W] ^ trace_priorities[3*WORD_W +: WORD_W]) : ZERO))"
+  ]
+ },
+ "record": {
+  "extension_id": "2027-01-01_13h17m49s_t019",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "k": 1,
+  "parent_id": "2027-01-01_run5_d0_021",
+  "parent2_id": null,
+  "batch_task": 19,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "098a757e9644",
+  "usage": {
+   "input": 12633,
+   "output": 21205
+  },
+  "new_state": "Add one four-entry interrupt_trace_serializer subunit. Its saved_source and saved_priority arrays hold accepted poll records; read/write pointers and a count manage their lifetime; a phase register emits source, priority, and their XOR check on three consecutive valid beats. Independent WORD_W-bit enqueue and retirement signatures accumulate record checks. All sequential state has initial values and uses the existing rising-edge, reset-free style. The serializer reads cached_choice and cached_level, which depend on the existing source and effective-priority registers. Its capacity gates o_ready only for polls, thereby gating their existing response and acceptance-history writes without blocking configuration commands merely because trace storage is full. The new assertion checks that, with exactly one buffered record, the signature difference matches accepted_source XOR accepted_priority. Trace outputs are unthrottled: every asserted-valid beat is delivered.",
+  "coupling": "The newest buffered trace record must equal the existing accepted poll snapshot, while the XOR difference between the enqueue and retirement signatures must equal the XOR of all buffered records.",
+  "induction_gap": "At the default widths, let source_a/b/c be 0/1/2, all ages be zero, priority_level[0] be 5 and every other priority be zero, and effective_a/b/c be 5/0/0. Let accepted_source and accepted_priority be zero, with o_valid=0 and all other existing state initialized normally. Set trace_count=0, both trace pointers to zero, trace_phase=0, all trace storage to zero, o_trace_enqueued_check=8'h80, and o_trace_retired_check=0. Every parent invariant holds. With i_valid=0 and i_ready=0, this state persists indefinitely, including throughout twenty induction steps. Accept one poll: its reference and cached snapshots both select source 0 at priority 5, but the enqueue signature becomes 8'h85 while the retirement signature remains zero. With one buffered record, the new assertion therefore compares 8'h85 against 8'h05 and fails in the following sampled state. The state is unreachable because an empty reachable queue has equal enqueue and retirement signatures.",
+  "why_parent_insufficient": "Every parent clause concerns subscriptions, cache consistency, or existing source bounds. None constrains the trace signatures, pointers, occupancy, or buffered records. Consequently all eight parent clauses admit an empty trace queue whose enqueue and retirement signatures differ. The existing decision assertion can remain correct while the new trace assertion fails after the next poll.",
+  "patch": "+ module interrupt_trace_serializer #(\n+     parameter integer WORD_W = 8,\n+     parameter integer DEPTH = 4,\n+     parameter integer PTR_W = (DEPTH > 1) ? $clog2(DEPTH) : 1,\n+     parameter integer COUNT_W = $clog2(DEPTH + 1)\n+ ) (\n+     input  wire                         clk,\n+     input  wire                         i_valid,\n+     output wire                         o_ready,\n+     input  wire [WORD_W-1:0]             i_source,\n+     input  wire [WORD_W-1:0]             i_priority,\n+     output wire                         o_valid,\n+     output reg  [WORD_W-1:0]             o_data,\n+     output reg  [1:0]                    o_phase,\n+     output reg  [PTR_W-1:0]              o_read_ptr,\n+     output reg  [PTR_W-1:0]              o_write_ptr,\n+     output reg  [COUNT_W-1:0]            o_count,\n+     output reg  [WORD_W-1:0]             o_input_check,\n+     output reg  [WORD_W-1:0]             o_output_check,\n+     output reg  [DEPTH*WORD_W-1:0]       o_sources,\n+     output reg  [DEPTH*WORD_W-1:0]       o_priorities\n+ );\n+     // Supported trace depths are powers of two, with at least four entries.\n+     localparam [WORD_W-1:0] ZERO = {WORD_W{1'b0}};\n+     localparam [PTR_W-1:0] PTR_ZERO = {PTR_W{1'b0}};\n+     localparam [PTR_W-1:0] PTR_ONE = PTR_W'(1);\n+     localparam [PTR_W-1:0] LAST_SLOT = PTR_W'(DEPTH - 1);\n+     localparam [COUNT_W-1:0] COUNT_ZERO = {COUNT_W{1'b0}};\n+     localparam [COUNT_W-1:0] COUNT_ONE = COUNT_W'(1);\n+     localparam [COUNT_W-1:0] CAPACITY = COUNT_W'(DEPTH);\n+     localparam [1:0] FIELD_SOURCE = 2'd0;\n+     localparam [1:0] FIELD_PRIORITY = 2'd1;\n+     localparam [1:0] FIELD_CHECK = 2'd2;\n+     reg [WORD_W-1:0] saved_source [0:DEPTH-1];\n+     reg [WORD_W-1:0] saved_priority [0:DEPTH-1];\n+     wire push = i_valid && o_ready;\n+     wire pop = o_valid && (o_phase == FIELD_CHECK);\n+     wire [WORD_W-1:0] head_source = saved_source[o_read_ptr];\n+     wire [WORD_W-1:0] head_priority = saved_priority[o_read_ptr];\n+\n+     assign o_valid = (o_count != COUNT_ZERO);\n+     assign o_ready = (o_count < CAPACITY) || pop;\n+\n+     initial begin\n+         o_read_ptr = PTR_ZERO;\n+         o_write_ptr = PTR_ZERO;\n+         o_count = COUNT_ZERO;\n+         o_phase = FIELD_SOURCE;\n+         o_input_check = ZERO;\n+         o_output_check = ZERO;\n+         for (integer n = 0; n < DEPTH; n = n + 1) begin\n+             saved_source[n] = ZERO;\n+             saved_priority[n] = ZERO;\n+         end\n+     end\n+\n+     always @(*) begin\n+         for (integer n = 0; n < DEPTH; n = n + 1) begin\n+             o_sources[n*WORD_W +: WORD_W] = saved_source[n];\n+             o_priorities[n*WORD_W +: WORD_W] = saved_priority[n];\n+         end\n+         case (o_phase)\n+             FIELD_SOURCE: o_data = head_source;\n+             FIELD_PRIORITY: o_data = head_priority;\n+             default: o_data = head_source ^ head_priority;\n+         endcase\n+     end\n+\n+     // The trace sink samples every valid beat; records retire on their check.\n+     always @(posedge clk) begin\n+         if (push) begin\n+             saved_source[o_write_ptr] <= i_source;\n+             saved_priority[o_write_ptr] <= i_priority;\n+             o_input_check <= o_input_check ^ i_source ^ i_priority;\n+             o_write_ptr <= (o_write_ptr == LAST_SLOT)\n+                 ? PTR_ZERO : o_write_ptr + PTR_ONE;\n+         end\n+         if (pop) begin\n+             o_read_ptr <= (o_read_ptr == LAST_SLOT)\n+                 ? PTR_ZERO : o_read_ptr + PTR_ONE;\n+             o_output_check <= o_output_check ^ head_source ^ head_priority;\n+         end\n+         if (push && !pop)\n+             o_count <= o_count + COUNT_ONE;\n+         else if (!push && pop)\n+             o_count <= o_count - COUNT_ONE;\n+\n+         if (o_valid) begin\n+             case (o_phase)\n+                 FIELD_SOURCE: begin\n+                     o_phase <= FIELD_PRIORITY;\n+                 end\n+                 FIELD_PRIORITY: begin\n+                     o_phase <= FIELD_CHECK;\n+                 end\n+                 default: begin\n+                     o_phase <= FIELD_SOURCE;\n+                 end\n+             endcase\n+         end\n+     end\n+ endmodule\n+\n@@     parameter integer WORD_W = 8, @@\n-     parameter integer SOURCES = 16\n+     parameter integer SOURCES = 16,\n+     parameter integer TRACE_DEPTH = 4\n@@     output reg  [WORD_W-1:0]     o_source, @@\n-     output reg  [WORD_W-1:0]     o_priority\n+     output reg  [WORD_W-1:0]     o_priority,\n+     output wire                  o_trace_valid,\n+     output wire [1:0]            o_trace_field,\n+     output wire [WORD_W-1:0]     o_trace_data,\n+     output wire [$clog2(TRACE_DEPTH+1)-1:0] o_trace_pending,\n+     output wire [WORD_W-1:0]     o_trace_enqueued_check,\n+     output wire [WORD_W-1:0]     o_trace_retired_check\n@@     reg [WORD_W-1:0] accepted_priority; @@\n+\n+     localparam integer TRACE_PTR_W =\n+         (TRACE_DEPTH > 1) ? $clog2(TRACE_DEPTH) : 1;\n+     localparam integer TRACE_COUNT_W = $clog2(TRACE_DEPTH + 1);\n+     wire trace_ready;\n+     wire trace_offer;\n+     wire trace_pop;\n+     wire [TRACE_PTR_W-1:0] trace_read_ptr, trace_write_ptr;\n+     wire [TRACE_COUNT_W-1:0] trace_count;\n+     wire [1:0] trace_phase;\n+     wire [TRACE_DEPTH*WORD_W-1:0] trace_sources, trace_priorities;\n@@     // Illegal addresses are refused and a stalled response blocks acceptance. @@\n-     assign o_ready = (!o_valid || i_ready) && command_legal;\n+     assign o_ready = (!o_valid || i_ready) && command_legal &&\n+                      ((i_command != CMD_POLL) || trace_ready);\n@@     assign accept_command = i_valid && o_ready; @@\n+\n+     // Polls also produce an independent, unthrottled three-beat trace record.\n+     // A full trace queue stalls polls, but does not stall programming traffic.\n+     assign trace_offer = i_valid && (i_command == CMD_POLL) &&\n+                          command_legal && (!o_valid || i_ready);\n+     assign trace_pop = o_trace_valid && (trace_phase == 2'd2);\n+     assign o_trace_field = trace_phase;\n+     assign o_trace_pending = trace_count;\n+\n+     interrupt_trace_serializer #(\n+         .WORD_W(WORD_W),\n+         .DEPTH(TRACE_DEPTH)\n+     ) trace_buffer (\n+         .clk(clk),\n+         .i_valid(trace_offer),\n+         .o_ready(trace_ready),\n+         .i_source(cached_choice),\n+         .i_priority(cached_level),\n+         .o_valid(o_trace_valid),\n+         .o_data(o_trace_data),\n+         .o_phase(trace_phase),\n+         .o_read_ptr(trace_read_ptr),\n+         .o_write_ptr(trace_write_ptr),\n+         .o_count(trace_count),\n+         .o_input_check(o_trace_enqueued_check),\n+         .o_output_check(o_trace_retired_check),\n+         .o_sources(trace_sources),\n+         .o_priorities(trace_priorities)\n+     );\n+\n+     always @(posedge clk) begin\n+         if (o_trace_valid && (trace_count == 1))\n+             assert ((o_trace_enqueued_check ^ o_trace_retired_check) ==\n+                     (accepted_source ^ accepted_priority));\n+     end",
+  "dispositions": [
+   {
+    "reason": "Subscription addressing is unchanged.",
+    "status": "kept",
+    "clause": "source_a < SOURCE_LIMIT",
+    "replaced_by": []
+   },
+   {
+    "reason": "Subscription addressing is unchanged.",
+    "status": "kept",
+    "clause": "source_b < SOURCE_LIMIT",
+    "replaced_by": []
+   },
+   {
+    "reason": "Subscription addressing is unchanged.",
+    "status": "kept",
+    "clause": "source_c < SOURCE_LIMIT",
+    "replaced_by": []
+   },
+   {
+    "reason": "Cache maintenance is unchanged; trace capacity only gates poll acceptance.",
+    "status": "kept",
+    "clause": "effective_a == WORD_W'(priority_level[source_a] + age_a)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Cache maintenance is unchanged; trace capacity only gates poll acceptance.",
+    "status": "kept",
+    "clause": "effective_b == WORD_W'(priority_level[source_b] + age_b)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Cache maintenance is unchanged; trace capacity only gates poll acceptance.",
+    "status": "kept",
+    "clause": "effective_c == WORD_W'(priority_level[source_c] + age_c)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Existing response generation and address legality checks are unchanged.",
+    "status": "kept",
+    "clause": "o_source < SOURCE_LIMIT",
+    "replaced_by": []
+   },
+   {
+    "reason": "Acceptance history still captures the reference winner.",
+    "status": "kept",
+    "clause": "accepted_source < SOURCE_LIMIT",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "o_valid && i_ready",
+    "held": "o_valid",
+    "inputs": [
+     {
+      "offer": "i_valid",
+      "ready": "o_ready"
+     }
+    ],
+    "flush": "",
+    "name": "command responses"
+   },
+   {
+    "delivered": "trace_pop",
+    "held": "trace_count",
+    "inputs": [
+     {
+      "offer": "i_valid && (i_command == 2'd3)",
+      "ready": "o_ready"
+     }
+    ],
+    "flush": "",
+    "name": "serialized poll trace records"
+   }
+  ],
+  "invariants": [
+   "source_a < SOURCE_LIMIT",
+   "source_b < SOURCE_LIMIT",
+   "source_c < SOURCE_LIMIT",
+   "effective_a == WORD_W'(priority_level[source_a] + age_a)",
+   "effective_b == WORD_W'(priority_level[source_b] + age_b)",
+   "effective_c == WORD_W'(priority_level[source_c] + age_c)",
+   "o_source < SOURCE_LIMIT",
+   "accepted_source < SOURCE_LIMIT",
+   "trace_count <= TRACE_DEPTH",
+   "trace_phase <= 2'd2",
+   "trace_write_ptr == ((trace_read_ptr + trace_count) % TRACE_DEPTH)",
+   "(trace_count == 0) || (trace_write_ptr != ((0 + 1) % TRACE_DEPTH)) || ((trace_sources[0*WORD_W +: WORD_W] == accepted_source) && (trace_priorities[0*WORD_W +: WORD_W] == accepted_priority))",
+   "(trace_count == 0) || (trace_write_ptr != ((1 + 1) % TRACE_DEPTH)) || ((trace_sources[1*WORD_W +: WORD_W] == accepted_source) && (trace_priorities[1*WORD_W +: WORD_W] == accepted_priority))",
+   "(trace_count == 0) || (trace_write_ptr != ((2 + 1) % TRACE_DEPTH)) || ((trace_sources[2*WORD_W +: WORD_W] == accepted_source) && (trace_priorities[2*WORD_W +: WORD_W] == accepted_priority))",
+   "(trace_count == 0) || (trace_write_ptr != ((3 + 1) % TRACE_DEPTH)) || ((trace_sources[3*WORD_W +: WORD_W] == accepted_source) && (trace_priorities[3*WORD_W +: WORD_W] == accepted_priority))",
+   "(o_trace_enqueued_check ^ o_trace_retired_check) == (((((0 + TRACE_DEPTH - trace_read_ptr) % TRACE_DEPTH) < trace_count) ? (trace_sources[0*WORD_W +: WORD_W] ^ trace_priorities[0*WORD_W +: WORD_W]) : ZERO) ^ ((((1 + TRACE_DEPTH - trace_read_ptr) % TRACE_DEPTH) < trace_count) ? (trace_sources[1*WORD_W +: WORD_W] ^ trace_priorities[1*WORD_W +: WORD_W]) : ZERO) ^ ((((2 + TRACE_DEPTH - trace_read_ptr) % TRACE_DEPTH) < trace_count) ? (trace_sources[2*WORD_W +: WORD_W] ^ trace_priorities[2*WORD_W +: WORD_W]) : ZERO) ^ ((((3 + TRACE_DEPTH - trace_read_ptr) % TRACE_DEPTH) < trace_count) ? (trace_sources[3*WORD_W +: WORD_W] ^ trace_priorities[3*WORD_W +: WORD_W]) : ZERO))"
+  ],
+  "invariants_compact": [
+   "source_a < SOURCE_LIMIT",
+   "source_b < SOURCE_LIMIT",
+   "source_c < SOURCE_LIMIT",
+   "effective_a == WORD_W'(priority_level[source_a] + age_a)",
+   "effective_b == WORD_W'(priority_level[source_b] + age_b)",
+   "effective_c == WORD_W'(priority_level[source_c] + age_c)",
+   "o_source < SOURCE_LIMIT",
+   "accepted_source < SOURCE_LIMIT",
+   "trace_count <= TRACE_DEPTH",
+   "trace_phase <= 2'd2",
+   "trace_write_ptr == ((trace_read_ptr + trace_count) % TRACE_DEPTH)",
+   "forall k in 0..3: (trace_count == 0) || (trace_write_ptr != ((k + 1) % TRACE_DEPTH)) || ((trace_sources[k*WORD_W +: WORD_W] == accepted_source) && (trace_priorities[k*WORD_W +: WORD_W] == accepted_priority))",
+   "(o_trace_enqueued_check ^ o_trace_retired_check) == (((((0 + TRACE_DEPTH - trace_read_ptr) % TRACE_DEPTH) < trace_count) ? (trace_sources[0*WORD_W +: WORD_W] ^ trace_priorities[0*WORD_W +: WORD_W]) : ZERO) ^ ((((1 + TRACE_DEPTH - trace_read_ptr) % TRACE_DEPTH) < trace_count) ? (trace_sources[1*WORD_W +: WORD_W] ^ trace_priorities[1*WORD_W +: WORD_W]) : ZERO) ^ ((((2 + TRACE_DEPTH - trace_read_ptr) % TRACE_DEPTH) < trace_count) ? (trace_sources[2*WORD_W +: WORD_W] ^ trace_priorities[2*WORD_W +: WORD_W]) : ZERO) ^ ((((3 + TRACE_DEPTH - trace_read_ptr) % TRACE_DEPTH) < trace_count) ? (trace_sources[3*WORD_W +: WORD_W] ^ trace_priorities[3*WORD_W +: WORD_W]) : ZERO))"
+  ],
+  "child_verilog": "module interrupt_trace_serializer #(\n    parameter integer WORD_W = 8,\n    parameter integer DEPTH = 4,\n    parameter integer PTR_W = (DEPTH > 1) ? $clog2(DEPTH) : 1,\n    parameter integer COUNT_W = $clog2(DEPTH + 1)\n) (\n    input  wire                         clk,\n    input  wire                         i_valid,\n    output wire                         o_ready,\n    input  wire [WORD_W-1:0]             i_source,\n    input  wire [WORD_W-1:0]             i_priority,\n    output wire                         o_valid,\n    output reg  [WORD_W-1:0]             o_data,\n    output reg  [1:0]                    o_phase,\n    output reg  [PTR_W-1:0]              o_read_ptr,\n    output reg  [PTR_W-1:0]              o_write_ptr,\n    output reg  [COUNT_W-1:0]            o_count,\n    output reg  [WORD_W-1:0]             o_input_check,\n    output reg  [WORD_W-1:0]             o_output_check,\n    output reg  [DEPTH*WORD_W-1:0]       o_sources,\n    output reg  [DEPTH*WORD_W-1:0]       o_priorities\n);\n    // Supported trace depths are powers of two, with at least four entries.\n    localparam [WORD_W-1:0] ZERO = {WORD_W{1'b0}};\n    localparam [PTR_W-1:0] PTR_ZERO = {PTR_W{1'b0}};\n    localparam [PTR_W-1:0] PTR_ONE = PTR_W'(1);\n    localparam [PTR_W-1:0] LAST_SLOT = PTR_W'(DEPTH - 1);\n    localparam [COUNT_W-1:0] COUNT_ZERO = {COUNT_W{1'b0}};\n    localparam [COUNT_W-1:0] COUNT_ONE = COUNT_W'(1);\n    localparam [COUNT_W-1:0] CAPACITY = COUNT_W'(DEPTH);\n    localparam [1:0] FIELD_SOURCE = 2'd0;\n    localparam [1:0] FIELD_PRIORITY = 2'd1;\n    localparam [1:0] FIELD_CHECK = 2'd2;\n    reg [WORD_W-1:0] saved_source [0:DEPTH-1];\n    reg [WORD_W-1:0] saved_priority [0:DEPTH-1];\n    wire push = i_valid && o_ready;\n    wire pop = o_valid && (o_phase == FIELD_CHECK);\n    wire [WORD_W-1:0] head_source = saved_source[o_read_ptr];\n    wire [WORD_W-1:0] head_priority = saved_priority[o_read_ptr];\n\n    assign o_valid = (o_count != COUNT_ZERO);\n    assign o_ready = (o_count < CAPACITY) || pop;\n\n    initial begin\n        o_read_ptr = PTR_ZERO;\n        o_write_ptr = PTR_ZERO;\n        o_count = COUNT_ZERO;\n        o_phase = FIELD_SOURCE;\n        o_input_check = ZERO;\n        o_output_check = ZERO;\n        for (integer n = 0; n < DEPTH; n = n + 1) begin\n            saved_source[n] = ZERO;\n            saved_priority[n] = ZERO;\n        end\n    end\n\n    always @(*) begin\n        for (integer n = 0; n < DEPTH; n = n + 1) begin\n            o_sources[n*WORD_W +: WORD_W] = saved_source[n];\n            o_priorities[n*WORD_W +: WORD_W] = saved_priority[n];\n        end\n        case (o_phase)\n            FIELD_SOURCE: o_data = head_source;\n            FIELD_PRIORITY: o_data = head_priority;\n            default: o_data = head_source ^ head_priority;\n        endcase\n    end\n\n    // The trace sink samples every valid beat; records retire on their check.\n    always @(posedge clk) begin\n        if (push) begin\n            saved_source[o_write_ptr] <= i_source;\n            saved_priority[o_write_ptr] <= i_priority;\n            o_input_check <= o_input_check ^ i_source ^ i_priority;\n            o_write_ptr <= (o_write_ptr == LAST_SLOT)\n                ? PTR_ZERO : o_write_ptr + PTR_ONE;\n        end\n        if (pop) begin\n            o_read_ptr <= (o_read_ptr == LAST_SLOT)\n                ? PTR_ZERO : o_read_ptr + PTR_ONE;\n            o_output_check <= o_output_check ^ head_source ^ head_priority;\n        end\n        if (push && !pop)\n            o_count <= o_count + COUNT_ONE;\n        else if (!push && pop)\n            o_count <= o_count - COUNT_ONE;\n\n        if (o_valid) begin\n            case (o_phase)\n                FIELD_SOURCE: begin\n                    o_phase <= FIELD_PRIORITY;\n                end\n                FIELD_PRIORITY: begin\n                    o_phase <= FIELD_CHECK;\n                end\n                default: begin\n                    o_phase <= FIELD_SOURCE;\n                end\n            endcase\n        end\n    end\nendmodule\n\nmodule interrupt_priority_monitor #(\n    parameter integer WORD_W = 8,\n    parameter integer SOURCES = 16,\n    parameter integer TRACE_DEPTH = 4\n) (\n    input  wire                  clk,\n    input  wire                  i_valid,\n    output wire                  o_ready,\n    input  wire [1:0]            i_command,\n    input  wire [WORD_W-1:0]     i_index,\n    input  wire [WORD_W-1:0]     i_priority,\n    input  wire [WORD_W-1:0]     i_source_a,\n    input  wire [WORD_W-1:0]     i_source_b,\n    input  wire [WORD_W-1:0]     i_source_c,\n    input  wire [WORD_W-1:0]     i_age_a,\n    input  wire [WORD_W-1:0]     i_age_b,\n    input  wire [WORD_W-1:0]     i_age_c,\n    input  wire                  i_begin_window,\n    input  wire                  i_end_window,\n    output reg                   o_valid,\n    input  wire                  i_ready,\n    output reg                   o_is_decision,\n    output reg  [WORD_W-1:0]     o_source,\n    output reg  [WORD_W-1:0]     o_priority,\n    output wire                  o_trace_valid,\n    output wire [1:0]            o_trace_field,\n    output wire [WORD_W-1:0]     o_trace_data,\n    output wire [$clog2(TRACE_DEPTH+1)-1:0] o_trace_pending,\n    output wire [WORD_W-1:0]     o_trace_enqueued_check,\n    output wire [WORD_W-1:0]     o_trace_retired_check\n);\n    // Supported configurations have at least three sources, with the source\n    // count representable in WORD_W bits.\n    localparam [WORD_W-1:0] ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] ONE = WORD_W'(8'd1);\n    localparam [WORD_W-1:0] SOURCE_LIMIT = WORD_W'(SOURCES);\n    localparam [1:0] CMD_WRITE  = 2'd0;\n    localparam [1:0] CMD_SELECT = 2'd1;\n    localparam [1:0] CMD_TICK   = 2'd2;\n    localparam [1:0] CMD_POLL   = 2'd3;\n\n    // Software-programmed interrupt priority levels.\n    reg [WORD_W-1:0] priority_level [0:SOURCES-1];\n\n    // Three subscribed interrupt candidates and their cached effective levels.\n    // Effective levels and age adjustments use modular WORD_W-bit arithmetic.\n    reg [WORD_W-1:0] source_a, source_b, source_c;\n    reg [WORD_W-1:0] age_a, age_b, age_c;\n    reg [WORD_W-1:0] effective_a, effective_b, effective_c;\n\n    reg window_active;\n    reg history_valid;\n    reg [WORD_W-1:0] accepted_source;\n    reg [WORD_W-1:0] accepted_priority;\n\n    localparam integer TRACE_PTR_W =\n        (TRACE_DEPTH > 1) ? $clog2(TRACE_DEPTH) : 1;\n    localparam integer TRACE_COUNT_W = $clog2(TRACE_DEPTH + 1);\n    wire trace_ready;\n    wire trace_offer;\n    wire trace_pop;\n    wire [TRACE_PTR_W-1:0] trace_read_ptr, trace_write_ptr;\n    wire [TRACE_COUNT_W-1:0] trace_count;\n    wire [1:0] trace_phase;\n    wire [TRACE_DEPTH*WORD_W-1:0] trace_sources, trace_priorities;\n\n    wire [WORD_W-1:0] reference_a;\n    wire [WORD_W-1:0] reference_b;\n    wire [WORD_W-1:0] reference_c;\n    assign reference_a = priority_level[source_a] + age_a;\n    assign reference_b = priority_level[source_b] + age_b;\n    assign reference_c = priority_level[source_c] + age_c;\n\n    reg [WORD_W-1:0] cached_choice, cached_level;\n    reg [WORD_W-1:0] reference_choice, reference_level;\n\n    // Highest effective priority wins; equal priorities favor A, then B.\n    always @(*) begin\n        cached_choice = source_a;\n        cached_level = effective_a;\n        if (effective_b > cached_level) begin\n            cached_choice = source_b;\n            cached_level = effective_b;\n        end\n        if (effective_c > cached_level) begin\n            cached_choice = source_c;\n            cached_level = effective_c;\n        end\n\n        reference_choice = source_a;\n        reference_level = reference_a;\n        if (reference_b > reference_level) begin\n            reference_choice = source_b;\n            reference_level = reference_b;\n        end\n        if (reference_c > reference_level) begin\n            reference_choice = source_c;\n            reference_level = reference_c;\n        end\n    end\n\n    wire command_legal;\n    wire accept_command;\n    assign command_legal =\n        ((i_command != CMD_WRITE) || (i_index < SOURCE_LIMIT)) &&\n        ((i_command != CMD_SELECT) ||\n         ((i_source_a < SOURCE_LIMIT) &&\n          (i_source_b < SOURCE_LIMIT) &&\n          (i_source_c < SOURCE_LIMIT)));\n\n    // Every command receives one response, including configuration commands.\n    // Illegal addresses are refused and a stalled response blocks acceptance.\n    assign o_ready = (!o_valid || i_ready) && command_legal &&\n                     ((i_command != CMD_POLL) || trace_ready);\n    assign accept_command = i_valid && o_ready;\n\n    // Polls also produce an independent, unthrottled three-beat trace record.\n    // A full trace queue stalls polls, but does not stall programming traffic.\n    assign trace_offer = i_valid && (i_command == CMD_POLL) &&\n                         command_legal && (!o_valid || i_ready);\n    assign trace_pop = o_trace_valid && (trace_phase == 2'd2);\n    assign o_trace_field = trace_phase;\n    assign o_trace_pending = trace_count;\n\n    interrupt_trace_serializer #(\n        .WORD_W(WORD_W),\n        .DEPTH(TRACE_DEPTH)\n    ) trace_buffer (\n        .clk(clk),\n        .i_valid(trace_offer),\n        .o_ready(trace_ready),\n        .i_source(cached_choice),\n        .i_priority(cached_level),\n        .o_valid(o_trace_valid),\n        .o_data(o_trace_data),\n        .o_phase(trace_phase),\n        .o_read_ptr(trace_read_ptr),\n        .o_write_ptr(trace_write_ptr),\n        .o_count(trace_count),\n        .o_input_check(o_trace_enqueued_check),\n        .o_output_check(o_trace_retired_check),\n        .o_sources(trace_sources),\n        .o_priorities(trace_priorities)\n    );\n\n    always @(posedge clk) begin\n        if (o_trace_valid && (trace_count == 1))\n            assert ((o_trace_enqueued_check ^ o_trace_retired_check) ==\n                    (accepted_source ^ accepted_priority));\n    end\n\n    initial begin\n        for (integer n = 0; n < SOURCES; n = n + 1)\n            priority_level[n] = ZERO;\n        source_a = ZERO;\n        source_b = ONE;\n        source_c = WORD_W'(8'd2);\n        age_a = ZERO;\n        age_b = ZERO;\n        age_c = ZERO;\n        effective_a = ZERO;\n        effective_b = ZERO;\n        effective_c = ZERO;\n        window_active = 1'b0;\n        history_valid = 1'b0;\n        accepted_source = ZERO;\n        accepted_priority = ZERO;\n        o_valid = 1'b0;\n        o_is_decision = 1'b0;\n        o_source = ZERO;\n        o_priority = ZERO;\n    end\n\n    // With i_valid and i_ready low, every state register holds.\n    always @(posedge clk) begin\n        if (o_valid && i_ready)\n            o_valid <= 1'b0;\n\n        if (accept_command) begin\n            history_valid <= 1'b1;\n            o_valid <= 1'b1;\n            o_is_decision <= (i_command == CMD_POLL);\n            o_source <= ZERO;\n            o_priority <= ZERO;\n\n            case (i_command)\n                CMD_WRITE: begin\n                    priority_level[i_index] <= i_priority;\n\n                    // Patch each subscribed cache by the programming delta.\n                    if (source_a == i_index)\n                        effective_a <= effective_a + i_priority\n                                     - priority_level[i_index];\n                    if (source_b == i_index)\n                        effective_b <= effective_b + i_priority\n                                     - priority_level[i_index];\n                    if (source_c == i_index)\n                        effective_c <= effective_c + i_priority\n                                     - priority_level[i_index];\n\n                    o_source <= i_index;\n                    o_priority <= i_priority;\n                end\n\n                CMD_SELECT: begin\n                    source_a <= i_source_a;\n                    source_b <= i_source_b;\n                    source_c <= i_source_c;\n                    age_a <= i_age_a;\n                    age_b <= i_age_b;\n                    age_c <= i_age_c;\n                    effective_a <= priority_level[i_source_a] + i_age_a;\n                    effective_b <= priority_level[i_source_b] + i_age_b;\n                    effective_c <= priority_level[i_source_c] + i_age_c;\n                end\n\n                CMD_TICK: begin\n                    age_a <= age_a + ONE;\n                    age_b <= age_b + ONE;\n                    age_c <= age_c + ONE;\n                    effective_a <= effective_a + ONE;\n                    effective_b <= effective_b + ONE;\n                    effective_c <= effective_c + ONE;\n                end\n\n                CMD_POLL: begin\n                    o_source <= cached_choice;\n                    o_priority <= cached_level;\n\n                    // Acceptance history uses the programmed array directly.\n                    accepted_source <= reference_choice;\n                    accepted_priority <= reference_level;\n\n                    // Q opens the monitoring interval; R closes it.\n                    // Both events are accepted poll commands, and R wins ties.\n                    if (i_end_window)\n                        window_active <= 1'b0;\n                    else if (i_begin_window)\n                        window_active <= 1'b1;\n                end\n            endcase\n        end\n    end\n\n    // A newly visible decision must match the earlier accepted poll snapshot.\n    // history_valid stays low until a command has actually been accepted.\n    always @(posedge clk) begin\n        if (history_valid && window_active && o_valid &&\n            o_is_decision && $rose(o_valid))\n            assert ((o_source == accepted_source) &&\n                    (o_priority == accepted_priority));\n    end\nendmodule\n",
+  "new_inputs": [],
+  "own_property": "(o_trace_enqueued_check ^ o_trace_retired_check) ==\n                    (accepted_source ^ accepted_priority)",
+  "p2_new_ids": [
+   "o_trace_enqueued_check",
+   "o_trace_retired_check"
+  ],
+  "parent_state_bits": 237,
+  "child_state_bits": 326,
+  "state_grew": true,
+  "new_identifiers": [
+   "CAPACITY",
+   "COUNT_ONE",
+   "COUNT_W",
+   "COUNT_ZERO",
+   "DEPTH",
+   "FIELD_CHECK",
+   "FIELD_PRIORITY",
+   "FIELD_SOURCE",
+   "LAST_SLOT",
+   "PTR_ONE",
+   "PTR_W",
+   "PTR_ZERO",
+   "TRACE_COUNT_W",
+   "TRACE_DEPTH",
+   "TRACE_PTR_W",
+   "clog2",
+   "head_priority",
+   "head_source",
+   "i_source",
+   "interrupt_trace_serializer",
+   "o_count",
+   "o_data",
+   "o_input_check",
+   "o_output_check",
+   "o_phase",
+   "o_priorities",
+   "o_read_ptr",
+   "o_sources",
+   "o_trace_data",
+   "o_trace_enqueued_check",
+   "o_trace_field",
+   "o_trace_pending",
+   "o_trace_retired_check",
+   "o_trace_valid",
+   "o_write_ptr",
+   "pop",
+   "push",
+   "saved_priority",
+   "saved_source",
+   "trace_buffer",
+   "trace_count",
+   "trace_offer",
+   "trace_phase",
+   "trace_pop",
+   "trace_priorities",
+   "trace_read_ptr",
+   "trace_ready",
+   "trace_sources",
+   "trace_write_ptr"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2027-01-01_13h17m49s_t019_d0_021_f821d0",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 1.5,
+   "reset": null,
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_13h17m49s_t019_d0_021_f821d0/nothing_lost/nothing_lost_bmc_3b1d6bc3/job"
+  },
+  "freeze_check": {
+   "result": "moves",
+   "moved": 1478,
+   "still": 0,
+   "last_move": 1999,
+   "quiet": {
+    "bursts": [
+     1,
+     2,
+     4
+    ],
+    "stuck": false
+   },
+   "channels": [
+    {
+     "name": "i",
+     "valid": "i_valid",
+     "ready": "o_ready",
+     "side": "in"
+    },
+    {
+     "name": "o",
+     "valid": "o_valid",
+     "ready": "i_ready",
+     "side": "out"
+    }
+   ]
+  },
+  "p2_unaided_tier": "TIMEOUT",
+  "p2_unaided_result": {
+   "tier": 1,
+   "reason": "prove run hit sby timeout (300s)",
+   "runs": [
+    {
+     "mode": "prove",
+     "rc": 8,
+     "depth": 20,
+     "engine": "smtbmc yices",
+     "duration_s": 301.1606385469986,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_13h17m49s_t019_d0_021_f821d0/p2_alone/interrupt_priority_monitor_prove_1773bb98/job",
+     "log_excerpt": "SBY 13:29:06 [job] engine_0.induction: ##   0:00:00  Trying induction in step 17..\nSBY 13:29:06 [job] engine_0.induction: ##   0:00:00  Trying induction in step 16..\nSBY 13:29:06 [job] engine_0.induction: ##   0:00:00  Trying induction in step 15..\nSBY 13:29:06 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 4..\nSBY 13:29:06 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 4..\nSBY 13:29:06 [job] engine_0.induction: ##   0:00:00  Trying induction in step 14..\nSBY 13:29:06 [job] engine_0.induction: ##   0:00:00  Trying induction in step 13..\nSBY 13:29:06 [job] engine_0.induction: ##   0:00:00  Trying induction in step 12..\nSBY 13:29:06 [job] engine_0.induction: ##   0:00:00  Trying induction in step 11..\nSBY 13:29:06 [job] engine_0.induction: ##   0:00:00  Trying induction in step 10..\nSBY 13:29:06 [job] engine_0.induction: ##   0:00:00  Trying induction in step 9..\nSBY 13:29:06 [job] engine_0.induction: ##   0:00:00  Trying induction in step 8..\nSBY 13:29:06 [job] engine_0.induction: ##   0:00:00  Trying induction in step 7..\nSBY 13:29:06 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY 13:29:06 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY 13:29:06 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY 13:29:07 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 5..\nSBY 13:29:07 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 5..\nSBY 13:29:12 [job] engine_0.induction: ##   0:00:05  Trying induction in step 3..\nSBY 13:29:12 [job] engine_0.induction: ##   0:00:06  Trying induction in step 2..\nSBY 13:29:12 [job] engine_0.induction: ##   0:00:06  Trying induction in step 1..\nSBY 13:29:12 [job] engine_0.induction: ##   0:00:06  Trying induction in step 0..\nSBY 13:29:12 [job] engine_0.induction: ##   0:00:06  Temporal induction failed!\nSBY 13:29:12 [job] engine_0.induction: ##   0:00:06  Assert failed in interrupt_priority_monitor: interrupt_priority_monitor.sv:251.13-252.59 (_witness_.check_assert_interrupt_priority_monitor_sv_251_65)\nSBY 13:29:12 [job] engine_0.induction: ##   0:00:06  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 13:29:13 [job] engine_0.induction: ##   0:00:06  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 13:29:13 [job] engine_0.induction: ##   0:00:06  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 13:29:13 [job] engine_0.induction: ##   0:00:06  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 13:29:13 [job] engine_0.induction: ##   0:00:07  Status: failed\nSBY 13:29:13 [job] engine_0.induction: finished (returncode=1)\nSBY 13:29:13 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 13:30:07 [job] engine_0.basecase: ##   0:01:01  waiting for solver (1 minute)\nSBY 13:34:06 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY 13:34:06 [job] engine_0.basecase: terminating process\nSBY 13:34:06 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY 13:34:06 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:05 (5)\nSBY 13:34:06 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 13:34:06 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 13:34:06 [job] summary:   failed assertion interrupt_priority_monitor._witness_.check_assert_interrupt_priority_monitor_sv_251_65 at interrupt_priority_monitor.sv:251.13-252.59\nSBY 13:34:06 [job] DONE (TIMEOUT, rc=8)",
+     "trace_paths": [
+      "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_13h17m49s_t019_d0_021_f821d0/p2_alone/interrupt_priority_monitor_prove_1773bb98/job/engine_0/trace_induct.vcd"
+     ],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": "sby",
+     "notes": [
+      "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)"
+     ],
+     "failed_assert_lines": [
+      251
+     ],
+     "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    accept_command = 0\n    accepted_priority = 8'hfd\n    accepted_source = 8'h07\n    age_a = 8'h40\n    age_b = 8'h30\n    age_c = 8'hc0\n    cached_choice = 8'h80\n    cached_level = 8'hd1\n    clk = 1\n    command_legal = 1\n    effective_a = 8'h51\n    effective_b = 8'hd1\n    effective_c = 8'hb5\n    i_age_a = 8'h00\n    i_age_b = 8'h00\n    i_age_c = 8'h00\n    i_begin_window = 0\n    i_command = 2'h3\n    i_end_window = 0\n    i_index = 8'h00\n    i_priority = 8'h00\n    i_ready = 0\n    i_source_a = 8'h00\n    i_source_b = 8'h00\n    i_source_c = 8'h00\n    i_valid = 1\n    o_is_decision = 0\n    o_priority = 8'h00\n    o_ready = 0\n    o_source = 8'h00\n    o_trace_data = 8'h7c\n    o_trace_enqueued_check = 8'he1\n    o_trace_field = 2'h1\n    o_trace_pending = 3'h0\n    o_trace_retired_check = 8'h1b\n    o_trace_valid = 0\n    o_valid = 1\n    priority_level<0> = 8'h7c\n    priority_level<1> = 8'h7c\n    priority_level<2> = 8'hff\n    priority_level<3> = 8'h7c\n    priority_level<4> = 8'hff\n    priority_level<5> = 8'h7c\n    priority_level<6> = 8'h3f\n    priority_level<7> = 8'h7e\n    priority_level<8> = 8'hff\n    priority_level<9> = 8'hff\n    priority_level<a> = 8'hff\n    priority_level<b> = 8'h7c\n    priority_level<c> = 8'h7c\n    priority_level<d> = 8'h7c\n    priority_level<e> = 8'hff\n    priority_level<f> = 8'hff\n    reference_a = 8'h3f\n    reference_b = 8'hac\n    reference_c = 8'hbf\n    reference_choice = 8'h4e\n    reference_level = 8'hbf\n    source_a = 8'h0e\n    source_b = 8'h80\n    source_c = 8'h4e\n    clk = 1\n    head_priority = 8'h7c\n    head_source = 8'h7c\n    i_priority = 8'hd1\n    i_source = 8'h80\n    i_valid = 0\n    o_count = 3'h0\n    o_data = 8'h7c\n    o_input_check = 8'he1\n    o_output_check = 8'h1b\n    o_phase = 2'h1\n    o_priorities = 32'h7c7c7c7d\n    o_read_ptr = 2'h3\n    o_ready = 1\n    o_sources = 32'h7cb67cb6\n    o_valid = 0\n    o_write_ptr = 2'h1\n    pop = 0\n    push = 0\n    saved_priority<0> = 8'h7d\n    saved_priority<1> = 8'h7c\n    saved_priority<2> = 8'h7c\n    saved_priority<3> = 8'h7c\n    saved_source<0> = 8'hb6\n    saved_source<1> = 8'h7c\n    saved_source<2> = 8'hb6\n    saved_source<3> = 8'h7c\n    trace_count = 3'h0\n    trace_offer = 0\n    trace_phase = 2'h1\n    trace_priorities = 32'h7c7c7c7d\n    trace_read_ptr = 2'h3\n    trace_ready = 1\n    trace_sources = 32'h7cb67cb6\n    trace_write_ptr = 2'h1\n  At failure (step 21):\n    accept_command = 0\n    accepted_priority = 8'hde\n    accepted_source = 8'h0c\n    age_a = 8'h62\n    age_b = 8'h8f\n    age_c = 8'h8d\n    cached_choice = 8'h0c\n    cached_level = 8'hde\n    clk = 1\n    command_legal = 1\n    effective_a = 8'hde\n    effective_b = 8'h8e\n    effective_c = 8'h09\n    i_age_a = 8'h00\n    i_age_b = 8'h00\n    i_age_c = 8'h00\n    i_begin_window = 0\n    i_command = 2'h0\n    i_end_window = 0\n    i_index = 8'h00\n    i_priority = 8'h00\n    i_ready = 0\n    i_source_a = 8'h00\n    i_source_b = 8'h00\n    i_source_c = 8'h00\n    i_valid = 0\n    o_is_decision = 1\n    o_priority = 8'hde\n    o_ready = 0\n    o_source = 8'h0c\n    o_trace_data = 8'h00\n    o_trace_enqueued_check = 8'h33\n    o_trace_field = 2'h2\n    o_trace_pending = 3'h1\n    o_trace_retired_check = 8'h1b\n    o_trace_valid = 1\n    o_valid = 1\n    priority_level<0> = 8'h7c\n    priority_level<1> = 8'h7c\n    priority_level<2> = 8'hff\n    priority_level<3> = 8'h7c\n    priority_level<4> = 8'hff\n    priority_level<5> = 8'h7c\n    priority_level<6> = 8'h3f\n    priority_level<7> = 8'h7e\n    priority_level<8> = 8'hff\n    priority_level<9> = 8'hff\n    priority_level<a> = 8'hff\n    priority_level<b> = 8'h7c\n    priority_level<c> = 8'h7c\n    priority_level<d> = 8'h7c\n    priority_level<e> = 8'h7c\n    priority_level<f> = 8'hff\n    reference_a = 8'hde\n    reference_b = 8'h8e\n    reference_c = 8'h09\n    reference_choice = 8'h0c\n    reference_level = 8'hde\n    source_a = 8'h0c\n    source_b = 8'h08\n    source_c = 8'h00\n    clk = 1\n    head_priority = 8'h7c\n    head_source = 8'h7c\n    i_priority = 8'hde\n    i_source = 8'h0c\n    i_valid = 0\n    o_count = 3'h1\n    o_data = 8'h00\n    o_input_check = 8'h33\n    o_output_check = 8'h1b\n    o_phase = 2'h2\n    o_priorities = 32'h7c7cde7d\n    o_read_ptr = 2'h3\n    o_ready = 1\n    o_sources = 32'h7cb60cb6\n    o_valid = 1\n    o_write_ptr = 2'h2\n    pop = 1\n    push = 0\n    saved_priority<0> = 8'h7d\n    saved_priority<1> = 8'hde\n    saved_priority<2> = 8'h7c\n    saved_priority<3> = 8'h7c\n    saved_source<0> = 8'hb6\n    saved_source<1> = 8'h0c\n    saved_source<2> = 8'hb6\n    saved_source<3> = 8'h7c\n    trace_count = 3'h1\n    trace_offer = 0\n    trace_phase = 2'h2\n    trace_priorities = 32'h7c7cde7d\n    trace_read_ptr = 2'h3\n    trace_ready = 1\n    trace_sources = 32'h7cb60cb6\n    trace_write_ptr = 2'h2",
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_13h17m49s_t019_d0_021_f821d0/p2_alone/interrupt_priority_monitor_prove_1773bb98/job/logfile.txt"
+    }
+   ]
+  },
+  "grade_wall_s": 1366.72,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 464.84188334699866,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_13h17m49s_t019_d0_021_f821d0/recheck/with/interrupt_priority_monitor_prove_59eab6ee/job",
+      "log_excerpt": "SBY 13:39:11 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 5..\nSBY 13:39:11 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 5..\nSBY 13:39:12 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 6..\nSBY 13:39:12 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 6..\nSBY 13:39:15 [job] engine_0.basecase: ##   0:00:06  Checking assumptions in step 7..\nSBY 13:39:15 [job] engine_0.basecase: ##   0:00:06  Checking assertions in step 7..\nSBY 13:39:21 [job] engine_0.basecase: ##   0:00:12  Checking assumptions in step 8..\nSBY 13:39:21 [job] engine_0.basecase: ##   0:00:12  Checking assertions in step 8..\nSBY 13:39:35 [job] engine_0.basecase: ##   0:00:26  Checking assumptions in step 9..\nSBY 13:39:35 [job] engine_0.basecase: ##   0:00:26  Checking assertions in step 9..\nSBY 13:39:48 [job] engine_0.basecase: ##   0:00:39  Checking assumptions in step 10..\nSBY 13:39:49 [job] engine_0.basecase: ##   0:00:40  Checking assertions in step 10..\nSBY 13:40:11 [job] engine_0.basecase: ##   0:01:02  Checking assumptions in step 11..\nSBY 13:40:13 [job] engine_0.basecase: ##   0:01:04  Checking assertions in step 11..\nSBY 13:40:37 [job] engine_0.basecase: ##   0:01:28  Checking assumptions in step 12..\nSBY 13:40:38 [job] engine_0.basecase: ##   0:01:29  Checking assertions in step 12..\nSBY 13:41:07 [job] engine_0.basecase: ##   0:01:58  Checking assumptions in step 13..\nSBY 13:41:07 [job] engine_0.basecase: ##   0:01:58  Checking assertions in step 13..\nSBY 13:41:37 [job] engine_0.basecase: ##   0:02:28  Checking assumptions in step 14..\nSBY 13:41:37 [job] engine_0.basecase: ##   0:02:28  Checking assertions in step 14..\nSBY 13:42:27 [job] engine_0.basecase: ##   0:03:18  Checking assumptions in step 15..\nSBY 13:42:27 [job] engine_0.basecase: ##   0:03:18  Checking assertions in step 15..\nSBY 13:43:00 [job] engine_0.basecase: ##   0:03:51  Checking assumptions in step 16..\nSBY 13:43:03 [job] engine_0.basecase: ##   0:03:54  Checking assertions in step 16..\nSBY 13:44:02 [job] engine_0.basecase: ##   0:04:53  Checking assumptions in step 17..\nSBY 13:44:03 [job] engine_0.basecase: ##   0:04:54  Checking assertions in step 17..\nSBY 13:44:53 [job] engine_0.basecase: ##   0:05:44  Checking assumptions in step 18..\nSBY 13:45:28 [job] engine_0.basecase: ##   0:06:19  Checking assertions in step 18..\nSBY 13:46:16 [job] engine_0.basecase: ##   0:07:07  Checking assumptions in step 19..\nSBY 13:46:20 [job] engine_0.basecase: ##   0:07:11  Checking assertions in step 19..\nSBY 13:46:53 [job] engine_0.basecase: ##   0:07:44  Status: passed\nSBY 13:46:53 [job] engine_0.basecase: finished (returncode=0)\nSBY 13:46:53 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 13:46:53 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:07:44 (464)\nSBY 13:46:53 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:07:36 (456)\nSBY 13:46:53 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 13:46:53 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 13:46:53 [job] summary: engine_0 did not produce any traces\nSBY 13:46:53 [job] summary: successful proof by k-induction.\nSBY 13:46:53 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_13h17m49s_t019_d0_021_f821d0/recheck/with/interrupt_priority_monitor_prove_59eab6ee/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.5387635360002605,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_13h17m49s_t019_d0_021_f821d0/recheck/with/interrupt_priority_monitor_cover_3f0194ee/job",
+      "log_excerpt": "SBY 13:46:54 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY 13:46:54 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY 13:46:54 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 13:46:54 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at interrupt_priority_monitor: interrupt_priority_monitor.sv:378.5-378.26 (_witness_.check_cover_interrupt_priority_monitor_sv_378_212)\nSBY 13:46:54 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY 13:46:54 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY 13:46:54 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY 13:46:54 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY 13:46:54 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 13:46:54 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY 13:46:54 [job] engine_0: ##   0:00:00  Reached cover statement in step 3 at interrupt_priority_monitor: interrupt_priority_monitor.sv:382.5-382.96 (_witness_.check_cover_interrupt_priority_monitor_sv_382_220)\nSBY 13:46:54 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace3.vcd\nSBY 13:46:54 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace3_tb.v\nSBY 13:46:54 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace3.smtc\nSBY 13:46:54 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace3.yw\nSBY 13:46:54 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY 13:46:54 [job] engine_0: ##   0:00:00  Reached cover statement in step 3 at interrupt_priority_monitor: interrupt_priority_monitor.sv:383.5-383.38 (_witness_.check_cover_interrupt_priority_monitor_sv_383_227)\nSBY 13:46:54 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace4.vcd\nSBY 13:46:54 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace4_tb.v\nSBY 13:46:54 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace4.smtc\nSBY 13:46:54 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace4.yw\nSBY 13:46:54 [job] engine_0: ##   0:00:00  Status: passed\nSBY 13:46:54 [job] engine_0: finished (returncode=0)\nSBY 13:46:54 [job] engine_0: Status returned by engine: pass\nSBY 13:46:54 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 13:46:54 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 13:46:54 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY 13:46:54 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 13:46:54 [job] summary:   reached cover statement interrupt_priority_monitor._witness_.check_cover_interrupt_priority_monitor_sv_377_211 at interrupt_priority_monitor.sv:377.5-377.26 step 2\nSBY 13:46:54 [job] summary:   reached cover statement interrupt_priority_monitor._witness_.check_cover_interrupt_priority_monitor_sv_379_213 at interrupt_priority_monitor.sv:379.5-379.20 step 2\nSBY 13:46:54 [job] summary:   reached cover statement interrupt_priority_monitor._witness_.check_cover_interrupt_priority_monitor_sv_381_215 at interrupt_priority_monitor.sv:381.5-381.27 step 2\nSBY 13:46:54 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 13:46:54 [job] summary:   reached cover statement interrupt_priority_monitor._witness_.check_cover_interrupt_priority_monitor_sv_380_214 at interrupt_priority_monitor.sv:380.5-380.26 step 2\nSBY 13:46:54 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY 13:46:54 [job] summary:   reached cover statement interrupt_priority_monitor._witness_.check_cover_interrupt_priority_monitor_sv_378_212 at interrupt_priority_monitor.sv:378.5-378.26 step 2\nSBY 13:46:54 [job] summary: cover trace: job/engine_0/trace3.vcd\nSBY 13:46:54 [job] summary:   reached cover statement interrupt_priority_monitor._witness_.check_cover_interrupt_priority_monitor_sv_382_220 at interrupt_priority_monitor.sv:382.5-382.96 step 3\nSBY 13:46:54 [job] summary: cover trace: job/engine_0/trace4.vcd\nSBY 13:46:54 [job] summary:   reached cover statement interrupt_priority_monitor._witness_.check_cover_interrupt_priority_monitor_sv_383_227 at interrupt_priority_monitor.sv:383.5-383.38 step 3\nSBY 13:46:54 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_13h17m49s_t019_d0_021_f821d0/recheck/with/interrupt_priority_monitor_cover_3f0194ee/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_13h17m49s_t019_d0_021_f821d0/recheck/with/interrupt_priority_monitor_cover_3f0194ee/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_13h17m49s_t019_d0_021_f821d0/recheck/with/interrupt_priority_monitor_cover_3f0194ee/job/engine_0/trace2.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_13h17m49s_t019_d0_021_f821d0/recheck/with/interrupt_priority_monitor_cover_3f0194ee/job/engine_0/trace3.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_13h17m49s_t019_d0_021_f821d0/recheck/with/interrupt_priority_monitor_cover_3f0194ee/job/engine_0/trace4.vcd"
+      ],
+      "reached_covers": [
+       "history_valid",
+       "window_active",
+       "o_valid",
+       "o_is_decision",
+       "$rose(o_valid)",
+       "window_active && o_valid && o_is_decision && o_source == 8'd1 && o_priority == 8'd9",
+       "window_active && !o_valid"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    anyinit_procdff_571 = 0\n    accept_command = 1\n    cached_choice = 8'h00\n    cached_level = 8'h00\n    clk = 1\n    command_legal = 1\n    effective_a = 8'h00\n    effective_b = 8'h00\n    effective_c = 8'h00\n    history_valid = 0\n    i_age_a = 8'h00\n    i_age_b = 8'h00\n    i_age_c = 8'h00\n    i_begin_window = 0\n    i_command = 2'h0\n    i_end_window = 0\n    i_index = 8'h00\n    i_priority = 8'h00\n    i_ready = 0\n    i_source_a = 8'h00\n    i_source_b = 8'h00\n    i_source_c = 8'h00\n    i_valid = 1\n    o_is_decision = 0\n    o_priority = 8'h00\n    o_ready = 1\n    o_source = 8'h00\n    o_trace_data = 8'h00\n    o_trace_enqueued_check = 8'h00\n    o_trace_field = 2'h0\n    o_trace_pending = 3'h0\n    o_trace_retired_check = 8'h00\n    o_trace_valid = 0\n    o_valid = 0\n    priority_level<0> = 8'h00\n    priority_level<1> = 8'h00\n    priority_level<2> = 8'h00\n    source_a = 8'h00\n    source_b = 8'h01\n    source_c = 8'h02\n    clk = 1\n    head_priority = 8'h00\n    head_source = 8'h00\n    i_priority = 8'h00\n    i_source = 8'h00\n    i_valid = 0\n    o_count = 3'h0\n    o_data = 8'h00\n    o_input_check = 8'h00\n    o_output_check = 8'h00\n    o_phase = 2'h0\n    o_priorities = 32'h00000000\n    o_read_ptr = 2'h0\n    o_ready = 1\n    o_sources = 32'h00000000\n    o_valid = 0\n    o_write_ptr = 2'h0\n    pop = 0\n    push = 0\n    saved_priority<0> = 8'h00\n    saved_priority<1> = 8'h00\n    saved_priority<2> = 8'h00\n    saved_priority<3> = 8'h00\n    saved_source<0> = 8'h00\n    saved_source<1> = 8'h00\n    saved_source<2> = 8'h00\n    saved_source<3> = 8'h00\n    trace_count = 3'h0\n    trace_offer = 0\n    trace_phase = 2'h0\n    trace_priorities = 32'h00000000\n    trace_read_ptr = 2'h0\n    trace_ready = 1\n    trace_sources = 32'h00000000\n    trace_write_ptr = 2'h0\n    window_active = 0\n  At cover reached (step 3):\n    anyinit_procdff_571 = 1\n    accept_command = 0\n    cached_choice = 8'h00\n    cached_level = 8'h00\n    clk = 1\n    command_legal = 1\n    effective_a = 8'h00\n    effective_b = 8'h00\n    effective_c = 8'h00\n    history_valid = 1\n    i_age_a = 8'h00\n    i_age_b = 8'h00\n    i_age_c = 8'h00\n    i_begin_window = 0\n    i_command = 2'h0\n    i_end_window = 0\n    i_index = 8'h00\n    i_priority = 8'h00\n    i_ready = 0\n    i_source_a = 8'h00\n    i_source_b = 8'h00\n    i_source_c = 8'h00\n    i_valid = 0\n    o_is_decision = 0\n    o_priority = 8'h00\n    o_ready = 0\n    o_source = 8'h00\n    o_trace_data = 8'h00\n    o_trace_enqueued_check = 8'h00\n    o_trace_field = 2'h0\n    o_trace_pending = 3'h0\n    o_trace_retired_check = 8'h00\n    o_trace_valid = 0\n    o_valid = 1\n    priority_level<0> = 8'h00\n    priority_level<1> = 8'h00\n    priority_level<2> = 8'h00\n    source_a = 8'h00\n    source_b = 8'h01\n    source_c = 8'h02\n    clk = 1\n    head_priority = 8'h00\n    head_source = 8'h00\n    i_priority = 8'h00\n    i_source = 8'h00\n    i_valid = 0\n    o_count = 3'h0\n    o_data = 8'h00\n    o_input_check = 8'h00\n    o_output_check = 8'h00\n    o_phase = 2'h0\n    o_priorities = 32'h00000000\n    o_read_ptr = 2'h0\n    o_ready = 1\n    o_sources = 32'h00000000\n    o_valid = 0\n    o_write_ptr = 2'h0\n    pop = 0\n    push = 0\n    saved_priority<0> = 8'h00\n    saved_priority<1> = 8'h00\n    saved_priority<2> = 8'h00\n    saved_priority<3> = 8'h00\n    saved_source<0> = 8'h00\n    saved_source<1> = 8'h00\n    saved_source<2> = 8'h00\n    saved_source<3> = 8'h00\n    trace_count = 3'h0\n    trace_offer = 0\n    trace_phase = 2'h0\n    trace_priorities = 32'h00000000\n    trace_read_ptr = 2'h0\n    trace_ready = 1\n    trace_sources = 32'h00000000\n    trace_write_ptr = 2'h0\n    window_active = 0",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_13h17m49s_t019_d0_021_f821d0/recheck/with/interrupt_priority_monitor_cover_3f0194ee/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 1,
+    "reason": "prove run hit sby timeout (900s)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 901.2186751789995,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_13h17m49s_t019_d0_021_f821d0/recheck/without/interrupt_priority_monitor_prove_65979b7f/job",
+      "log_excerpt": "SBY 13:46:54 [job] engine_0.induction: ##   0:00:00  Trying induction in step 14..\nSBY 13:46:54 [job] engine_0.induction: ##   0:00:00  Trying induction in step 13..\nSBY 13:46:54 [job] engine_0.induction: ##   0:00:00  Trying induction in step 12..\nSBY 13:46:54 [job] engine_0.induction: ##   0:00:00  Trying induction in step 11..\nSBY 13:46:54 [job] engine_0.induction: ##   0:00:00  Trying induction in step 10..\nSBY 13:46:54 [job] engine_0.induction: ##   0:00:00  Trying induction in step 9..\nSBY 13:46:54 [job] engine_0.induction: ##   0:00:00  Trying induction in step 8..\nSBY 13:46:54 [job] engine_0.induction: ##   0:00:00  Trying induction in step 7..\nSBY 13:46:54 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY 13:46:54 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY 13:46:54 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY 13:46:54 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY 13:46:54 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY 13:46:54 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 13:46:54 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 13:46:54 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 13:46:54 [job] engine_0.induction: ##   0:00:00  Assert failed in interrupt_priority_monitor: interrupt_priority_monitor.sv:353.13-354.55 (_witness_.check_assert_interrupt_priority_monitor_sv_353_115)\nSBY 13:46:54 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 13:46:55 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 13:46:55 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 13:46:55 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 13:46:55 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY 13:46:55 [job] engine_0.induction: finished (returncode=1)\nSBY 13:46:55 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 13:46:55 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 5..\nSBY 13:46:55 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 5..\nSBY 13:47:55 [job] engine_0.basecase: ##   0:01:00  waiting for solver (1 minute)\nSBY 13:51:55 [job] engine_0.basecase: ##   0:05:00  waiting for solver (5 minutes)\nSBY 13:56:55 [job] engine_0.basecase: ##   0:10:00  waiting for solver (10 minutes)\nSBY 13:59:45 [job] engine_0.basecase: ##   0:12:50  Checking assumptions in step 6..\nSBY 13:59:45 [job] engine_0.basecase: ##   0:12:50  Checking assertions in step 6..\nSBY 14:00:45 [job] engine_0.basecase: ##   0:13:50  waiting for solver (1 minute)\nSBY 14:01:55 [job] Reached TIMEOUT (900 seconds). Terminating all subprocesses.\nSBY 14:01:55 [job] engine_0.basecase: terminating process\nSBY 14:01:55 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:15:01 (901)\nSBY 14:01:55 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 14:01:55 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 14:01:55 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 14:01:55 [job] summary:   failed assertion interrupt_priority_monitor._witness_.check_assert_interrupt_priority_monitor_sv_353_115 at interrupt_priority_monitor.sv:353.13-354.55\nSBY 14:01:55 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_13h17m49s_t019_d0_021_f821d0/recheck/without/interrupt_priority_monitor_prove_65979b7f/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": "sby",
+      "notes": [
+       "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       353
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    anyinit_procdff_460 = 0\n    accept_command = 0\n    accepted_priority = 8'h80\n    accepted_source = 8'h00\n    age_a = 8'h00\n    age_b = 8'h40\n    age_c = 8'h80\n    cached_choice = 8'h80\n    cached_level = 8'h00\n    clk = 1\n    command_legal = 1\n    effective_a = 8'h00\n    effective_b = 8'h00\n    effective_c = 8'h00\n    history_valid = 0\n    i_age_a = 8'h00\n    i_age_b = 8'h00\n    i_age_c = 8'h00\n    i_begin_window = 0\n    i_command = 2'h0\n    i_end_window = 0\n    i_index = 8'h08\n    i_priority = 8'h00\n    i_ready = 0\n    i_source_a = 8'h00\n    i_source_b = 8'h00\n    i_source_c = 8'h00\n    i_valid = 0\n    o_is_decision = 0\n    o_priority = 8'h00\n    o_ready = 0\n    o_source = 8'h80\n    o_trace_data = 8'h00\n    o_trace_enqueued_check = 8'h00\n    o_trace_field = 2'h3\n    o_trace_pending = 3'h0\n    o_trace_retired_check = 8'h00\n    o_trace_valid = 0\n    o_valid = 1\n    priority_level<0> = 8'h00\n    priority_level<4> = 8'bxxxxxxxx\n    priority_level<8> = 8'hbf\n    reference_a = 8'h00\n    reference_b = 8'h40\n    reference_c = 8'h80\n    reference_choice = 8'h00\n    reference_level = 8'h80\n    source_a = 8'h80\n    source_b = 8'h80\n    source_c = 8'h00\n    clk = 1\n    head_priority = 8'h00\n    head_source = 8'h00\n    i_priority = 8'h00\n    i_source = 8'h80\n    i_valid = 0\n    o_count = 3'h0\n    o_data = 8'h00\n    o_input_check = 8'h00\n    o_output_check = 8'h00\n    o_phase = 2'h3\n    o_priorities = 32'h00000000\n    o_read_ptr = 2'h0\n    o_ready = 1\n    o_sources = 32'h7f7f0000\n    o_valid = 0\n    o_write_ptr = 2'h1\n    pop = 0\n    push = 0\n    saved_priority<0> = 8'h00\n    saved_priority<1> = 8'h00\n    saved_priority<2> = 8'h00\n    saved_priority<3> = 8'h00\n    saved_source<0> = 8'h00\n    saved_source<1> = 8'h00\n    saved_source<2> = 8'h7f\n    saved_source<3> = 8'h7f\n    trace_count = 3'h0\n    trace_offer = 0\n    trace_phase = 2'h3\n    trace_priorities = 32'h00000000\n    trace_read_ptr = 2'h0\n    trace_ready = 1\n    trace_sources = 32'h7f7f0000\n    trace_write_ptr = 2'h1\n    window_active = 1\n  At failure (step 21):\n    anyinit_procdff_460 = 1\n    accept_command = 0\n    accepted_priority = 8'h80\n    accepted_source = 8'h00\n    age_a = 8'h00\n    age_b = 8'h40\n    age_c = 8'h80\n    cached_choice = 8'h80\n    cached_level = 8'h00\n    clk = 1\n    command_legal = 1\n    effective_a = 8'h00\n    effective_b = 8'h00\n    effective_c = 8'h00\n    history_valid = 1\n    i_age_a = 8'h00\n    i_age_b = 8'h00\n    i_age_c = 8'h00\n    i_begin_window = 0\n    i_command = 2'h0\n    i_end_window = 0\n    i_index = 8'h00\n    i_priority = 8'h00\n    i_ready = 0\n    i_source_a = 8'h00\n    i_source_b = 8'h00\n    i_source_c = 8'h00\n    i_valid = 0\n    o_is_decision = 1\n    o_priority = 8'h00\n    o_ready = 0\n    o_source = 8'h80\n    o_trace_data = 8'h00\n    o_trace_enqueued_check = 8'h00\n    o_trace_field = 2'h2\n    o_trace_pending = 3'h2\n    o_trace_retired_check = 8'h00\n    o_trace_valid = 1\n    o_valid = 1\n    priority_level<0> = 8'h00\n    priority_level<4> = 8'bxxxxxxxx\n    priority_level<8> = 8'hbf\n    reference_a = 8'h00\n    reference_b = 8'h40\n    reference_c = 8'h80\n    reference_choice = 8'h00\n    reference_level = 8'h80\n    source_a = 8'h80\n    source_b = 8'h80\n    source_c = 8'h00\n    clk = 1\n    head_priority = 8'h00\n    head_source = 8'h00\n    i_priority = 8'h00\n    i_source = 8'h80\n    i_valid = 0\n    o_count = 3'h2\n    o_data = 8'h00\n    o_input_check = 8'h00\n    o_output_check = 8'h00\n    o_phase = 2'h2\n    o_priorities = 32'h00000000\n    o_read_ptr = 2'h0\n    o_ready = 1\n    o_sources = 32'h7f808000\n    o_valid = 1\n    o_write_ptr = 2'h3\n    pop = 1\n    push = 0\n    saved_priority<0> = 8'h00\n    saved_priority<1> = 8'h00\n    saved_priority<2> = 8'h00\n    saved_priority<3> = 8'h00\n    saved_source<0> = 8'h00\n    saved_source<1> = 8'h80\n    saved_source<2> = 8'h80\n    saved_source<3> = 8'h7f\n    trace_count = 3'h2\n    trace_offer = 0\n    trace_phase = 2'h2\n    trace_priorities = 32'h00000000\n    trace_read_ptr = 2'h0\n    trace_ready = 1\n    trace_sources = 32'h7f808000\n    trace_write_ptr = 2'h3\n    window_active = 1",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_13h17m49s_t019_d0_021_f821d0/recheck/without/interrupt_priority_monitor_prove_65979b7f/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "first_result": {
+   "verdict": "NOT_PROVEN",
+   "reason": "with-invariants grade is TIMEOUT, not PROVEN",
+   "grade_wall_s": 301.82,
+   "result": {
+    "verdict": "NecessityVerdict.NOT_PROVEN",
+    "reason": "with-invariants grade is TIMEOUT, not PROVEN",
+    "with_invariants": {
+     "tier": 1,
+     "reason": "prove run hit sby timeout (300s)",
+     "runs": [
+      {
+       "mode": "prove",
+       "rc": 8,
+       "depth": 20,
+       "engine": "smtbmc yices",
+       "duration_s": 301.81766534000053,
+       "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_13h17m49s_t019_d0_021_f821d0/with/interrupt_priority_monitor_prove_7e923c20/job",
+       "log_excerpt": "SBY 13:34:07 [job] engine_0.induction: ##   0:00:00  Trying induction in step 18..\nSBY 13:34:07 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 3..\nSBY 13:34:07 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 3..\nSBY 13:34:08 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 4..\nSBY 13:34:08 [job] engine_0.induction: ##   0:00:00  Temporal induction successful.\nSBY 13:34:08 [job] engine_0.induction: ##   0:00:00  Status: passed\nSBY 13:34:08 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 4..\nSBY 13:34:08 [job] engine_0.induction: finished (returncode=0)\nSBY 13:34:08 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY 13:34:09 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 5..\nSBY 13:34:09 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 5..\nSBY 13:34:11 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 6..\nSBY 13:34:11 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 6..\nSBY 13:34:15 [job] engine_0.basecase: ##   0:00:08  Checking assumptions in step 7..\nSBY 13:34:15 [job] engine_0.basecase: ##   0:00:08  Checking assertions in step 7..\nSBY 13:34:22 [job] engine_0.basecase: ##   0:00:15  Checking assumptions in step 8..\nSBY 13:34:23 [job] engine_0.basecase: ##   0:00:15  Checking assertions in step 8..\nSBY 13:34:40 [job] engine_0.basecase: ##   0:00:33  Checking assumptions in step 9..\nSBY 13:34:41 [job] engine_0.basecase: ##   0:00:33  Checking assertions in step 9..\nSBY 13:34:56 [job] engine_0.basecase: ##   0:00:49  Checking assumptions in step 10..\nSBY 13:34:57 [job] engine_0.basecase: ##   0:00:50  Checking assertions in step 10..\nSBY 13:35:25 [job] engine_0.basecase: ##   0:01:18  Checking assumptions in step 11..\nSBY 13:35:28 [job] engine_0.basecase: ##   0:01:21  Checking assertions in step 11..\nSBY 13:35:53 [job] engine_0.basecase: ##   0:01:46  Checking assumptions in step 12..\nSBY 13:35:55 [job] engine_0.basecase: ##   0:01:48  Checking assertions in step 12..\nSBY 13:36:23 [job] engine_0.basecase: ##   0:02:16  Checking assumptions in step 13..\nSBY 13:36:23 [job] engine_0.basecase: ##   0:02:16  Checking assertions in step 13..\nSBY 13:36:52 [job] engine_0.basecase: ##   0:02:45  Checking assumptions in step 14..\nSBY 13:36:53 [job] engine_0.basecase: ##   0:02:45  Checking assertions in step 14..\nSBY 13:37:41 [job] engine_0.basecase: ##   0:03:33  Checking assumptions in step 15..\nSBY 13:37:41 [job] engine_0.basecase: ##   0:03:34  Checking assertions in step 15..\nSBY 13:38:12 [job] engine_0.basecase: ##   0:04:04  Checking assumptions in step 16..\nSBY 13:38:14 [job] engine_0.basecase: ##   0:04:07  Checking assertions in step 16..\nSBY 13:39:08 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY 13:39:08 [job] engine_0.basecase: terminating process\nSBY 13:39:08 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY 13:39:08 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 13:39:08 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 13:39:08 [job] summary: engine_0 did not produce any traces\nSBY 13:39:08 [job] DONE (TIMEOUT, rc=8)",
+       "trace_paths": [],
+       "reached_covers": [],
+       "unreached_covers": [],
+       "timeout_source": "sby",
+       "notes": [],
+       "failed_assert_lines": [],
+       "trace_text": null,
+       "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_13h17m49s_t019_d0_021_f821d0/with/interrupt_priority_monitor_prove_7e923c20/job/logfile.txt"
+      }
+     ]
+    },
+    "without_invariants": null
+   }
+  },
+  "rechecked": true,
+  "recheck_timeout_s": 900,
+  "recheck_wall_s": 1366.72,
+  "new_shapes": [
+   "( id == N ) || ( id != ( ( N + N ) % id ) ) || ( ( id [ N * id + : id ] == id ) && ( id [ N * id + : id ] == id ) )",
+   "( id ^ id ) == ( ( ( ( ( N + id - id ) % id ) < id ) ? ( id [ N * id + : id ] ^ id [ N * id + : id ] ) : id ) ^ ( ( ( ( N + id - id ) % id ) < id ) ? ( id [ N * id + : id ] ^ id [ N * id + : id ] ) : id ) ^ ( ( ( ( N + id - id ) % id ) < id ) ? ( id [ N * id + : id ] ^ id [ N * id + : id ] ) : id ) ^ ( ( ( ( N + id - id ) % id ) < id ) ? ( id [ N * id + : id ] ^ id [ N * id + : id ] ) : id ) )",
+   "id <= N",
+   "id <= id",
+   "id == ( ( id + id ) % id )"
+  ],
+  "grew_by": 0.839,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2027-01-01_run5_d1_009",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 8735,
+   "output": 166
+  },
+  "stop": "ok",
+  "parent_key": "2027-01-01_run5_d0_021",
+  "parent_label": "good",
+  "reason": "The added trace serializer is a useful hardware feature, with facts connecting queued records to accepted polls and tracking their contents through retirement.",
+  "concern": "Checked full-queue replacement: lines 36\u201342 and 71\u201386 permit a push on the retiring check beat without overwriting unread data or miscounting; trace draining is independent of response readiness.",
+  "stored_data_facts": true,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "Programmable priority level array: Assigns a software-written priority value to each interrupt source, holding a per-source priority register array."
+ ],
+ "parents": [
+  {
+   "id": "2027-01-01_run5_d0_021",
+   "invariants": [
+    "source_a < SOURCE_LIMIT",
+    "source_b < SOURCE_LIMIT",
+    "source_c < SOURCE_LIMIT",
+    "effective_a == WORD_W'(priority_level[source_a] + age_a)",
+    "effective_b == WORD_W'(priority_level[source_b] + age_b)",
+    "effective_c == WORD_W'(priority_level[source_c] + age_c)",
+    "o_source < SOURCE_LIMIT",
+    "accepted_source < SOURCE_LIMIT"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2027-01-01_run5_d0_021",
+  "verilog": "module interrupt_priority_monitor #(\n    parameter integer WORD_W = 8,\n    parameter integer SOURCES = 16\n) (\n    input  wire                  clk,\n    input  wire                  i_valid,\n    output wire                  o_ready,\n    input  wire [1:0]            i_command,\n    input  wire [WORD_W-1:0]     i_index,\n    input  wire [WORD_W-1:0]     i_priority,\n    input  wire [WORD_W-1:0]     i_source_a,\n    input  wire [WORD_W-1:0]     i_source_b,\n    input  wire [WORD_W-1:0]     i_source_c,\n    input  wire [WORD_W-1:0]     i_age_a,\n    input  wire [WORD_W-1:0]     i_age_b,\n    input  wire [WORD_W-1:0]     i_age_c,\n    input  wire                  i_begin_window,\n    input  wire                  i_end_window,\n    output reg                   o_valid,\n    input  wire                  i_ready,\n    output reg                   o_is_decision,\n    output reg  [WORD_W-1:0]     o_source,\n    output reg  [WORD_W-1:0]     o_priority\n);\n    // Supported configurations have at least three sources, with the source\n    // count representable in WORD_W bits.\n    localparam [WORD_W-1:0] ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] ONE = WORD_W'(8'd1);\n    localparam [WORD_W-1:0] SOURCE_LIMIT = WORD_W'(SOURCES);\n    localparam [1:0] CMD_WRITE  = 2'd0;\n    localparam [1:0] CMD_SELECT = 2'd1;\n    localparam [1:0] CMD_TICK   = 2'd2;\n    localparam [1:0] CMD_POLL   = 2'd3;\n\n    // Software-programmed interrupt priority levels.\n    reg [WORD_W-1:0] priority_level [0:SOURCES-1];\n\n    // Three subscribed interrupt candidates and their cached effective levels.\n    // Effective levels and age adjustments use modular WORD_W-bit arithmetic.\n    reg [WORD_W-1:0] source_a, source_b, source_c;\n    reg [WORD_W-1:0] age_a, age_b, age_c;\n    reg [WORD_W-1:0] effective_a, effective_b, effective_c;\n\n    reg window_active;\n    reg history_valid;\n    reg [WORD_W-1:0] accepted_source;\n    reg [WORD_W-1:0] accepted_priority;\n\n    wire [WORD_W-1:0] reference_a;\n    wire [WORD_W-1:0] reference_b;\n    wire [WORD_W-1:0] reference_c;\n    assign reference_a = priority_level[source_a] + age_a;\n    assign reference_b = priority_level[source_b] + age_b;\n    assign reference_c = priority_level[source_c] + age_c;\n\n    reg [WORD_W-1:0] cached_choice, cached_level;\n    reg [WORD_W-1:0] reference_choice, reference_level;\n\n    // Highest effective priority wins; equal priorities favor A, then B.\n    always @(*) begin\n        cached_choice = source_a;\n        cached_level = effective_a;\n        if (effective_b > cached_level) begin\n            cached_choice = source_b;\n            cached_level = effective_b;\n        end\n        if (effective_c > cached_level) begin\n            cached_choice = source_c;\n            cached_level = effective_c;\n        end\n\n        reference_choice = source_a;\n        reference_level = reference_a;\n        if (reference_b > reference_level) begin\n            reference_choice = source_b;\n            reference_level = reference_b;\n        end\n        if (reference_c > reference_level) begin\n            reference_choice = source_c;\n            reference_level = reference_c;\n        end\n    end\n\n    wire command_legal;\n    wire accept_command;\n    assign command_legal =\n        ((i_command != CMD_WRITE) || (i_index < SOURCE_LIMIT)) &&\n        ((i_command != CMD_SELECT) ||\n         ((i_source_a < SOURCE_LIMIT) &&\n          (i_source_b < SOURCE_LIMIT) &&\n          (i_source_c < SOURCE_LIMIT)));\n\n    // Every command receives one response, including configuration commands.\n    // Illegal addresses are refused and a stalled response blocks acceptance.\n    assign o_ready = (!o_valid || i_ready) && command_legal;\n    assign accept_command = i_valid && o_ready;\n\n    initial begin\n        for (integer n = 0; n < SOURCES; n = n + 1)\n            priority_level[n] = ZERO;\n        source_a = ZERO;\n        source_b = ONE;\n        source_c = WORD_W'(8'd2);\n        age_a = ZERO;\n        age_b = ZERO;\n        age_c = ZERO;\n        effective_a = ZERO;\n        effective_b = ZERO;\n        effective_c = ZERO;\n        window_active = 1'b0;\n        history_valid = 1'b0;\n        accepted_source = ZERO;\n        accepted_priority = ZERO;\n        o_valid = 1'b0;\n        o_is_decision = 1'b0;\n        o_source = ZERO;\n        o_priority = ZERO;\n    end\n\n    // With i_valid and i_ready low, every state register holds.\n    always @(posedge clk) begin\n        if (o_valid && i_ready)\n            o_valid <= 1'b0;\n\n        if (accept_command) begin\n            history_valid <= 1'b1;\n            o_valid <= 1'b1;\n            o_is_decision <= (i_command == CMD_POLL);\n            o_source <= ZERO;\n            o_priority <= ZERO;\n\n            case (i_command)\n                CMD_WRITE: begin\n                    priority_level[i_index] <= i_priority;\n\n                    // Patch each subscribed cache by the programming delta.\n                    if (source_a == i_index)\n                        effective_a <= effective_a + i_priority\n                                     - priority_level[i_index];\n                    if (source_b == i_index)\n                        effective_b <= effective_b + i_priority\n                                     - priority_level[i_index];\n                    if (source_c == i_index)\n                        effective_c <= effective_c + i_priority\n                                     - priority_level[i_index];\n\n                    o_source <= i_index;\n                    o_priority <= i_priority;\n                end\n\n                CMD_SELECT: begin\n                    source_a <= i_source_a;\n                    source_b <= i_source_b;\n                    source_c <= i_source_c;\n                    age_a <= i_age_a;\n                    age_b <= i_age_b;\n                    age_c <= i_age_c;\n                    effective_a <= priority_level[i_source_a] + i_age_a;\n                    effective_b <= priority_level[i_source_b] + i_age_b;\n                    effective_c <= priority_level[i_source_c] + i_age_c;\n                end\n\n                CMD_TICK: begin\n                    age_a <= age_a + ONE;\n                    age_b <= age_b + ONE;\n                    age_c <= age_c + ONE;\n                    effective_a <= effective_a + ONE;\n                    effective_b <= effective_b + ONE;\n                    effective_c <= effective_c + ONE;\n                end\n\n                CMD_POLL: begin\n                    o_source <= cached_choice;\n                    o_priority <= cached_level;\n\n                    // Acceptance history uses the programmed array directly.\n                    accepted_source <= reference_choice;\n                    accepted_priority <= reference_level;\n\n                    // Q opens the monitoring interval; R closes it.\n                    // Both events are accepted poll commands, and R wins ties.\n                    if (i_end_window)\n                        window_active <= 1'b0;\n                    else if (i_begin_window)\n                        window_active <= 1'b1;\n                end\n            endcase\n        end\n    end\n\n    // A newly visible decision must match the earlier accepted poll snapshot.\n    // history_valid stays low until a command has actually been accepted.\n    always @(posedge clk) begin\n        if (history_valid && window_active && o_valid &&\n            o_is_decision && $rose(o_valid))\n            assert ((o_source == accepted_source) &&\n                    (o_priority == accepted_priority));\n    end\nendmodule\n"
+ },
+ "closest_logic": [
+  {
+   "id": "2027-01-01_run5_d0_021",
+   "verilog": "module interrupt_priority_monitor #(\n    parameter integer WORD_W = 8,\n    parameter integer SOURCES = 16\n) (\n    input  wire                  clk,\n    input  wire                  i_valid,\n    output wire                  o_ready,\n    input  wire [1:0]            i_command,\n    input  wire [WORD_W-1:0]     i_index,\n    input  wire [WORD_W-1:0]     i_priority,\n    input  wire [WORD_W-1:0]     i_source_a,\n    input  wire [WORD_W-1:0]     i_source_b,\n    input  wire [WORD_W-1:0]     i_source_c,\n    input  wire [WORD_W-1:0]     i_age_a,\n    input  wire [WORD_W-1:0]     i_age_b,\n    input  wire [WORD_W-1:0]     i_age_c,\n    input  wire                  i_begin_window,\n    input  wire                  i_end_window,\n    output reg                   o_valid,\n    input  wire                  i_ready,\n    output reg                   o_is_decision,\n    output reg  [WORD_W-1:0]     o_source,\n    output reg  [WORD_W-1:0]     o_priority\n);\n    // Supported configurations have at least three sources, with the source\n    // count representable in WORD_W bits.\n    localparam [WORD_W-1:0] ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] ONE = WORD_W'(8'd1);\n    localparam [WORD_W-1:0] SOURCE_LIMIT = WORD_W'(SOURCES);\n    localparam [1:0] CMD_WRITE  = 2'd0;\n    localparam [1:0] CMD_SELECT = 2'd1;\n    localparam [1:0] CMD_TICK   = 2'd2;\n    localparam [1:0] CMD_POLL   = 2'd3;\n\n    // Software-programmed interrupt priority levels.\n    reg [WORD_W-1:0] priority_level [0:SOURCES-1];\n\n    // Three subscribed interrupt candidates and their cached effective levels.\n    // Effective levels and age adjustments use modular WORD_W-bit arithmetic.\n    reg [WORD_W-1:0] source_a, source_b, source_c;\n    reg [WORD_W-1:0] age_a, age_b, age_c;\n    reg [WORD_W-1:0] effective_a, effective_b, effective_c;\n\n    reg window_active;\n    reg history_valid;\n    reg [WORD_W-1:0] accepted_source;\n    reg [WORD_W-1:0] accepted_priority;\n\n    wire [WORD_W-1:0] reference_a;\n    wire [WORD_W-1:0] reference_b;\n    wire [WORD_W-1:0] reference_c;\n    assign reference_a = priority_level[source_a] + age_a;\n    assign reference_b = priority_level[source_b] + age_b;\n    assign reference_c = priority_level[source_c] + age_c;\n\n    reg [WORD_W-1:0] cached_choice, cached_level;\n    reg [WORD_W-1:0] reference_choice, reference_level;\n\n    // Highest effective priority wins; equal priorities favor A, then B.\n    always @(*) begin\n        cached_choice = source_a;\n        cached_level = effective_a;\n        if (effective_b > cached_level) begin\n            cached_choice = source_b;\n            cached_level = effective_b;\n        end\n        if (effective_c > cached_level) begin\n            cached_choice = source_c;\n            cached_level = effective_c;\n        end\n\n        reference_choice = source_a;\n        reference_level = reference_a;\n        if (reference_b > reference_level) begin\n            reference_choice = source_b;\n            reference_level = reference_b;\n        end\n        if (reference_c > reference_level) begin\n            reference_choice = source_c;\n            reference_level = reference_c;\n        end\n    end\n\n    wire command_legal;\n    wire accept_command;\n    assign command_legal =\n        ((i_command != CMD_WRITE) || (i_index < SOURCE_LIMIT)) &&\n        ((i_command != CMD_SELECT) ||\n         ((i_source_a < SOURCE_LIMIT) &&\n          (i_source_b < SOURCE_LIMIT) &&\n          (i_source_c < SOURCE_LIMIT)));\n\n    // Every command receives one response, including configuration commands.\n    // Illegal addresses are refused and a stalled response blocks acceptance.\n    assign o_ready = (!o_valid || i_ready) && command_legal;\n    assign accept_command = i_valid && o_ready;\n\n    initial begin\n        for (integer n = 0; n < SOURCES; n = n + 1)\n            priority_level[n] = ZERO;\n        source_a = ZERO;\n        source_b = ONE;\n        source_c = WORD_W'(8'd2);\n        age_a = ZERO;\n        age_b = ZERO;\n        age_c = ZERO;\n        effective_a = ZERO;\n        effective_b = ZERO;\n        effective_c = ZERO;\n        window_active = 1'b0;\n        history_valid = 1'b0;\n        accepted_source = ZERO;\n        accepted_priority = ZERO;\n        o_valid = 1'b0;\n        o_is_decision = 1'b0;\n        o_source = ZERO;\n        o_priority = ZERO;\n    end\n\n    // With i_valid and i_ready low, every state register holds.\n    always @(posedge clk) begin\n        if (o_valid && i_ready)\n            o_valid <= 1'b0;\n\n        if (accept_command) begin\n            history_valid <= 1'b1;\n            o_valid <= 1'b1;\n            o_is_decision <= (i_command == CMD_POLL);\n            o_source <= ZERO;\n            o_priority <= ZERO;\n\n            case (i_command)\n                CMD_WRITE: begin\n                    priority_level[i_index] <= i_priority;\n\n                    // Patch each subscribed cache by the programming delta.\n                    if (source_a == i_index)\n                        effective_a <= effective_a + i_priority\n                                     - priority_level[i_index];\n                    if (source_b == i_index)\n                        effective_b <= effective_b + i_priority\n                                     - priority_level[i_index];\n                    if (source_c == i_index)\n                        effective_c <= effective_c + i_priority\n                                     - priority_level[i_index];\n\n                    o_source <= i_index;\n                    o_priority <= i_priority;\n                end\n\n                CMD_SELECT: begin\n                    source_a <= i_source_a;\n                    source_b <= i_source_b;\n                    source_c <= i_source_c;\n                    age_a <= i_age_a;\n                    age_b <= i_age_b;\n                    age_c <= i_age_c;\n                    effective_a <= priority_level[i_source_a] + i_age_a;\n                    effective_b <= priority_level[i_source_b] + i_age_b;\n                    effective_c <= priority_level[i_source_c] + i_age_c;\n                end\n\n                CMD_TICK: begin\n                    age_a <= age_a + ONE;\n                    age_b <= age_b + ONE;\n                    age_c <= age_c + ONE;\n                    effective_a <= effective_a + ONE;\n                    effective_b <= effective_b + ONE;\n                    effective_c <= effective_c + ONE;\n                end\n\n                CMD_POLL: begin\n                    o_source <= cached_choice;\n                    o_priority <= cached_level;\n\n                    // Acceptance history uses the programmed array directly.\n                    accepted_source <= reference_choice;\n                    accepted_priority <= reference_level;\n\n                    // Q opens the monitoring interval; R closes it.\n                    // Both events are accepted poll commands, and R wins ties.\n                    if (i_end_window)\n                        window_active <= 1'b0;\n                    else if (i_begin_window)\n                        window_active <= 1'b1;\n                end\n            endcase\n        end\n    end\n\n    // A newly visible decision must match the earlier accepted poll snapshot.\n    // history_valid stays low until a command has actually been accepted.\n    always @(posedge clk) begin\n        if (history_valid && window_active && o_valid &&\n            o_is_decision && $rose(o_valid))\n            assert ((o_source == accepted_source) &&\n                    (o_priority == accepted_priority));\n    end\nendmodule\n",
+   "top_module": "interrupt_priority_monitor"
+  }
+ ]
+}

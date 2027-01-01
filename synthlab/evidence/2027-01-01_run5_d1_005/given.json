@@ -1,0 +1,482 @@
+{
+ "row": {
+  "id": "2027-01-01_run5_d1_005",
+  "generation": 1,
+  "parent": "2027-01-01_run5_d0_020",
+  "parent2": null,
+  "source_extension_id": "2027-01-01_13h10m24s_t018",
+  "ext_type": "structural",
+  "move": "PEER",
+  "added": "A six-entry operand FIFO adds peer_lq, peer_rq and peer_count. The independent peer stream produces ordered products without a row sideband.",
+  "content_hash": "a8958bb410dfae29f79cb8a457cd009a6abbec8b97ba68efe07d13d69a059f7d",
+  "top_module": "row_field_product_engine",
+  "clock": "clk",
+  "antecedents": [
+   "pv",
+   "scope_active"
+  ],
+  "sanity_covers": [
+   "scope_active && busy && processed_bits == 64'd16 && remaining_bits == 64'd48",
+   "scope_active && out_valid && processed_bits == FIELD_BITS",
+   "scope_active && busy && base_cursor == 64'hfffffffffffffff0 && cursor == 64'd0 && processed_bits == 64'd16"
+  ],
+  "verilog": "module row_field_product_engine #(\n    parameter integer FIELD_WIDTH = 64,\n    parameter integer PEER_DEPTH = 6,\n    parameter [FIELD_WIDTH-1:0] POLY_FORWARD = 64'h000000000000001b,\n    parameter [FIELD_WIDTH-1:0] POLY_RECIPROCAL = 64'hb000000000000001\n) (\n    input  wire                   clk,\n    input  wire                   i_ce,\n    input  wire                   window_open,\n    input  wire                   window_close,\n\n    input  wire                   cfg_valid,\n    output wire                   cfg_ready,\n    input  wire                   cfg_reciprocal,\n\n    input  wire                   in_valid,\n    output wire                   in_ready,\n    input  wire [FIELD_WIDTH-1:0] in_left,\n    input  wire [FIELD_WIDTH-1:0] in_right,\n    input  wire [63:0]            in_row,\n\n    output reg                    busy,\n    output reg                    out_valid,\n    input  wire                   out_ready,\n    output reg  [FIELD_WIDTH-1:0] out_product,\n    output reg  [63:0]            out_row,\n    output reg  [63:0]            processed_bits,\n    output reg  [63:0]            remaining_bits,\n    input  wire                   peer_valid,\n    output wire                   peer_ready,\n    input  wire [FIELD_WIDTH-1:0] peer_left, peer_right,\n    output reg                    peer_out_valid,\n    input  wire                   peer_out_ready,\n    output reg  [FIELD_WIDTH-1:0] peer_product,\n    output wire [63:0]            active_work_bits\n);\n\n    localparam [63:0] FIELD_BITS = FIELD_WIDTH;\n\n    reg [FIELD_WIDTH-1:0] lhs_shift;\n    reg [FIELD_WIDTH-1:0] rhs_shift;\n    reg [FIELD_WIDTH-1:0] accumulator;\n    reg [FIELD_WIDTH-1:0] polynomial;\n\n    reg [63:0] base_cursor;\n    reg [63:0] cursor;\n    reg [63:0] end_cursor;\n    reg        scope_active;\n    reg        pv;\n    localparam integer CHANNELS = 2, PEER_CW = $clog2(PEER_DEPTH + 1);\n    localparam integer PEER_BW = $clog2(FIELD_WIDTH + 1);\n    reg [FIELD_WIDTH-1:0] peer_lq [0:PEER_DEPTH-1], peer_rq [0:PEER_DEPTH-1];\n    reg [FIELD_WIDTH-1:0] peer_lhs, peer_rhs, peer_acc, peer_poly;\n    reg [PEER_CW-1:0] peer_count;\n    reg [PEER_BW-1:0] peer_remaining;\n    reg [$clog2(CHANNELS*FIELD_WIDTH + 1)-1:0] work_debt;\n    reg peer_turn;\n    integer peer_idx;\n    wire peer_busy = (peer_remaining != 0);\n    wire peer_push = peer_valid && peer_ready;\n    wire peer_start = i_ce && !peer_busy && (peer_count != 0) && (!peer_out_valid || peer_out_ready);\n    wire primary_step = i_ce && busy && (cursor != end_cursor) && (!peer_busy || !peer_turn);\n    wire peer_step = i_ce && peer_busy && (!busy || (cursor == end_cursor) || peer_turn);\n    assign peer_ready = i_ce && (peer_count < PEER_DEPTH);\n    assign active_work_bits = work_debt;\n\n    // Default configurations represent the irreducible degree-64\n    // polynomial x^64+x^4+x^3+x+1 and its reciprocal. The leading\n    // coefficient is implicit. Other field widths require suitable\n    // polynomial parameter overrides.\n    wire [FIELD_WIDTH-1:0] accumulated_next;\n    wire [FIELD_WIDTH-1:0] lhs_next;\n\n    assign accumulated_next = (peer_step ? peer_acc : accumulator) ^\n        ((peer_step ? peer_rhs[0] : rhs_shift[0]) ?\n         (peer_step ? peer_lhs : lhs_shift) : {FIELD_WIDTH{1'b0}});\n    assign lhs_next = ((peer_step ? peer_lhs : lhs_shift) << 64'd1) ^\n        ((peer_step ? peer_lhs[FIELD_WIDTH-1] : lhs_shift[FIELD_WIDTH-1]) ?\n         (peer_step ? peer_poly : polynomial) : {FIELD_WIDTH{1'b0}});\n\n    // All channel transfers occur on enabled clock edges. Configuration\n    // has priority over accepting a new row. A pending result is retained\n    // until its receiver accepts it.\n    assign cfg_ready = i_ce && !busy;\n    assign in_ready = i_ce && !busy && !cfg_valid &&\n                      (!out_valid || out_ready);\n\n    initial begin\n        lhs_shift     = {FIELD_WIDTH{1'b0}};\n        rhs_shift     = {FIELD_WIDTH{1'b0}};\n        accumulator   = {FIELD_WIDTH{1'b0}};\n        polynomial    = POLY_FORWARD;\n        base_cursor   = 64'd0;\n        cursor        = 64'd0;\n        end_cursor    = FIELD_BITS;\n        processed_bits = 64'd0;\n        remaining_bits = FIELD_BITS;\n        busy          = 1'b0;\n        out_valid     = 1'b0;\n        out_product   = {FIELD_WIDTH{1'b0}};\n        out_row       = 64'd0;\n        scope_active  = 1'b0;\n        pv            = 1'b0;\n        peer_lhs = 0; peer_rhs = 0; peer_acc = 0; peer_poly = POLY_FORWARD;\n        peer_count = 0; peer_remaining = 0; peer_turn = 0;\n        peer_out_valid = 0; peer_product = 0; work_debt = 0;\n        for (peer_idx = 0; peer_idx < PEER_DEPTH; peer_idx = peer_idx + 1) begin\n            peer_lq[peer_idx] = 0; peer_rq[peer_idx] = 0;\n        end\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            pv <= 1'b1;\n\n            // These events delimit repeatable monitoring windows.\n            if (window_close)\n                scope_active <= 1'b0;\n            else if (window_open)\n                scope_active <= 1'b1;\n\n            if (out_valid && out_ready)\n                out_valid <= 1'b0;\n\n            if (cfg_valid && cfg_ready)\n                polynomial <= cfg_reciprocal ?\n                              POLY_RECIPROCAL : POLY_FORWARD;\n\n            if (in_valid && in_ready) begin\n                lhs_shift      <= in_left;\n                rhs_shift      <= in_right;\n                accumulator    <= {FIELD_WIDTH{1'b0}};\n                base_cursor    <= in_row;\n                cursor         <= in_row;\n                end_cursor     <= in_row + FIELD_BITS;\n                processed_bits <= 64'd0;\n                remaining_bits <= FIELD_BITS;\n                busy           <= 1'b1;\n            end else if (primary_step) begin\n                // One polynomial-reduced binary-field multiply step.\n                // Processing is autonomous: neither another request nor\n                // receiver readiness is needed to advance this operation.\n                lhs_shift      <= lhs_next;\n                rhs_shift      <= rhs_shift >> 64'd1;\n                accumulator    <= accumulated_next;\n                cursor         <= cursor + 64'd1;\n                processed_bits <= processed_bits + 64'd1;\n                remaining_bits <= remaining_bits - 64'd1;\n\n                if ((cursor + 64'd1) == end_cursor) begin\n                    busy        <= 1'b0;\n                    out_valid   <= 1'b1;\n                    out_product <= accumulated_next;\n                    out_row     <= base_cursor;\n                end\n            end\n        end\n    end\n    always @(posedge clk) begin\n        if (i_ce) begin\n            if (primary_step || peer_step) peer_turn <= primary_step;\n            work_debt <= work_debt + ((in_valid && in_ready) ? FIELD_BITS : 64'd0) +\n                         (peer_start ? FIELD_BITS : 64'd0) - (primary_step || peer_step);\n            peer_count <= peer_count + peer_push - peer_start;\n            if (peer_out_valid && peer_out_ready) peer_out_valid <= 1'b0;\n            if (peer_start) begin\n                for (peer_idx = 0; peer_idx < PEER_DEPTH-1; peer_idx = peer_idx + 1) begin\n                    peer_lq[peer_idx] <= peer_lq[peer_idx+1]; peer_rq[peer_idx] <= peer_rq[peer_idx+1];\n                end\n                peer_lhs <= peer_lq[0]; peer_rhs <= peer_rq[0];\n                peer_acc <= {FIELD_WIDTH{1'b0}}; peer_poly <= polynomial;\n                peer_remaining <= FIELD_WIDTH;\n            end else if (peer_step) begin\n                peer_lhs <= lhs_next; peer_rhs <= peer_rhs >> 64'd1;\n                peer_acc <= accumulated_next; peer_remaining <= peer_remaining - 1'b1;\n                if (peer_remaining == 1) begin\n                    peer_out_valid <= 1'b1; peer_product <= accumulated_next;\n                end\n            end\n            if (peer_push) begin\n                peer_lq[peer_count-peer_start] <= peer_left; peer_rq[peer_count-peer_start] <= peer_right;\n            end\n        end\n    end\n    always @(posedge clk) begin\n        if (primary_step || peer_step)\n            assert (work_debt != 0);\n    end\n\n    // Inside each latched window, the previous cycle must report no\n    // more than one field word's worth of multiplication steps.\n    always @(posedge clk) begin\n        if (pv && scope_active)\n            assert ($past(processed_bits) <= FIELD_BITS);\n    end\n\nendmodule\n",
+  "property": [
+   "work_debt != 0",
+   "$past(processed_bits) <= FIELD_BITS"
+  ],
+  "invariants": [
+   "processed_bits == (cursor - base_cursor)",
+   "remaining_bits == (end_cursor - cursor)",
+   "end_cursor == (base_cursor + FIELD_BITS)",
+   "remaining_bits <= FIELD_BITS",
+   "peer_count <= PEER_DEPTH",
+   "peer_remaining <= FIELD_BITS",
+   "work_debt == ((busy ? remaining_bits : 64'd0) + peer_remaining)",
+   "work_debt <= (CHANNELS * FIELD_BITS)"
+  ],
+  "metrics": {
+   "state_bits": 1750,
+   "coi_ratio": 0.178,
+   "pdr_wall_s": 121.46976641500078,
+   "engine_alone": "timed_out",
+   "without_main_s": 2.449524298999677,
+   "clause_count": 8,
+   "invariant_templates": [
+    "id == ( id - id )",
+    "id == ( id - id )",
+    "id == ( id + id )",
+    "id <= id",
+    "id <= id",
+    "id <= id",
+    "id == ( ( id ? id : N ) + id )",
+    "id <= ( id * id )"
+   ]
+  }
+ },
+ "record": {
+  "extension_id": "2027-01-01_13h10m24s_t018",
+  "ext_type": "structural",
+  "move": "PEER",
+  "k": 1,
+  "parent_id": "2027-01-01_run5_d0_020",
+  "parent2_id": null,
+  "batch_task": 18,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "098a757e9644",
+  "usage": {
+   "input": 12113,
+   "output": 13438
+  },
+  "new_state": "A six-entry operand FIFO adds peer_lq, peer_rq and peer_count. The independent peer stream produces ordered products without a row sideband. peer_lhs, peer_rhs, peer_acc, peer_poly and peer_remaining implement its active operation; peer_poly snapshots configuration at activation. peer_out_valid and peer_product retain its result until its own receiver accepts it. peer_turn arbitrates the shared shift/XOR multiplication datapath and gates the existing lane through primary_step. The existing request, configuration and result handshakes remain unchanged. work_debt reports active, not queued, multiplication work through active_work_bits. The new assertion checks that a shared datapath grant never consumes an empty active-work budget.",
+  "coupling": "The shared work budget equals the existing lane's remaining work when busy plus the peer's active remaining work, and round-robin grants decrement exactly one of those contributions.",
+  "induction_gap": "At FIELD_WIDTH=64, take busy=1, base_cursor=0, cursor=0, end_cursor=64, processed_bits=0, remaining_bits=64, peer_count=0, peer_remaining=0, peer_turn=0 and work_debt=0. Let both result-valid registers be zero, pv=1 and scope_active=1. Every parent invariant holds. With i_ce=0 this state can persist indefinitely, including a twenty-step induction prefix, without triggering the new assertion. On an edge with i_ce=1, primary_step is true and the new assertion fails because work_debt is zero. This state is unreachable: accepting the existing active request also reserves its 64 steps in work_debt.",
+  "why_parent_insufficient": "All four parent clauses constrain only the existing lane's cursor arithmetic. They allow the concrete gap state because its existing counters are consistent, while none constrains work_debt or relates it to either lane's active work. The budget equality supplies that missing coupling.",
+  "patch": "@@     parameter integer FIELD_WIDTH = 64, @@\n+     parameter integer PEER_DEPTH = 6,\n@@     output reg  [63:0]            processed_bits, @@\n-     output reg  [63:0]            remaining_bits\n+     output reg  [63:0]            remaining_bits,\n+     input  wire                   peer_valid,\n+     output wire                   peer_ready,\n+     input  wire [FIELD_WIDTH-1:0] peer_left, peer_right,\n+     output reg                    peer_out_valid,\n+     input  wire                   peer_out_ready,\n+     output reg  [FIELD_WIDTH-1:0] peer_product,\n+     output wire [63:0]            active_work_bits\n@@     reg        pv; @@\n+     localparam integer CHANNELS = 2, PEER_CW = $clog2(PEER_DEPTH + 1);\n+     localparam integer PEER_BW = $clog2(FIELD_WIDTH + 1);\n+     reg [FIELD_WIDTH-1:0] peer_lq [0:PEER_DEPTH-1], peer_rq [0:PEER_DEPTH-1];\n+     reg [FIELD_WIDTH-1:0] peer_lhs, peer_rhs, peer_acc, peer_poly;\n+     reg [PEER_CW-1:0] peer_count;\n+     reg [PEER_BW-1:0] peer_remaining;\n+     reg [$clog2(CHANNELS*FIELD_WIDTH + 1)-1:0] work_debt;\n+     reg peer_turn;\n+     integer peer_idx;\n+     wire peer_busy = (peer_remaining != 0);\n+     wire peer_push = peer_valid && peer_ready;\n+     wire peer_start = i_ce && !peer_busy && (peer_count != 0) && (!peer_out_valid || peer_out_ready);\n+     wire primary_step = i_ce && busy && (cursor != end_cursor) && (!peer_busy || !peer_turn);\n+     wire peer_step = i_ce && peer_busy && (!busy || (cursor == end_cursor) || peer_turn);\n+     assign peer_ready = i_ce && (peer_count < PEER_DEPTH);\n+     assign active_work_bits = work_debt;\n@@     wire [FIELD_WIDTH-1:0] lhs_next; @@\n-     assign accumulated_next = accumulator ^\n-         (rhs_shift[0] ? lhs_shift : {FIELD_WIDTH{1'b0}});\n-     assign lhs_next = (lhs_shift << 64'd1) ^\n-         (lhs_shift[FIELD_WIDTH-1] ? polynomial : {FIELD_WIDTH{1'b0}});\n+     assign accumulated_next = (peer_step ? peer_acc : accumulator) ^\n+         ((peer_step ? peer_rhs[0] : rhs_shift[0]) ?\n+          (peer_step ? peer_lhs : lhs_shift) : {FIELD_WIDTH{1'b0}});\n+     assign lhs_next = ((peer_step ? peer_lhs : lhs_shift) << 64'd1) ^\n+         ((peer_step ? peer_lhs[FIELD_WIDTH-1] : lhs_shift[FIELD_WIDTH-1]) ?\n+          (peer_step ? peer_poly : polynomial) : {FIELD_WIDTH{1'b0}});\n@@         pv            = 1'b0; @@\n+         peer_lhs = 0; peer_rhs = 0; peer_acc = 0; peer_poly = POLY_FORWARD;\n+         peer_count = 0; peer_remaining = 0; peer_turn = 0;\n+         peer_out_valid = 0; peer_product = 0; work_debt = 0;\n+         for (peer_idx = 0; peer_idx < PEER_DEPTH; peer_idx = peer_idx + 1) begin\n+             peer_lq[peer_idx] = 0; peer_rq[peer_idx] = 0;\n+         end\n@@                 busy           <= 1'b1; @@\n-             end else if (busy && (cursor != end_cursor)) begin\n+             end else if (primary_step) begin\n@@                     out_row     <= base_cursor; @@\n=                 end\n=             end\n=         end\n=     end\n+     always @(posedge clk) begin\n+         if (i_ce) begin\n+             if (primary_step || peer_step) peer_turn <= primary_step;\n+             work_debt <= work_debt + ((in_valid && in_ready) ? FIELD_BITS : 64'd0) +\n+                          (peer_start ? FIELD_BITS : 64'd0) - (primary_step || peer_step);\n+             peer_count <= peer_count + peer_push - peer_start;\n+             if (peer_out_valid && peer_out_ready) peer_out_valid <= 1'b0;\n+             if (peer_start) begin\n+                 for (peer_idx = 0; peer_idx < PEER_DEPTH-1; peer_idx = peer_idx + 1) begin\n+                     peer_lq[peer_idx] <= peer_lq[peer_idx+1]; peer_rq[peer_idx] <= peer_rq[peer_idx+1];\n+                 end\n+                 peer_lhs <= peer_lq[0]; peer_rhs <= peer_rq[0];\n+                 peer_acc <= {FIELD_WIDTH{1'b0}}; peer_poly <= polynomial;\n+                 peer_remaining <= FIELD_WIDTH;\n+             end else if (peer_step) begin\n+                 peer_lhs <= lhs_next; peer_rhs <= peer_rhs >> 64'd1;\n+                 peer_acc <= accumulated_next; peer_remaining <= peer_remaining - 1'b1;\n+                 if (peer_remaining == 1) begin\n+                     peer_out_valid <= 1'b1; peer_product <= accumulated_next;\n+                 end\n+             end\n+             if (peer_push) begin\n+                 peer_lq[peer_count-peer_start] <= peer_left; peer_rq[peer_count-peer_start] <= peer_right;\n+             end\n+         end\n+     end\n+     always @(posedge clk) begin\n+         if (primary_step || peer_step)\n+             assert (work_debt != 0);\n+     end",
+  "dispositions": [
+   {
+    "reason": "The existing cursor and progress registers still advance together on each existing-lane grant.",
+    "status": "kept",
+    "clause": "processed_bits == (cursor - base_cursor)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Waiting for the shared datapath holds both existing registers.",
+    "status": "kept",
+    "clause": "remaining_bits == (end_cursor - cursor)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Existing request initialization is unchanged.",
+    "status": "kept",
+    "clause": "end_cursor == (base_cursor + FIELD_BITS)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Arbitration only inserts waits between existing multiplication steps.",
+    "status": "kept",
+    "clause": "remaining_bits <= FIELD_BITS",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "2'd0 + (i_ce && out_valid && out_ready) + (i_ce && peer_out_valid && peer_out_ready)",
+    "held": "64'd0 + busy + out_valid + peer_count + peer_busy + peer_out_valid",
+    "inputs": [
+     {
+      "offer": "i_ce && in_valid",
+      "ready": "in_ready"
+     },
+     {
+      "offer": "i_ce && peer_valid",
+      "ready": "peer_ready"
+     }
+    ],
+    "flush": "",
+    "name": "independent requests through the shared multiplication datapath"
+   }
+  ],
+  "invariants": [
+   "processed_bits == (cursor - base_cursor)",
+   "remaining_bits == (end_cursor - cursor)",
+   "end_cursor == (base_cursor + FIELD_BITS)",
+   "remaining_bits <= FIELD_BITS",
+   "peer_count <= PEER_DEPTH",
+   "peer_remaining <= FIELD_BITS",
+   "work_debt == ((busy ? remaining_bits : 64'd0) + peer_remaining)",
+   "work_debt <= (CHANNELS * FIELD_BITS)"
+  ],
+  "child_verilog": "module row_field_product_engine #(\n    parameter integer FIELD_WIDTH = 64,\n    parameter integer PEER_DEPTH = 6,\n    parameter [FIELD_WIDTH-1:0] POLY_FORWARD = 64'h000000000000001b,\n    parameter [FIELD_WIDTH-1:0] POLY_RECIPROCAL = 64'hb000000000000001\n) (\n    input  wire                   clk,\n    input  wire                   i_ce,\n    input  wire                   window_open,\n    input  wire                   window_close,\n\n    input  wire                   cfg_valid,\n    output wire                   cfg_ready,\n    input  wire                   cfg_reciprocal,\n\n    input  wire                   in_valid,\n    output wire                   in_ready,\n    input  wire [FIELD_WIDTH-1:0] in_left,\n    input  wire [FIELD_WIDTH-1:0] in_right,\n    input  wire [63:0]            in_row,\n\n    output reg                    busy,\n    output reg                    out_valid,\n    input  wire                   out_ready,\n    output reg  [FIELD_WIDTH-1:0] out_product,\n    output reg  [63:0]            out_row,\n    output reg  [63:0]            processed_bits,\n    output reg  [63:0]            remaining_bits,\n    input  wire                   peer_valid,\n    output wire                   peer_ready,\n    input  wire [FIELD_WIDTH-1:0] peer_left, peer_right,\n    output reg                    peer_out_valid,\n    input  wire                   peer_out_ready,\n    output reg  [FIELD_WIDTH-1:0] peer_product,\n    output wire [63:0]            active_work_bits\n);\n\n    localparam [63:0] FIELD_BITS = FIELD_WIDTH;\n\n    reg [FIELD_WIDTH-1:0] lhs_shift;\n    reg [FIELD_WIDTH-1:0] rhs_shift;\n    reg [FIELD_WIDTH-1:0] accumulator;\n    reg [FIELD_WIDTH-1:0] polynomial;\n\n    reg [63:0] base_cursor;\n    reg [63:0] cursor;\n    reg [63:0] end_cursor;\n    reg        scope_active;\n    reg        pv;\n    localparam integer CHANNELS = 2, PEER_CW = $clog2(PEER_DEPTH + 1);\n    localparam integer PEER_BW = $clog2(FIELD_WIDTH + 1);\n    reg [FIELD_WIDTH-1:0] peer_lq [0:PEER_DEPTH-1], peer_rq [0:PEER_DEPTH-1];\n    reg [FIELD_WIDTH-1:0] peer_lhs, peer_rhs, peer_acc, peer_poly;\n    reg [PEER_CW-1:0] peer_count;\n    reg [PEER_BW-1:0] peer_remaining;\n    reg [$clog2(CHANNELS*FIELD_WIDTH + 1)-1:0] work_debt;\n    reg peer_turn;\n    integer peer_idx;\n    wire peer_busy = (peer_remaining != 0);\n    wire peer_push = peer_valid && peer_ready;\n    wire peer_start = i_ce && !peer_busy && (peer_count != 0) && (!peer_out_valid || peer_out_ready);\n    wire primary_step = i_ce && busy && (cursor != end_cursor) && (!peer_busy || !peer_turn);\n    wire peer_step = i_ce && peer_busy && (!busy || (cursor == end_cursor) || peer_turn);\n    assign peer_ready = i_ce && (peer_count < PEER_DEPTH);\n    assign active_work_bits = work_debt;\n\n    // Default configurations represent the irreducible degree-64\n    // polynomial x^64+x^4+x^3+x+1 and its reciprocal. The leading\n    // coefficient is implicit. Other field widths require suitable\n    // polynomial parameter overrides.\n    wire [FIELD_WIDTH-1:0] accumulated_next;\n    wire [FIELD_WIDTH-1:0] lhs_next;\n\n    assign accumulated_next = (peer_step ? peer_acc : accumulator) ^\n        ((peer_step ? peer_rhs[0] : rhs_shift[0]) ?\n         (peer_step ? peer_lhs : lhs_shift) : {FIELD_WIDTH{1'b0}});\n    assign lhs_next = ((peer_step ? peer_lhs : lhs_shift) << 64'd1) ^\n        ((peer_step ? peer_lhs[FIELD_WIDTH-1] : lhs_shift[FIELD_WIDTH-1]) ?\n         (peer_step ? peer_poly : polynomial) : {FIELD_WIDTH{1'b0}});\n\n    // All channel transfers occur on enabled clock edges. Configuration\n    // has priority over accepting a new row. A pending result is retained\n    // until its receiver accepts it.\n    assign cfg_ready = i_ce && !busy;\n    assign in_ready = i_ce && !busy && !cfg_valid &&\n                      (!out_valid || out_ready);\n\n    initial begin\n        lhs_shift     = {FIELD_WIDTH{1'b0}};\n        rhs_shift     = {FIELD_WIDTH{1'b0}};\n        accumulator   = {FIELD_WIDTH{1'b0}};\n        polynomial    = POLY_FORWARD;\n        base_cursor   = 64'd0;\n        cursor        = 64'd0;\n        end_cursor    = FIELD_BITS;\n        processed_bits = 64'd0;\n        remaining_bits = FIELD_BITS;\n        busy          = 1'b0;\n        out_valid     = 1'b0;\n        out_product   = {FIELD_WIDTH{1'b0}};\n        out_row       = 64'd0;\n        scope_active  = 1'b0;\n        pv            = 1'b0;\n        peer_lhs = 0; peer_rhs = 0; peer_acc = 0; peer_poly = POLY_FORWARD;\n        peer_count = 0; peer_remaining = 0; peer_turn = 0;\n        peer_out_valid = 0; peer_product = 0; work_debt = 0;\n        for (peer_idx = 0; peer_idx < PEER_DEPTH; peer_idx = peer_idx + 1) begin\n            peer_lq[peer_idx] = 0; peer_rq[peer_idx] = 0;\n        end\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            pv <= 1'b1;\n\n            // These events delimit repeatable monitoring windows.\n            if (window_close)\n                scope_active <= 1'b0;\n            else if (window_open)\n                scope_active <= 1'b1;\n\n            if (out_valid && out_ready)\n                out_valid <= 1'b0;\n\n            if (cfg_valid && cfg_ready)\n                polynomial <= cfg_reciprocal ?\n                              POLY_RECIPROCAL : POLY_FORWARD;\n\n            if (in_valid && in_ready) begin\n                lhs_shift      <= in_left;\n                rhs_shift      <= in_right;\n                accumulator    <= {FIELD_WIDTH{1'b0}};\n                base_cursor    <= in_row;\n                cursor         <= in_row;\n                end_cursor     <= in_row + FIELD_BITS;\n                processed_bits <= 64'd0;\n                remaining_bits <= FIELD_BITS;\n                busy           <= 1'b1;\n            end else if (primary_step) begin\n                // One polynomial-reduced binary-field multiply step.\n                // Processing is autonomous: neither another request nor\n                // receiver readiness is needed to advance this operation.\n                lhs_shift      <= lhs_next;\n                rhs_shift      <= rhs_shift >> 64'd1;\n                accumulator    <= accumulated_next;\n                cursor         <= cursor + 64'd1;\n                processed_bits <= processed_bits + 64'd1;\n                remaining_bits <= remaining_bits - 64'd1;\n\n                if ((cursor + 64'd1) == end_cursor) begin\n                    busy        <= 1'b0;\n                    out_valid   <= 1'b1;\n                    out_product <= accumulated_next;\n                    out_row     <= base_cursor;\n                end\n            end\n        end\n    end\n    always @(posedge clk) begin\n        if (i_ce) begin\n            if (primary_step || peer_step) peer_turn <= primary_step;\n            work_debt <= work_debt + ((in_valid && in_ready) ? FIELD_BITS : 64'd0) +\n                         (peer_start ? FIELD_BITS : 64'd0) - (primary_step || peer_step);\n            peer_count <= peer_count + peer_push - peer_start;\n            if (peer_out_valid && peer_out_ready) peer_out_valid <= 1'b0;\n            if (peer_start) begin\n                for (peer_idx = 0; peer_idx < PEER_DEPTH-1; peer_idx = peer_idx + 1) begin\n                    peer_lq[peer_idx] <= peer_lq[peer_idx+1]; peer_rq[peer_idx] <= peer_rq[peer_idx+1];\n                end\n                peer_lhs <= peer_lq[0]; peer_rhs <= peer_rq[0];\n                peer_acc <= {FIELD_WIDTH{1'b0}}; peer_poly <= polynomial;\n                peer_remaining <= FIELD_WIDTH;\n            end else if (peer_step) begin\n                peer_lhs <= lhs_next; peer_rhs <= peer_rhs >> 64'd1;\n                peer_acc <= accumulated_next; peer_remaining <= peer_remaining - 1'b1;\n                if (peer_remaining == 1) begin\n                    peer_out_valid <= 1'b1; peer_product <= accumulated_next;\n                end\n            end\n            if (peer_push) begin\n                peer_lq[peer_count-peer_start] <= peer_left; peer_rq[peer_count-peer_start] <= peer_right;\n            end\n        end\n    end\n    always @(posedge clk) begin\n        if (primary_step || peer_step)\n            assert (work_debt != 0);\n    end\n\n    // Inside each latched window, the previous cycle must report no\n    // more than one field word's worth of multiplication steps.\n    always @(posedge clk) begin\n        if (pv && scope_active)\n            assert ($past(processed_bits) <= FIELD_BITS);\n    end\n\nendmodule\n",
+  "new_inputs": [
+   "peer_left",
+   "peer_out_ready",
+   "peer_right",
+   "peer_valid"
+  ],
+  "own_property": "work_debt != 0",
+  "p2_new_ids": [
+   "work_debt"
+  ],
+  "parent_state_bits": 704,
+  "child_state_bits": 1750,
+  "state_grew": true,
+  "new_identifiers": [
+   "CHANNELS",
+   "PEER_BW",
+   "PEER_CW",
+   "PEER_DEPTH",
+   "active_work_bits",
+   "clog2",
+   "for",
+   "peer_acc",
+   "peer_busy",
+   "peer_count",
+   "peer_idx",
+   "peer_left",
+   "peer_lhs",
+   "peer_lq",
+   "peer_out_ready",
+   "peer_out_valid",
+   "peer_poly",
+   "peer_product",
+   "peer_push",
+   "peer_ready",
+   "peer_remaining",
+   "peer_rhs",
+   "peer_right",
+   "peer_rq",
+   "peer_start",
+   "peer_step",
+   "peer_turn",
+   "peer_valid",
+   "primary_step",
+   "work_debt"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2027-01-01_13h10m24s_t018_d0_020_7edd93",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 6.9,
+   "reset": null,
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_13h10m24s_t018_d0_020_7edd93/nothing_lost/nothing_lost_bmc_0e1586b6/job"
+  },
+  "freeze_check": {
+   "result": "moves",
+   "moved": 62,
+   "still": 0,
+   "last_move": 1999,
+   "quiet": {
+    "bursts": [
+     1,
+     2,
+     4
+    ],
+    "stuck": false
+   },
+   "channels": [
+    {
+     "name": "cfg",
+     "valid": "cfg_valid",
+     "ready": "cfg_ready",
+     "side": "in"
+    },
+    {
+     "name": "in",
+     "valid": "in_valid",
+     "ready": "in_ready",
+     "side": "in"
+    },
+    {
+     "name": "out",
+     "valid": "out_valid",
+     "ready": "out_ready",
+     "side": "out"
+    },
+    {
+     "name": "peer",
+     "valid": "peer_valid",
+     "ready": "peer_ready",
+     "side": "in"
+    },
+    {
+     "name": "peer_out",
+     "valid": "peer_out_valid",
+     "ready": "peer_out_ready",
+     "side": "out"
+    }
+   ]
+  },
+  "p2_unaided_tier": "NOT_INDUCTIVE",
+  "p2_unaided_result": {
+   "tier": 4,
+   "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+   "runs": [
+    {
+     "mode": "prove",
+     "rc": 4,
+     "depth": 20,
+     "engine": "smtbmc yices",
+     "duration_s": 1.5013584810003522,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_13h10m24s_t018_d0_020_7edd93/p2_alone/row_field_product_engine_prove_a674dc09/job",
+     "log_excerpt": "SBY 13:18:59 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY 13:18:59 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 12..\nSBY 13:18:59 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY 13:18:59 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 12..\nSBY 13:18:59 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY 13:18:59 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 13..\nSBY 13:18:59 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 13:18:59 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 13..\nSBY 13:18:59 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 13:18:59 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 13:18:59 [job] engine_0.induction: ##   0:00:00  Assert failed in row_field_product_engine: row_field_product_engine.sv:187.13-187.36 (_witness_.check_assert_row_field_product_engine_sv_187_192)\nSBY 13:18:59 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 13:18:59 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 14..\nSBY 13:18:59 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 14..\nSBY 13:18:59 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 15..\nSBY 13:18:59 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 15..\nSBY 13:18:59 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 13:18:59 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 13:18:59 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 13:18:59 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 16..\nSBY 13:18:59 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 16..\nSBY 13:18:59 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY 13:18:59 [job] engine_0.induction: finished (returncode=1)\nSBY 13:18:59 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 13:18:59 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 17..\nSBY 13:18:59 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 17..\nSBY 13:18:59 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 18..\nSBY 13:18:59 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 18..\nSBY 13:18:59 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 19..\nSBY 13:18:59 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 19..\nSBY 13:19:00 [job] engine_0.basecase: ##   0:00:00  Status: passed\nSBY 13:19:00 [job] engine_0.basecase: finished (returncode=0)\nSBY 13:19:00 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 13:19:00 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 13:19:00 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 13:19:00 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 13:19:00 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 13:19:00 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 13:19:00 [job] summary:   failed assertion row_field_product_engine._witness_.check_assert_row_field_product_engine_sv_187_192 at row_field_product_engine.sv:187.13-187.36\nSBY 13:19:00 [job] DONE (UNKNOWN, rc=4)",
+     "trace_paths": [
+      "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_13h10m24s_t018_d0_020_7edd93/p2_alone/row_field_product_engine_prove_a674dc09/job/engine_0/trace_induct.vcd"
+     ],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": null,
+     "notes": [
+      "vacuity_check: not_applicable (no antecedent)"
+     ],
+     "failed_assert_lines": [
+      187
+     ],
+     "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    accumulated_next = 64'h0000000000000000\n    accumulator = 64'h0000000000000000\n    active_work_bits = 64'h0000000000000000\n    base_cursor = 64'h0000000000000000\n    busy = 0\n    cfg_ready = 0\n    cfg_reciprocal = 0\n    cfg_valid = 0\n    clk = 1\n    cursor = 64'h0000000000000000\n    end_cursor = 64'h8000000000000000\n    i_ce = 0\n    in_left = 64'h0000000000000000\n    in_ready = 0\n    in_right = 64'h0000000000000000\n    in_row = 64'h0000000000000000\n    in_valid = 0\n    lhs_next = 64'h0000000000000000\n    lhs_shift = 64'h0000000000000000\n    out_product = 64'h0000000000000000\n    out_ready = 0\n    out_row = 64'h0000000000000000\n    out_valid = 0\n    peer_acc = 64'h0000000000000000\n    peer_busy = 1\n    peer_count = 3'h4\n    peer_left = 64'h0000000000000000\n    peer_lhs = 64'h0000000000000000\n    peer_lq<0> = 64'h0000000000000000\n    peer_lq<1> = 64'h0000000000000000\n    peer_lq<2> = 64'h0000000000000000\n    peer_lq<3> = 64'h0000000000000000\n    peer_lq<4> = 64'h0000000000000000\n    peer_lq<5> = 64'h0000000000000000\n    peer_out_ready = 0\n    peer_out_valid = 0\n    peer_poly = 64'h0000000000000000\n    peer_product = 64'h0000000000000000\n    peer_push = 0\n    peer_ready = 0\n    peer_remaining = 7'h40\n    peer_rhs = 64'h0000000000000000\n    peer_right = 64'h0000000000000000\n    peer_rq<0> = 64'h0000000000000000\n    peer_rq<1> = 64'h0000000000000000\n    peer_rq<2> = 64'h0000000000000000\n    peer_rq<3> = 64'h0000000000000000\n    peer_rq<4> = 64'h0000000000000000\n    peer_rq<5> = 64'h0000000000000000\n    peer_start = 0\n    peer_step = 0\n    peer_turn = 0\n    peer_valid = 0\n    polynomial = 64'h0000000000000000\n    primary_step = 0\n    processed_bits = 64'h0000000000000000\n    remaining_bits = 64'h0000000000000000\n    rhs_shift = 64'h0000000000000000\n    window_close = 0\n    window_open = 0\n    work_debt = 8'h00\n  At failure (step 21):\n    accumulated_next = 64'h0000000000000000\n    accumulator = 64'h0000000000000000\n    active_work_bits = 64'h00000000000000ff\n    base_cursor = 64'h0000000000000000\n    busy = 0\n    cfg_ready = 0\n    cfg_reciprocal = 0\n    cfg_valid = 0\n    clk = 1\n    cursor = 64'h0000000000000000\n    end_cursor = 64'h8000000000000000\n    i_ce = 0\n    in_left = 64'h0000000000000000\n    in_ready = 0\n    in_right = 64'h0000000000000000\n    in_row = 64'h0000000000000000\n    in_valid = 0\n    lhs_next = 64'h0000000000000000\n    lhs_shift = 64'h0000000000000000\n    out_product = 64'h0000000000000000\n    out_ready = 0\n    out_row = 64'h0000000000000000\n    out_valid = 0\n    peer_acc = 64'h0000000000000000\n    peer_busy = 1\n    peer_count = 3'h4\n    peer_left = 64'h0000000000000000\n    peer_lhs = 64'h0000000000000000\n    peer_lq<0> = 64'h0000000000000000\n    peer_lq<1> = 64'h0000000000000000\n    peer_lq<2> = 64'h0000000000000000\n    peer_lq<3> = 64'h0000000000000000\n    peer_lq<4> = 64'h0000000000000000\n    peer_lq<5> = 64'h0000000000000000\n    peer_out_ready = 0\n    peer_out_valid = 0\n    peer_poly = 64'h0000000000000000\n    peer_product = 64'h0000000000000000\n    peer_push = 0\n    peer_ready = 0\n    peer_remaining = 7'h3f\n    peer_rhs = 64'h0000000000000000\n    peer_right = 64'h0000000000000000\n    peer_rq<0> = 64'h0000000000000000\n    peer_rq<1> = 64'h0000000000000000\n    peer_rq<2> = 64'h0000000000000000\n    peer_rq<3> = 64'h0000000000000000\n    peer_rq<4> = 64'h0000000000000000\n    peer_rq<5> = 64'h0000000000000000\n    peer_start = 0\n    peer_step = 0\n    peer_turn = 0\n    peer_valid = 0\n    polynomial = 64'h0000000000000000\n    primary_step = 0\n    processed_bits = 64'h0000000000000000\n    remaining_bits = 64'h0000000000000000\n    rhs_shift = 64'h0000000000000000\n    window_close = 0\n    window_open = 0\n    work_debt = 8'hff",
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_13h10m24s_t018_d0_020_7edd93/p2_alone/row_field_product_engine_prove_a674dc09/job/logfile.txt"
+    },
+    {
+     "mode": "prove",
+     "rc": 8,
+     "depth": 20,
+     "engine": "abc pdr",
+     "duration_s": 121.40362388699941,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_13h10m24s_t018_d0_020_7edd93/p2_alone/row_field_product_engine_pdr2nd_prove_f334634b/job",
+     "log_excerpt": "SBY 13:20:47 [job] engine_0: 26 : ... 395 300 323 676 619 638 822 762 864 835 1392 2006 996 ~7        54    33     29.20 sec  T/O =  0  PRV =  0\nSBY 13:20:47 [job] engine_0: 26 : ... 398 303 326 679 624 645 828 767 870 844 1403 2017 1006 ~7       63    33     29.74 sec  T/O =  0  PRV =  0\nSBY 13:20:47 [job] engine_0: 26 : ... 400 307 330 686 631 650 828 767 870 844 1405 2025 1027 ~7       58    33     29.99 sec  T/O =  0  PRV =  0\nSBY 13:20:48 [job] engine_0: 26 : ... 400 307 330 686 633 654 835 777 883 854 1418 2040 1027 ~7       58    33     30.25 sec  T/O =  0  PRV =  0\nSBY 13:20:48 [job] engine_0: 26 : ... 402 309 333 687 641 655 835 778 884 855 1421 2046 1049 ~7       63    33     30.61 sec  T/O =  0  PRV =  0\nSBY 13:20:48 [job] engine_0: 26 : ... 402 309 333 689 644 664 844 788 891 862 1434 2059 1057 ~7       63    33     30.96 sec  T/O =  0  PRV =  0\nSBY 13:20:49 [job] engine_0: 26 : ... 407 312 333 689 645 666 846 790 896 865 1434 2062 1073 ~7       65    33     31.26 sec  T/O =  0  PRV =  0\nSBY 13:20:49 [job] engine_0: 26 : ... 408 314 339 696 653 672 854 803 908 876 1440 2064 1073 ~7       66    33     31.62 sec  T/O =  0  PRV =  0\nSBY 13:20:49 [job] engine_0: 26 : ... 410 318 343 699 657 673 857 806 909 878 1441 2064 1073 ~7       91    33     31.98 sec  T/O =  0  PRV =  0\nSBY 13:20:50 [job] engine_0: 26 : ... 410 318 343 700 660 676 861 811 915 885 1451 2072 1074 ~7       82    33     32.33 sec  T/O =  0  PRV =  0\nSBY 13:20:50 [job] engine_0: 26 : ... 410 318 343 700 662 677 862 813 920 888 1455 2084 1094 ~7       68    33     32.67 sec  T/O =  0  PRV =  0\nSBY 13:20:51 [job] engine_0: 26 : ... 414 322 347 704 666 680 865 817 921 888 1455 2084 1094 ~7       69    33     33.14 sec  T/O =  0  PRV =  0\nSBY 13:20:51 [job] engine_0: 26 : ... 417 330 356 716 679 696 877 819 921 888 1455 2084 1094 ~7       71    33     33.60 sec  T/O =  0  PRV =  0\nSBY 13:20:51 [job] engine_0: 26 : ... 417 330 356 716 679 696 880 834 940 912 1476 2091 1095 ~7       72    33     34.11 sec  T/O =  0  PRV =  0\nSBY 13:20:52 [job] engine_0: 26 : ... 417 330 356 716 679 696 880 836 945 919 1488 2120 1114 ~7       71    33     34.42 sec  T/O =  0  PRV =  0\nSBY 13:20:52 [job] engine_0: 26 : ... 417 330 356 716 679 698 882 841 951 926 1497 2132 1147 ~7       58    33     34.74 sec  T/O =  0  PRV =  0\nSBY 13:20:52 [job] engine_0: 26 : ... 418 330 357 717 682 701 884 843 955 929 1501 2139 1172 ~7       37    33     34.99 sec  T/O =  0  PRV =  0\nSBY 13:20:53 [job] engine_0: 26 : ... 423 335 363 726 690 711 895 843 955 929 1501 2140 1172 ~7       44    33     35.39 sec  T/O =  0  PRV =  0\nSBY 13:20:53 [job] engine_0: 26 : ... 423 335 363 726 690 711 896 850 967 942 1513 2154 1186 ~7       41    33     35.83 sec  T/O =  0  PRV =  0\nSBY 13:20:53 [job] engine_0: 26 : ... 423 335 363 726 690 711 896 850 967 942 1513 2155 1198 ~7        2    35     35.86 sec  T/O =  0  PRV =  0\nSBY 13:20:56 [job] engine_0: 27 : ... 305 319 667 637 637 810 737 845 810 921 1523 1623 504 ~7        33    35     38.33 sec  T/O =  0  PRV =  0\nSBY 13:20:56 [job] engine_0: 27 : ... 309 325 675 645 640 813 737 845 810 921 1523 1623 504 ~7        53    35     38.81 sec  T/O =  0  PRV =  0\nSBY 13:20:56 [job] engine_0: 27 : ... 317 329 680 653 642 813 737 845 810 921 1523 1624 504 ~7        74    35     39.10 sec  T/O =  0  PRV =  0\nSBY 13:20:57 [job] engine_0: 27 : ... 322 333 689 662 642 813 737 845 810 921 1524 1625 504 ~7        87    35     39.42 sec  T/O =  0  PRV =  0\nSBY 13:20:57 [job] engine_0: 27 : ... 322 333 691 666 646 821 748 850 810 921 1525 1625 504 ~7        59    35     39.62 sec  T/O =  0  PRV =  0\nSBY 13:20:57 [job] engine_0: 27 : ... 322 333 691 666 646 821 748 851 810 923 1530 1634 515 ~7        23    35     39.71 sec  T/O =  0  PRV =  0\nSBY 13:20:59 [job] engine_0: 28 : ... 258 344 391 598 813 736 846 809 919 1444 1296 681 164 ~7        40    36     41.52 sec  T/O =  0  PRV =  0\nSBY 13:20:59 [job] engine_0: 28 : ... 258 344 391 598 813 736 846 809 919 1444 1296 681 164 ~7        42    36     42.02 sec  T/O =  0  PRV =  0\nSBY 13:21:00 [job] engine_0: 28 : ... 274 361 407 605 813 736 846 809 919 1444 1296 681 164 ~7        37    36     42.45 sec  T/O =  0  PRV =  0\nSBY 13:21:00 [job] engine_0: 28 : ... 280 366 411 618 832 748 851 810 919 1444 1296 681 164 ~7        42    36     42.85 sec  T/O =  0  PRV =  0\nSBY 13:21:01 [job] engine_0: 28 : ... 280 366 411 618 832 749 860 830 940 1467 1309 681 164 ~7        35    36     43.28 sec  T/O =  0  PRV =  0\nSBY 13:21:01 [job] engine_0: 28 : ... 280 366 411 618 832 749 860 830 940 1469 1345 710 164 ~7        52    37     43.46 sec  T/O =  0  PRV =  0\nSBY 13:21:01 [job] engine_0: 28 : ... 280 366 412 618 832 751 864 837 942 1471 1349 734 164 ~7        82    37     43.69 sec  T/O =  0  PRV =  0\nSBY 13:21:01 [job] Reached TIMEOUT (120 seconds). Terminating all subprocesses.\nSBY 13:21:01 [job] engine_0: terminating process\nSBY 13:21:01 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:02:01 (121)\nSBY 13:21:01 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 13:21:01 [job] summary: engine_0 (abc pdr) did not return a status\nSBY 13:21:01 [job] summary: engine_0 did not produce any traces\nSBY 13:21:01 [job] DONE (TIMEOUT, rc=8)",
+     "trace_paths": [],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": null,
+     "notes": [
+      "pdr_second_opinion: inconclusive (rc=8) - NOT_INDUCTIVE retained; safe error direction is yield, not contamination"
+     ],
+     "failed_assert_lines": [],
+     "trace_text": null,
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_13h10m24s_t018_d0_020_7edd93/p2_alone/row_field_product_engine_pdr2nd_prove_f334634b/job/logfile.txt"
+    }
+   ]
+  },
+  "grade_wall_s": 153.25,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 15.855553390998466,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_13h10m24s_t018_d0_020_7edd93/with/row_field_product_engine_prove_1ab89f8b/job",
+      "log_excerpt": "SBY 13:21:04 [job] engine_0.induction: finished (returncode=0)\nSBY 13:21:04 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY 13:21:04 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 6..\nSBY 13:21:04 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 6..\nSBY 13:21:05 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 7..\nSBY 13:21:05 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 7..\nSBY 13:21:05 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 8..\nSBY 13:21:05 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 8..\nSBY 13:21:06 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 9..\nSBY 13:21:06 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 9..\nSBY 13:21:07 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 10..\nSBY 13:21:07 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 10..\nSBY 13:21:08 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 11..\nSBY 13:21:08 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 11..\nSBY 13:21:08 [job] engine_0.basecase: ##   0:00:06  Checking assumptions in step 12..\nSBY 13:21:08 [job] engine_0.basecase: ##   0:00:06  Checking assertions in step 12..\nSBY 13:21:09 [job] engine_0.basecase: ##   0:00:07  Checking assumptions in step 13..\nSBY 13:21:09 [job] engine_0.basecase: ##   0:00:07  Checking assertions in step 13..\nSBY 13:21:10 [job] engine_0.basecase: ##   0:00:08  Checking assumptions in step 14..\nSBY 13:21:10 [job] engine_0.basecase: ##   0:00:08  Checking assertions in step 14..\nSBY 13:21:11 [job] engine_0.basecase: ##   0:00:09  Checking assumptions in step 15..\nSBY 13:21:11 [job] engine_0.basecase: ##   0:00:09  Checking assertions in step 15..\nSBY 13:21:13 [job] engine_0.basecase: ##   0:00:11  Checking assumptions in step 16..\nSBY 13:21:13 [job] engine_0.basecase: ##   0:00:11  Checking assertions in step 16..\nSBY 13:21:14 [job] engine_0.basecase: ##   0:00:12  Checking assumptions in step 17..\nSBY 13:21:14 [job] engine_0.basecase: ##   0:00:12  Checking assertions in step 17..\nSBY 13:21:15 [job] engine_0.basecase: ##   0:00:13  Checking assumptions in step 18..\nSBY 13:21:15 [job] engine_0.basecase: ##   0:00:13  Checking assertions in step 18..\nSBY 13:21:16 [job] engine_0.basecase: ##   0:00:14  Checking assumptions in step 19..\nSBY 13:21:16 [job] engine_0.basecase: ##   0:00:14  Checking assertions in step 19..\nSBY 13:21:17 [job] engine_0.basecase: ##   0:00:15  Status: passed\nSBY 13:21:17 [job] engine_0.basecase: finished (returncode=0)\nSBY 13:21:17 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 13:21:17 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:15 (15)\nSBY 13:21:17 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:12 (12)\nSBY 13:21:17 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 13:21:17 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 13:21:17 [job] summary: engine_0 did not produce any traces\nSBY 13:21:17 [job] summary: successful proof by k-induction.\nSBY 13:21:17 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_13h10m24s_t018_d0_020_7edd93/with/row_field_product_engine_prove_1ab89f8b/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 2,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 3.309981116999552,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_13h10m24s_t018_d0_020_7edd93/with/row_field_product_engine_cover_5a05cf70/job",
+      "log_excerpt": "SBY 13:21:19 [job] engine_0: ##   0:00:00  Checking cover reachability in step 10..\nSBY 13:21:19 [job] engine_0: ##   0:00:00  Checking cover reachability in step 11..\nSBY 13:21:19 [job] engine_0: ##   0:00:00  Checking cover reachability in step 12..\nSBY 13:21:19 [job] engine_0: ##   0:00:00  Checking cover reachability in step 13..\nSBY 13:21:19 [job] engine_0: ##   0:00:00  Checking cover reachability in step 14..\nSBY 13:21:19 [job] engine_0: ##   0:00:00  Checking cover reachability in step 15..\nSBY 13:21:19 [job] engine_0: ##   0:00:00  Checking cover reachability in step 16..\nSBY 13:21:19 [job] engine_0: ##   0:00:01  Checking cover reachability in step 17..\nSBY 13:21:19 [job] engine_0: ##   0:00:01  Checking cover reachability in step 18..\nSBY 13:21:19 [job] engine_0: ##   0:00:01  Reached cover statement in step 18 at row_field_product_engine: row_field_product_engine.sv:212.5-212.89 (_witness_.check_cover_row_field_product_engine_sv_212_225)\nSBY 13:21:20 [job] engine_0: ##   0:00:01  Writing trace to VCD file: engine_0/trace2.vcd\nSBY 13:21:20 [job] engine_0: ##   0:00:01  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY 13:21:20 [job] engine_0: ##   0:00:01  Writing trace to constraints file: engine_0/trace2.smtc\nSBY 13:21:20 [job] engine_0: ##   0:00:01  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY 13:21:20 [job] engine_0: ##   0:00:01  Checking cover reachability in step 18..\nSBY 13:21:20 [job] engine_0: ##   0:00:01  Reached cover statement in step 18 at row_field_product_engine: row_field_product_engine.sv:214.5-214.119 (_witness_.check_cover_row_field_product_engine_sv_214_235)\nSBY 13:21:20 [job] engine_0: ##   0:00:01  Writing trace to VCD file: engine_0/trace3.vcd\nSBY 13:21:20 [job] engine_0: ##   0:00:01  Writing trace to Verilog testbench: engine_0/trace3_tb.v\nSBY 13:21:20 [job] engine_0: ##   0:00:02  Writing trace to constraints file: engine_0/trace3.smtc\nSBY 13:21:20 [job] engine_0: ##   0:00:02  Writing trace to Yosys witness file: engine_0/trace3.yw\nSBY 13:21:21 [job] engine_0: ##   0:00:02  Checking cover reachability in step 18..\nSBY 13:21:21 [job] engine_0: ##   0:00:02  Checking cover reachability in step 19..\nSBY 13:21:21 [job] engine_0: ##   0:00:02  Unreached cover statement at row_field_product_engine: row_field_product_engine.sv:213.5-213.70 (_witness_.check_cover_row_field_product_engine_sv_213_231)\nSBY 13:21:21 [job] engine_0: ##   0:00:02  Status: failed\nSBY 13:21:21 [job] engine_0: finished (returncode=1)\nSBY 13:21:21 [job] engine_0: Status returned by engine: FAIL\nSBY 13:21:21 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:03 (3)\nSBY 13:21:21 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 13:21:21 [job] summary: engine_0 (smtbmc yices) returned FAIL\nSBY 13:21:21 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 13:21:21 [job] summary:   reached cover statement row_field_product_engine._witness_.check_cover_row_field_product_engine_sv_210_223 at row_field_product_engine.sv:210.5-210.15 step 2\nSBY 13:21:21 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 13:21:21 [job] summary:   reached cover statement row_field_product_engine._witness_.check_cover_row_field_product_engine_sv_211_224 at row_field_product_engine.sv:211.5-211.25 step 2\nSBY 13:21:21 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY 13:21:21 [job] summary:   reached cover statement row_field_product_engine._witness_.check_cover_row_field_product_engine_sv_212_225 at row_field_product_engine.sv:212.5-212.89 step 18\nSBY 13:21:21 [job] summary: cover trace: job/engine_0/trace3.vcd\nSBY 13:21:21 [job] summary:   reached cover statement row_field_product_engine._witness_.check_cover_row_field_product_engine_sv_214_235 at row_field_product_engine.sv:214.5-214.119 step 18\nSBY 13:21:21 [job] summary: unreached cover statements:\nSBY 13:21:21 [job] summary:   row_field_product_engine._witness_.check_cover_row_field_product_engine_sv_213_231 at row_field_product_engine.sv:213.5-213.70\nSBY 13:21:21 [job] DONE (FAIL, rc=2)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_13h10m24s_t018_d0_020_7edd93/with/row_field_product_engine_cover_5a05cf70/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_13h10m24s_t018_d0_020_7edd93/with/row_field_product_engine_cover_5a05cf70/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_13h10m24s_t018_d0_020_7edd93/with/row_field_product_engine_cover_5a05cf70/job/engine_0/trace2.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_13h10m24s_t018_d0_020_7edd93/with/row_field_product_engine_cover_5a05cf70/job/engine_0/trace3.vcd"
+      ],
+      "reached_covers": [
+       "pv",
+       "scope_active",
+       "scope_active && busy && processed_bits == 64'd16 && remaining_bits == 64'd48",
+       "scope_active && busy && base_cursor == 64'hfffffffffffffff0 && cursor == 64'd0 && processed_bits == 64'd16"
+      ],
+      "unreached_covers": [
+       "scope_active && out_valid && processed_bits == FIELD_BITS"
+      ],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    accumulated_next = 64'h0000000000000000\n    accumulator = 64'h0000000000000000\n    active_work_bits = 64'h0000000000000000\n    base_cursor = 64'h0000000000000000\n    busy = 0\n    cfg_ready = 1\n    cfg_reciprocal = 0\n    cfg_valid = 0\n    clk = 1\n    cursor = 64'h0000000000000000\n    end_cursor = 64'h0000000000000040\n    i_ce = 1\n    in_left = 64'h0000000000000000\n    in_ready = 1\n    in_right = 64'h0000000000000000\n    in_row = 64'h0000000000000000\n    in_valid = 0\n    lhs_next = 64'h0000000000000000\n    lhs_shift = 64'h0000000000000000\n    out_product = 64'h0000000000000000\n    out_ready = 0\n    out_row = 64'h0000000000000000\n    out_valid = 0\n    peer_acc = 64'h0000000000000000\n    peer_busy = 0\n    peer_count = 3'h0\n    peer_left = 64'h0000000000000000\n    peer_lhs = 64'h0000000000000000\n    peer_lq<0> = 64'h0000000000000000\n    peer_lq<1> = 64'h0000000000000000\n    peer_lq<2> = 64'h0000000000000000\n    peer_lq<3> = 64'h0000000000000000\n    peer_lq<4> = 64'h0000000000000000\n    peer_lq<5> = 64'h0000000000000000\n    peer_out_ready = 0\n    peer_out_valid = 0\n    peer_poly = 64'h000000000000001b\n    peer_product = 64'h0000000000000000\n    peer_push = 0\n    peer_ready = 1\n    peer_remaining = 7'h00\n    peer_rhs = 64'h0000000000000000\n    peer_right = 64'h0000000000000000\n    peer_rq<0> = 64'h0000000000000000\n    peer_rq<1> = 64'h0000000000000000\n    peer_rq<2> = 64'h0000000000000000\n    peer_rq<3> = 64'h0000000000000000\n    peer_rq<4> = 64'h0000000000000000\n    peer_rq<5> = 64'h0000000000000000\n    peer_start = 0\n    peer_step = 0\n    peer_turn = 0\n    peer_valid = 0\n    polynomial = 64'h000000000000001b\n    primary_step = 0\n    processed_bits = 64'h0000000000000000\n    pv = 0\n    remaining_bits = 64'h0000000000000040\n    rhs_shift = 64'h0000000000000000\n    scope_active = 0\n    window_close = 0\n    window_open = 0\n    work_debt = 8'h00\n  At cover reached (step 3):\n    accumulated_next = 64'h0000000000000000\n    accumulator = 64'h0000000000000000\n    active_work_bits = 64'h0000000000000000\n    base_cursor = 64'h0000000000000000\n    busy = 0\n    cfg_ready = 0\n    cfg_reciprocal = 0\n    cfg_valid = 0\n    clk = 1\n    cursor = 64'h0000000000000000\n    end_cursor = 64'h0000000000000040\n    i_ce = 0\n    in_left = 64'h0000000000000000\n    in_ready = 0\n    in_right = 64'h0000000000000000\n    in_row = 64'h0000000000000000\n    in_valid = 0\n    lhs_next = 64'h0000000000000000\n    lhs_shift = 64'h0000000000000000\n    out_product = 64'h0000000000000000\n    out_ready = 0\n    out_row = 64'h0000000000000000\n    out_valid = 0\n    peer_acc = 64'h0000000000000000\n    peer_busy = 0\n    peer_count = 3'h0\n    peer_left = 64'h0000000000000000\n    peer_lhs = 64'h0000000000000000\n    peer_lq<0> = 64'h0000000000000000\n    peer_lq<1> = 64'h0000000000000000\n    peer_lq<2> = 64'h0000000000000000\n    peer_lq<3> = 64'h0000000000000000\n    peer_lq<4> = 64'h0000000000000000\n    peer_lq<5> = 64'h0000000000000000\n    peer_out_ready = 0\n    peer_out_valid = 0\n    peer_poly = 64'h000000000000001b\n    peer_product = 64'h0000000000000000\n    peer_push = 0\n    peer_ready = 0\n    peer_remaining = 7'h00\n    peer_rhs = 64'h0000000000000000\n    peer_right = 64'h0000000000000000\n    peer_rq<0> = 64'h0000000000000000\n    peer_rq<1> = 64'h0000000000000000\n    peer_rq<2> = 64'h0000000000000000\n    peer_rq<3> = 64'h0000000000000000\n    peer_rq<4> = 64'h0000000000000000\n    peer_rq<5> = 64'h0000000000000000\n    peer_start = 0\n    peer_step = 0\n    peer_turn = 0\n    peer_valid = 0\n    polynomial = 64'h000000000000001b\n    primary_step = 0\n    processed_bits = 64'h0000000000000000\n    pv = 1\n    remaining_bits = 64'h0000000000000040\n    rhs_shift = 64'h0000000000000000\n    scope_active = 0\n    window_close = 0\n    window_open = 0\n    work_debt = 8'h00",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_13h10m24s_t018_d0_020_7edd93/with/row_field_product_engine_cover_5a05cf70/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 84,
+      "engine": "smtbmc yices",
+      "duration_s": 9.70918989799975,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_13h10m24s_t018_d0_020_7edd93/with/row_field_product_engine_deep_cover_1c08f832/job",
+      "log_excerpt": "SBY 13:21:24 [job] engine_0: ##   0:00:02  Checking cover reachability in step 49..\nSBY 13:21:24 [job] engine_0: ##   0:00:02  Checking cover reachability in step 50..\nSBY 13:21:24 [job] engine_0: ##   0:00:02  Checking cover reachability in step 51..\nSBY 13:21:24 [job] engine_0: ##   0:00:03  Checking cover reachability in step 52..\nSBY 13:21:25 [job] engine_0: ##   0:00:03  Checking cover reachability in step 53..\nSBY 13:21:25 [job] engine_0: ##   0:00:03  Checking cover reachability in step 54..\nSBY 13:21:25 [job] engine_0: ##   0:00:03  Checking cover reachability in step 55..\nSBY 13:21:25 [job] engine_0: ##   0:00:03  Checking cover reachability in step 56..\nSBY 13:21:25 [job] engine_0: ##   0:00:03  Checking cover reachability in step 57..\nSBY 13:21:25 [job] engine_0: ##   0:00:04  Checking cover reachability in step 58..\nSBY 13:21:26 [job] engine_0: ##   0:00:04  Checking cover reachability in step 59..\nSBY 13:21:26 [job] engine_0: ##   0:00:04  Checking cover reachability in step 60..\nSBY 13:21:26 [job] engine_0: ##   0:00:04  Checking cover reachability in step 61..\nSBY 13:21:27 [job] engine_0: ##   0:00:05  Checking cover reachability in step 62..\nSBY 13:21:27 [job] engine_0: ##   0:00:05  Checking cover reachability in step 63..\nSBY 13:21:27 [job] engine_0: ##   0:00:05  Checking cover reachability in step 64..\nSBY 13:21:27 [job] engine_0: ##   0:00:06  Checking cover reachability in step 65..\nSBY 13:21:28 [job] engine_0: ##   0:00:06  Checking cover reachability in step 66..\nSBY 13:21:28 [job] engine_0: ##   0:00:06  Reached cover statement in step 66 at row_field_product_engine: row_field_product_engine.sv:213.5-213.70 (_witness_.check_cover_row_field_product_engine_sv_213_231)\nSBY 13:21:28 [job] engine_0: ##   0:00:06  Writing trace to VCD file: engine_0/trace4.vcd\nSBY 13:21:29 [job] engine_0: ##   0:00:07  Writing trace to Verilog testbench: engine_0/trace4_tb.v\nSBY 13:21:29 [job] engine_0: ##   0:00:08  Writing trace to constraints file: engine_0/trace4.smtc\nSBY 13:21:30 [job] engine_0: ##   0:00:08  Writing trace to Yosys witness file: engine_0/trace4.yw\nSBY 13:21:30 [job] engine_0: ##   0:00:08  Status: passed\nSBY 13:21:30 [job] engine_0: finished (returncode=0)\nSBY 13:21:30 [job] engine_0: Status returned by engine: pass\nSBY 13:21:30 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:09 (9)\nSBY 13:21:30 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:06 (6)\nSBY 13:21:30 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY 13:21:30 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 13:21:30 [job] summary:   reached cover statement row_field_product_engine._witness_.check_cover_row_field_product_engine_sv_210_223 at row_field_product_engine.sv:210.5-210.15 step 2\nSBY 13:21:30 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 13:21:30 [job] summary:   reached cover statement row_field_product_engine._witness_.check_cover_row_field_product_engine_sv_211_224 at row_field_product_engine.sv:211.5-211.25 step 2\nSBY 13:21:30 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY 13:21:30 [job] summary:   reached cover statement row_field_product_engine._witness_.check_cover_row_field_product_engine_sv_212_225 at row_field_product_engine.sv:212.5-212.89 step 18\nSBY 13:21:30 [job] summary: cover trace: job/engine_0/trace3.vcd\nSBY 13:21:30 [job] summary:   reached cover statement row_field_product_engine._witness_.check_cover_row_field_product_engine_sv_214_235 at row_field_product_engine.sv:214.5-214.119 step 18\nSBY 13:21:30 [job] summary: cover trace: job/engine_0/trace4.vcd\nSBY 13:21:30 [job] summary:   reached cover statement row_field_product_engine._witness_.check_cover_row_field_product_engine_sv_213_231 at row_field_product_engine.sv:213.5-213.70 step 66\nSBY 13:21:30 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_13h10m24s_t018_d0_020_7edd93/with/row_field_product_engine_deep_cover_1c08f832/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_13h10m24s_t018_d0_020_7edd93/with/row_field_product_engine_deep_cover_1c08f832/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_13h10m24s_t018_d0_020_7edd93/with/row_field_product_engine_deep_cover_1c08f832/job/engine_0/trace2.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_13h10m24s_t018_d0_020_7edd93/with/row_field_product_engine_deep_cover_1c08f832/job/engine_0/trace3.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_13h10m24s_t018_d0_020_7edd93/with/row_field_product_engine_deep_cover_1c08f832/job/engine_0/trace4.vcd"
+      ],
+      "reached_covers": [
+       "pv",
+       "scope_active",
+       "scope_active && busy && processed_bits == 64'd16 && remaining_bits == 64'd48",
+       "scope_active && out_valid && processed_bits == FIELD_BITS",
+       "scope_active && busy && base_cursor == 64'hfffffffffffffff0 && cursor == 64'd0 && processed_bits == 64'd16"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "deep_cover: looked to depth 84; reached 1 condition(s) unreached at depth 20"
+      ],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    accumulated_next = 64'h0000000000000000\n    accumulator = 64'h0000000000000000\n    active_work_bits = 64'h0000000000000000\n    base_cursor = 64'h0000000000000000\n    busy = 0\n    cfg_ready = 1\n    cfg_reciprocal = 0\n    cfg_valid = 0\n    clk = 1\n    cursor = 64'h0000000000000000\n    end_cursor = 64'h0000000000000040\n    i_ce = 1\n    in_left = 64'h0000000000000000\n    in_ready = 1\n    in_right = 64'h0000000000000000\n    in_row = 64'h0000000000000000\n    in_valid = 0\n    lhs_next = 64'h0000000000000000\n    lhs_shift = 64'h0000000000000000\n    out_product = 64'h0000000000000000\n    out_ready = 0\n    out_row = 64'h0000000000000000\n    out_valid = 0\n    peer_acc = 64'h0000000000000000\n    peer_busy = 0\n    peer_count = 3'h0\n    peer_left = 64'h0000000000000000\n    peer_lhs = 64'h0000000000000000\n    peer_lq<0> = 64'h0000000000000000\n    peer_lq<1> = 64'h0000000000000000\n    peer_lq<2> = 64'h0000000000000000\n    peer_lq<3> = 64'h0000000000000000\n    peer_lq<4> = 64'h0000000000000000\n    peer_lq<5> = 64'h0000000000000000\n    peer_out_ready = 0\n    peer_out_valid = 0\n    peer_poly = 64'h000000000000001b\n    peer_product = 64'h0000000000000000\n    peer_push = 0\n    peer_ready = 1\n    peer_remaining = 7'h00\n    peer_rhs = 64'h0000000000000000\n    peer_right = 64'h0000000000000000\n    peer_rq<0> = 64'h0000000000000000\n    peer_rq<1> = 64'h0000000000000000\n    peer_rq<2> = 64'h0000000000000000\n    peer_rq<3> = 64'h0000000000000000\n    peer_rq<4> = 64'h0000000000000000\n    peer_rq<5> = 64'h0000000000000000\n    peer_start = 0\n    peer_step = 0\n    peer_turn = 0\n    peer_valid = 0\n    polynomial = 64'h000000000000001b\n    primary_step = 0\n    processed_bits = 64'h0000000000000000\n    pv = 0\n    remaining_bits = 64'h0000000000000040\n    rhs_shift = 64'h0000000000000000\n    scope_active = 0\n    window_close = 0\n    window_open = 0\n    work_debt = 8'h00\n  At cover reached (step 3):\n    accumulated_next = 64'h0000000000000000\n    accumulator = 64'h0000000000000000\n    active_work_bits = 64'h0000000000000000\n    base_cursor = 64'h0000000000000000\n    busy = 0\n    cfg_ready = 0\n    cfg_reciprocal = 0\n    cfg_valid = 0\n    clk = 1\n    cursor = 64'h0000000000000000\n    end_cursor = 64'h0000000000000040\n    i_ce = 0\n    in_left = 64'h0000000000000000\n    in_ready = 0\n    in_right = 64'h0000000000000000\n    in_row = 64'h0000000000000000\n    in_valid = 0\n    lhs_next = 64'h0000000000000000\n    lhs_shift = 64'h0000000000000000\n    out_product = 64'h0000000000000000\n    out_ready = 0\n    out_row = 64'h0000000000000000\n    out_valid = 0\n    peer_acc = 64'h0000000000000000\n    peer_busy = 0\n    peer_count = 3'h0\n    peer_left = 64'h0000000000000000\n    peer_lhs = 64'h0000000000000000\n    peer_lq<0> = 64'h0000000000000000\n    peer_lq<1> = 64'h0000000000000000\n    peer_lq<2> = 64'h0000000000000000\n    peer_lq<3> = 64'h0000000000000000\n    peer_lq<4> = 64'h0000000000000000\n    peer_lq<5> = 64'h0000000000000000\n    peer_out_ready = 0\n    peer_out_valid = 0\n    peer_poly = 64'h000000000000001b\n    peer_product = 64'h0000000000000000\n    peer_push = 0\n    peer_ready = 0\n    peer_remaining = 7'h00\n    peer_rhs = 64'h0000000000000000\n    peer_right = 64'h0000000000000000\n    peer_rq<0> = 64'h0000000000000000\n    peer_rq<1> = 64'h0000000000000000\n    peer_rq<2> = 64'h0000000000000000\n    peer_rq<3> = 64'h0000000000000000\n    peer_rq<4> = 64'h0000000000000000\n    peer_rq<5> = 64'h0000000000000000\n    peer_start = 0\n    peer_step = 0\n    peer_turn = 0\n    peer_valid = 0\n    polynomial = 64'h000000000000001b\n    primary_step = 0\n    processed_bits = 64'h0000000000000000\n    pv = 1\n    remaining_bits = 64'h0000000000000040\n    rhs_shift = 64'h0000000000000000\n    scope_active = 0\n    window_close = 0\n    window_open = 0\n    work_debt = 8'h00",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_13h10m24s_t018_d0_020_7edd93/with/row_field_product_engine_deep_cover_1c08f832/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 4,
+    "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 4,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 2.449524298999677,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_13h10m24s_t018_d0_020_7edd93/without/row_field_product_engine_prove_eef74089/job",
+      "log_excerpt": "SBY 13:21:32 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 14..\nSBY 13:21:32 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 14..\nSBY 13:21:32 [job] engine_0.induction: ##   0:00:00  Trying induction in step 8..\nSBY 13:21:32 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 15..\nSBY 13:21:32 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 15..\nSBY 13:21:32 [job] engine_0.induction: ##   0:00:00  Trying induction in step 7..\nSBY 13:21:32 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY 13:21:32 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 16..\nSBY 13:21:32 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 16..\nSBY 13:21:32 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY 13:21:32 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY 13:21:32 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY 13:21:32 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 17..\nSBY 13:21:32 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY 13:21:32 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 17..\nSBY 13:21:32 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 13:21:32 [job] engine_0.induction: ##   0:00:01  Trying induction in step 0..\nSBY 13:21:32 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 18..\nSBY 13:21:32 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 18..\nSBY 13:21:32 [job] engine_0.induction: ##   0:00:01  Temporal induction failed!\nSBY 13:21:32 [job] engine_0.induction: ##   0:00:01  Assert failed in row_field_product_engine: row_field_product_engine.sv:187.13-187.36 (_witness_.check_assert_row_field_product_engine_sv_187_193)\nSBY 13:21:32 [job] engine_0.induction: ##   0:00:01  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 13:21:33 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 19..\nSBY 13:21:33 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 19..\nSBY 13:21:33 [job] engine_0.induction: ##   0:00:01  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 13:21:33 [job] engine_0.induction: ##   0:00:01  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 13:21:33 [job] engine_0.basecase: ##   0:00:01  Status: passed\nSBY 13:21:33 [job] engine_0.induction: ##   0:00:01  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 13:21:33 [job] engine_0.basecase: finished (returncode=0)\nSBY 13:21:33 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 13:21:33 [job] engine_0.induction: ##   0:00:01  Status: failed\nSBY 13:21:33 [job] engine_0.induction: finished (returncode=1)\nSBY 13:21:33 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 13:21:33 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:02 (2)\nSBY 13:21:33 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:02 (2)\nSBY 13:21:33 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 13:21:33 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 13:21:33 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 13:21:33 [job] summary:   failed assertion row_field_product_engine._witness_.check_assert_row_field_product_engine_sv_187_193 at row_field_product_engine.sv:187.13-187.36\nSBY 13:21:33 [job] DONE (UNKNOWN, rc=4)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_13h10m24s_t018_d0_020_7edd93/without/row_field_product_engine_prove_eef74089/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "vacuity_check: not_applicable (no antecedent)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       187
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    anyinit_procdff_646 = 64'h0000000000000000\n    accumulated_next = 64'h0000000000000000\n    accumulator = 64'h0000000000000000\n    active_work_bits = 64'h0000000000000001\n    base_cursor = 64'h0000000000000000\n    busy = 1\n    cfg_ready = 0\n    cfg_reciprocal = 0\n    cfg_valid = 0\n    clk = 1\n    cursor = 64'hfffffffffffeffff\n    end_cursor = 64'hfffffffffffe0000\n    i_ce = 0\n    in_left = 64'h0000000000000000\n    in_ready = 0\n    in_right = 64'h0000000000000000\n    in_row = 64'h0000000000000000\n    in_valid = 0\n    lhs_next = 64'h0000000000000000\n    lhs_shift = 64'h0000000000000000\n    out_product = 64'h0000000000000000\n    out_ready = 0\n    out_row = 64'h0000000000000000\n    out_valid = 1\n    peer_acc = 64'h0000000000000000\n    peer_busy = 1\n    peer_count = 3'h4\n    peer_left = 64'h0000000000000000\n    peer_lhs = 64'h0000000000000000\n    peer_lq<0> = 64'h0000000000000000\n    peer_lq<1> = 64'h0000000000000000\n    peer_lq<2> = 64'h0000000000000000\n    peer_lq<3> = 64'h0000000000000000\n    peer_lq<4> = 64'h0000000000000000\n    peer_lq<5> = 64'h0000000000000000\n    peer_out_ready = 0\n    peer_out_valid = 0\n    peer_poly = 64'h0000000000000000\n    peer_product = 64'h0000000000000000\n    peer_push = 0\n    peer_ready = 0\n    peer_remaining = 7'h40\n    peer_rhs = 64'h0000000000000000\n    peer_right = 64'h0000000000000000\n    peer_rq<0> = 64'h0000000000000000\n    peer_rq<1> = 64'h0000000000000000\n    peer_rq<2> = 64'h0000000000000000\n    peer_rq<3> = 64'h0000000000000000\n    peer_rq<4> = 64'h0000000000000000\n    peer_rq<5> = 64'h0000000000000000\n    peer_start = 0\n    peer_step = 0\n    peer_turn = 0\n    peer_valid = 0\n    polynomial = 64'h0000000000000000\n    primary_step = 0\n    processed_bits = 64'h000000000000003f\n    pv = 1\n    remaining_bits = 64'h0000000000000000\n    rhs_shift = 64'h0000000000000000\n    scope_active = 1\n    window_close = 0\n    window_open = 0\n    work_debt = 8'h01\n  At failure (step 21):\n    anyinit_procdff_646 = 64'h0000000000000040\n    accumulated_next = 64'h0000000000000000\n    accumulator = 64'h0000000000000000\n    active_work_bits = 64'h00000000000000ff\n    base_cursor = 64'h0000000000000000\n    busy = 1\n    cfg_ready = 0\n    cfg_reciprocal = 0\n    cfg_valid = 0\n    clk = 1\n    cursor = 64'hffffffffffff0000\n    end_cursor = 64'hfffffffffffe0000\n    i_ce = 0\n    in_left = 64'h0000000000000000\n    in_ready = 0\n    in_right = 64'h0000000000000000\n    in_row = 64'h0000000000000000\n    in_valid = 0\n    lhs_next = 64'h0000000000000000\n    lhs_shift = 64'h0000000000000000\n    out_product = 64'h0000000000000000\n    out_ready = 0\n    out_row = 64'h0000000000000000\n    out_valid = 1\n    peer_acc = 64'h0000000000000000\n    peer_busy = 1\n    peer_count = 3'h4\n    peer_left = 64'h0000000000000000\n    peer_lhs = 64'h0000000000000000\n    peer_lq<0> = 64'h0000000000000000\n    peer_lq<1> = 64'h0000000000000000\n    peer_lq<2> = 64'h0000000000000000\n    peer_lq<3> = 64'h0000000000000000\n    peer_lq<4> = 64'h0000000000000000\n    peer_lq<5> = 64'h0000000000000000\n    peer_out_ready = 0\n    peer_out_valid = 0\n    peer_poly = 64'h0000000000000000\n    peer_product = 64'h0000000000000000\n    peer_push = 0\n    peer_ready = 0\n    peer_remaining = 7'h3f\n    peer_rhs = 64'h0000000000000000\n    peer_right = 64'h0000000000000000\n    peer_rq<0> = 64'h0000000000000000\n    peer_rq<1> = 64'h0000000000000000\n    peer_rq<2> = 64'h0000000000000000\n    peer_rq<3> = 64'h0000000000000000\n    peer_rq<4> = 64'h0000000000000000\n    peer_rq<5> = 64'h0000000000000000\n    peer_start = 0\n    peer_step = 0\n    peer_turn = 0\n    peer_valid = 0\n    polynomial = 64'h0000000000000000\n    primary_step = 0\n    processed_bits = 64'h0000000000000040\n    pv = 1\n    remaining_bits = 64'hffffffffffffffff\n    rhs_shift = 64'h0000000000000000\n    scope_active = 1\n    window_close = 0\n    window_open = 0\n    work_debt = 8'hff",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_13h10m24s_t018_d0_020_7edd93/without/row_field_product_engine_prove_eef74089/job/logfile.txt"
+     },
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "abc pdr",
+      "duration_s": 121.46976641500078,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_13h10m24s_t018_d0_020_7edd93/without/row_field_product_engine_pdr2nd_prove_23d7faf0/job",
+      "log_excerpt": "SBY 13:23:21 [job] engine_0: 22 : ... 454 368 412 432 368 443 389 311 314 385 413 396 1135 ~20       120    40     21.92 sec  T/O =  0  PRV =  0\nSBY 13:23:21 [job] engine_0: 22 : ... 454 369 413 433 368 443 395 318 320 392 420 414 1157 ~20       127    40     22.14 sec  T/O =  0  PRV =  0\nSBY 13:23:21 [job] engine_0: 22 : ... 454 369 413 433 368 443 395 318 321 394 434 438 1185 ~20       125    40     22.38 sec  T/O =  0  PRV =  0\nSBY 13:23:21 [job] engine_0: 22 : ... 454 369 413 433 368 443 395 318 321 394 440 464 1220 ~20       115    40     22.57 sec  T/O =  0  PRV =  0\nSBY 13:23:21 [job] engine_0: 22 : ... 454 369 413 433 368 443 395 318 323 402 452 480 1254 ~20       112    40     22.81 sec  T/O =  0  PRV =  0\nSBY 13:23:22 [job] engine_0: 22 : ... 454 369 413 433 368 443 396 319 325 405 458 493 1294 ~20        96    40     23.01 sec  T/O =  0  PRV =  0\nSBY 13:23:22 [job] engine_0: 22 : ... 456 371 414 434 370 446 398 326 331 409 458 495 1299 ~20        64    40     23.15 sec  T/O =  0  PRV =  0\nSBY 13:23:22 [job] engine_0: 22 : ... 456 371 414 434 370 446 398 327 334 416 468 509 1309 ~20        53    40     23.26 sec  T/O =  0  PRV =  0\nSBY 13:23:22 [job] engine_0: 22 : ... 456 371 415 435 372 447 401 330 339 420 476 517 1353 ~20        46    40     23.58 sec  T/O =  0  PRV =  0\nSBY 13:23:22 [job] engine_0: 22 : ... 456 371 415 435 372 447 401 330 340 426 492 538 1373 ~20        17    40     23.73 sec  T/O =  0  PRV =  0\nSBY 13:23:23 [job] engine_0: 22 : ... 456 371 416 439 384 462 413 337 343 427 493 538 1373 ~20        32    40     24.03 sec  T/O =  0  PRV =  0\nSBY 13:23:23 [job] engine_0: 22 : ... 456 371 416 439 384 463 418 345 356 441 503 543 1373 ~20        32    40     24.21 sec  T/O =  0  PRV =  0\nSBY 13:23:23 [job] engine_0: 22 : ... 456 371 416 439 384 463 419 345 358 448 517 559 1394 ~20        28    40     24.43 sec  T/O =  0  PRV =  0\nSBY 13:23:23 [job] engine_0: 22 : ... 461 374 420 442 386 469 429 354 368 451 519 560 1396 ~20        32    40     24.72 sec  T/O =  0  PRV =  0\nSBY 13:23:24 [job] engine_0: 22 : ... 461 374 420 442 386 470 431 360 376 464 528 572 1408 ~20        37    40     24.96 sec  T/O =  0  PRV =  0\nSBY 13:23:24 [job] engine_0: 22 : ... 461 376 423 446 391 476 435 366 385 476 546 587 1411 ~20        42    40     25.28 sec  T/O =  0  PRV =  0\nSBY 13:23:24 [job] engine_0: 22 : ... 462 378 423 446 394 479 436 366 386 478 548 598 1453 ~20        41    40     25.49 sec  T/O =  0  PRV =  0\nSBY 13:23:24 [job] engine_0: 22 : ... 465 382 430 454 406 490 453 382 390 478 548 598 1453 ~20        34    40     25.89 sec  T/O =  0  PRV =  0\nSBY 13:23:25 [job] engine_0: 22 : ... 465 382 430 454 406 490 453 384 407 501 574 612 1454 ~20        37    40     26.12 sec  T/O =  0  PRV =  0\nSBY 13:23:25 [job] engine_0: 22 : ... 465 382 430 454 406 490 453 391 414 511 581 629 1464 ~20        36    40     26.31 sec  T/O =  0  PRV =  0\nSBY 13:23:25 [job] engine_0: 22 : ... 465 382 430 454 406 490 453 391 414 511 581 630 1488 ~20        27    40     26.39 sec  T/O =  0  PRV =  0\nSBY 13:23:27 [job] engine_0: 23 : ... 363 406 414 371 438 381 307 319 383 424 485 426 1162 ~20         4    40     28.09 sec  T/O =  0  PRV =  0\nSBY 13:23:28 [job] engine_0: 24 : ... 412 418 374 446 384 301 314 378 418 460 386 150 1052 ~20        33    40     29.81 sec  T/O =  0  PRV =  0\nSBY 13:23:29 [job] engine_0: 24 : ... 412 418 374 446 386 305 318 383 425 469 405 169 1055 ~20        27    40     29.93 sec  T/O =  0  PRV =  0\nSBY 13:23:29 [job] engine_0: 24 : ... 412 418 374 446 386 305 318 386 430 477 426 196 1059 ~20        53    40     30.19 sec  T/O =  0  PRV =  0\nSBY 13:23:29 [job] engine_0: 24 : ... 412 418 374 446 386 305 318 386 430 477 430 228 1073 ~20        67    40     30.35 sec  T/O =  0  PRV =  0\nSBY 13:23:29 [job] engine_0: Timing out on output 0 in frame 24 (retrying in next anytime pass).\nSBY 13:23:29 [job] engine_0: 24 : ... 412 418 374 446 386 305 318 386 430 477 430 228 1073 ~20         0    40     30.35 sec  T/O =  1  PRV =  0\nSBY 13:23:31 [job] engine_0: 25 : ... 407 415 371 439 381 301 314 379 399 456 400 237 64 1033 ~21      0    40     32.04 sec  T/O =  1  PRV =  0\nSBY 13:23:32 [job] engine_0: 26 : ... 415 371 439 381 301 314 379 399 456 396 234 64 12 1021 ~21       0    40     32.95 sec  T/O =  1  PRV =  0\nSBY 13:23:32 [job] engine_0: 27 : ... 371 439 381 301 314 379 399 456 395 234 64 12 11 1010 ~21        0    40     33.78 sec  T/O =  1  PRV =  0\nSBY 13:23:33 [job] engine_0: 28 : ... 371 439 381 301 314 379 399 456 395 234 64 12 11 8 1002 ~21      0    40     34.87 sec  T/O =  1  PRV =  0\nSBY 13:23:34 [job] engine_0: 29 : ... 439 381 301 314 379 399 456 395 234 64 12 11 8 7 995 ~21         0    40     35.69 sec  T/O =  1  PRV =  0\nSBY 13:23:34 [job] Reached TIMEOUT (120 seconds). Terminating all subprocesses.\nSBY 13:23:34 [job] engine_0: terminating process\nSBY 13:23:34 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:02:01 (121)\nSBY 13:23:34 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 13:23:34 [job] summary: engine_0 (abc pdr) did not return a status\nSBY 13:23:34 [job] summary: engine_0 did not produce any traces\nSBY 13:23:34 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "pdr_second_opinion: inconclusive (rc=8) - NOT_INDUCTIVE retained; safe error direction is yield, not contamination"
+      ],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_13h10m24s_t018_d0_020_7edd93/without/row_field_product_engine_pdr2nd_prove_23d7faf0/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "new_shapes": [
+   "id <= ( id * id )",
+   "id == ( ( id ? id : N ) + id )"
+  ],
+  "grew_by": 1.486,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2027-01-01_run5_d1_005",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 5742,
+   "output": 205
+  },
+  "stop": "ok",
+  "parent_key": "2027-01-01_run5_d0_020",
+  "parent_label": "good",
+  "reason": "The added operand queue and fairly shared multiplier provide a useful independent stream, with helper facts relating total unfinished work to both operations\u2019 progress.",
+  "concern": "Simultaneous queue removal and insertion preserve order, pending results block replacement without blocking the other stream, and alternating compute turns prevent starvation.",
+  "stored_data_facts": false,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "GF(2^m) multiplier: Multiplies two binary-field elements with polynomial reduction, keeping an accumulator register and the irreducible-polynomial configuration."
+ ],
+ "parents": [
+  {
+   "id": "2027-01-01_run5_d0_020",
+   "invariants": [
+    "processed_bits == (cursor - base_cursor)",
+    "remaining_bits == (end_cursor - cursor)",
+    "end_cursor == (base_cursor + FIELD_BITS)",
+    "remaining_bits <= FIELD_BITS"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2027-01-01_run5_d0_020",
+  "verilog": "module row_field_product_engine #(\n    parameter integer FIELD_WIDTH = 64,\n    parameter [FIELD_WIDTH-1:0] POLY_FORWARD = 64'h000000000000001b,\n    parameter [FIELD_WIDTH-1:0] POLY_RECIPROCAL = 64'hb000000000000001\n) (\n    input  wire                   clk,\n    input  wire                   i_ce,\n    input  wire                   window_open,\n    input  wire                   window_close,\n\n    input  wire                   cfg_valid,\n    output wire                   cfg_ready,\n    input  wire                   cfg_reciprocal,\n\n    input  wire                   in_valid,\n    output wire                   in_ready,\n    input  wire [FIELD_WIDTH-1:0] in_left,\n    input  wire [FIELD_WIDTH-1:0] in_right,\n    input  wire [63:0]            in_row,\n\n    output reg                    busy,\n    output reg                    out_valid,\n    input  wire                   out_ready,\n    output reg  [FIELD_WIDTH-1:0] out_product,\n    output reg  [63:0]            out_row,\n    output reg  [63:0]            processed_bits,\n    output reg  [63:0]            remaining_bits\n);\n\n    localparam [63:0] FIELD_BITS = FIELD_WIDTH;\n\n    reg [FIELD_WIDTH-1:0] lhs_shift;\n    reg [FIELD_WIDTH-1:0] rhs_shift;\n    reg [FIELD_WIDTH-1:0] accumulator;\n    reg [FIELD_WIDTH-1:0] polynomial;\n\n    reg [63:0] base_cursor;\n    reg [63:0] cursor;\n    reg [63:0] end_cursor;\n    reg        scope_active;\n    reg        pv;\n\n    // Default configurations represent the irreducible degree-64\n    // polynomial x^64+x^4+x^3+x+1 and its reciprocal. The leading\n    // coefficient is implicit. Other field widths require suitable\n    // polynomial parameter overrides.\n    wire [FIELD_WIDTH-1:0] accumulated_next;\n    wire [FIELD_WIDTH-1:0] lhs_next;\n\n    assign accumulated_next = accumulator ^\n        (rhs_shift[0] ? lhs_shift : {FIELD_WIDTH{1'b0}});\n    assign lhs_next = (lhs_shift << 64'd1) ^\n        (lhs_shift[FIELD_WIDTH-1] ? polynomial : {FIELD_WIDTH{1'b0}});\n\n    // All channel transfers occur on enabled clock edges. Configuration\n    // has priority over accepting a new row. A pending result is retained\n    // until its receiver accepts it.\n    assign cfg_ready = i_ce && !busy;\n    assign in_ready = i_ce && !busy && !cfg_valid &&\n                      (!out_valid || out_ready);\n\n    initial begin\n        lhs_shift     = {FIELD_WIDTH{1'b0}};\n        rhs_shift     = {FIELD_WIDTH{1'b0}};\n        accumulator   = {FIELD_WIDTH{1'b0}};\n        polynomial    = POLY_FORWARD;\n        base_cursor   = 64'd0;\n        cursor        = 64'd0;\n        end_cursor    = FIELD_BITS;\n        processed_bits = 64'd0;\n        remaining_bits = FIELD_BITS;\n        busy          = 1'b0;\n        out_valid     = 1'b0;\n        out_product   = {FIELD_WIDTH{1'b0}};\n        out_row       = 64'd0;\n        scope_active  = 1'b0;\n        pv            = 1'b0;\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            pv <= 1'b1;\n\n            // These events delimit repeatable monitoring windows.\n            if (window_close)\n                scope_active <= 1'b0;\n            else if (window_open)\n                scope_active <= 1'b1;\n\n            if (out_valid && out_ready)\n                out_valid <= 1'b0;\n\n            if (cfg_valid && cfg_ready)\n                polynomial <= cfg_reciprocal ?\n                              POLY_RECIPROCAL : POLY_FORWARD;\n\n            if (in_valid && in_ready) begin\n                lhs_shift      <= in_left;\n                rhs_shift      <= in_right;\n                accumulator    <= {FIELD_WIDTH{1'b0}};\n                base_cursor    <= in_row;\n                cursor         <= in_row;\n                end_cursor     <= in_row + FIELD_BITS;\n                processed_bits <= 64'd0;\n                remaining_bits <= FIELD_BITS;\n                busy           <= 1'b1;\n            end else if (busy && (cursor != end_cursor)) begin\n                // One polynomial-reduced binary-field multiply step.\n                // Processing is autonomous: neither another request nor\n                // receiver readiness is needed to advance this operation.\n                lhs_shift      <= lhs_next;\n                rhs_shift      <= rhs_shift >> 64'd1;\n                accumulator    <= accumulated_next;\n                cursor         <= cursor + 64'd1;\n                processed_bits <= processed_bits + 64'd1;\n                remaining_bits <= remaining_bits - 64'd1;\n\n                if ((cursor + 64'd1) == end_cursor) begin\n                    busy        <= 1'b0;\n                    out_valid   <= 1'b1;\n                    out_product <= accumulated_next;\n                    out_row     <= base_cursor;\n                end\n            end\n        end\n    end\n\n    // Inside each latched window, the previous cycle must report no\n    // more than one field word's worth of multiplication steps.\n    always @(posedge clk) begin\n        if (pv && scope_active)\n            assert ($past(processed_bits) <= FIELD_BITS);\n    end\n\nendmodule\n"
+ },
+ "closest_logic": [
+  {
+   "id": "2027-01-01_run5_d0_020",
+   "verilog": "module row_field_product_engine #(\n    parameter integer FIELD_WIDTH = 64,\n    parameter [FIELD_WIDTH-1:0] POLY_FORWARD = 64'h000000000000001b,\n    parameter [FIELD_WIDTH-1:0] POLY_RECIPROCAL = 64'hb000000000000001\n) (\n    input  wire                   clk,\n    input  wire                   i_ce,\n    input  wire                   window_open,\n    input  wire                   window_close,\n\n    input  wire                   cfg_valid,\n    output wire                   cfg_ready,\n    input  wire                   cfg_reciprocal,\n\n    input  wire                   in_valid,\n    output wire                   in_ready,\n    input  wire [FIELD_WIDTH-1:0] in_left,\n    input  wire [FIELD_WIDTH-1:0] in_right,\n    input  wire [63:0]            in_row,\n\n    output reg                    busy,\n    output reg                    out_valid,\n    input  wire                   out_ready,\n    output reg  [FIELD_WIDTH-1:0] out_product,\n    output reg  [63:0]            out_row,\n    output reg  [63:0]            processed_bits,\n    output reg  [63:0]            remaining_bits\n);\n\n    localparam [63:0] FIELD_BITS = FIELD_WIDTH;\n\n    reg [FIELD_WIDTH-1:0] lhs_shift;\n    reg [FIELD_WIDTH-1:0] rhs_shift;\n    reg [FIELD_WIDTH-1:0] accumulator;\n    reg [FIELD_WIDTH-1:0] polynomial;\n\n    reg [63:0] base_cursor;\n    reg [63:0] cursor;\n    reg [63:0] end_cursor;\n    reg        scope_active;\n    reg        pv;\n\n    // Default configurations represent the irreducible degree-64\n    // polynomial x^64+x^4+x^3+x+1 and its reciprocal. The leading\n    // coefficient is implicit. Other field widths require suitable\n    // polynomial parameter overrides.\n    wire [FIELD_WIDTH-1:0] accumulated_next;\n    wire [FIELD_WIDTH-1:0] lhs_next;\n\n    assign accumulated_next = accumulator ^\n        (rhs_shift[0] ? lhs_shift : {FIELD_WIDTH{1'b0}});\n    assign lhs_next = (lhs_shift << 64'd1) ^\n        (lhs_shift[FIELD_WIDTH-1] ? polynomial : {FIELD_WIDTH{1'b0}});\n\n    // All channel transfers occur on enabled clock edges. Configuration\n    // has priority over accepting a new row. A pending result is retained\n    // until its receiver accepts it.\n    assign cfg_ready = i_ce && !busy;\n    assign in_ready = i_ce && !busy && !cfg_valid &&\n                      (!out_valid || out_ready);\n\n    initial begin\n        lhs_shift     = {FIELD_WIDTH{1'b0}};\n        rhs_shift     = {FIELD_WIDTH{1'b0}};\n        accumulator   = {FIELD_WIDTH{1'b0}};\n        polynomial    = POLY_FORWARD;\n        base_cursor   = 64'd0;\n        cursor        = 64'd0;\n        end_cursor    = FIELD_BITS;\n        processed_bits = 64'd0;\n        remaining_bits = FIELD_BITS;\n        busy          = 1'b0;\n        out_valid     = 1'b0;\n        out_product   = {FIELD_WIDTH{1'b0}};\n        out_row       = 64'd0;\n        scope_active  = 1'b0;\n        pv            = 1'b0;\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            pv <= 1'b1;\n\n            // These events delimit repeatable monitoring windows.\n            if (window_close)\n                scope_active <= 1'b0;\n            else if (window_open)\n                scope_active <= 1'b1;\n\n            if (out_valid && out_ready)\n                out_valid <= 1'b0;\n\n            if (cfg_valid && cfg_ready)\n                polynomial <= cfg_reciprocal ?\n                              POLY_RECIPROCAL : POLY_FORWARD;\n\n            if (in_valid && in_ready) begin\n                lhs_shift      <= in_left;\n                rhs_shift      <= in_right;\n                accumulator    <= {FIELD_WIDTH{1'b0}};\n                base_cursor    <= in_row;\n                cursor         <= in_row;\n                end_cursor     <= in_row + FIELD_BITS;\n                processed_bits <= 64'd0;\n                remaining_bits <= FIELD_BITS;\n                busy           <= 1'b1;\n            end else if (busy && (cursor != end_cursor)) begin\n                // One polynomial-reduced binary-field multiply step.\n                // Processing is autonomous: neither another request nor\n                // receiver readiness is needed to advance this operation.\n                lhs_shift      <= lhs_next;\n                rhs_shift      <= rhs_shift >> 64'd1;\n                accumulator    <= accumulated_next;\n                cursor         <= cursor + 64'd1;\n                processed_bits <= processed_bits + 64'd1;\n                remaining_bits <= remaining_bits - 64'd1;\n\n                if ((cursor + 64'd1) == end_cursor) begin\n                    busy        <= 1'b0;\n                    out_valid   <= 1'b1;\n                    out_product <= accumulated_next;\n                    out_row     <= base_cursor;\n                end\n            end\n        end\n    end\n\n    // Inside each latched window, the previous cycle must report no\n    // more than one field word's worth of multiplication steps.\n    always @(posedge clk) begin\n        if (pv && scope_active)\n            assert ($past(processed_bits) <= FIELD_BITS);\n    end\n\nendmodule\n",
+   "top_module": "row_field_product_engine"
+  }
+ ]
+}

@@ -1,0 +1,362 @@
+{
+ "row": {
+  "id": "2027-01-01_run5_d0_016",
+  "generation": 0,
+  "parent": null,
+  "source_run_id": "2027-01-01_10h41m08s",
+  "source_attempt": 20,
+  "prompt_version": "nocap+size-params+plain-facts+no-async-reset-reads+explanation-after-design+senders-told-to-wait+items-delivered-unaided",
+  "readme_id": "FPGAwars/icestudio",
+  "construct": "Phase interpolator controller: Accumulates early/late votes into a phase code that steers a receive phase interpolator, keeping a vote integrator, a phase-code register and a frequency-tracking accumulator.",
+  "style": "give the module TWO assertions that both need the same relation R: neither is inductive alone, and R closes both",
+  "pattern": "Precedence: if something is observed now, something else must have happened earlier - keep a shadow register recording the earlier event or value, and assert the relation between the shadow and the present state",
+  "scope": "after Q until R: keep a window register set by Q and cleared by R, where R may never arrive, so the property must hold from Q onwards whether or not the window ever closes. List the window register in antecedents.",
+  "top_module": "receive_phase_vote_controller",
+  "clock": "clk",
+  "antecedents": [
+   "training_window && result_pending"
+  ],
+  "sanity_covers": [
+   "training_window && result_pending && vote_early && (o_phase == 64'd1)",
+   "training_window && result_pending && !vote_early && (o_phase == 64'hffffffffffffffff)"
+  ],
+  "verilog": "module receive_phase_vote_controller #(\n    parameter integer WORD_BITS = 64\n) (\n    input  wire                 clk,\n    input  wire                 i_ce,\n    input  wire                 i_vote_valid,\n    input  wire                 i_vote_early,\n    input  wire                 i_begin_training,\n    input  wire                 i_lock,\n    output wire                 o_vote_ready,\n    input  wire                 i_out_ready,\n    output wire                 o_valid,\n    output reg  [WORD_BITS-1:0] o_phase,\n    output reg  [WORD_BITS-1:0] o_quadrature\n);\n    // WORD_BITS >= 2. Arithmetic wraps modulo the phase-code range.\n    localparam [WORD_BITS-1:0] ZERO = 64'd0;\n    localparam [WORD_BITS-1:0] ONE = 64'd1;\n    localparam [WORD_BITS-1:0] NEG_ONE = {WORD_BITS{1'b1}};\n    localparam [WORD_BITS-1:0] QUARTER_CODE =\n        {2'b01, {(WORD_BITS-2){1'b0}}};\n\n    typedef enum logic [1:0] {\n        IDLE      = 2'b00,\n        INTEGRATE = 2'b01,\n        TRACK     = 2'b10,\n        COMMIT    = 2'b11\n    } state_t;\n    state_t state;\n\n    reg [WORD_BITS-1:0] vote_integrator;\n    reg [WORD_BITS-1:0] frequency_accumulator;\n    reg vote_early;\n    reg result_pending;\n    reg training_window;\n\n    // Preserve the loop state that preceded the accepted vote.\n    reg [WORD_BITS-1:0] integrator_shadow;\n    reg [WORD_BITS-1:0] frequency_shadow;\n    reg [WORD_BITS-1:0] phase_shadow;\n\n    wire [WORD_BITS-1:0] vote_step;\n    wire [WORD_BITS-1:0] expected_phase;\n    assign vote_step = vote_early ? ONE : NEG_ONE;\n    assign expected_phase = phase_shadow +\n                            (frequency_shadow +\n                             (integrator_shadow + vote_step));\n\n    // Qualifying valid and ready with i_ce prevents transfers while paused.\n    // Output validity never depends on the receiver's readiness.\n    assign o_valid = i_ce && result_pending;\n    assign o_vote_ready = i_ce && (state == IDLE) &&\n                          (!result_pending || i_out_ready);\n\n    initial begin\n        state = IDLE;\n        vote_integrator = ZERO;\n        frequency_accumulator = ZERO;\n        vote_early = 1'b1;\n        result_pending = 1'b0;\n        training_window = 1'b0;\n        integrator_shadow = ZERO;\n        frequency_shadow = ZERO;\n        phase_shadow = ZERO;\n        o_phase = ZERO;\n        o_quadrature = QUARTER_CODE;\n    end\n\n    // A cascaded integral loop: integrate the vote, track frequency,\n    // then advance the primary and quadrature receive-phase codes.\n    // Every accepted vote completes after three further enabled edges,\n    // independently of subsequent votes and of receiver readiness.\n    always @(posedge clk) begin\n        if (i_ce) begin\n            if (result_pending && i_out_ready)\n                result_pending <= 1'b0;\n\n            // Scope: after an accepted training-start vote until lock.\n            // Lock has priority if both events occur together.\n            if (i_lock)\n                training_window <= 1'b0;\n\n            case (state)\n                IDLE: begin\n                    if (i_vote_valid && o_vote_ready) begin\n                        vote_early <= i_vote_early;\n                        integrator_shadow <= vote_integrator;\n                        frequency_shadow <= frequency_accumulator;\n                        phase_shadow <= o_phase;\n                        result_pending <= 1'b0;\n                        state <= INTEGRATE;\n                        if (i_begin_training && !i_lock)\n                            training_window <= 1'b1;\n                    end\n                end\n\n                INTEGRATE: begin\n                    vote_integrator <= vote_integrator + vote_step;\n                    state <= TRACK;\n                end\n\n                TRACK: begin\n                    frequency_accumulator <=\n                        frequency_accumulator + vote_integrator;\n                    state <= COMMIT;\n                end\n\n                COMMIT: begin\n                    o_phase <= o_phase + frequency_accumulator;\n                    o_quadrature <=\n                        (o_phase + frequency_accumulator) + QUARTER_CODE;\n                    result_pending <= 1'b1;\n                    state <= IDLE;\n                end\n            endcase\n        end\n    end\n\n    // Each observed command must correspond to the loop state and vote\n    // recorded earlier, when that command's request was accepted.\n    always @(posedge clk) begin\n        if (training_window && result_pending) begin\n            assert (o_phase == expected_phase);\n            assert (o_quadrature == (expected_phase + QUARTER_CODE));\n        end\n    end\nendmodule\n",
+  "property": [
+   "o_phase == expected_phase",
+   "o_quadrature == (expected_phase + QUARTER_CODE)"
+  ],
+  "invariants": [
+   "(state == IDLE) || (vote_integrator == (integrator_shadow + ((state == INTEGRATE) ? ZERO : vote_step)))",
+   "(state == IDLE) || (frequency_accumulator == (frequency_shadow + ((state == COMMIT) ? vote_integrator : ZERO)))",
+   "(state == IDLE) || (o_phase == phase_shadow)"
+  ],
+  "metrics": {
+   "state_bits": 391,
+   "coi_ratio": 0.181,
+   "pdr_wall_s": null,
+   "engine_alone": "not_tried",
+   "clause_count": 3,
+   "invariant_templates": [
+    "( id == id ) || ( id == ( id + ( ( id == id ) ? id : id ) ) )",
+    "( id == id ) || ( id == ( id + ( ( id == id ) ? id : id ) ) )",
+    "( id == id ) || ( id == id )"
+   ]
+  },
+  "constructs_file": "kinds_after_0.txt",
+  "scale": "Make the design's counters and data words 64-bit (wider only where a count needs more); if it stores several items, give that storage 2 entries.",
+  "seed_weights": "even",
+  "model": "openai:gpt-6.1-sol",
+  "trait": "named states: name the states of the design's controller with typedef enum, declared inside the module with an explicit width, such as typedef enum logic [1:0] {IDLE, BUSY, DONE} state_t; give the state register an initial value, write the state names, not numbers, in the logic, the property and the invariants, and if the width allows codes no state uses, include an invariant ruling them out, as for any unreachable value.",
+  "parent2": null
+ },
+ "record": {
+  "run_id": "2027-01-01_10h41m08s",
+  "cmd": "pilot",
+  "attempt": 20,
+  "graded": true,
+  "timestamp": "2027-01-01T10:41:08.962406+00:00",
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "served_model": null,
+  "temperature": "n/a: removed from the API on this model; effort + seed rotation are the diversity knobs",
+  "prompt_version": "nocap+size-params+plain-facts+no-async-reset-reads+explanation-after-design+senders-told-to-wait+items-delivered-unaided",
+  "readme_id": "FPGAwars/icestudio",
+  "construct": "Phase interpolator controller: Accumulates early/late votes into a phase code that steers a receive phase interpolator, keeping a vote integrator, a phase-code register and a frequency-tracking accumulator.",
+  "style": "give the module TWO assertions that both need the same relation R: neither is inductive alone, and R closes both",
+  "pattern": "Precedence: if something is observed now, something else must have happened earlier - keep a shadow register recording the earlier event or value, and assert the relation between the shadow and the present state",
+  "scope": "after Q until R: keep a window register set by Q and cleared by R, where R may never arrive, so the property must hold from Q onwards whether or not the window ever closes. List the window register in antecedents.",
+  "trait": "named states: name the states of the design's controller with typedef enum, declared inside the module with an explicit width, such as typedef enum logic [1:0] {IDLE, BUSY, DONE} state_t; give the state register an initial value, write the state names, not numbers, in the logic, the property and the invariants, and if the width allows codes no state uses, include an invariant ruling them out, as for any unreachable value.",
+  "exemplar_id": "hard_2026-12-31_run6_d0_005",
+  "seed": 2594924175,
+  "patterns_file": "patterns.txt",
+  "exemplars_file": "examples.json",
+  "traits_file": "design_traits.txt",
+  "scales_file": "scales_real_hardware.txt",
+  "question_sha": "21ef7af860b1",
+  "asking": "098a757e9644",
+  "constructs_file": "kinds_after_0.txt",
+  "scale": "Make the design's counters and data words 64-bit (wider only where a count needs more); if it stores several items, give that storage 2 entries.",
+  "seed_weights": "even",
+  "repairs_allowed": 2,
+  "mode": "initiate",
+  "usage": {
+   "input": 5686,
+   "output": 8994
+  },
+  "proof_dir": "initiator_proofs/2027-01-01_10h41m08s_a020",
+  "history": [
+   {
+    "verdict": "NECESSARY",
+    "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+    "result": {
+     "verdict": "NecessityVerdict.NECESSARY",
+     "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+     "with_invariants": {
+      "tier": 6,
+      "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+      "runs": [
+       {
+        "mode": "prove",
+        "rc": 0,
+        "depth": 20,
+        "engine": "smtbmc yices",
+        "duration_s": 191.12594878900018,
+        "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/initiator_proofs/2027-01-01_10h41m08s_a020/r0/with/receive_phase_vote_controller_prove_4d82c755/job",
+        "log_excerpt": "SBY 11:28:01 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY 11:28:01 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY 11:28:02 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY 11:28:02 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY 11:28:02 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY 11:28:02 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 9..\nSBY 11:28:03 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 10..\nSBY 11:28:03 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 10..\nSBY 11:28:06 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 11..\nSBY 11:28:06 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 11..\nSBY 11:28:18 [job] engine_0.induction: ##   0:00:17  Temporal induction successful.\nSBY 11:28:18 [job] engine_0.induction: ##   0:00:17  Status: passed\nSBY 11:28:19 [job] engine_0.induction: finished (returncode=0)\nSBY 11:28:19 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY 11:28:20 [job] engine_0.basecase: ##   0:00:18  Checking assumptions in step 12..\nSBY 11:28:20 [job] engine_0.basecase: ##   0:00:18  Checking assertions in step 12..\nSBY 11:28:31 [job] engine_0.basecase: ##   0:00:29  Checking assumptions in step 13..\nSBY 11:28:31 [job] engine_0.basecase: ##   0:00:29  Checking assertions in step 13..\nSBY 11:28:57 [job] engine_0.basecase: ##   0:00:56  Checking assumptions in step 14..\nSBY 11:28:57 [job] engine_0.basecase: ##   0:00:56  Checking assertions in step 14..\nSBY 11:29:13 [job] engine_0.basecase: ##   0:01:11  Checking assumptions in step 15..\nSBY 11:29:13 [job] engine_0.basecase: ##   0:01:11  Checking assertions in step 15..\nSBY 11:29:42 [job] engine_0.basecase: ##   0:01:40  Checking assumptions in step 16..\nSBY 11:29:42 [job] engine_0.basecase: ##   0:01:40  Checking assertions in step 16..\nSBY 11:29:55 [job] engine_0.basecase: ##   0:01:53  Checking assumptions in step 17..\nSBY 11:29:55 [job] engine_0.basecase: ##   0:01:53  Checking assertions in step 17..\nSBY 11:30:22 [job] engine_0.basecase: ##   0:02:21  Checking assumptions in step 18..\nSBY 11:30:22 [job] engine_0.basecase: ##   0:02:21  Checking assertions in step 18..\nSBY 11:30:48 [job] engine_0.basecase: ##   0:02:46  Checking assumptions in step 19..\nSBY 11:30:48 [job] engine_0.basecase: ##   0:02:46  Checking assertions in step 19..\nSBY 11:31:12 [job] engine_0.basecase: ##   0:03:10  Status: passed\nSBY 11:31:12 [job] engine_0.basecase: finished (returncode=0)\nSBY 11:31:12 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 11:31:12 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:03:11 (191)\nSBY 11:31:12 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:03:20 (200)\nSBY 11:31:12 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 11:31:12 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 11:31:12 [job] summary: engine_0 did not produce any traces\nSBY 11:31:12 [job] summary: successful proof by k-induction.\nSBY 11:31:12 [job] DONE (PASS, rc=0)",
+        "trace_paths": [],
+        "reached_covers": [],
+        "unreached_covers": [],
+        "timeout_source": null,
+        "notes": [],
+        "failed_assert_lines": [],
+        "trace_text": null,
+        "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/initiator_proofs/2027-01-01_10h41m08s_a020/r0/with/receive_phase_vote_controller_prove_4d82c755/job/logfile.txt"
+       },
+       {
+        "mode": "cover",
+        "rc": 0,
+        "depth": 20,
+        "engine": "smtbmc yices",
+        "duration_s": 0.3586709620003603,
+        "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/initiator_proofs/2027-01-01_10h41m08s_a020/r0/with/receive_phase_vote_controller_cover_ae614468/job",
+        "log_excerpt": "SBY 11:31:12 [job] Copy '/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/initiator_proofs/2027-01-01_10h41m08s_a020/r0/with/receive_phase_vote_controller_cover_ae614468/receive_phase_vote_controller.sv' to '/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/initiator_proofs/2027-01-01_10h41m08s_a020/r0/with/receive_phase_vote_controller_cover_ae614468/job/src/receive_phase_vote_controller.sv'.\nSBY 11:31:12 [job] engine_0: smtbmc yices\nSBY 11:31:12 [job] base: starting process \"cd job/src; yosys -ql ../model/design.log ../model/design.ys\"\nSBY 11:31:12 [job] base: finished (returncode=0)\nSBY 11:31:12 [job] prep: starting process \"cd job/model; yosys -ql design_prep.log design_prep.ys\"\nSBY 11:31:12 [job] prep: finished (returncode=0)\nSBY 11:31:12 [job] smt2: starting process \"cd job/model; yosys -ql design_smt2.log design_smt2.ys\"\nSBY 11:31:12 [job] smt2: finished (returncode=0)\nSBY 11:31:12 [job] engine_0: starting process \"cd job; yosys-smtbmc -s yices --presat --unroll -c --noprogress -t 20  --append 0 --dump-vcd engine_0/trace%.vcd --dump-yw engine_0/trace%.yw --dump-vlogtb engine_0/trace%_tb.v --dump-smtc engine_0/trace%.smtc model/design_smt2.smt2\"\nSBY 11:31:12 [job] engine_0: ##   0:00:00  Solver: yices\nSBY 11:31:12 [job] engine_0: ##   0:00:00  Checking cover reachability in step 0..\nSBY 11:31:12 [job] engine_0: ##   0:00:00  Checking cover reachability in step 1..\nSBY 11:31:12 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 11:31:12 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY 11:31:12 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY 11:31:12 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY 11:31:12 [job] engine_0: ##   0:00:00  Reached cover statement in step 5 at receive_phase_vote_controller: receive_phase_vote_controller.sv:135.5-135.46 (_witness_.check_cover_receive_phase_vote_controller_sv_135_48)\nSBY 11:31:12 [job] engine_0: ##   0:00:00  Reached cover statement in step 5 at receive_phase_vote_controller: receive_phase_vote_controller.sv:136.5-136.82 (_witness_.check_cover_receive_phase_vote_controller_sv_136_50)\nSBY 11:31:12 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace0.vcd\nSBY 11:31:12 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace0_tb.v\nSBY 11:31:12 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace0.smtc\nSBY 11:31:12 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace0.yw\nSBY 11:31:12 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY 11:31:12 [job] engine_0: ##   0:00:00  Reached cover statement in step 5 at receive_phase_vote_controller: receive_phase_vote_controller.sv:137.5-137.98 (_witness_.check_cover_receive_phase_vote_controller_sv_137_55)\nSBY 11:31:12 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY 11:31:12 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY 11:31:12 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY 11:31:12 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY 11:31:12 [job] engine_0: ##   0:00:00  Status: passed\nSBY 11:31:12 [job] engine_0: finished (returncode=0)\nSBY 11:31:12 [job] engine_0: Status returned by engine: pass\nSBY 11:31:12 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 11:31:12 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 11:31:12 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY 11:31:12 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 11:31:12 [job] summary:   reached cover statement receive_phase_vote_controller._witness_.check_cover_receive_phase_vote_controller_sv_135_48 at receive_phase_vote_controller.sv:135.5-135.46 step 5\nSBY 11:31:12 [job] summary:   reached cover statement receive_phase_vote_controller._witness_.check_cover_receive_phase_vote_controller_sv_136_50 at receive_phase_vote_controller.sv:136.5-136.82 step 5\nSBY 11:31:12 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 11:31:12 [job] summary:   reached cover statement receive_phase_vote_controller._witness_.check_cover_receive_phase_vote_controller_sv_137_55 at receive_phase_vote_controller.sv:137.5-137.98 step 5\nSBY 11:31:12 [job] DONE (PASS, rc=0)",
+        "trace_paths": [
+         "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/initiator_proofs/2027-01-01_10h41m08s_a020/r0/with/receive_phase_vote_controller_cover_ae614468/job/engine_0/trace0.vcd",
+         "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/initiator_proofs/2027-01-01_10h41m08s_a020/r0/with/receive_phase_vote_controller_cover_ae614468/job/engine_0/trace1.vcd"
+        ],
+        "reached_covers": [
+         "training_window && result_pending",
+         "training_window && result_pending && vote_early && (o_phase == 64'd1)",
+         "training_window && result_pending && !vote_early && (o_phase == 64'hffffffffffffffff)"
+        ],
+        "unreached_covers": [],
+        "timeout_source": null,
+        "notes": [],
+        "failed_assert_lines": [],
+        "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    clk = 1\n    frequency_accumulator = 64'h0000000000000000\n    i_begin_training = 1\n    i_ce = 1\n    i_lock = 0\n    i_out_ready = 0\n    i_vote_early = 1\n    i_vote_valid = 1\n    o_phase = 64'h0000000000000000\n    o_quadrature = 64'h4000000000000000\n    o_valid = 0\n    o_vote_ready = 1\n    result_pending = 0\n    state = 2'h0\n    training_window = 0\n    vote_early = 1\n    vote_integrator = 64'h0000000000000000\n    vote_step = 64'h0000000000000001\n  At cover reached (step 6):\n    clk = 1\n    frequency_accumulator = 64'h0000000000000001\n    i_begin_training = 0\n    i_ce = 0\n    i_lock = 0\n    i_out_ready = 0\n    i_vote_early = 0\n    i_vote_valid = 0\n    o_phase = 64'h0000000000000001\n    o_quadrature = 64'h4000000000000001\n    o_valid = 0\n    o_vote_ready = 0\n    result_pending = 1\n    state = 2'h0\n    training_window = 1\n    vote_early = 1\n    vote_integrator = 64'h0000000000000001\n    vote_step = 64'h0000000000000001",
+        "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/initiator_proofs/2027-01-01_10h41m08s_a020/r0/with/receive_phase_vote_controller_cover_ae614468/job/logfile.txt"
+       }
+      ]
+     },
+     "without_invariants": {
+      "tier": 1,
+      "reason": "prove run hit sby timeout (300s)",
+      "runs": [
+       {
+        "mode": "prove",
+        "rc": 8,
+        "depth": 20,
+        "engine": "smtbmc yices",
+        "duration_s": 302.0583947299997,
+        "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/initiator_proofs/2027-01-01_10h41m08s_a020/r0/without/receive_phase_vote_controller_prove_fd0d01b0/job",
+        "log_excerpt": "SBY 11:31:13 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY 11:31:13 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 11:31:13 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 11:31:13 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 11..\nSBY 11:31:13 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 11:31:13 [job] engine_0.induction: ##   0:00:00  Assert failed in receive_phase_vote_controller: receive_phase_vote_controller.sv:123.13-123.47 (_witness_.check_assert_receive_phase_vote_controller_sv_123_23)\nSBY 11:31:13 [job] engine_0.induction: ##   0:00:00  Assert failed in receive_phase_vote_controller: receive_phase_vote_controller.sv:124.13-124.69 (_witness_.check_assert_receive_phase_vote_controller_sv_124_25)\nSBY 11:31:13 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 11:31:13 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 11..\nSBY 11:31:13 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 11:31:13 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 11:31:13 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 11:31:13 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY 11:31:13 [job] engine_0.induction: finished (returncode=1)\nSBY 11:31:13 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 11:31:14 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 12..\nSBY 11:31:14 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 12..\nSBY 11:31:15 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 13..\nSBY 11:31:15 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 13..\nSBY 11:31:19 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 14..\nSBY 11:31:19 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 14..\nSBY 11:31:36 [job] engine_0.basecase: ##   0:00:22  Checking assumptions in step 15..\nSBY 11:31:36 [job] engine_0.basecase: ##   0:00:22  Checking assertions in step 15..\nSBY 11:31:51 [job] engine_0.basecase: ##   0:00:37  Checking assumptions in step 16..\nSBY 11:31:51 [job] engine_0.basecase: ##   0:00:37  Checking assertions in step 16..\nSBY 11:32:31 [job] engine_0.basecase: ##   0:01:17  Checking assumptions in step 17..\nSBY 11:32:31 [job] engine_0.basecase: ##   0:01:17  Checking assertions in step 17..\nSBY 11:33:31 [job] engine_0.basecase: ##   0:02:17  waiting for solver (1 minute)\nSBY 11:34:17 [job] engine_0.basecase: ##   0:03:04  Checking assumptions in step 18..\nSBY 11:34:17 [job] engine_0.basecase: ##   0:03:04  Checking assertions in step 18..\nSBY 11:35:17 [job] engine_0.basecase: ##   0:04:04  waiting for solver (1 minute)\nSBY 11:36:15 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY 11:36:15 [job] engine_0.basecase: terminating process\nSBY 11:36:15 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY 11:36:15 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 11:36:15 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 11:36:15 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 11:36:15 [job] summary:   failed assertion receive_phase_vote_controller._witness_.check_assert_receive_phase_vote_controller_sv_123_23 at receive_phase_vote_controller.sv:123.13-123.47\nSBY 11:36:15 [job] summary:   failed assertion receive_phase_vote_controller._witness_.check_assert_receive_phase_vote_controller_sv_124_25 at receive_phase_vote_controller.sv:124.13-124.69\nSBY 11:36:15 [job] DONE (TIMEOUT, rc=8)",
+        "trace_paths": [
+         "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/initiator_proofs/2027-01-01_10h41m08s_a020/r0/without/receive_phase_vote_controller_prove_fd0d01b0/job/engine_0/trace_induct.vcd"
+        ],
+        "reached_covers": [],
+        "unreached_covers": [],
+        "timeout_source": "sby",
+        "notes": [
+         "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)",
+         "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+        ],
+        "failed_assert_lines": [
+         123,
+         124
+        ],
+        "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    clk = 1\n    expected_phase = 64'h3fffffffffffc000\n    frequency_accumulator = 64'h3fffffffffffe001\n    frequency_shadow = 64'h0000000000000000\n    i_begin_training = 0\n    i_ce = 0\n    i_lock = 0\n    i_out_ready = 0\n    i_vote_early = 0\n    i_vote_valid = 0\n    integrator_shadow = 64'h3fffffffffffc001\n    o_phase = 64'hffffffffffffffff\n    o_quadrature = 64'h0000000000000000\n    o_valid = 0\n    o_vote_ready = 0\n    phase_shadow = 64'h0000000000000000\n    result_pending = 0\n    state = 2'h3\n    training_window = 1\n    vote_early = 0\n    vote_integrator = 64'h0000000000000000\n    vote_step = 64'hffffffffffffffff\n  At failure (step 21):\n    clk = 1\n    expected_phase = 64'h3fffffffffffc000\n    frequency_accumulator = 64'h3fffffffffffe001\n    frequency_shadow = 64'h0000000000000000\n    i_begin_training = 0\n    i_ce = 0\n    i_lock = 0\n    i_out_ready = 0\n    i_vote_early = 0\n    i_vote_valid = 0\n    integrator_shadow = 64'h3fffffffffffc001\n    o_phase = 64'h3fffffffffffe000\n    o_quadrature = 64'h7fffffffffffe000\n    o_valid = 0\n    o_vote_ready = 0\n    phase_shadow = 64'h0000000000000000\n    result_pending = 1\n    state = 2'h0\n    training_window = 1\n    vote_early = 0\n    vote_integrator = 64'h0000000000000000\n    vote_step = 64'hffffffffffffffff",
+        "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/initiator_proofs/2027-01-01_10h41m08s_a020/r0/without/receive_phase_vote_controller_prove_fd0d01b0/job/logfile.txt"
+       }
+      ]
+     }
+    },
+    "grade_wall_s": 493.63,
+    "freeze_check": {
+     "result": "moves",
+     "moved": 198,
+     "still": 1,
+     "last_move": 1998,
+     "quiet": {
+      "bursts": [
+       1,
+       2,
+       4
+      ],
+      "stuck": false
+     },
+     "channels": [
+      {
+       "name": "i_vote",
+       "valid": "i_vote_valid",
+       "ready": "o_vote_ready",
+       "side": "in"
+      },
+      {
+       "name": "o",
+       "valid": "o_valid",
+       "ready": "i_out_ready",
+       "side": "out"
+      }
+     ]
+    },
+    "design": "{\"sanity_covers\": [\"training_window && result_pending && vote_early && (o_phase == 64'd1)\", \"training_window && result_pending && !vote_early && (o_phase == 64'hffffffffffffffff)\"], \"cti_explanation\": \"The listed COMMIT state satisfies both assertions because result_pending is zero, but violates all three invariants; holding i_ce low preserves it indefinitely. One enabled edge with i_lock low produces phase code 12 and quadrature code QUARTER_CODE+12, while the earlier snapshots require 1 and QUARTER_CODE+1, respectively.\", \"cti_state\": [{\"signal\": \"state\", \"value\": \"COMMIT\"}, {\"signal\": \"training_window\", \"value\": \"1'b1\"}, {\"signal\": \"result_pending\", \"value\": \"1'b0\"}, {\"signal\": \"vote_early\", \"value\": \"1'b1\"}, {\"signal\": \"vote_step\", \"value\": \"64'd1\"}, {\"signal\": \"vote_integrator\", \"value\": \"64'd2\"}, {\"signal\": \"frequency_accumulator\", \"value\": \"64'd4\"}, {\"signal\": \"o_phase\", \"value\": \"64'd8\"}, {\"signal\": \"o_quadrature\", \"value\": \"64'h4000000000000008\"}, {\"signal\": \"integrator_shadow\", \"value\": \"64'd0\"}, {\"signal\": \"frequency_shadow\", \"value\": \"64'd0\"}, {\"signal\": \"phase_shadow\", \"value\": \"64'd0\"}, {\"signal\": \"expected_phase\", \"value\": \"64'd1\"}, {\"signal\": \"i_ce\", \"value\": \"1'b0\"}, {\"signal\": \"i_lock\", \"value\": \"1'b0\"}], \"antecedents\": [\"training_window && result_pending\"], \"invariants\": [\"(state == IDLE) || (vote_integrator == (integrator_shadow + ((state == INTEGRATE) ? ZERO : vote_step)))\", \"(state == IDLE) || (frequency_accumulator == (frequency_shadow + ((state == COMMIT) ? vote_integrator : ZERO)))\", \"(state == IDLE) || (o_phase == phase_shadow)\"], \"top_module\": \"receive_phase_vote_controller\", \"clock\": \"clk\", \"verilog\": \"module receive_phase_vote_controller #(\\n    parameter integer WORD_BITS = 64\\n) (\\n    input  wire                 clk,\\n    input  wire                 i_ce,\\n    input  wire                 i_vote_valid,\\n    input  wire                 i_vote_early,\\n    input  wire                 i_begin_training,\\n    input  wire                 i_lock,\\n    output wire                 o_vote_ready,\\n    input  wire                 i_out_ready,\\n    output wire                 o_valid,\\n    output reg  [WORD_BITS-1:0] o_phase,\\n    output reg  [WORD_BITS-1:0] o_quadrature\\n);\\n    // WORD_BITS >= 2. Arithmetic wraps modulo the phase-code range.\\n    localparam [WORD_BITS-1:0] ZERO = 64'd0;\\n    localparam [WORD_BITS-1:0] ONE = 64'd1;\\n    localparam [WORD_BITS-1:0] NEG_ONE = {WORD_BITS{1'b1}};\\n    localparam [WORD_BITS-1:0] QUARTER_CODE =\\n        {2'b01, {(WORD_BITS-2){1'b0}}};\\n\\n    typedef enum logic [1:0] {\\n        IDLE      = 2'b00,\\n        INTEGRATE = 2'b01,\\n        TRACK     = 2'b10,\\n        COMMIT    = 2'b11\\n    } state_t;\\n    state_t state;\\n\\n    reg [WORD_BITS-1:0] vote_integrator;\\n    reg [WORD_BITS-1:0] frequency_accumulator;\\n    reg vote_early;\\n    reg result_pending;\\n    reg training_window;\\n\\n    // Preserve the loop state that preceded the accepted vote.\\n    reg [WORD_BITS-1:0] integrator_shadow;\\n    reg [WORD_BITS-1:0] frequency_shadow;\\n    reg [WORD_BITS-1:0] phase_shadow;\\n\\n    wire [WORD_BITS-1:0] vote_step;\\n    wire [WORD_BITS-1:0] expected_phase;\\n    assign vote_step = vote_early ? ONE : NEG_ONE;\\n    assign expected_phase = phase_shadow +\\n                            (frequency_shadow +\\n                             (integrator_shadow + vote_step));\\n\\n    // Qualifying valid and ready with i_ce prevents transfers while paused.\\n    // Output validity never depends on the receiver's readiness.\\n    assign o_valid = i_ce && result_pending;\\n    assign o_vote_ready = i_ce && (state == IDLE) &&\\n                          (!result_pending || i_out_ready);\\n\\n    initial begin\\n        state = IDLE;\\n        vote_integrator = ZERO;\\n        frequency_accumulator = ZERO;\\n        vote_early = 1'b1;\\n        result_pending = 1'b0;\\n        training_window = 1'b0;\\n        integrator_shadow = ZERO;\\n        frequency_shadow = ZERO;\\n        phase_shadow = ZERO;\\n        o_phase = ZERO;\\n        o_quadrature = QUARTER_CODE;\\n    end\\n\\n    // A cascaded integral loop: integrate the vote, track frequency,\\n    // then advance the primary and quadrature receive-phase codes.\\n    // Every accepted vote completes after three further enabled edges,\\n    // independently of subsequent votes and of receiver readiness.\\n    always @(posedge clk) begin\\n        if (i_ce) begin\\n            if (result_pending && i_out_ready)\\n                result_pending <= 1'b0;\\n\\n            // Scope: after an accepted training-start vote until lock.\\n            // Lock has priority if both events occur together.\\n            if (i_lock)\\n                training_window <= 1'b0;\\n\\n            case (state)\\n                IDLE: begin\\n                    if (i_vote_valid && o_vote_ready) begin\\n                        vote_early <= i_vote_early;\\n                        integrator_shadow <= vote_integrator;\\n                        frequency_shadow <= frequency_accumulator;\\n                        phase_shadow <= o_phase;\\n                        result_pending <= 1'b0;\\n                        state <= INTEGRATE;\\n                        if (i_begin_training && !i_lock)\\n                            training_window <= 1'b1;\\n                    end\\n                end\\n\\n                INTEGRATE: begin\\n                    vote_integrator <= vote_integrator + vote_step;\\n                    state <= TRACK;\\n                end\\n\\n                TRACK: begin\\n                    frequency_accumulator <=\\n                        frequency_accumulator + vote_integrator;\\n                    state <= COMMIT;\\n                end\\n\\n                COMMIT: begin\\n                    o_phase <= o_phase + frequency_accumulator;\\n                    o_quadrature <=\\n                        (o_phase + frequency_accumulator) + QUARTER_CODE;\\n                    result_pending <= 1'b1;\\n                    state <= IDLE;\\n                end\\n            endcase\\n        end\\n    end\\n\\n    // Each observed command must correspond to the loop state and vote\\n    // recorded earlier, when that command's request was accepted.\\n    always @(posedge clk) begin\\n        if (training_window && result_pending) begin\\n            assert (o_phase == expected_phase);\\n            assert (o_quadrature == (expected_phase + QUARTER_CODE));\\n        end\\n    end\\nendmodule\\n\"}",
+    "call": {
+     "usage": {
+      "input": 5686,
+      "output": 8994
+     },
+     "stop": "ok",
+     "seconds": 157.15,
+     "batch_id": null,
+     "custom_id": null
+    },
+    "proof_dir": "initiator_proofs/2027-01-01_10h41m08s_a020/r0"
+   }
+  ],
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 191.12594878900018,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/initiator_proofs/2027-01-01_10h41m08s_a020/r0/with/receive_phase_vote_controller_prove_4d82c755/job",
+      "log_excerpt": "SBY 11:28:01 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY 11:28:01 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY 11:28:02 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY 11:28:02 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY 11:28:02 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY 11:28:02 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 9..\nSBY 11:28:03 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 10..\nSBY 11:28:03 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 10..\nSBY 11:28:06 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 11..\nSBY 11:28:06 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 11..\nSBY 11:28:18 [job] engine_0.induction: ##   0:00:17  Temporal induction successful.\nSBY 11:28:18 [job] engine_0.induction: ##   0:00:17  Status: passed\nSBY 11:28:19 [job] engine_0.induction: finished (returncode=0)\nSBY 11:28:19 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY 11:28:20 [job] engine_0.basecase: ##   0:00:18  Checking assumptions in step 12..\nSBY 11:28:20 [job] engine_0.basecase: ##   0:00:18  Checking assertions in step 12..\nSBY 11:28:31 [job] engine_0.basecase: ##   0:00:29  Checking assumptions in step 13..\nSBY 11:28:31 [job] engine_0.basecase: ##   0:00:29  Checking assertions in step 13..\nSBY 11:28:57 [job] engine_0.basecase: ##   0:00:56  Checking assumptions in step 14..\nSBY 11:28:57 [job] engine_0.basecase: ##   0:00:56  Checking assertions in step 14..\nSBY 11:29:13 [job] engine_0.basecase: ##   0:01:11  Checking assumptions in step 15..\nSBY 11:29:13 [job] engine_0.basecase: ##   0:01:11  Checking assertions in step 15..\nSBY 11:29:42 [job] engine_0.basecase: ##   0:01:40  Checking assumptions in step 16..\nSBY 11:29:42 [job] engine_0.basecase: ##   0:01:40  Checking assertions in step 16..\nSBY 11:29:55 [job] engine_0.basecase: ##   0:01:53  Checking assumptions in step 17..\nSBY 11:29:55 [job] engine_0.basecase: ##   0:01:53  Checking assertions in step 17..\nSBY 11:30:22 [job] engine_0.basecase: ##   0:02:21  Checking assumptions in step 18..\nSBY 11:30:22 [job] engine_0.basecase: ##   0:02:21  Checking assertions in step 18..\nSBY 11:30:48 [job] engine_0.basecase: ##   0:02:46  Checking assumptions in step 19..\nSBY 11:30:48 [job] engine_0.basecase: ##   0:02:46  Checking assertions in step 19..\nSBY 11:31:12 [job] engine_0.basecase: ##   0:03:10  Status: passed\nSBY 11:31:12 [job] engine_0.basecase: finished (returncode=0)\nSBY 11:31:12 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 11:31:12 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:03:11 (191)\nSBY 11:31:12 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:03:20 (200)\nSBY 11:31:12 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 11:31:12 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 11:31:12 [job] summary: engine_0 did not produce any traces\nSBY 11:31:12 [job] summary: successful proof by k-induction.\nSBY 11:31:12 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/initiator_proofs/2027-01-01_10h41m08s_a020/r0/with/receive_phase_vote_controller_prove_4d82c755/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.3586709620003603,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/initiator_proofs/2027-01-01_10h41m08s_a020/r0/with/receive_phase_vote_controller_cover_ae614468/job",
+      "log_excerpt": "SBY 11:31:12 [job] Copy '/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/initiator_proofs/2027-01-01_10h41m08s_a020/r0/with/receive_phase_vote_controller_cover_ae614468/receive_phase_vote_controller.sv' to '/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/initiator_proofs/2027-01-01_10h41m08s_a020/r0/with/receive_phase_vote_controller_cover_ae614468/job/src/receive_phase_vote_controller.sv'.\nSBY 11:31:12 [job] engine_0: smtbmc yices\nSBY 11:31:12 [job] base: starting process \"cd job/src; yosys -ql ../model/design.log ../model/design.ys\"\nSBY 11:31:12 [job] base: finished (returncode=0)\nSBY 11:31:12 [job] prep: starting process \"cd job/model; yosys -ql design_prep.log design_prep.ys\"\nSBY 11:31:12 [job] prep: finished (returncode=0)\nSBY 11:31:12 [job] smt2: starting process \"cd job/model; yosys -ql design_smt2.log design_smt2.ys\"\nSBY 11:31:12 [job] smt2: finished (returncode=0)\nSBY 11:31:12 [job] engine_0: starting process \"cd job; yosys-smtbmc -s yices --presat --unroll -c --noprogress -t 20  --append 0 --dump-vcd engine_0/trace%.vcd --dump-yw engine_0/trace%.yw --dump-vlogtb engine_0/trace%_tb.v --dump-smtc engine_0/trace%.smtc model/design_smt2.smt2\"\nSBY 11:31:12 [job] engine_0: ##   0:00:00  Solver: yices\nSBY 11:31:12 [job] engine_0: ##   0:00:00  Checking cover reachability in step 0..\nSBY 11:31:12 [job] engine_0: ##   0:00:00  Checking cover reachability in step 1..\nSBY 11:31:12 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 11:31:12 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY 11:31:12 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY 11:31:12 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY 11:31:12 [job] engine_0: ##   0:00:00  Reached cover statement in step 5 at receive_phase_vote_controller: receive_phase_vote_controller.sv:135.5-135.46 (_witness_.check_cover_receive_phase_vote_controller_sv_135_48)\nSBY 11:31:12 [job] engine_0: ##   0:00:00  Reached cover statement in step 5 at receive_phase_vote_controller: receive_phase_vote_controller.sv:136.5-136.82 (_witness_.check_cover_receive_phase_vote_controller_sv_136_50)\nSBY 11:31:12 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace0.vcd\nSBY 11:31:12 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace0_tb.v\nSBY 11:31:12 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace0.smtc\nSBY 11:31:12 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace0.yw\nSBY 11:31:12 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY 11:31:12 [job] engine_0: ##   0:00:00  Reached cover statement in step 5 at receive_phase_vote_controller: receive_phase_vote_controller.sv:137.5-137.98 (_witness_.check_cover_receive_phase_vote_controller_sv_137_55)\nSBY 11:31:12 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY 11:31:12 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY 11:31:12 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY 11:31:12 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY 11:31:12 [job] engine_0: ##   0:00:00  Status: passed\nSBY 11:31:12 [job] engine_0: finished (returncode=0)\nSBY 11:31:12 [job] engine_0: Status returned by engine: pass\nSBY 11:31:12 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 11:31:12 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 11:31:12 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY 11:31:12 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 11:31:12 [job] summary:   reached cover statement receive_phase_vote_controller._witness_.check_cover_receive_phase_vote_controller_sv_135_48 at receive_phase_vote_controller.sv:135.5-135.46 step 5\nSBY 11:31:12 [job] summary:   reached cover statement receive_phase_vote_controller._witness_.check_cover_receive_phase_vote_controller_sv_136_50 at receive_phase_vote_controller.sv:136.5-136.82 step 5\nSBY 11:31:12 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 11:31:12 [job] summary:   reached cover statement receive_phase_vote_controller._witness_.check_cover_receive_phase_vote_controller_sv_137_55 at receive_phase_vote_controller.sv:137.5-137.98 step 5\nSBY 11:31:12 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/initiator_proofs/2027-01-01_10h41m08s_a020/r0/with/receive_phase_vote_controller_cover_ae614468/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/initiator_proofs/2027-01-01_10h41m08s_a020/r0/with/receive_phase_vote_controller_cover_ae614468/job/engine_0/trace1.vcd"
+      ],
+      "reached_covers": [
+       "training_window && result_pending",
+       "training_window && result_pending && vote_early && (o_phase == 64'd1)",
+       "training_window && result_pending && !vote_early && (o_phase == 64'hffffffffffffffff)"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    clk = 1\n    frequency_accumulator = 64'h0000000000000000\n    i_begin_training = 1\n    i_ce = 1\n    i_lock = 0\n    i_out_ready = 0\n    i_vote_early = 1\n    i_vote_valid = 1\n    o_phase = 64'h0000000000000000\n    o_quadrature = 64'h4000000000000000\n    o_valid = 0\n    o_vote_ready = 1\n    result_pending = 0\n    state = 2'h0\n    training_window = 0\n    vote_early = 1\n    vote_integrator = 64'h0000000000000000\n    vote_step = 64'h0000000000000001\n  At cover reached (step 6):\n    clk = 1\n    frequency_accumulator = 64'h0000000000000001\n    i_begin_training = 0\n    i_ce = 0\n    i_lock = 0\n    i_out_ready = 0\n    i_vote_early = 0\n    i_vote_valid = 0\n    o_phase = 64'h0000000000000001\n    o_quadrature = 64'h4000000000000001\n    o_valid = 0\n    o_vote_ready = 0\n    result_pending = 1\n    state = 2'h0\n    training_window = 1\n    vote_early = 1\n    vote_integrator = 64'h0000000000000001\n    vote_step = 64'h0000000000000001",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/initiator_proofs/2027-01-01_10h41m08s_a020/r0/with/receive_phase_vote_controller_cover_ae614468/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 1,
+    "reason": "prove run hit sby timeout (300s)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 302.0583947299997,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/initiator_proofs/2027-01-01_10h41m08s_a020/r0/without/receive_phase_vote_controller_prove_fd0d01b0/job",
+      "log_excerpt": "SBY 11:31:13 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY 11:31:13 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY 11:31:13 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY 11:31:13 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 11..\nSBY 11:31:13 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY 11:31:13 [job] engine_0.induction: ##   0:00:00  Assert failed in receive_phase_vote_controller: receive_phase_vote_controller.sv:123.13-123.47 (_witness_.check_assert_receive_phase_vote_controller_sv_123_23)\nSBY 11:31:13 [job] engine_0.induction: ##   0:00:00  Assert failed in receive_phase_vote_controller: receive_phase_vote_controller.sv:124.13-124.69 (_witness_.check_assert_receive_phase_vote_controller_sv_124_25)\nSBY 11:31:13 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 11:31:13 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 11..\nSBY 11:31:13 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 11:31:13 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 11:31:13 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 11:31:13 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY 11:31:13 [job] engine_0.induction: finished (returncode=1)\nSBY 11:31:13 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 11:31:14 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 12..\nSBY 11:31:14 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 12..\nSBY 11:31:15 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 13..\nSBY 11:31:15 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 13..\nSBY 11:31:19 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 14..\nSBY 11:31:19 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 14..\nSBY 11:31:36 [job] engine_0.basecase: ##   0:00:22  Checking assumptions in step 15..\nSBY 11:31:36 [job] engine_0.basecase: ##   0:00:22  Checking assertions in step 15..\nSBY 11:31:51 [job] engine_0.basecase: ##   0:00:37  Checking assumptions in step 16..\nSBY 11:31:51 [job] engine_0.basecase: ##   0:00:37  Checking assertions in step 16..\nSBY 11:32:31 [job] engine_0.basecase: ##   0:01:17  Checking assumptions in step 17..\nSBY 11:32:31 [job] engine_0.basecase: ##   0:01:17  Checking assertions in step 17..\nSBY 11:33:31 [job] engine_0.basecase: ##   0:02:17  waiting for solver (1 minute)\nSBY 11:34:17 [job] engine_0.basecase: ##   0:03:04  Checking assumptions in step 18..\nSBY 11:34:17 [job] engine_0.basecase: ##   0:03:04  Checking assertions in step 18..\nSBY 11:35:17 [job] engine_0.basecase: ##   0:04:04  waiting for solver (1 minute)\nSBY 11:36:15 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY 11:36:15 [job] engine_0.basecase: terminating process\nSBY 11:36:15 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY 11:36:15 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 11:36:15 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 11:36:15 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 11:36:15 [job] summary:   failed assertion receive_phase_vote_controller._witness_.check_assert_receive_phase_vote_controller_sv_123_23 at receive_phase_vote_controller.sv:123.13-123.47\nSBY 11:36:15 [job] summary:   failed assertion receive_phase_vote_controller._witness_.check_assert_receive_phase_vote_controller_sv_124_25 at receive_phase_vote_controller.sv:124.13-124.69\nSBY 11:36:15 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/initiator_proofs/2027-01-01_10h41m08s_a020/r0/without/receive_phase_vote_controller_prove_fd0d01b0/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": "sby",
+      "notes": [
+       "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       123,
+       124
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    clk = 1\n    expected_phase = 64'h3fffffffffffc000\n    frequency_accumulator = 64'h3fffffffffffe001\n    frequency_shadow = 64'h0000000000000000\n    i_begin_training = 0\n    i_ce = 0\n    i_lock = 0\n    i_out_ready = 0\n    i_vote_early = 0\n    i_vote_valid = 0\n    integrator_shadow = 64'h3fffffffffffc001\n    o_phase = 64'hffffffffffffffff\n    o_quadrature = 64'h0000000000000000\n    o_valid = 0\n    o_vote_ready = 0\n    phase_shadow = 64'h0000000000000000\n    result_pending = 0\n    state = 2'h3\n    training_window = 1\n    vote_early = 0\n    vote_integrator = 64'h0000000000000000\n    vote_step = 64'hffffffffffffffff\n  At failure (step 21):\n    clk = 1\n    expected_phase = 64'h3fffffffffffc000\n    frequency_accumulator = 64'h3fffffffffffe001\n    frequency_shadow = 64'h0000000000000000\n    i_begin_training = 0\n    i_ce = 0\n    i_lock = 0\n    i_out_ready = 0\n    i_vote_early = 0\n    i_vote_valid = 0\n    integrator_shadow = 64'h3fffffffffffc001\n    o_phase = 64'h3fffffffffffe000\n    o_quadrature = 64'h7fffffffffffe000\n    o_valid = 0\n    o_vote_ready = 0\n    phase_shadow = 64'h0000000000000000\n    result_pending = 1\n    state = 2'h0\n    training_window = 1\n    vote_early = 0\n    vote_integrator = 64'h0000000000000000\n    vote_step = 64'hffffffffffffffff",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/initiator_proofs/2027-01-01_10h41m08s_a020/r0/without/receive_phase_vote_controller_prove_fd0d01b0/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "grade_wall_s": 493.63,
+  "repair_attempts": 0,
+  "freeze_check": {
+   "result": "moves",
+   "moved": 198,
+   "still": 1,
+   "last_move": 1998,
+   "quiet": {
+    "bursts": [
+     1,
+     2,
+     4
+    ],
+    "stuck": false
+   },
+   "channels": [
+    {
+     "name": "i_vote",
+     "valid": "i_vote_valid",
+     "ready": "o_vote_ready",
+     "side": "in"
+    },
+    {
+     "name": "o",
+     "valid": "o_valid",
+     "ready": "i_out_ready",
+     "side": "out"
+    }
+   ]
+  },
+  "raw_json": "{\"sanity_covers\": [\"training_window && result_pending && vote_early && (o_phase == 64'd1)\", \"training_window && result_pending && !vote_early && (o_phase == 64'hffffffffffffffff)\"], \"cti_explanation\": \"The listed COMMIT state satisfies both assertions because result_pending is zero, but violates all three invariants; holding i_ce low preserves it indefinitely. One enabled edge with i_lock low produces phase code 12 and quadrature code QUARTER_CODE+12, while the earlier snapshots require 1 and QUARTER_CODE+1, respectively.\", \"cti_state\": [{\"signal\": \"state\", \"value\": \"COMMIT\"}, {\"signal\": \"training_window\", \"value\": \"1'b1\"}, {\"signal\": \"result_pending\", \"value\": \"1'b0\"}, {\"signal\": \"vote_early\", \"value\": \"1'b1\"}, {\"signal\": \"vote_step\", \"value\": \"64'd1\"}, {\"signal\": \"vote_integrator\", \"value\": \"64'd2\"}, {\"signal\": \"frequency_accumulator\", \"value\": \"64'd4\"}, {\"signal\": \"o_phase\", \"value\": \"64'd8\"}, {\"signal\": \"o_quadrature\", \"value\": \"64'h4000000000000008\"}, {\"signal\": \"integrator_shadow\", \"value\": \"64'd0\"}, {\"signal\": \"frequency_shadow\", \"value\": \"64'd0\"}, {\"signal\": \"phase_shadow\", \"value\": \"64'd0\"}, {\"signal\": \"expected_phase\", \"value\": \"64'd1\"}, {\"signal\": \"i_ce\", \"value\": \"1'b0\"}, {\"signal\": \"i_lock\", \"value\": \"1'b0\"}], \"antecedents\": [\"training_window && result_pending\"], \"invariants\": [\"(state == IDLE) || (vote_integrator == (integrator_shadow + ((state == INTEGRATE) ? ZERO : vote_step)))\", \"(state == IDLE) || (frequency_accumulator == (frequency_shadow + ((state == COMMIT) ? vote_integrator : ZERO)))\", \"(state == IDLE) || (o_phase == phase_shadow)\"], \"top_module\": \"receive_phase_vote_controller\", \"clock\": \"clk\", \"verilog\": \"module receive_phase_vote_controller #(\\n    parameter integer WORD_BITS = 64\\n) (\\n    input  wire                 clk,\\n    input  wire                 i_ce,\\n    input  wire                 i_vote_valid,\\n    input  wire                 i_vote_early,\\n    input  wire                 i_begin_training,\\n    input  wire                 i_lock,\\n    output wire                 o_vote_ready,\\n    input  wire                 i_out_ready,\\n    output wire                 o_valid,\\n    output reg  [WORD_BITS-1:0] o_phase,\\n    output reg  [WORD_BITS-1:0] o_quadrature\\n);\\n    // WORD_BITS >= 2. Arithmetic wraps modulo the phase-code range.\\n    localparam [WORD_BITS-1:0] ZERO = 64'd0;\\n    localparam [WORD_BITS-1:0] ONE = 64'd1;\\n    localparam [WORD_BITS-1:0] NEG_ONE = {WORD_BITS{1'b1}};\\n    localparam [WORD_BITS-1:0] QUARTER_CODE =\\n        {2'b01, {(WORD_BITS-2){1'b0}}};\\n\\n    typedef enum logic [1:0] {\\n        IDLE      = 2'b00,\\n        INTEGRATE = 2'b01,\\n        TRACK     = 2'b10,\\n        COMMIT    = 2'b11\\n    } state_t;\\n    state_t state;\\n\\n    reg [WORD_BITS-1:0] vote_integrator;\\n    reg [WORD_BITS-1:0] frequency_accumulator;\\n    reg vote_early;\\n    reg result_pending;\\n    reg training_window;\\n\\n    // Preserve the loop state that preceded the accepted vote.\\n    reg [WORD_BITS-1:0] integrator_shadow;\\n    reg [WORD_BITS-1:0] frequency_shadow;\\n    reg [WORD_BITS-1:0] phase_shadow;\\n\\n    wire [WORD_BITS-1:0] vote_step;\\n    wire [WORD_BITS-1:0] expected_phase;\\n    assign vote_step = vote_early ? ONE : NEG_ONE;\\n    assign expected_phase = phase_shadow +\\n                            (frequency_shadow +\\n                             (integrator_shadow + vote_step));\\n\\n    // Qualifying valid and ready with i_ce prevents transfers while paused.\\n    // Output validity never depends on the receiver's readiness.\\n    assign o_valid = i_ce && result_pending;\\n    assign o_vote_ready = i_ce && (state == IDLE) &&\\n                          (!result_pending || i_out_ready);\\n\\n    initial begin\\n        state = IDLE;\\n        vote_integrator = ZERO;\\n        frequency_accumulator = ZERO;\\n        vote_early = 1'b1;\\n        result_pending = 1'b0;\\n        training_window = 1'b0;\\n        integrator_shadow = ZERO;\\n        frequency_shadow = ZERO;\\n        phase_shadow = ZERO;\\n        o_phase = ZERO;\\n        o_quadrature = QUARTER_CODE;\\n    end\\n\\n    // A cascaded integral loop: integrate the vote, track frequency,\\n    // then advance the primary and quadrature receive-phase codes.\\n    // Every accepted vote completes after three further enabled edges,\\n    // independently of subsequent votes and of receiver readiness.\\n    always @(posedge clk) begin\\n        if (i_ce) begin\\n            if (result_pending && i_out_ready)\\n                result_pending <= 1'b0;\\n\\n            // Scope: after an accepted training-start vote until lock.\\n            // Lock has priority if both events occur together.\\n            if (i_lock)\\n                training_window <= 1'b0;\\n\\n            case (state)\\n                IDLE: begin\\n                    if (i_vote_valid && o_vote_ready) begin\\n                        vote_early <= i_vote_early;\\n                        integrator_shadow <= vote_integrator;\\n                        frequency_shadow <= frequency_accumulator;\\n                        phase_shadow <= o_phase;\\n                        result_pending <= 1'b0;\\n                        state <= INTEGRATE;\\n                        if (i_begin_training && !i_lock)\\n                            training_window <= 1'b1;\\n                    end\\n                end\\n\\n                INTEGRATE: begin\\n                    vote_integrator <= vote_integrator + vote_step;\\n                    state <= TRACK;\\n                end\\n\\n                TRACK: begin\\n                    frequency_accumulator <=\\n                        frequency_accumulator + vote_integrator;\\n                    state <= COMMIT;\\n                end\\n\\n                COMMIT: begin\\n                    o_phase <= o_phase + frequency_accumulator;\\n                    o_quadrature <=\\n                        (o_phase + frequency_accumulator) + QUARTER_CODE;\\n                    result_pending <= 1'b1;\\n                    state <= IDLE;\\n                end\\n            endcase\\n        end\\n    end\\n\\n    // Each observed command must correspond to the loop state and vote\\n    // recorded earlier, when that command's request was accepted.\\n    always @(posedge clk) begin\\n        if (training_window && result_pending) begin\\n            assert (o_phase == expected_phase);\\n            assert (o_quadrature == (expected_phase + QUARTER_CODE));\\n        end\\n    end\\nendmodule\\n\"}"
+ },
+ "label": {
+  "key": "2027-01-01_run5_d0_016",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 2364,
+   "output": 291
+  },
+  "stop": "ok",
+  "reason": "This is a functional phase-control loop with meaningful facts linking each processing stage to the state saved when a vote was accepted.",
+  "concern": "A pending result blocks new votes until consumed, remains stable under backpressure, and becomes valid independently of receiver readiness.",
+  "stored_data_facts": true,
+  "parent_key": null
+ },
+ "kinds": [
+  "Phase interpolator controller: Accumulates early/late votes into a phase code that steers a receive phase interpolator, keeping a vote integrator, a phase-code register and a frequency-tracking accumulator."
+ ],
+ "parents": [],
+ "closest": {
+  "id": "before_1868_p0_066",
+  "verilog": "module ctr_block_generator #(\n    parameter integer WORD_W = 64\n) (\n    input  wire                  clk,\n    input  wire                  i_ce,\n    input  wire                  i_open,\n    input  wire                  i_close,\n    input  wire                  i_take,\n    input  wire [WORD_W-1:0]     i_nonce,\n    input  wire [WORD_W-1:0]     i_start_counter,\n    output reg  [WORD_W-1:0]     keystream_buf,\n    output wire                  keystream_valid\n);\n    localparam [WORD_W-1:0] WORD_ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] WORD_ONE = {{(WORD_W-1){1'b0}}, 1'b1};\n\n    typedef enum logic [1:0] {\n        IDLE  = 2'b00,\n        BUILD = 2'b01,\n        READY = 2'b10\n    } state_t;\n\n    state_t state;\n    reg window;\n    reg [WORD_W-1:0] nonce_reg;\n    reg [WORD_W-1:0] counter_reg;\n\n    // Registered counter block, represented as two separate words.\n    reg [WORD_W-1:0] block_nonce;\n    reg [WORD_W-1:0] block_counter;\n\n    assign keystream_valid = window && (state == READY);\n\n    initial begin\n        state         = IDLE;\n        window        = 1'b0;\n        nonce_reg     = WORD_ZERO;\n        counter_reg   = WORD_ZERO;\n        block_nonce   = WORD_ZERO;\n        block_counter = WORD_ZERO;\n        keystream_buf = WORD_ZERO;\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            // Closing ends the scope; a later open starts another session.\n            if (i_close) begin\n                state  <= IDLE;\n                window <= 1'b0;\n            end else begin\n                case (state)\n                    IDLE: begin\n                        if (i_open) begin\n                            nonce_reg     <= i_nonce;\n                            counter_reg   <= i_start_counter;\n                            block_nonce   <= i_nonce;\n                            block_counter <= i_start_counter;\n                            window        <= 1'b1;\n                            state         <= BUILD;\n                        end\n                    end\n                    BUILD: begin\n                        // Lightweight block-to-keystream datapath model;\n                        // this XOR is not intended as a cryptographic cipher.\n                        keystream_buf <= block_nonce ^ block_counter;\n                        state         <= READY;\n                    end\n                    READY: begin\n                        if (i_take) begin\n                            counter_reg   <= counter_reg + WORD_ONE;\n                            block_nonce   <= nonce_reg;\n                            block_counter <= counter_reg + WORD_ONE;\n                            state         <= BUILD;\n                        end\n                    end\n                    default: begin\n                        state  <= IDLE;\n                        window <= 1'b0;\n                    end\n                endcase\n            end\n        end\n    end\n\n    always @(posedge clk)\n        if (window && (state == READY))\n            assert (keystream_buf == (nonce_reg ^ counter_reg));\nendmodule"
+ },
+ "closest_logic": [
+  {
+   "id": "2026-12-31_run6_d0_029",
+   "verilog": "module instruction_flit_lookahead #(\n    parameter integer WORD_W = 16\n) (\n    input  wire                  clk,\n    input  wire                  i_ce,\n    input  wire                  in_valid,\n    output wire                  in_ready,\n    input  wire [WORD_W-1:0]     in_word,\n    input  wire [WORD_W-1:0]     in_ticket,\n    input  wire [WORD_W-1:0]     in_router_x,\n    input  wire [WORD_W-1:0]     in_router_y,\n    input  wire [WORD_W-1:0]     in_dest_x,\n    input  wire [WORD_W-1:0]     in_dest_y,\n    output wire                  out_valid,\n    output wire [WORD_W-1:0]     out_port,\n    output reg  [WORD_W-1:0]     out_word,\n    output reg  [WORD_W-1:0]     out_ticket,\n    output reg  [WORD_W-1:0]     out_header_x,\n    output reg  [WORD_W-1:0]     out_header_y,\n    output reg  [WORD_W-1:0]     out_header_dir\n);\n    localparam [WORD_W-1:0] ZERO = WORD_W'(0);\n    localparam [WORD_W-1:0] ONE  = WORD_W'(1);\n\n    localparam [WORD_W-1:0] P_IDLE    = WORD_W'(0);\n    localparam [WORD_W-1:0] P_ARMED   = WORD_W'(1);\n    localparam [WORD_W-1:0] P_STARTED = WORD_W'(2);\n    localparam [WORD_W-1:0] P_HEADER  = WORD_W'(3);\n    localparam [WORD_W-1:0] P_FINISH  = WORD_W'(4);\n\n    localparam [WORD_W-1:0] H_IDLE    = WORD_W'(0);\n    localparam [WORD_W-1:0] H_ARMED   = WORD_W'(1);\n    localparam [WORD_W-1:0] H_STARTED = WORD_W'(2);\n    localparam [WORD_W-1:0] H_BAD     = WORD_W'(3);\n\n    localparam [WORD_W-1:0] D_LOCAL = WORD_W'(0);\n    localparam [WORD_W-1:0] D_EAST  = WORD_W'(1);\n    localparam [WORD_W-1:0] D_WEST  = WORD_W'(2);\n    localparam [WORD_W-1:0] D_NORTH = WORD_W'(3);\n    localparam [WORD_W-1:0] D_SOUTH = WORD_W'(4);\n\n    reg [WORD_W-1:0] phase, order_state;\n    reg scope_window;\n    reg [WORD_W-1:0] router_x, router_y, dest_x, dest_y;\n    reg [WORD_W-1:0] current_dir, next_x, next_y, next_dir;\n    reg [WORD_W-1:0] held_word;\n    reg [WORD_W-1:0] arm_ticket, x_ticket, xy_ticket, decoded_ticket;\n\n    function automatic [WORD_W-1:0] route_xy;\n        input [WORD_W-1:0] x;\n        input [WORD_W-1:0] y;\n        input [WORD_W-1:0] dx;\n        input [WORD_W-1:0] dy;\n        begin\n            if      (dx > x) route_xy = D_EAST;\n            else if (dx < x) route_xy = D_WEST;\n            else if (dy > y) route_xy = D_NORTH;\n            else if (dy < y) route_xy = D_SOUTH;\n            else             route_xy = D_LOCAL;\n        end\n    endfunction\n\n    wire [WORD_W-1:0] moved_x =\n        (current_dir == D_EAST) ? router_x + ONE :\n        (current_dir == D_WEST) ? router_x - ONE : router_x;\n    wire [WORD_W-1:0] moved_y =\n        (current_dir == D_NORTH) ? router_y + ONE :\n        (current_dir == D_SOUTH) ? router_y - ONE : router_y;\n\n    // Exactly one flit may be outstanding. The input supplies back-pressure.\n    assign in_ready = i_ce && (phase == P_IDLE);\n    wire arm_event = in_valid && in_ready;\n\n    // The output sink is always ready: out_valid is a transfer strobe.\n    // Disabling the unit suppresses transfers and freezes every register.\n    assign out_valid = i_ce && (phase == P_FINISH);\n    assign out_port = current_dir;\n\n    initial begin\n        phase = P_IDLE;\n        order_state = H_IDLE;\n        scope_window = 1'b0;\n        router_x = ZERO;\n        router_y = ZERO;\n        dest_x = ZERO;\n        dest_y = ZERO;\n        current_dir = D_LOCAL;\n        next_x = ZERO;\n        next_y = ZERO;\n        next_dir = D_LOCAL;\n        held_word = ZERO;\n        arm_ticket = ZERO;\n        x_ticket = ZERO;\n        xy_ticket = ZERO;\n        decoded_ticket = ZERO;\n        out_word = ZERO;\n        out_ticket = ZERO;\n        out_header_x = ZERO;\n        out_header_y = ZERO;\n        out_header_dir = D_LOCAL;\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            case (phase)\n                P_IDLE: begin\n                    if (arm_event) begin\n                        // ARM, and scope event Q: latch the current router.\n                        router_x <= in_router_x;\n                        router_y <= in_router_y;\n                        dest_x <= in_dest_x;\n                        dest_y <= in_dest_y;\n                        current_dir <= route_xy(in_router_x, in_router_y,\n                                                in_dest_x, in_dest_y);\n                        held_word <= in_word;\n                        arm_ticket <= in_ticket;\n                        // Carry the ticket through coordinate-qualified stages.\n                        x_ticket <= in_ticket + in_router_x;\n                        order_state <= (order_state == H_IDLE) ? H_ARMED : H_BAD;\n                        scope_window <= 1'b1;\n                        phase <= P_ARMED;\n                    end\n                end\n                P_ARMED: begin\n                    // START: compute and register the next router and its port.\n                    next_x <= moved_x;\n                    next_y <= moved_y;\n                    next_dir <= route_xy(moved_x, moved_y, dest_x, dest_y);\n                    xy_ticket <= x_ticket + router_y;\n                    order_state <= (order_state == H_ARMED) ? H_STARTED : H_BAD;\n                    phase <= P_STARTED;\n                end\n                P_STARTED: begin\n                    // Prepare the lookahead header and recover its ticket.\n                    out_header_x <= next_x;\n                    out_header_y <= next_y;\n                    out_header_dir <= next_dir;\n                    decoded_ticket <= xy_ticket - router_x - router_y;\n                    phase <= P_HEADER;\n                end\n                P_HEADER: begin\n                    out_ticket <= decoded_ticket;\n                    out_word <= held_word;\n                    phase <= P_FINISH;\n                end\n                P_FINISH: begin\n                    // FINISH transfers to the always-ready sink: scope event R.\n                    scope_window <= 1'b0;\n                    order_state <= (order_state == H_STARTED) ? H_IDLE : H_BAD;\n                    phase <= P_IDLE;\n                end\n                default: begin\n                    phase <= P_IDLE;\n                    order_state <= H_IDLE;\n                    scope_window <= 1'b0;\n                end\n            endcase\n        end\n    end\n\n    // Keyed chain precedence, between accepted ARM and transferred FINISH:\n    // START requires prior ARM; FINISH requires that transaction's START.\n    always @(*) begin\n        if (scope_window)\n            assert (\n                ((phase != P_STARTED) ||\n                 ((order_state == H_STARTED) &&\n                  ((xy_ticket - router_x - router_y) == arm_ticket))) &&\n                ((phase != P_FINISH) ||\n                 ((order_state == H_STARTED) &&\n                  (out_ticket == arm_ticket)))\n            );\n    end\nendmodule\n",
+   "top_module": "instruction_flit_lookahead"
+  }
+ ]
+}

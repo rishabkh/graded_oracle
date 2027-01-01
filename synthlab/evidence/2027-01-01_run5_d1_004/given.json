@@ -1,0 +1,512 @@
+{
+ "row": {
+  "id": "2027-01-01_run5_d1_004",
+  "generation": 1,
+  "parent": "2027-01-01_run5_d0_010",
+  "parent2": null,
+  "source_extension_id": "2027-01-01_12h25m56s_t010",
+  "ext_type": "structural",
+  "move": "PEER",
+  "added": "Adds an eight-entry FIFO of read-only peer lookup requests, its read/write pointers and occupancy, and an independent peer probe controller with index, remaining-probe count, sampled bucket and three comparison results. The FIFO head remains occupied throughout its lookup.",
+  "content_hash": "f502be8a9c8d137814222d79a8e1b36851f581e79a393b4bf874890166c430d4",
+  "top_module": "probe_table_lookup",
+  "clock": "clk",
+  "antecedents": [
+   "before_clear"
+  ],
+  "sanity_covers": [
+   "before_clear && o_rsp_valid && o_hit",
+   "before_clear && o_rsp_valid && o_miss",
+   "before_clear && (phase == PH_CHECK) && bucket_valid && (&lane_match)"
+  ],
+  "verilog": "module probe_table_lookup #(\n    parameter integer WORD_BITS = 128,\n    parameter integer DEPTH = 24\n) (\n    input  wire                 clk,\n    input  wire                 i_req_valid,\n    output wire                 o_req_ready,\n    input  wire                 i_req_insert,\n    input  wire [WORD_BITS-1:0] i_req_key,\n    input  wire                 i_peer_req_valid,\n    output wire                 o_peer_req_ready,\n    input  wire [WORD_BITS-1:0] i_peer_req_key,\n    output reg                  o_peer_rsp_valid,\n    input  wire                 i_peer_rsp_ready,\n    output reg  [WORD_BITS-1:0] o_peer_rsp_key,\n    output reg                  o_peer_hit, o_peer_miss,\n\n    input  wire                 i_clear,\n    output wire                 o_clear_ready,\n\n    output reg                  o_rsp_valid,\n    input  wire                 i_rsp_ready,\n    output reg  [WORD_BITS-1:0] o_rsp_key,\n    output reg                  o_hit,\n    output reg                  o_miss\n);\n    // Supported configurations have DEPTH >= 2 and WORD_BITS >= 3.\n    localparam integer INDEX_BITS = (DEPTH > 1) ? $clog2(DEPTH) : 1;\n    localparam integer COUNT_BITS = $clog2(DEPTH + 1);\n    localparam integer LANE_BITS = WORD_BITS / 3;\n    localparam integer CHANNELS = 2, PEER_DEPTH = 8;\n    localparam integer PEER_PTR_BITS = $clog2(PEER_DEPTH);\n    localparam integer PEER_COUNT_BITS = $clog2(PEER_DEPTH + 1);\n\n    localparam [1:0] PH_IDLE  = 2'b00;\n    localparam [1:0] PH_READ  = 2'b01;\n    localparam [1:0] PH_CHECK = 2'b10;\n\n    localparam [INDEX_BITS-1:0] LAST_INDEX = INDEX_BITS'(DEPTH - 1);\n    localparam [INDEX_BITS-1:0] INDEX_ONE = INDEX_BITS'(1);\n    localparam [COUNT_BITS-1:0] DEPTH_COUNT = COUNT_BITS'(DEPTH);\n    localparam [COUNT_BITS-1:0] COUNT_ONE = COUNT_BITS'(1);\n    localparam [INDEX_BITS:0] HASH_DEPTH = (INDEX_BITS+1)'(DEPTH);\n\n    reg [WORD_BITS-1:0] key_mem [0:DEPTH-1];\n    reg [DEPTH-1:0] table_valid;\n    reg [COUNT_BITS-1:0] used_count;\n\n    reg [1:0] phase;\n    reg [WORD_BITS-1:0] search_key;\n    reg search_insert;\n    reg [INDEX_BITS-1:0] probe_index;\n    reg [COUNT_BITS-1:0] probes_left;\n\n    reg [WORD_BITS-1:0] bucket_word;\n    reg bucket_valid;\n    reg [2:0] lane_match;\n    reg before_clear;\n\n    wire [WORD_BITS-1:0] selected_word;\n    wire selected_valid;\n    wire terminal_probe;\n    wire response_space;\n    reg [WORD_BITS-1:0] peer_fifo [0:PEER_DEPTH-1];\n    reg [PEER_PTR_BITS-1:0] peer_rd, peer_wr;\n    reg [PEER_COUNT_BITS-1:0] peer_count;\n    reg [1:0] peer_phase;\n    reg [INDEX_BITS-1:0] peer_index;\n    reg [COUNT_BITS-1:0] peer_left;\n    reg [WORD_BITS-1:0] peer_word;\n    reg peer_bucket_valid;\n    reg [2:0] peer_match;\n    reg [$clog2(CHANNELS)-1:0] next_lane;\n    wire [WORD_BITS-1:0] peer_key = peer_fifo[peer_rd];\n    wire peer_space = !o_peer_rsp_valid || i_peer_rsp_ready;\n    wire peer_terminal = !peer_bucket_valid || (&peer_match) || (peer_left <= COUNT_ONE);\n    wire peer_push = i_peer_req_valid && o_peer_req_ready;\n    wire peer_pop = (peer_phase == PH_CHECK) && peer_terminal && peer_space;\n    wire lane0_write = (phase == PH_CHECK) && terminal_probe && response_space &&\n                       search_insert && !bucket_valid && (used_count < DEPTH_COUNT);\n    wire lane0_want = (phase == PH_READ) || lane0_write;\n    wire lane1_want = (peer_phase == PH_READ);\n    wire grant0 = lane0_want && (!lane1_want || !next_lane);\n    wire grant1 = lane1_want && (!lane0_want || next_lane);\n\n    assign selected_word = key_mem[grant1 ? peer_index : probe_index];\n    assign selected_valid = table_valid[grant1 ? peer_index : probe_index];\n    assign terminal_probe = !bucket_valid || (&lane_match) ||\n                            (probes_left <= COUNT_ONE);\n    assign response_space = !o_rsp_valid || i_rsp_ready;\n    assign o_peer_req_ready = (peer_count < PEER_DEPTH) && !i_clear;\n\n    // Full tables refuse insert commands, but still accept lookups.\n    assign o_req_ready = (phase == PH_IDLE) && !i_clear &&\n                         (!i_req_insert || (used_count < DEPTH_COUNT));\n\n    // Clearing never cancels a request or an unconsumed response.\n    assign o_clear_ready = (phase == PH_IDLE) && !o_rsp_valid &&\n                           (peer_phase == PH_IDLE) && (peer_count == 0) && !o_peer_rsp_valid;\n\n    // A lightweight address hash, followed by linear probing.\n    function automatic [INDEX_BITS-1:0] bucket_hash;\n        input [WORD_BITS-1:0] key;\n        reg [INDEX_BITS:0] folded;\n        integer bit_index;\n        begin\n            folded = {(INDEX_BITS+1){1'b0}};\n            for (bit_index = 0; bit_index < WORD_BITS; bit_index = bit_index + 1)\n                folded[bit_index % INDEX_BITS] =\n                    folded[bit_index % INDEX_BITS] ^ key[bit_index];\n            if (folded >= HASH_DEPTH)\n                folded = folded - HASH_DEPTH;\n            bucket_hash = folded[INDEX_BITS-1:0];\n        end\n    endfunction\n\n    integer init_index;\n    initial begin\n        for (init_index = 0; init_index < DEPTH; init_index = init_index + 1)\n            key_mem[init_index] = {WORD_BITS{1'b0}};\n        table_valid = {DEPTH{1'b0}};\n        used_count = {COUNT_BITS{1'b0}};\n        phase = PH_IDLE;\n        search_key = {WORD_BITS{1'b0}};\n        search_insert = 1'b0;\n        probe_index = {INDEX_BITS{1'b0}};\n        probes_left = {COUNT_BITS{1'b0}};\n        bucket_word = {WORD_BITS{1'b0}};\n        bucket_valid = 1'b0;\n        lane_match = 3'b000;\n        before_clear = 1'b1;\n        o_rsp_valid = 1'b0;\n        o_rsp_key = {WORD_BITS{1'b0}};\n        o_hit = 1'b0;\n        o_miss = 1'b0;\n        peer_rd = 0; peer_wr = 0; peer_count = 0;\n        peer_phase = PH_IDLE;\n        peer_index = 0; peer_left = 0;\n        peer_word = {WORD_BITS{1'b0}};\n        peer_bucket_valid = 1'b0; peer_match = 3'b000;\n        next_lane = 0;\n        o_peer_rsp_valid = 1'b0;\n        o_peer_rsp_key = {WORD_BITS{1'b0}};\n        o_peer_hit = 1'b0; o_peer_miss = 1'b0;\n        for (init_index = 0; init_index < PEER_DEPTH; init_index = init_index + 1)\n            peer_fifo[init_index] = {WORD_BITS{1'b0}};\n    end\n\n    // Each accepted command produces exactly one response. Insert commands\n    // report whether the key existed before insertion; an absent key is\n    // installed in the first empty bucket. A hit returns the stored key,\n    // and a miss echoes the requested key.\n    always @(posedge clk) begin\n        if (o_rsp_valid && i_rsp_ready)\n            o_rsp_valid <= 1'b0;\n\n        case (phase)\n            PH_IDLE: begin\n                if (i_clear && o_clear_ready) begin\n                    table_valid <= {DEPTH{1'b0}};\n                    used_count <= {COUNT_BITS{1'b0}};\n                    before_clear <= 1'b0;\n                end else if (i_req_valid && o_req_ready) begin\n                    search_key <= i_req_key;\n                    search_insert <= i_req_insert;\n                    probe_index <= bucket_hash(i_req_key);\n                    probes_left <= DEPTH_COUNT;\n                    phase <= PH_READ;\n                end\n            end\n\n            PH_READ: begin\n                if (grant0) begin\n                // Registered memory sample and parallel key-compare lanes.\n                bucket_word <= selected_word;\n                bucket_valid <= selected_valid;\n                lane_match[0] <=\n                    (selected_word[LANE_BITS-1:0] ==\n                     search_key[LANE_BITS-1:0]);\n                lane_match[1] <=\n                    (selected_word[2*LANE_BITS-1:LANE_BITS] ==\n                     search_key[2*LANE_BITS-1:LANE_BITS]);\n                lane_match[2] <=\n                    (selected_word[WORD_BITS-1:2*LANE_BITS] ==\n                     search_key[WORD_BITS-1:2*LANE_BITS]);\n                phase <= PH_CHECK;\n                end\n            end\n\n            PH_CHECK: begin\n                if (terminal_probe) begin\n                    if (response_space && (!lane0_write || grant0)) begin\n                        // Positive detection uses registered compare lanes;\n                        // negative detection uses the sampled bucket word.\n                        o_hit <= bucket_valid && (&lane_match);\n                        o_miss <= !bucket_valid || (bucket_word != search_key);\n                        o_rsp_key <= (bucket_valid && (&lane_match)) ?\n                                     bucket_word : search_key;\n                        o_rsp_valid <= 1'b1;\n\n                        if (search_insert && !bucket_valid &&\n                            (used_count < DEPTH_COUNT)) begin\n                            key_mem[probe_index] <= search_key;\n                            table_valid[probe_index] <= 1'b1;\n                            used_count <= used_count + COUNT_ONE;\n                        end\n                        phase <= PH_IDLE;\n                    end\n                    // A full response register stalls the completed probe.\n                    // With response ready low, this state, its array, and\n                    // every output register remain unchanged indefinitely.\n                end else begin\n                    if (probe_index == LAST_INDEX)\n                        probe_index <= {INDEX_BITS{1'b0}};\n                    else\n                        probe_index <= probe_index + INDEX_ONE;\n                    probes_left <= probes_left - COUNT_ONE;\n                    phase <= PH_READ;\n                end\n            end\n\n            default: phase <= PH_IDLE;\n        endcase\n    end\n\n    always @(posedge clk) begin\n        if (grant0 || grant1) next_lane <= grant0;\n        if (peer_push) begin\n            peer_fifo[peer_wr] <= i_peer_req_key;\n            peer_wr <= peer_wr + 1'b1;\n        end\n        if (peer_pop) peer_rd <= peer_rd + 1'b1;\n        if (peer_push && !peer_pop) peer_count <= peer_count + 1'b1;\n        else if (!peer_push && peer_pop) peer_count <= peer_count - 1'b1;\n        if (o_peer_rsp_valid && i_peer_rsp_ready) o_peer_rsp_valid <= 1'b0;\n        case (peer_phase)\n            PH_IDLE: if (peer_count != 0) begin\n                peer_index <= bucket_hash(peer_key); peer_left <= DEPTH_COUNT;\n                peer_phase <= PH_READ;\n            end\n            PH_READ: if (grant1) begin\n                peer_word <= selected_word; peer_bucket_valid <= selected_valid;\n                peer_match <= {(selected_word[WORD_BITS-1:2*LANE_BITS] == peer_key[WORD_BITS-1:2*LANE_BITS]),\n                               (selected_word[2*LANE_BITS-1:LANE_BITS] == peer_key[2*LANE_BITS-1:LANE_BITS]),\n                               (selected_word[LANE_BITS-1:0] == peer_key[LANE_BITS-1:0])};\n                peer_phase <= PH_CHECK;\n            end\n            PH_CHECK: if (peer_space) begin\n                if (peer_terminal) begin\n                    o_peer_hit <= peer_bucket_valid && (&peer_match);\n                    o_peer_miss <= !peer_bucket_valid || (peer_word != peer_key);\n                    o_peer_rsp_key <= (peer_bucket_valid && (&peer_match)) ? peer_word : peer_key;\n                    o_peer_rsp_valid <= 1'b1; peer_phase <= PH_IDLE;\n                end else begin\n                    peer_index <= (peer_index == LAST_INDEX) ? {INDEX_BITS{1'b0}} : peer_index + INDEX_ONE;\n                    peer_left <= peer_left - COUNT_ONE; peer_phase <= PH_READ;\n                end\n            end\n            default: peer_phase <= PH_IDLE;\n        endcase\n    end\n\n    always @(posedge clk)\n        if ((peer_phase == PH_CHECK) && peer_space && peer_bucket_valid)\n            assert ((&peer_match) == (key_mem[peer_index] == peer_key));\n\n    // Response generation does not require receiver ready when the response\n    // register is empty. Once valid, response data and status hold until read.\n    // The scope ends permanently at the first accepted table-clear event.\n    always @(posedge clk)\n        assert (!before_clear || !(o_hit && o_miss));\nendmodule\n",
+  "property": [
+   "(&peer_match) == (key_mem[peer_index] == peer_key)",
+   "!before_clear || !(o_hit && o_miss)"
+  ],
+  "invariants": [
+   "phase <= PH_CHECK",
+   "probe_index <= LAST_INDEX",
+   "probes_left <= DEPTH_COUNT",
+   "used_count <= DEPTH_COUNT",
+   "(phase != PH_CHECK) || (bucket_word == key_mem[probe_index])",
+   "(phase != PH_CHECK) || (bucket_valid == table_valid[probe_index])",
+   "(phase != PH_CHECK) || (lane_match[0] == (bucket_word[LANE_BITS-1:0] == search_key[LANE_BITS-1:0]))",
+   "(phase != PH_CHECK) || (lane_match[1] == (bucket_word[2*LANE_BITS-1:LANE_BITS] == search_key[2*LANE_BITS-1:LANE_BITS]))",
+   "(phase != PH_CHECK) || (lane_match[2] == (bucket_word[WORD_BITS-1:2*LANE_BITS] == search_key[WORD_BITS-1:2*LANE_BITS]))",
+   "peer_phase <= PH_CHECK",
+   "peer_index <= LAST_INDEX",
+   "peer_left <= DEPTH_COUNT",
+   "peer_count <= PEER_DEPTH",
+   "(peer_phase == PH_IDLE) || (peer_count != 0)",
+   "peer_wr == ((peer_rd + peer_count) % PEER_DEPTH)",
+   "(peer_phase != PH_CHECK) || !peer_bucket_valid || table_valid[peer_index]",
+   "(peer_phase != PH_CHECK) || !peer_bucket_valid || (peer_word == key_mem[peer_index])",
+   "(peer_phase != PH_CHECK) || (peer_match[0] == (peer_word[LANE_BITS-1:0] == peer_key[LANE_BITS-1:0]))",
+   "(peer_phase != PH_CHECK) || (peer_match[1] == (peer_word[2*LANE_BITS-1:LANE_BITS] == peer_key[2*LANE_BITS-1:LANE_BITS]))",
+   "(peer_phase != PH_CHECK) || (peer_match[2] == (peer_word[WORD_BITS-1:2*LANE_BITS] == peer_key[WORD_BITS-1:2*LANE_BITS]))"
+  ],
+  "metrics": {
+   "state_bits": 4816,
+   "coi_ratio": 0.246,
+   "pdr_wall_s": null,
+   "engine_alone": "not_tried",
+   "without_main_s": 901.8365354519992,
+   "clause_count": 20,
+   "invariant_templates": [
+    "id <= id",
+    "id <= id",
+    "id <= id",
+    "id <= id",
+    "( id != id ) || ( id == id [ id ] )",
+    "( id != id ) || ( id == id [ id ] )",
+    "( id != id ) || ( id [ N ] == ( id [ id - N : N ] == id [ id - N : N ] ) )",
+    "( id != id ) || ( id [ N ] == ( id [ N * id - N : id ] == id [ N * id - N : id ] ) )",
+    "( id != id ) || ( id [ N ] == ( id [ id - N : N * id ] == id [ id - N : N * id ] ) )",
+    "id <= id",
+    "id <= id",
+    "id <= id",
+    "id <= id",
+    "( id == id ) || ( id != N )",
+    "id == ( ( id + id ) % id )",
+    "( id != id ) || ! id || id [ id ]",
+    "( id != id ) || ! id || ( id == id [ id ] )",
+    "( id != id ) || ( id [ N ] == ( id [ id - N : N ] == id [ id - N : N ] ) )",
+    "( id != id ) || ( id [ N ] == ( id [ N * id - N : id ] == id [ N * id - N : id ] ) )",
+    "( id != id ) || ( id [ N ] == ( id [ id - N : N * id ] == id [ id - N : N * id ] ) )"
+   ]
+  }
+ },
+ "record": {
+  "extension_id": "2027-01-01_12h25m56s_t010",
+  "ext_type": "structural",
+  "move": "PEER",
+  "k": 1,
+  "parent_id": "2027-01-01_run5_d0_010",
+  "parent2_id": null,
+  "batch_task": 10,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "098a757e9644",
+  "usage": {
+   "input": 12919,
+   "output": 15916
+  },
+  "new_state": "Adds an eight-entry FIFO of read-only peer lookup requests, its read/write pointers and occupancy, and an independent peer probe controller with index, remaining-probe count, sampled bucket and three comparison results. The FIFO head remains occupied throughout its lookup. Peer responses have their own backpressured output register. next_lane arbitrates the shared table port between original reads/inserts and peer reads; losing reads and inserts retain their context. Clear becomes a table-maintenance barrier that waits for outstanding peer requests and responses. The added assertion checks that, when a valid peer bucket is evaluated, its registered comparison result agrees with the key currently stored at the addressed shared-table entry.",
+  "coupling": "A valid bucket sampled by the peer must remain valid and retain the same key while that peer probe waits in PH_CHECK; the shared-port arbiter excludes simultaneous insertion and sampling, and clear waits for both lanes to drain.",
+  "induction_gap": "Set phase=PH_IDLE, before_clear=1, o_rsp_valid=0, o_hit=o_miss=0, used_count=1, table_valid[0]=1 and key_mem[0]=128'd2. Set peer_phase=PH_CHECK, peer_index=0, peer_left=DEPTH_COUNT, peer_count=1, peer_rd=0, peer_wr=1, peer_fifo[0]=128'd1, peer_word=128'd1, peer_bucket_valid=1 and peer_match=3'b111. Let o_peer_rsp_valid=1 and i_peer_rsp_ready=0. Other original registers can satisfy all parent clauses. With both request-valid inputs and i_clear low, and both response-ready inputs low, this state holds indefinitely: no memory request is made and peer_space is false. Raising i_peer_rsp_ready makes the new assertion fail immediately because the registered match says equal while key_mem[0] differs from peer_key. The new valid-bucket word-retention invariant excludes this unreachable state.",
+  "why_parent_insufficient": "All nine parent clauses constrain only the original controller and its sampled comparison state. None relates peer_word, peer_match or the FIFO head to the shared table. Consequently, they permit the peer to wait indefinitely with internally consistent comparison bits but a stale, incorrect valid-bucket sample. The added word-retention and valid-retention clauses connect that sample to key_mem and table_valid; the three peer slice clauses then establish the added assertion.",
+  "patch": "@@ input  wire [WORD_BITS-1:0] i_req_key, @@\n+     input  wire                 i_peer_req_valid,\n+     output wire                 o_peer_req_ready,\n+     input  wire [WORD_BITS-1:0] i_peer_req_key,\n+     output reg                  o_peer_rsp_valid,\n+     input  wire                 i_peer_rsp_ready,\n+     output reg  [WORD_BITS-1:0] o_peer_rsp_key,\n+     output reg                  o_peer_hit, o_peer_miss,\n@@ localparam integer LANE_BITS = WORD_BITS / 3; @@\n+     localparam integer CHANNELS = 2, PEER_DEPTH = 8;\n+     localparam integer PEER_PTR_BITS = $clog2(PEER_DEPTH);\n+     localparam integer PEER_COUNT_BITS = $clog2(PEER_DEPTH + 1);\n@@ wire response_space; @@\n+     reg [WORD_BITS-1:0] peer_fifo [0:PEER_DEPTH-1];\n+     reg [PEER_PTR_BITS-1:0] peer_rd, peer_wr;\n+     reg [PEER_COUNT_BITS-1:0] peer_count;\n+     reg [1:0] peer_phase;\n+     reg [INDEX_BITS-1:0] peer_index;\n+     reg [COUNT_BITS-1:0] peer_left;\n+     reg [WORD_BITS-1:0] peer_word;\n+     reg peer_bucket_valid;\n+     reg [2:0] peer_match;\n+     reg [$clog2(CHANNELS)-1:0] next_lane;\n+     wire [WORD_BITS-1:0] peer_key = peer_fifo[peer_rd];\n+     wire peer_space = !o_peer_rsp_valid || i_peer_rsp_ready;\n+     wire peer_terminal = !peer_bucket_valid || (&peer_match) || (peer_left <= COUNT_ONE);\n+     wire peer_push = i_peer_req_valid && o_peer_req_ready;\n+     wire peer_pop = (peer_phase == PH_CHECK) && peer_terminal && peer_space;\n+     wire lane0_write = (phase == PH_CHECK) && terminal_probe && response_space &&\n+                        search_insert && !bucket_valid && (used_count < DEPTH_COUNT);\n+     wire lane0_want = (phase == PH_READ) || lane0_write;\n+     wire lane1_want = (peer_phase == PH_READ);\n+     wire grant0 = lane0_want && (!lane1_want || !next_lane);\n+     wire grant1 = lane1_want && (!lane0_want || next_lane);\n-     assign selected_word = key_mem[probe_index];\n+     assign selected_word = key_mem[grant1 ? peer_index : probe_index];\n-     assign selected_valid = table_valid[probe_index];\n+     assign selected_valid = table_valid[grant1 ? peer_index : probe_index];\n@@ assign response_space = !o_rsp_valid || i_rsp_ready; @@\n+     assign o_peer_req_ready = (peer_count < PEER_DEPTH) && !i_clear;\n@@ // Clearing never cancels a request or an unconsumed response. @@\n-     assign o_clear_ready = (phase == PH_IDLE) && !o_rsp_valid;\n+     assign o_clear_ready = (phase == PH_IDLE) && !o_rsp_valid &&\n+                            (peer_phase == PH_IDLE) && (peer_count == 0) && !o_peer_rsp_valid;\n@@ o_miss = 1'b0; @@\n+         peer_rd = 0; peer_wr = 0; peer_count = 0;\n+         peer_phase = PH_IDLE;\n+         peer_index = 0; peer_left = 0;\n+         peer_word = {WORD_BITS{1'b0}};\n+         peer_bucket_valid = 1'b0; peer_match = 3'b000;\n+         next_lane = 0;\n+         o_peer_rsp_valid = 1'b0;\n+         o_peer_rsp_key = {WORD_BITS{1'b0}};\n+         o_peer_hit = 1'b0; o_peer_miss = 1'b0;\n+         for (init_index = 0; init_index < PEER_DEPTH; init_index = init_index + 1)\n+             peer_fifo[init_index] = {WORD_BITS{1'b0}};\n@@ PH_READ: begin @@\n+                 if (grant0) begin\n@@ phase <= PH_CHECK; @@\n+                 end\n@@ PH_CHECK: begin @@\n=                 if (terminal_probe) begin\n-                     if (response_space) begin\n+                     if (response_space && (!lane0_write || grant0)) begin\n@@ endcase @@\n=     end\n+\n+     always @(posedge clk) begin\n+         if (grant0 || grant1) next_lane <= grant0;\n+         if (peer_push) begin\n+             peer_fifo[peer_wr] <= i_peer_req_key;\n+             peer_wr <= peer_wr + 1'b1;\n+         end\n+         if (peer_pop) peer_rd <= peer_rd + 1'b1;\n+         if (peer_push && !peer_pop) peer_count <= peer_count + 1'b1;\n+         else if (!peer_push && peer_pop) peer_count <= peer_count - 1'b1;\n+         if (o_peer_rsp_valid && i_peer_rsp_ready) o_peer_rsp_valid <= 1'b0;\n+         case (peer_phase)\n+             PH_IDLE: if (peer_count != 0) begin\n+                 peer_index <= bucket_hash(peer_key); peer_left <= DEPTH_COUNT;\n+                 peer_phase <= PH_READ;\n+             end\n+             PH_READ: if (grant1) begin\n+                 peer_word <= selected_word; peer_bucket_valid <= selected_valid;\n+                 peer_match <= {(selected_word[WORD_BITS-1:2*LANE_BITS] == peer_key[WORD_BITS-1:2*LANE_BITS]),\n+                                (selected_word[2*LANE_BITS-1:LANE_BITS] == peer_key[2*LANE_BITS-1:LANE_BITS]),\n+                                (selected_word[LANE_BITS-1:0] == peer_key[LANE_BITS-1:0])};\n+                 peer_phase <= PH_CHECK;\n+             end\n+             PH_CHECK: if (peer_space) begin\n+                 if (peer_terminal) begin\n+                     o_peer_hit <= peer_bucket_valid && (&peer_match);\n+                     o_peer_miss <= !peer_bucket_valid || (peer_word != peer_key);\n+                     o_peer_rsp_key <= (peer_bucket_valid && (&peer_match)) ? peer_word : peer_key;\n+                     o_peer_rsp_valid <= 1'b1; peer_phase <= PH_IDLE;\n+                 end else begin\n+                     peer_index <= (peer_index == LAST_INDEX) ? {INDEX_BITS{1'b0}} : peer_index + INDEX_ONE;\n+                     peer_left <= peer_left - COUNT_ONE; peer_phase <= PH_READ;\n+                 end\n+             end\n+             default: peer_phase <= PH_IDLE;\n+         endcase\n+     end\n+\n+     always @(posedge clk)\n+         if ((peer_phase == PH_CHECK) && peer_space && peer_bucket_valid)\n+             assert ((&peer_match) == (key_mem[peer_index] == peer_key));",
+  "dispositions": [
+   {
+    "reason": "The original controller retains its phase encoding.",
+    "status": "kept",
+    "clause": "phase <= PH_CHECK",
+    "replaced_by": []
+   },
+   {
+    "reason": "Arbitration stalls probing without changing its index range.",
+    "status": "kept",
+    "clause": "probe_index <= LAST_INDEX",
+    "replaced_by": []
+   },
+   {
+    "reason": "The original probe budget is unchanged.",
+    "status": "kept",
+    "clause": "probes_left <= DEPTH_COUNT",
+    "replaced_by": []
+   },
+   {
+    "reason": "Only the original lane inserts, with its existing capacity check.",
+    "status": "kept",
+    "clause": "used_count <= DEPTH_COUNT",
+    "replaced_by": []
+   },
+   {
+    "reason": "The original lane samples only when granted; the peer never writes the table.",
+    "status": "kept",
+    "clause": "(phase != PH_CHECK) || (bucket_word == key_mem[probe_index])",
+    "replaced_by": []
+   },
+   {
+    "reason": "The original sampled-valid register retains its meaning.",
+    "status": "kept",
+    "clause": "(phase != PH_CHECK) || (bucket_valid == table_valid[probe_index])",
+    "replaced_by": []
+   },
+   {
+    "reason": "The original comparison registers update only on an original-lane read grant.",
+    "status": "kept",
+    "clause": "(phase != PH_CHECK) || (lane_match[0] == (bucket_word[LANE_BITS-1:0] == search_key[LANE_BITS-1:0]))",
+    "replaced_by": []
+   },
+   {
+    "reason": "The original comparison registers update only on an original-lane read grant.",
+    "status": "kept",
+    "clause": "(phase != PH_CHECK) || (lane_match[1] == (bucket_word[2*LANE_BITS-1:LANE_BITS] == search_key[2*LANE_BITS-1:LANE_BITS]))",
+    "replaced_by": []
+   },
+   {
+    "reason": "The original comparison registers update only on an original-lane read grant.",
+    "status": "kept",
+    "clause": "(phase != PH_CHECK) || (lane_match[2] == (bucket_word[WORD_BITS-1:2*LANE_BITS] == search_key[WORD_BITS-1:2*LANE_BITS]))",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "((o_rsp_valid && i_rsp_ready) ? 2'd1 : 2'd0) + ((o_peer_rsp_valid && i_peer_rsp_ready) ? 2'd1 : 2'd0)",
+    "held": "peer_count + (phase != PH_IDLE) + o_rsp_valid + o_peer_rsp_valid",
+    "inputs": [
+     {
+      "offer": "i_req_valid",
+      "ready": "o_req_ready"
+     },
+     {
+      "offer": "i_peer_req_valid",
+      "ready": "o_peer_req_ready"
+     }
+    ],
+    "flush": "",
+    "name": "Both lookup lanes through the shared table port"
+   }
+  ],
+  "invariants": [
+   "phase <= PH_CHECK",
+   "probe_index <= LAST_INDEX",
+   "probes_left <= DEPTH_COUNT",
+   "used_count <= DEPTH_COUNT",
+   "(phase != PH_CHECK) || (bucket_word == key_mem[probe_index])",
+   "(phase != PH_CHECK) || (bucket_valid == table_valid[probe_index])",
+   "(phase != PH_CHECK) || (lane_match[0] == (bucket_word[LANE_BITS-1:0] == search_key[LANE_BITS-1:0]))",
+   "(phase != PH_CHECK) || (lane_match[1] == (bucket_word[2*LANE_BITS-1:LANE_BITS] == search_key[2*LANE_BITS-1:LANE_BITS]))",
+   "(phase != PH_CHECK) || (lane_match[2] == (bucket_word[WORD_BITS-1:2*LANE_BITS] == search_key[WORD_BITS-1:2*LANE_BITS]))",
+   "peer_phase <= PH_CHECK",
+   "peer_index <= LAST_INDEX",
+   "peer_left <= DEPTH_COUNT",
+   "peer_count <= PEER_DEPTH",
+   "(peer_phase == PH_IDLE) || (peer_count != 0)",
+   "peer_wr == ((peer_rd + peer_count) % PEER_DEPTH)",
+   "(peer_phase != PH_CHECK) || !peer_bucket_valid || table_valid[peer_index]",
+   "(peer_phase != PH_CHECK) || !peer_bucket_valid || (peer_word == key_mem[peer_index])",
+   "(peer_phase != PH_CHECK) || (peer_match[0] == (peer_word[LANE_BITS-1:0] == peer_key[LANE_BITS-1:0]))",
+   "(peer_phase != PH_CHECK) || (peer_match[1] == (peer_word[2*LANE_BITS-1:LANE_BITS] == peer_key[2*LANE_BITS-1:LANE_BITS]))",
+   "(peer_phase != PH_CHECK) || (peer_match[2] == (peer_word[WORD_BITS-1:2*LANE_BITS] == peer_key[WORD_BITS-1:2*LANE_BITS]))"
+  ],
+  "child_verilog": "module probe_table_lookup #(\n    parameter integer WORD_BITS = 128,\n    parameter integer DEPTH = 24\n) (\n    input  wire                 clk,\n    input  wire                 i_req_valid,\n    output wire                 o_req_ready,\n    input  wire                 i_req_insert,\n    input  wire [WORD_BITS-1:0] i_req_key,\n    input  wire                 i_peer_req_valid,\n    output wire                 o_peer_req_ready,\n    input  wire [WORD_BITS-1:0] i_peer_req_key,\n    output reg                  o_peer_rsp_valid,\n    input  wire                 i_peer_rsp_ready,\n    output reg  [WORD_BITS-1:0] o_peer_rsp_key,\n    output reg                  o_peer_hit, o_peer_miss,\n\n    input  wire                 i_clear,\n    output wire                 o_clear_ready,\n\n    output reg                  o_rsp_valid,\n    input  wire                 i_rsp_ready,\n    output reg  [WORD_BITS-1:0] o_rsp_key,\n    output reg                  o_hit,\n    output reg                  o_miss\n);\n    // Supported configurations have DEPTH >= 2 and WORD_BITS >= 3.\n    localparam integer INDEX_BITS = (DEPTH > 1) ? $clog2(DEPTH) : 1;\n    localparam integer COUNT_BITS = $clog2(DEPTH + 1);\n    localparam integer LANE_BITS = WORD_BITS / 3;\n    localparam integer CHANNELS = 2, PEER_DEPTH = 8;\n    localparam integer PEER_PTR_BITS = $clog2(PEER_DEPTH);\n    localparam integer PEER_COUNT_BITS = $clog2(PEER_DEPTH + 1);\n\n    localparam [1:0] PH_IDLE  = 2'b00;\n    localparam [1:0] PH_READ  = 2'b01;\n    localparam [1:0] PH_CHECK = 2'b10;\n\n    localparam [INDEX_BITS-1:0] LAST_INDEX = INDEX_BITS'(DEPTH - 1);\n    localparam [INDEX_BITS-1:0] INDEX_ONE = INDEX_BITS'(1);\n    localparam [COUNT_BITS-1:0] DEPTH_COUNT = COUNT_BITS'(DEPTH);\n    localparam [COUNT_BITS-1:0] COUNT_ONE = COUNT_BITS'(1);\n    localparam [INDEX_BITS:0] HASH_DEPTH = (INDEX_BITS+1)'(DEPTH);\n\n    reg [WORD_BITS-1:0] key_mem [0:DEPTH-1];\n    reg [DEPTH-1:0] table_valid;\n    reg [COUNT_BITS-1:0] used_count;\n\n    reg [1:0] phase;\n    reg [WORD_BITS-1:0] search_key;\n    reg search_insert;\n    reg [INDEX_BITS-1:0] probe_index;\n    reg [COUNT_BITS-1:0] probes_left;\n\n    reg [WORD_BITS-1:0] bucket_word;\n    reg bucket_valid;\n    reg [2:0] lane_match;\n    reg before_clear;\n\n    wire [WORD_BITS-1:0] selected_word;\n    wire selected_valid;\n    wire terminal_probe;\n    wire response_space;\n    reg [WORD_BITS-1:0] peer_fifo [0:PEER_DEPTH-1];\n    reg [PEER_PTR_BITS-1:0] peer_rd, peer_wr;\n    reg [PEER_COUNT_BITS-1:0] peer_count;\n    reg [1:0] peer_phase;\n    reg [INDEX_BITS-1:0] peer_index;\n    reg [COUNT_BITS-1:0] peer_left;\n    reg [WORD_BITS-1:0] peer_word;\n    reg peer_bucket_valid;\n    reg [2:0] peer_match;\n    reg [$clog2(CHANNELS)-1:0] next_lane;\n    wire [WORD_BITS-1:0] peer_key = peer_fifo[peer_rd];\n    wire peer_space = !o_peer_rsp_valid || i_peer_rsp_ready;\n    wire peer_terminal = !peer_bucket_valid || (&peer_match) || (peer_left <= COUNT_ONE);\n    wire peer_push = i_peer_req_valid && o_peer_req_ready;\n    wire peer_pop = (peer_phase == PH_CHECK) && peer_terminal && peer_space;\n    wire lane0_write = (phase == PH_CHECK) && terminal_probe && response_space &&\n                       search_insert && !bucket_valid && (used_count < DEPTH_COUNT);\n    wire lane0_want = (phase == PH_READ) || lane0_write;\n    wire lane1_want = (peer_phase == PH_READ);\n    wire grant0 = lane0_want && (!lane1_want || !next_lane);\n    wire grant1 = lane1_want && (!lane0_want || next_lane);\n\n    assign selected_word = key_mem[grant1 ? peer_index : probe_index];\n    assign selected_valid = table_valid[grant1 ? peer_index : probe_index];\n    assign terminal_probe = !bucket_valid || (&lane_match) ||\n                            (probes_left <= COUNT_ONE);\n    assign response_space = !o_rsp_valid || i_rsp_ready;\n    assign o_peer_req_ready = (peer_count < PEER_DEPTH) && !i_clear;\n\n    // Full tables refuse insert commands, but still accept lookups.\n    assign o_req_ready = (phase == PH_IDLE) && !i_clear &&\n                         (!i_req_insert || (used_count < DEPTH_COUNT));\n\n    // Clearing never cancels a request or an unconsumed response.\n    assign o_clear_ready = (phase == PH_IDLE) && !o_rsp_valid &&\n                           (peer_phase == PH_IDLE) && (peer_count == 0) && !o_peer_rsp_valid;\n\n    // A lightweight address hash, followed by linear probing.\n    function automatic [INDEX_BITS-1:0] bucket_hash;\n        input [WORD_BITS-1:0] key;\n        reg [INDEX_BITS:0] folded;\n        integer bit_index;\n        begin\n            folded = {(INDEX_BITS+1){1'b0}};\n            for (bit_index = 0; bit_index < WORD_BITS; bit_index = bit_index + 1)\n                folded[bit_index % INDEX_BITS] =\n                    folded[bit_index % INDEX_BITS] ^ key[bit_index];\n            if (folded >= HASH_DEPTH)\n                folded = folded - HASH_DEPTH;\n            bucket_hash = folded[INDEX_BITS-1:0];\n        end\n    endfunction\n\n    integer init_index;\n    initial begin\n        for (init_index = 0; init_index < DEPTH; init_index = init_index + 1)\n            key_mem[init_index] = {WORD_BITS{1'b0}};\n        table_valid = {DEPTH{1'b0}};\n        used_count = {COUNT_BITS{1'b0}};\n        phase = PH_IDLE;\n        search_key = {WORD_BITS{1'b0}};\n        search_insert = 1'b0;\n        probe_index = {INDEX_BITS{1'b0}};\n        probes_left = {COUNT_BITS{1'b0}};\n        bucket_word = {WORD_BITS{1'b0}};\n        bucket_valid = 1'b0;\n        lane_match = 3'b000;\n        before_clear = 1'b1;\n        o_rsp_valid = 1'b0;\n        o_rsp_key = {WORD_BITS{1'b0}};\n        o_hit = 1'b0;\n        o_miss = 1'b0;\n        peer_rd = 0; peer_wr = 0; peer_count = 0;\n        peer_phase = PH_IDLE;\n        peer_index = 0; peer_left = 0;\n        peer_word = {WORD_BITS{1'b0}};\n        peer_bucket_valid = 1'b0; peer_match = 3'b000;\n        next_lane = 0;\n        o_peer_rsp_valid = 1'b0;\n        o_peer_rsp_key = {WORD_BITS{1'b0}};\n        o_peer_hit = 1'b0; o_peer_miss = 1'b0;\n        for (init_index = 0; init_index < PEER_DEPTH; init_index = init_index + 1)\n            peer_fifo[init_index] = {WORD_BITS{1'b0}};\n    end\n\n    // Each accepted command produces exactly one response. Insert commands\n    // report whether the key existed before insertion; an absent key is\n    // installed in the first empty bucket. A hit returns the stored key,\n    // and a miss echoes the requested key.\n    always @(posedge clk) begin\n        if (o_rsp_valid && i_rsp_ready)\n            o_rsp_valid <= 1'b0;\n\n        case (phase)\n            PH_IDLE: begin\n                if (i_clear && o_clear_ready) begin\n                    table_valid <= {DEPTH{1'b0}};\n                    used_count <= {COUNT_BITS{1'b0}};\n                    before_clear <= 1'b0;\n                end else if (i_req_valid && o_req_ready) begin\n                    search_key <= i_req_key;\n                    search_insert <= i_req_insert;\n                    probe_index <= bucket_hash(i_req_key);\n                    probes_left <= DEPTH_COUNT;\n                    phase <= PH_READ;\n                end\n            end\n\n            PH_READ: begin\n                if (grant0) begin\n                // Registered memory sample and parallel key-compare lanes.\n                bucket_word <= selected_word;\n                bucket_valid <= selected_valid;\n                lane_match[0] <=\n                    (selected_word[LANE_BITS-1:0] ==\n                     search_key[LANE_BITS-1:0]);\n                lane_match[1] <=\n                    (selected_word[2*LANE_BITS-1:LANE_BITS] ==\n                     search_key[2*LANE_BITS-1:LANE_BITS]);\n                lane_match[2] <=\n                    (selected_word[WORD_BITS-1:2*LANE_BITS] ==\n                     search_key[WORD_BITS-1:2*LANE_BITS]);\n                phase <= PH_CHECK;\n                end\n            end\n\n            PH_CHECK: begin\n                if (terminal_probe) begin\n                    if (response_space && (!lane0_write || grant0)) begin\n                        // Positive detection uses registered compare lanes;\n                        // negative detection uses the sampled bucket word.\n                        o_hit <= bucket_valid && (&lane_match);\n                        o_miss <= !bucket_valid || (bucket_word != search_key);\n                        o_rsp_key <= (bucket_valid && (&lane_match)) ?\n                                     bucket_word : search_key;\n                        o_rsp_valid <= 1'b1;\n\n                        if (search_insert && !bucket_valid &&\n                            (used_count < DEPTH_COUNT)) begin\n                            key_mem[probe_index] <= search_key;\n                            table_valid[probe_index] <= 1'b1;\n                            used_count <= used_count + COUNT_ONE;\n                        end\n                        phase <= PH_IDLE;\n                    end\n                    // A full response register stalls the completed probe.\n                    // With response ready low, this state, its array, and\n                    // every output register remain unchanged indefinitely.\n                end else begin\n                    if (probe_index == LAST_INDEX)\n                        probe_index <= {INDEX_BITS{1'b0}};\n                    else\n                        probe_index <= probe_index + INDEX_ONE;\n                    probes_left <= probes_left - COUNT_ONE;\n                    phase <= PH_READ;\n                end\n            end\n\n            default: phase <= PH_IDLE;\n        endcase\n    end\n\n    always @(posedge clk) begin\n        if (grant0 || grant1) next_lane <= grant0;\n        if (peer_push) begin\n            peer_fifo[peer_wr] <= i_peer_req_key;\n            peer_wr <= peer_wr + 1'b1;\n        end\n        if (peer_pop) peer_rd <= peer_rd + 1'b1;\n        if (peer_push && !peer_pop) peer_count <= peer_count + 1'b1;\n        else if (!peer_push && peer_pop) peer_count <= peer_count - 1'b1;\n        if (o_peer_rsp_valid && i_peer_rsp_ready) o_peer_rsp_valid <= 1'b0;\n        case (peer_phase)\n            PH_IDLE: if (peer_count != 0) begin\n                peer_index <= bucket_hash(peer_key); peer_left <= DEPTH_COUNT;\n                peer_phase <= PH_READ;\n            end\n            PH_READ: if (grant1) begin\n                peer_word <= selected_word; peer_bucket_valid <= selected_valid;\n                peer_match <= {(selected_word[WORD_BITS-1:2*LANE_BITS] == peer_key[WORD_BITS-1:2*LANE_BITS]),\n                               (selected_word[2*LANE_BITS-1:LANE_BITS] == peer_key[2*LANE_BITS-1:LANE_BITS]),\n                               (selected_word[LANE_BITS-1:0] == peer_key[LANE_BITS-1:0])};\n                peer_phase <= PH_CHECK;\n            end\n            PH_CHECK: if (peer_space) begin\n                if (peer_terminal) begin\n                    o_peer_hit <= peer_bucket_valid && (&peer_match);\n                    o_peer_miss <= !peer_bucket_valid || (peer_word != peer_key);\n                    o_peer_rsp_key <= (peer_bucket_valid && (&peer_match)) ? peer_word : peer_key;\n                    o_peer_rsp_valid <= 1'b1; peer_phase <= PH_IDLE;\n                end else begin\n                    peer_index <= (peer_index == LAST_INDEX) ? {INDEX_BITS{1'b0}} : peer_index + INDEX_ONE;\n                    peer_left <= peer_left - COUNT_ONE; peer_phase <= PH_READ;\n                end\n            end\n            default: peer_phase <= PH_IDLE;\n        endcase\n    end\n\n    always @(posedge clk)\n        if ((peer_phase == PH_CHECK) && peer_space && peer_bucket_valid)\n            assert ((&peer_match) == (key_mem[peer_index] == peer_key));\n\n    // Response generation does not require receiver ready when the response\n    // register is empty. Once valid, response data and status hold until read.\n    // The scope ends permanently at the first accepted table-clear event.\n    always @(posedge clk)\n        assert (!before_clear || !(o_hit && o_miss));\nendmodule\n",
+  "new_inputs": [
+   "i_peer_req_key",
+   "i_peer_req_valid",
+   "i_peer_rsp_ready"
+  ],
+  "own_property": "(&peer_match) == (key_mem[peer_index] == peer_key)",
+  "p2_new_ids": [
+   "key_mem",
+   "peer_index",
+   "peer_key",
+   "peer_match"
+  ],
+  "parent_state_bits": 3506,
+  "child_state_bits": 4816,
+  "state_grew": true,
+  "new_identifiers": [
+   "CHANNELS",
+   "PEER_COUNT_BITS",
+   "PEER_DEPTH",
+   "PEER_PTR_BITS",
+   "grant0",
+   "grant1",
+   "i_peer_req_key",
+   "i_peer_req_valid",
+   "i_peer_rsp_ready",
+   "lane0_want",
+   "lane0_write",
+   "lane1_want",
+   "next_lane",
+   "o_peer_hit",
+   "o_peer_miss",
+   "o_peer_req_ready",
+   "o_peer_rsp_key",
+   "o_peer_rsp_valid",
+   "peer_bucket_valid",
+   "peer_count",
+   "peer_fifo",
+   "peer_index",
+   "peer_key",
+   "peer_left",
+   "peer_match",
+   "peer_phase",
+   "peer_pop",
+   "peer_push",
+   "peer_rd",
+   "peer_space",
+   "peer_terminal",
+   "peer_word",
+   "peer_wr"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2027-01-01_12h25m56s_t010_d0_010_18b6a0",
+  "nothing_lost": {
+   "result": "error",
+   "depth": 48,
+   "seconds": 2.4,
+   "reset": null,
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": "SBY 12:41:08 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 12:41:08 [job] summary: engine_0 (smtbmc yices) did not return a status\nSBY 12:41:08 [job] summary: engine_0 did not produce any traces\nSBY 12:41:08 [job] summary: engine_1 (abc bmc3) did not return a status\nSBY 12:41:08 [job] summary: engine_1 did not produce any traces\nSBY 12:41:08 [job] DONE (ERROR, rc=16)",
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_12h25m56s_t010_d0_010_18b6a0/nothing_lost/nothing_lost_bmc_76462b61/job"
+  },
+  "freeze_check": {
+   "result": "moves",
+   "moved": 1343,
+   "still": 0,
+   "last_move": 1999,
+   "quiet": {
+    "bursts": [
+     1,
+     2,
+     4
+    ],
+    "stuck": false
+   },
+   "channels": [
+    {
+     "name": "i_peer_req",
+     "valid": "i_peer_req_valid",
+     "ready": "o_peer_req_ready",
+     "side": "in"
+    },
+    {
+     "name": "i_req",
+     "valid": "i_req_valid",
+     "ready": "o_req_ready",
+     "side": "in"
+    },
+    {
+     "name": "o_peer_rsp",
+     "valid": "o_peer_rsp_valid",
+     "ready": "i_peer_rsp_ready",
+     "side": "out"
+    },
+    {
+     "name": "o_rsp",
+     "valid": "o_rsp_valid",
+     "ready": "i_rsp_ready",
+     "side": "out"
+    }
+   ]
+  },
+  "p2_unaided_tier": "TIMEOUT",
+  "p2_unaided_result": {
+   "tier": 1,
+   "reason": "prove run hit sby timeout (300s)",
+   "runs": [
+    {
+     "mode": "prove",
+     "rc": 8,
+     "depth": 20,
+     "engine": "smtbmc yices",
+     "duration_s": 301.8762721590001,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_12h25m56s_t010_d0_010_18b6a0/p2_alone/probe_table_lookup_prove_b1a8cbba/job",
+     "log_excerpt": "SBY 12:41:12 [job] engine_0.induction: ##   0:00:01  Trying induction in step 11..\nSBY 12:41:12 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 7..\nSBY 12:41:13 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 8..\nSBY 12:41:13 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 8..\nSBY 12:41:14 [job] engine_0.induction: ##   0:00:02  Trying induction in step 10..\nSBY 12:41:14 [job] engine_0.induction: ##   0:00:02  Trying induction in step 9..\nSBY 12:41:14 [job] engine_0.induction: ##   0:00:02  Trying induction in step 8..\nSBY 12:41:15 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 9..\nSBY 12:41:16 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 9..\nSBY 12:41:21 [job] engine_0.basecase: ##   0:00:09  Checking assumptions in step 10..\nSBY 12:41:24 [job] engine_0.basecase: ##   0:00:12  Checking assertions in step 10..\nSBY 12:41:26 [job] engine_0.induction: ##   0:00:14  Trying induction in step 7..\nSBY 12:41:27 [job] engine_0.induction: ##   0:00:15  Trying induction in step 6..\nSBY 12:41:27 [job] engine_0.induction: ##   0:00:16  Trying induction in step 5..\nSBY 12:41:34 [job] engine_0.basecase: ##   0:00:22  Checking assumptions in step 11..\nSBY 12:41:36 [job] engine_0.basecase: ##   0:00:24  Checking assertions in step 11..\nSBY 12:42:10 [job] engine_0.basecase: ##   0:00:58  Checking assumptions in step 12..\nSBY 12:42:13 [job] engine_0.basecase: ##   0:01:01  Checking assertions in step 12..\nSBY 12:42:27 [job] engine_0.induction: ##   0:01:16  waiting for solver (1 minute)\nSBY 12:42:38 [job] engine_0.basecase: ##   0:01:27  Checking assumptions in step 13..\nSBY 12:42:39 [job] engine_0.basecase: ##   0:01:28  Checking assertions in step 13..\nSBY 12:43:13 [job] engine_0.induction: ##   0:02:01  Trying induction in step 4..\nSBY 12:43:39 [job] engine_0.basecase: ##   0:02:28  waiting for solver (1 minute)\nSBY 12:44:03 [job] engine_0.induction: ##   0:02:52  Trying induction in step 3..\nSBY 12:44:05 [job] engine_0.induction: ##   0:02:53  Trying induction in step 2..\nSBY 12:44:06 [job] engine_0.basecase: ##   0:02:54  Checking assumptions in step 14..\nSBY 12:44:06 [job] engine_0.induction: ##   0:02:54  Trying induction in step 1..\nSBY 12:44:10 [job] engine_0.basecase: ##   0:02:58  Checking assertions in step 14..\nSBY 12:45:06 [job] engine_0.induction: ##   0:03:54  waiting for solver (1 minute)\nSBY 12:45:10 [job] engine_0.basecase: ##   0:03:58  waiting for solver (1 minute)\nSBY 12:45:53 [job] engine_0.basecase: ##   0:04:41  Checking assumptions in step 15..\nSBY 12:45:58 [job] engine_0.basecase: ##   0:04:47  Checking assertions in step 15..\nSBY 12:46:12 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY 12:46:12 [job] engine_0.basecase: terminating process\nSBY 12:46:12 [job] engine_0.induction: terminating process\nSBY 12:46:12 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY 12:46:12 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 12:46:12 [job] summary: engine_0 (smtbmc yices) did not return a status\nSBY 12:46:12 [job] summary: engine_0 did not produce any traces\nSBY 12:46:12 [job] DONE (TIMEOUT, rc=8)",
+     "trace_paths": [],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": "sby",
+     "notes": [],
+     "failed_assert_lines": [],
+     "trace_text": null,
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_12h25m56s_t010_d0_010_18b6a0/p2_alone/probe_table_lookup_prove_b1a8cbba/job/logfile.txt"
+    }
+   ]
+  },
+  "grade_wall_s": 1491.11,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 587.2642528229999,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_12h25m56s_t010_d0_010_18b6a0/recheck/with/probe_table_lookup_prove_04d17336/job",
+      "log_excerpt": "SBY 12:51:18 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 6..\nSBY 12:51:20 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 7..\nSBY 12:51:21 [job] engine_0.basecase: ##   0:00:06  Checking assertions in step 7..\nSBY 12:51:27 [job] engine_0.basecase: ##   0:00:12  Checking assumptions in step 8..\nSBY 12:51:28 [job] engine_0.basecase: ##   0:00:12  Checking assertions in step 8..\nSBY 12:51:41 [job] engine_0.basecase: ##   0:00:25  Checking assumptions in step 9..\nSBY 12:51:41 [job] engine_0.basecase: ##   0:00:26  Checking assertions in step 9..\nSBY 12:51:51 [job] engine_0.basecase: ##   0:00:36  Checking assumptions in step 10..\nSBY 12:51:52 [job] engine_0.basecase: ##   0:00:37  Checking assertions in step 10..\nSBY 12:52:09 [job] engine_0.basecase: ##   0:00:54  Checking assumptions in step 11..\nSBY 12:52:12 [job] engine_0.basecase: ##   0:00:57  Checking assertions in step 11..\nSBY 12:52:22 [job] engine_0.basecase: ##   0:01:06  Checking assumptions in step 12..\nSBY 12:52:22 [job] engine_0.basecase: ##   0:01:07  Checking assertions in step 12..\nSBY 12:52:34 [job] engine_0.basecase: ##   0:01:19  Checking assumptions in step 13..\nSBY 12:52:41 [job] engine_0.basecase: ##   0:01:26  Checking assertions in step 13..\nSBY 12:52:56 [job] engine_0.basecase: ##   0:01:40  Checking assumptions in step 14..\nSBY 12:52:59 [job] engine_0.basecase: ##   0:01:44  Checking assertions in step 14..\nSBY 12:53:37 [job] engine_0.basecase: ##   0:02:22  Checking assumptions in step 15..\nSBY 12:53:42 [job] engine_0.basecase: ##   0:02:26  Checking assertions in step 15..\nSBY 12:54:33 [job] engine_0.basecase: ##   0:03:18  Checking assumptions in step 16..\nSBY 12:54:39 [job] engine_0.basecase: ##   0:03:24  Checking assertions in step 16..\nSBY 12:55:26 [job] engine_0.basecase: ##   0:04:11  Checking assumptions in step 17..\nSBY 12:55:31 [job] engine_0.basecase: ##   0:04:15  Checking assertions in step 17..\nSBY 12:56:31 [job] engine_0.basecase: ##   0:05:15  waiting for solver (1 minute)\nSBY 12:56:57 [job] engine_0.basecase: ##   0:05:42  Checking assumptions in step 18..\nSBY 12:57:16 [job] engine_0.basecase: ##   0:06:01  Checking assertions in step 18..\nSBY 12:58:16 [job] engine_0.basecase: ##   0:07:01  waiting for solver (1 minute)\nSBY 12:58:54 [job] engine_0.basecase: ##   0:07:39  Checking assumptions in step 19..\nSBY 12:59:26 [job] engine_0.basecase: ##   0:08:10  Checking assertions in step 19..\nSBY 13:00:26 [job] engine_0.basecase: ##   0:09:10  waiting for solver (1 minute)\nSBY 13:01:01 [job] engine_0.basecase: ##   0:09:46  Status: passed\nSBY 13:01:01 [job] engine_0.basecase: finished (returncode=0)\nSBY 13:01:01 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 13:01:01 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:09:47 (587)\nSBY 13:01:01 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:07:42 (462)\nSBY 13:01:01 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 13:01:01 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 13:01:01 [job] summary: engine_0 did not produce any traces\nSBY 13:01:01 [job] summary: successful proof by k-induction.\nSBY 13:01:01 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_12h25m56s_t010_d0_010_18b6a0/recheck/with/probe_table_lookup_prove_04d17336/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 1.311934631999975,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_12h25m56s_t010_d0_010_18b6a0/recheck/with/probe_table_lookup_cover_aa962fde/job",
+      "log_excerpt": "SBY 13:01:03 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace0.yw\nSBY 13:01:03 [job] engine_0: ##   0:00:00  Checking cover reachability in step 1..\nSBY 13:01:03 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY 13:01:03 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY 13:01:03 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY 13:01:03 [job] engine_0: ##   0:00:00  Reached cover statement in step 4 at probe_table_lookup: probe_table_lookup.sv:299.5-299.50 (_witness_.check_cover_probe_table_lookup_sv_299_582)\nSBY 13:01:03 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY 13:01:03 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY 13:01:03 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY 13:01:03 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY 13:01:03 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY 13:01:03 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY 13:01:03 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY 13:01:03 [job] engine_0: ##   0:00:00  Reached cover statement in step 6 at probe_table_lookup: probe_table_lookup.sv:300.5-300.81 (_witness_.check_cover_probe_table_lookup_sv_300_585)\nSBY 13:01:03 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY 13:01:03 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY 13:01:03 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY 13:01:03 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY 13:01:03 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY 13:01:03 [job] engine_0: ##   0:00:00  Checking cover reachability in step 7..\nSBY 13:01:03 [job] engine_0: ##   0:00:00  Reached cover statement in step 7 at probe_table_lookup: probe_table_lookup.sv:298.5-298.49 (_witness_.check_cover_probe_table_lookup_sv_298_579)\nSBY 13:01:03 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace3.vcd\nSBY 13:01:03 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace3_tb.v\nSBY 13:01:03 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace3.smtc\nSBY 13:01:03 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace3.yw\nSBY 13:01:03 [job] engine_0: ##   0:00:00  Status: passed\nSBY 13:01:03 [job] engine_0: finished (returncode=0)\nSBY 13:01:03 [job] engine_0: Status returned by engine: pass\nSBY 13:01:03 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 13:01:03 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY 13:01:03 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY 13:01:03 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY 13:01:03 [job] summary:   reached cover statement probe_table_lookup._witness_.check_cover_probe_table_lookup_sv_297_578 at probe_table_lookup.sv:297.5-297.25 step 1\nSBY 13:01:03 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY 13:01:03 [job] summary:   reached cover statement probe_table_lookup._witness_.check_cover_probe_table_lookup_sv_299_582 at probe_table_lookup.sv:299.5-299.50 step 4\nSBY 13:01:03 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY 13:01:03 [job] summary:   reached cover statement probe_table_lookup._witness_.check_cover_probe_table_lookup_sv_300_585 at probe_table_lookup.sv:300.5-300.81 step 6\nSBY 13:01:03 [job] summary: cover trace: job/engine_0/trace3.vcd\nSBY 13:01:03 [job] summary:   reached cover statement probe_table_lookup._witness_.check_cover_probe_table_lookup_sv_298_579 at probe_table_lookup.sv:298.5-298.49 step 7\nSBY 13:01:03 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_12h25m56s_t010_d0_010_18b6a0/recheck/with/probe_table_lookup_cover_aa962fde/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_12h25m56s_t010_d0_010_18b6a0/recheck/with/probe_table_lookup_cover_aa962fde/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_12h25m56s_t010_d0_010_18b6a0/recheck/with/probe_table_lookup_cover_aa962fde/job/engine_0/trace2.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_12h25m56s_t010_d0_010_18b6a0/recheck/with/probe_table_lookup_cover_aa962fde/job/engine_0/trace3.vcd"
+      ],
+      "reached_covers": [
+       "before_clear",
+       "before_clear && o_rsp_valid && o_hit",
+       "before_clear && o_rsp_valid && o_miss",
+       "before_clear && (phase == PH_CHECK) && bucket_valid && (&lane_match)"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    before_clear = 1\n    bucket_valid = 0\n    bucket_word = 128'h00000000000000000000000000000000\n    clk = 1\n    grant0 = 0\n    grant1 = 0\n    i_clear = 0\n    i_peer_req_key = 128'h00000000000000000000000000000000\n    i_peer_req_valid = 0\n    i_peer_rsp_ready = 0\n    i_req_insert = 0\n    i_req_key = 128'h00000000000000000000000000000000\n    i_req_valid = 0\n    i_rsp_ready = 0\n    init_index = 32'h00000008\n    key_mem<00> = 128'h00000000000000000000000000000000\n    lane0_want = 0\n    lane0_write = 0\n    lane1_want = 0\n    lane_match = 3'h0\n    next_lane = 0\n    o_clear_ready = 1\n    o_hit = 0\n    o_miss = 0\n    o_peer_hit = 0\n    o_peer_miss = 0\n    o_peer_req_ready = 1\n    o_peer_rsp_key = 128'h00000000000000000000000000000000\n    o_peer_rsp_valid = 0\n    o_req_ready = 1\n    o_rsp_key = 128'h00000000000000000000000000000000\n    o_rsp_valid = 0\n    peer_bucket_valid = 0\n    peer_count = 4'h0\n    peer_fifo<0> = 128'h00000000000000000000000000000000\n    peer_index = 5'h00\n    peer_key = 128'h00000000000000000000000000000000\n    peer_left = 5'h00\n    peer_match = 3'h0\n    peer_phase = 2'h0\n    peer_pop = 0\n    peer_push = 0\n    peer_rd = 3'h0\n    peer_space = 1\n    peer_terminal = 1\n    peer_word = 128'h00000000000000000000000000000000\n    peer_wr = 3'h0\n    phase = 2'h0\n    probe_index = 5'h00\n    probes_left = 5'h00\n    response_space = 1\n    search_insert = 0\n    search_key = 128'h00000000000000000000000000000000\n    selected_valid = 0\n    selected_word = 128'h00000000000000000000000000000000\n    table_valid = 24'h000000\n    terminal_probe = 1\n    used_count = 5'h00\n  At cover reached (step 2):\n    before_clear = 1\n    bucket_valid = 0\n    bucket_word = 128'h00000000000000000000000000000000\n    clk = 1\n    grant0 = 0\n    grant1 = 0\n    i_clear = 0\n    i_peer_req_key = 128'h00000000000000000000000000000000\n    i_peer_req_valid = 0\n    i_peer_rsp_ready = 0\n    i_req_insert = 0\n    i_req_key = 128'h00000000000000000000000000000000\n    i_req_valid = 0\n    i_rsp_ready = 0\n    init_index = 32'h00000008\n    key_mem<00> = 128'h00000000000000000000000000000000\n    lane0_want = 0\n    lane0_write = 0\n    lane1_want = 0\n    lane_match = 3'h0\n    next_lane = 0\n    o_clear_ready = 1\n    o_hit = 0\n    o_miss = 0\n    o_peer_hit = 0\n    o_peer_miss = 0\n    o_peer_req_ready = 1\n    o_peer_rsp_key = 128'h00000000000000000000000000000000\n    o_peer_rsp_valid = 0\n    o_req_ready = 1\n    o_rsp_key = 128'h00000000000000000000000000000000\n    o_rsp_valid = 0\n    peer_bucket_valid = 0\n    peer_count = 4'h0\n    peer_fifo<0> = 128'h00000000000000000000000000000000\n    peer_index = 5'h00\n    peer_key = 128'h00000000000000000000000000000000\n    peer_left = 5'h00\n    peer_match = 3'h0\n    peer_phase = 2'h0\n    peer_pop = 0\n    peer_push = 0\n    peer_rd = 3'h0\n    peer_space = 1\n    peer_terminal = 1\n    peer_word = 128'h00000000000000000000000000000000\n    peer_wr = 3'h0\n    phase = 2'h0\n    probe_index = 5'h00\n    probes_left = 5'h00\n    response_space = 1\n    search_insert = 0\n    search_key = 128'h00000000000000000000000000000000\n    selected_valid = 0\n    selected_word = 128'h00000000000000000000000000000000\n    table_valid = 24'h000000\n    terminal_probe = 1\n    used_count = 5'h00",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_12h25m56s_t010_d0_010_18b6a0/recheck/with/probe_table_lookup_cover_aa962fde/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 1,
+    "reason": "prove run hit sby timeout (900s)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 901.8365354519992,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_12h25m56s_t010_d0_010_18b6a0/recheck/without/probe_table_lookup_prove_229dd1a1/job",
+      "log_excerpt": "SBY 13:01:32 [job] engine_0.induction: ##   0:00:28  Trying induction in step 0..\nSBY 13:01:32 [job] engine_0.induction: ##   0:00:28  Temporal induction failed!\nSBY 13:01:32 [job] engine_0.induction: ##   0:00:28  Assert failed in probe_table_lookup: probe_table_lookup.sv:265.13-265.72 (_witness_.check_assert_probe_table_lookup_sv_265_488)\nSBY 13:01:32 [job] engine_0.induction: ##   0:00:28  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 13:01:32 [job] engine_0.induction: ##   0:00:28  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 13:01:32 [job] engine_0.induction: ##   0:00:28  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 13:01:32 [job] engine_0.induction: ##   0:00:28  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 13:01:32 [job] engine_0.induction: ##   0:00:28  Status: failed\nSBY 13:01:32 [job] engine_0.induction: finished (returncode=1)\nSBY 13:01:32 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 13:01:33 [job] engine_0.basecase: ##   0:00:28  Checking assumptions in step 10..\nSBY 13:01:34 [job] engine_0.basecase: ##   0:00:30  Checking assertions in step 10..\nSBY 13:02:11 [job] engine_0.basecase: ##   0:01:06  Checking assumptions in step 11..\nSBY 13:02:11 [job] engine_0.basecase: ##   0:01:07  Checking assertions in step 11..\nSBY 13:02:47 [job] engine_0.basecase: ##   0:01:43  Checking assumptions in step 12..\nSBY 13:02:48 [job] engine_0.basecase: ##   0:01:43  Checking assertions in step 12..\nSBY 13:03:48 [job] engine_0.basecase: ##   0:02:43  waiting for solver (1 minute)\nSBY 13:04:05 [job] engine_0.basecase: ##   0:03:00  Checking assumptions in step 13..\nSBY 13:04:08 [job] engine_0.basecase: ##   0:03:04  Checking assertions in step 13..\nSBY 13:05:08 [job] engine_0.basecase: ##   0:04:04  waiting for solver (1 minute)\nSBY 13:06:18 [job] engine_0.basecase: ##   0:05:14  Checking assumptions in step 14..\nSBY 13:06:21 [job] engine_0.basecase: ##   0:05:16  Checking assertions in step 14..\nSBY 13:07:21 [job] engine_0.basecase: ##   0:06:16  waiting for solver (1 minute)\nSBY 13:08:22 [job] engine_0.basecase: ##   0:07:18  Checking assumptions in step 15..\nSBY 13:08:28 [job] engine_0.basecase: ##   0:07:24  Checking assertions in step 15..\nSBY 13:09:28 [job] engine_0.basecase: ##   0:08:24  waiting for solver (1 minute)\nSBY 13:10:34 [job] engine_0.basecase: ##   0:09:30  Checking assumptions in step 16..\nSBY 13:10:35 [job] engine_0.basecase: ##   0:09:31  Checking assertions in step 16..\nSBY 13:11:35 [job] engine_0.basecase: ##   0:10:31  waiting for solver (1 minute)\nSBY 13:14:09 [job] engine_0.basecase: ##   0:13:05  Checking assumptions in step 17..\nSBY 13:14:17 [job] engine_0.basecase: ##   0:13:13  Checking assertions in step 17..\nSBY 13:15:17 [job] engine_0.basecase: ##   0:14:13  waiting for solver (1 minute)\nSBY 13:16:05 [job] Reached TIMEOUT (900 seconds). Terminating all subprocesses.\nSBY 13:16:05 [job] engine_0.basecase: terminating process\nSBY 13:16:05 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:15:01 (901)\nSBY 13:16:05 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:17 (17)\nSBY 13:16:05 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 13:16:05 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 13:16:05 [job] summary:   failed assertion probe_table_lookup._witness_.check_assert_probe_table_lookup_sv_265_488 at probe_table_lookup.sv:265.13-265.72\nSBY 13:16:05 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_12h25m56s_t010_d0_010_18b6a0/recheck/without/probe_table_lookup_prove_229dd1a1/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": "sby",
+      "notes": [
+       "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       265
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    before_clear = 1\n    bucket_valid = 0\n    bucket_word = 128'h703f462f57f7f0953f48ebab320803a3\n    clk = 1\n    grant0 = 0\n    grant1 = 0\n    i_clear = 0\n    i_peer_req_key = 128'h00000000000000000000000000000000\n    i_peer_req_valid = 0\n    i_peer_rsp_ready = 0\n    i_req_insert = 0\n    i_req_key = 128'h00000000000000000000000000000000\n    i_req_valid = 0\n    i_rsp_ready = 0\n    init_index = 32'h00000008\n    key_mem<00> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    key_mem<04> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    key_mem<06> = 128'hf36c751e25c2d1c97979654ccb87af28\n    key_mem<07> = 128'ha441b1989b185fb539596fec324812d7\n    key_mem<0d> = 128'hf36c351e25c7885340b5116ec087fd2f\n    key_mem<0e> = 128'hf36c351e25c7885340b5116ec087fd2f\n    key_mem<10> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    key_mem<14> = 128'hc3ec351e25c3884344b5116cd287fd3f\n    key_mem<16> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    key_mem<17> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    lane0_want = 0\n    lane0_write = 0\n    lane1_want = 0\n    lane_match = 3'h3\n    next_lane = 0\n    o_clear_ready = 0\n    o_hit = 1\n    o_miss = 0\n    o_peer_hit = 0\n    o_peer_miss = 0\n    o_peer_req_ready = 1\n    o_peer_rsp_key = 128'h00000000000000000000000000000000\n    o_peer_rsp_valid = 1\n    o_req_ready = 1\n    o_rsp_key = 128'h00000000000000000000000000000000\n    o_rsp_valid = 1\n    peer_bucket_valid = 0\n    peer_count = 4'h6\n    peer_fifo<0> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    peer_fifo<1> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    peer_fifo<2> = 128'h4fc6728ef9ef40c76559ae22b04489bb\n    peer_fifo<3> = 128'h936c371f254fc84340b51b4cd287fd2f\n    peer_fifo<4> = 128'hf36c351e25c7885340b5116ec087fd2f\n    peer_fifo<5> = 128'h00000000000000000000000000000000\n    peer_fifo<7> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    peer_index = 5'h0d\n    peer_key = 128'h4fc6728ef9ef40c76559ae22b04489bb\n    peer_left = 5'h10\n    peer_match = 3'h7\n    peer_phase = 2'h2\n    peer_pop = 0\n    peer_push = 0\n    peer_rd = 3'h2\n    peer_space = 0\n    peer_terminal = 1\n    peer_word = 128'h00000000000000000000000000000000\n    peer_wr = 3'h1\n    phase = 2'h0\n    probe_index = 5'h07\n    probes_left = 5'h10\n    response_space = 0\n    search_insert = 1\n    search_key = 128'h9dd64f2f5ff7f0953f48ffa8224803a3\n    selected_valid = 1\n    selected_word = 128'ha441b1989b185fb539596fec324812d7\n    table_valid = 24'h0f5fa3\n    terminal_probe = 1\n    used_count = 5'h0b\n  At failure (step 21):\n    before_clear = 1\n    bucket_valid = 0\n    bucket_word = 128'hf36c751e25c2d1c97979654ccb87af28\n    clk = 1\n    grant0 = 0\n    grant1 = 0\n    i_clear = 0\n    i_peer_req_key = 128'h00000000000000000000000000000000\n    i_peer_req_valid = 0\n    i_peer_rsp_ready = 0\n    i_req_insert = 0\n    i_req_key = 128'h00000000000000000000000000000000\n    i_req_valid = 0\n    i_rsp_ready = 0\n    init_index = 32'h00000008\n    key_mem<00> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    key_mem<04> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    key_mem<06> = 128'hf36c751e25c2d1c97979654ccb87af28\n    key_mem<07> = 128'ha441b1989b185fb539596fec324812d7\n    key_mem<0d> = 128'hf36c351e25c7885340b5116ec087fd2f\n    key_mem<0e> = 128'hf36c351e25c7885340b5116ec087fd2f\n    key_mem<10> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    key_mem<14> = 128'hc3ec351e25c3884344b5116cd287fd3f\n    key_mem<16> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    key_mem<17> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    lane0_want = 0\n    lane0_write = 0\n    lane1_want = 0\n    lane_match = 3'h3\n    next_lane = 0\n    o_clear_ready = 0\n    o_hit = 0\n    o_miss = 1\n    o_peer_hit = 1\n    o_peer_miss = 1\n    o_peer_req_ready = 1\n    o_peer_rsp_key = 128'hf36c351e25c7885340b5116ec087fd2f\n    o_peer_rsp_valid = 1\n    o_req_ready = 1\n    o_rsp_key = 128'hb36c751e25c2d1c97979654ccb87af28\n    o_rsp_valid = 1\n    peer_bucket_valid = 1\n    peer_count = 4'h7\n    peer_fifo<0> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    peer_fifo<1> = 128'h936c371f254fc84340b51b4cd287fd2f\n    peer_fifo<2> = 128'hf36c351e25c7885340b5116ec087fd2f\n    peer_fifo<3> = 128'hf36c351e2547885340b5136ec087fd2f\n    peer_fifo<4> = 128'hf36c351e2547885340b5136ec087fd2f\n    peer_fifo<5> = 128'h00000000000000000000000000000000\n    peer_fifo<7> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    peer_index = 5'h0e\n    peer_key = 128'h00000000000000000000000000000000\n    peer_left = 5'h18\n    peer_match = 3'h7\n    peer_phase = 2'h0\n    peer_pop = 0\n    peer_push = 0\n    peer_rd = 3'h5\n    peer_space = 0\n    peer_terminal = 1\n    peer_word = 128'hf36c351e25c7885340b5116ec087fd2f\n    peer_wr = 3'h5\n    phase = 2'h0\n    probe_index = 5'h06\n    probes_left = 5'h18\n    response_space = 0\n    search_insert = 0\n    search_key = 128'hb36c751e25c2d1c97979654ccb87af28\n    selected_valid = 0\n    selected_word = 128'hf36c751e25c2d1c97979654ccb87af28\n    table_valid = 24'h0f5fa3\n    terminal_probe = 1\n    used_count = 5'h0b",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_12h25m56s_t010_d0_010_18b6a0/recheck/without/probe_table_lookup_prove_229dd1a1/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "first_result": {
+   "verdict": "NOT_PROVEN",
+   "reason": "with-invariants grade is TIMEOUT, not PROVEN",
+   "grade_wall_s": 301.52,
+   "result": {
+    "verdict": "NecessityVerdict.NOT_PROVEN",
+    "reason": "with-invariants grade is TIMEOUT, not PROVEN",
+    "with_invariants": {
+     "tier": 1,
+     "reason": "prove run hit sby timeout (300s)",
+     "runs": [
+      {
+       "mode": "prove",
+       "rc": 8,
+       "depth": 20,
+       "engine": "smtbmc yices",
+       "duration_s": 301.5110079289998,
+       "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_12h25m56s_t010_d0_010_18b6a0/with/probe_table_lookup_prove_c3cff7a9/job",
+       "log_excerpt": "SBY 12:46:13 [job] engine_0.induction: ##   0:00:00  Trying induction in step 18..\nSBY 12:46:13 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 4..\nSBY 12:46:14 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 4..\nSBY 12:46:14 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 5..\nSBY 12:46:14 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 5..\nSBY 12:46:15 [job] engine_0.induction: ##   0:00:01  Temporal induction successful.\nSBY 12:46:15 [job] engine_0.induction: ##   0:00:01  Status: passed\nSBY 12:46:15 [job] engine_0.induction: finished (returncode=0)\nSBY 12:46:15 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY 12:46:16 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 6..\nSBY 12:46:16 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 6..\nSBY 12:46:19 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 7..\nSBY 12:46:19 [job] engine_0.basecase: ##   0:00:06  Checking assertions in step 7..\nSBY 12:46:25 [job] engine_0.basecase: ##   0:00:12  Checking assumptions in step 8..\nSBY 12:46:26 [job] engine_0.basecase: ##   0:00:13  Checking assertions in step 8..\nSBY 12:46:39 [job] engine_0.basecase: ##   0:00:25  Checking assumptions in step 9..\nSBY 12:46:40 [job] engine_0.basecase: ##   0:00:26  Checking assertions in step 9..\nSBY 12:46:50 [job] engine_0.basecase: ##   0:00:36  Checking assumptions in step 10..\nSBY 12:46:51 [job] engine_0.basecase: ##   0:00:37  Checking assertions in step 10..\nSBY 12:47:06 [job] engine_0.basecase: ##   0:00:52  Checking assumptions in step 11..\nSBY 12:47:10 [job] engine_0.basecase: ##   0:00:56  Checking assertions in step 11..\nSBY 12:47:18 [job] engine_0.basecase: ##   0:01:05  Checking assumptions in step 12..\nSBY 12:47:19 [job] engine_0.basecase: ##   0:01:06  Checking assertions in step 12..\nSBY 12:47:31 [job] engine_0.basecase: ##   0:01:17  Checking assumptions in step 13..\nSBY 12:47:38 [job] engine_0.basecase: ##   0:01:24  Checking assertions in step 13..\nSBY 12:47:54 [job] engine_0.basecase: ##   0:01:40  Checking assumptions in step 14..\nSBY 12:47:56 [job] engine_0.basecase: ##   0:01:43  Checking assertions in step 14..\nSBY 12:48:32 [job] engine_0.basecase: ##   0:02:18  Checking assumptions in step 15..\nSBY 12:48:37 [job] engine_0.basecase: ##   0:02:23  Checking assertions in step 15..\nSBY 12:49:37 [job] engine_0.basecase: ##   0:03:23  Checking assumptions in step 16..\nSBY 12:49:43 [job] engine_0.basecase: ##   0:03:30  Checking assertions in step 16..\nSBY 12:50:35 [job] engine_0.basecase: ##   0:04:21  Checking assumptions in step 17..\nSBY 12:50:40 [job] engine_0.basecase: ##   0:04:26  Checking assertions in step 17..\nSBY 12:51:14 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY 12:51:14 [job] engine_0.basecase: terminating process\nSBY 12:51:14 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY 12:51:14 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY 12:51:14 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY 12:51:14 [job] summary: engine_0 did not produce any traces\nSBY 12:51:14 [job] DONE (TIMEOUT, rc=8)",
+       "trace_paths": [],
+       "reached_covers": [],
+       "unreached_covers": [],
+       "timeout_source": "sby",
+       "notes": [],
+       "failed_assert_lines": [],
+       "trace_text": null,
+       "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-01_run5/grow/proofs/2027-01-01_12h25m56s_t010_d0_010_18b6a0/with/probe_table_lookup_prove_c3cff7a9/job/logfile.txt"
+      }
+     ]
+    },
+    "without_invariants": null
+   }
+  },
+  "rechecked": true,
+  "recheck_timeout_s": 900,
+  "recheck_wall_s": 1491.11,
+  "new_shapes": [
+   "( id != id ) || ! id || ( id == id [ id ] )",
+   "( id != id ) || ! id || id [ id ]",
+   "( id == id ) || ( id != N )",
+   "id == ( ( id + id ) % id )"
+  ],
+  "grew_by": 0.598,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2027-01-01_run5_d1_004",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 7911,
+   "output": 268
+  },
+  "stop": "ok",
+  "parent_key": "2027-01-01_run5_d0_010",
+  "parent_label": "good",
+  "reason": "The added queued lookup port is a realistic feature with fair memory access, safe buffering, and facts connecting sampled keys to stored entries.",
+  "concern": "Checked that a full peer queue blocks new requests, its head stays occupied until completion, and memory arbitration lets both lookup ports progress.",
+  "stored_data_facts": true,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "Hash table lookup engine: Hashes a key, probes bucket memory, and compares stored keys, keeping probe index, bucket data, and match registers."
+ ],
+ "parents": [
+  {
+   "id": "2027-01-01_run5_d0_010",
+   "invariants": [
+    "phase <= PH_CHECK",
+    "probe_index <= LAST_INDEX",
+    "probes_left <= DEPTH_COUNT",
+    "used_count <= DEPTH_COUNT",
+    "(phase != PH_CHECK) || (bucket_word == key_mem[probe_index])",
+    "(phase != PH_CHECK) || (bucket_valid == table_valid[probe_index])",
+    "(phase != PH_CHECK) || (lane_match[0] == (bucket_word[LANE_BITS-1:0] == search_key[LANE_BITS-1:0]))",
+    "(phase != PH_CHECK) || (lane_match[1] == (bucket_word[2*LANE_BITS-1:LANE_BITS] == search_key[2*LANE_BITS-1:LANE_BITS]))",
+    "(phase != PH_CHECK) || (lane_match[2] == (bucket_word[WORD_BITS-1:2*LANE_BITS] == search_key[WORD_BITS-1:2*LANE_BITS]))"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2027-01-01_run5_d0_010",
+  "verilog": "module probe_table_lookup #(\n    parameter integer WORD_BITS = 128,\n    parameter integer DEPTH = 24\n) (\n    input  wire                 clk,\n    input  wire                 i_req_valid,\n    output wire                 o_req_ready,\n    input  wire                 i_req_insert,\n    input  wire [WORD_BITS-1:0] i_req_key,\n\n    input  wire                 i_clear,\n    output wire                 o_clear_ready,\n\n    output reg                  o_rsp_valid,\n    input  wire                 i_rsp_ready,\n    output reg  [WORD_BITS-1:0] o_rsp_key,\n    output reg                  o_hit,\n    output reg                  o_miss\n);\n    // Supported configurations have DEPTH >= 2 and WORD_BITS >= 3.\n    localparam integer INDEX_BITS = (DEPTH > 1) ? $clog2(DEPTH) : 1;\n    localparam integer COUNT_BITS = $clog2(DEPTH + 1);\n    localparam integer LANE_BITS = WORD_BITS / 3;\n\n    localparam [1:0] PH_IDLE  = 2'b00;\n    localparam [1:0] PH_READ  = 2'b01;\n    localparam [1:0] PH_CHECK = 2'b10;\n\n    localparam [INDEX_BITS-1:0] LAST_INDEX = INDEX_BITS'(DEPTH - 1);\n    localparam [INDEX_BITS-1:0] INDEX_ONE = INDEX_BITS'(1);\n    localparam [COUNT_BITS-1:0] DEPTH_COUNT = COUNT_BITS'(DEPTH);\n    localparam [COUNT_BITS-1:0] COUNT_ONE = COUNT_BITS'(1);\n    localparam [INDEX_BITS:0] HASH_DEPTH = (INDEX_BITS+1)'(DEPTH);\n\n    reg [WORD_BITS-1:0] key_mem [0:DEPTH-1];\n    reg [DEPTH-1:0] table_valid;\n    reg [COUNT_BITS-1:0] used_count;\n\n    reg [1:0] phase;\n    reg [WORD_BITS-1:0] search_key;\n    reg search_insert;\n    reg [INDEX_BITS-1:0] probe_index;\n    reg [COUNT_BITS-1:0] probes_left;\n\n    reg [WORD_BITS-1:0] bucket_word;\n    reg bucket_valid;\n    reg [2:0] lane_match;\n    reg before_clear;\n\n    wire [WORD_BITS-1:0] selected_word;\n    wire selected_valid;\n    wire terminal_probe;\n    wire response_space;\n\n    assign selected_word = key_mem[probe_index];\n    assign selected_valid = table_valid[probe_index];\n    assign terminal_probe = !bucket_valid || (&lane_match) ||\n                            (probes_left <= COUNT_ONE);\n    assign response_space = !o_rsp_valid || i_rsp_ready;\n\n    // Full tables refuse insert commands, but still accept lookups.\n    assign o_req_ready = (phase == PH_IDLE) && !i_clear &&\n                         (!i_req_insert || (used_count < DEPTH_COUNT));\n\n    // Clearing never cancels a request or an unconsumed response.\n    assign o_clear_ready = (phase == PH_IDLE) && !o_rsp_valid;\n\n    // A lightweight address hash, followed by linear probing.\n    function automatic [INDEX_BITS-1:0] bucket_hash;\n        input [WORD_BITS-1:0] key;\n        reg [INDEX_BITS:0] folded;\n        integer bit_index;\n        begin\n            folded = {(INDEX_BITS+1){1'b0}};\n            for (bit_index = 0; bit_index < WORD_BITS; bit_index = bit_index + 1)\n                folded[bit_index % INDEX_BITS] =\n                    folded[bit_index % INDEX_BITS] ^ key[bit_index];\n            if (folded >= HASH_DEPTH)\n                folded = folded - HASH_DEPTH;\n            bucket_hash = folded[INDEX_BITS-1:0];\n        end\n    endfunction\n\n    integer init_index;\n    initial begin\n        for (init_index = 0; init_index < DEPTH; init_index = init_index + 1)\n            key_mem[init_index] = {WORD_BITS{1'b0}};\n        table_valid = {DEPTH{1'b0}};\n        used_count = {COUNT_BITS{1'b0}};\n        phase = PH_IDLE;\n        search_key = {WORD_BITS{1'b0}};\n        search_insert = 1'b0;\n        probe_index = {INDEX_BITS{1'b0}};\n        probes_left = {COUNT_BITS{1'b0}};\n        bucket_word = {WORD_BITS{1'b0}};\n        bucket_valid = 1'b0;\n        lane_match = 3'b000;\n        before_clear = 1'b1;\n        o_rsp_valid = 1'b0;\n        o_rsp_key = {WORD_BITS{1'b0}};\n        o_hit = 1'b0;\n        o_miss = 1'b0;\n    end\n\n    // Each accepted command produces exactly one response. Insert commands\n    // report whether the key existed before insertion; an absent key is\n    // installed in the first empty bucket. A hit returns the stored key,\n    // and a miss echoes the requested key.\n    always @(posedge clk) begin\n        if (o_rsp_valid && i_rsp_ready)\n            o_rsp_valid <= 1'b0;\n\n        case (phase)\n            PH_IDLE: begin\n                if (i_clear && o_clear_ready) begin\n                    table_valid <= {DEPTH{1'b0}};\n                    used_count <= {COUNT_BITS{1'b0}};\n                    before_clear <= 1'b0;\n                end else if (i_req_valid && o_req_ready) begin\n                    search_key <= i_req_key;\n                    search_insert <= i_req_insert;\n                    probe_index <= bucket_hash(i_req_key);\n                    probes_left <= DEPTH_COUNT;\n                    phase <= PH_READ;\n                end\n            end\n\n            PH_READ: begin\n                // Registered memory sample and parallel key-compare lanes.\n                bucket_word <= selected_word;\n                bucket_valid <= selected_valid;\n                lane_match[0] <=\n                    (selected_word[LANE_BITS-1:0] ==\n                     search_key[LANE_BITS-1:0]);\n                lane_match[1] <=\n                    (selected_word[2*LANE_BITS-1:LANE_BITS] ==\n                     search_key[2*LANE_BITS-1:LANE_BITS]);\n                lane_match[2] <=\n                    (selected_word[WORD_BITS-1:2*LANE_BITS] ==\n                     search_key[WORD_BITS-1:2*LANE_BITS]);\n                phase <= PH_CHECK;\n            end\n\n            PH_CHECK: begin\n                if (terminal_probe) begin\n                    if (response_space) begin\n                        // Positive detection uses registered compare lanes;\n                        // negative detection uses the sampled bucket word.\n                        o_hit <= bucket_valid && (&lane_match);\n                        o_miss <= !bucket_valid || (bucket_word != search_key);\n                        o_rsp_key <= (bucket_valid && (&lane_match)) ?\n                                     bucket_word : search_key;\n                        o_rsp_valid <= 1'b1;\n\n                        if (search_insert && !bucket_valid &&\n                            (used_count < DEPTH_COUNT)) begin\n                            key_mem[probe_index] <= search_key;\n                            table_valid[probe_index] <= 1'b1;\n                            used_count <= used_count + COUNT_ONE;\n                        end\n                        phase <= PH_IDLE;\n                    end\n                    // A full response register stalls the completed probe.\n                    // With response ready low, this state, its array, and\n                    // every output register remain unchanged indefinitely.\n                end else begin\n                    if (probe_index == LAST_INDEX)\n                        probe_index <= {INDEX_BITS{1'b0}};\n                    else\n                        probe_index <= probe_index + INDEX_ONE;\n                    probes_left <= probes_left - COUNT_ONE;\n                    phase <= PH_READ;\n                end\n            end\n\n            default: phase <= PH_IDLE;\n        endcase\n    end\n\n    // Response generation does not require receiver ready when the response\n    // register is empty. Once valid, response data and status hold until read.\n    // The scope ends permanently at the first accepted table-clear event.\n    always @(posedge clk)\n        assert (!before_clear || !(o_hit && o_miss));\nendmodule\n"
+ },
+ "closest_logic": [
+  {
+   "id": "2027-01-01_run5_d0_010",
+   "verilog": "module probe_table_lookup #(\n    parameter integer WORD_BITS = 128,\n    parameter integer DEPTH = 24\n) (\n    input  wire                 clk,\n    input  wire                 i_req_valid,\n    output wire                 o_req_ready,\n    input  wire                 i_req_insert,\n    input  wire [WORD_BITS-1:0] i_req_key,\n\n    input  wire                 i_clear,\n    output wire                 o_clear_ready,\n\n    output reg                  o_rsp_valid,\n    input  wire                 i_rsp_ready,\n    output reg  [WORD_BITS-1:0] o_rsp_key,\n    output reg                  o_hit,\n    output reg                  o_miss\n);\n    // Supported configurations have DEPTH >= 2 and WORD_BITS >= 3.\n    localparam integer INDEX_BITS = (DEPTH > 1) ? $clog2(DEPTH) : 1;\n    localparam integer COUNT_BITS = $clog2(DEPTH + 1);\n    localparam integer LANE_BITS = WORD_BITS / 3;\n\n    localparam [1:0] PH_IDLE  = 2'b00;\n    localparam [1:0] PH_READ  = 2'b01;\n    localparam [1:0] PH_CHECK = 2'b10;\n\n    localparam [INDEX_BITS-1:0] LAST_INDEX = INDEX_BITS'(DEPTH - 1);\n    localparam [INDEX_BITS-1:0] INDEX_ONE = INDEX_BITS'(1);\n    localparam [COUNT_BITS-1:0] DEPTH_COUNT = COUNT_BITS'(DEPTH);\n    localparam [COUNT_BITS-1:0] COUNT_ONE = COUNT_BITS'(1);\n    localparam [INDEX_BITS:0] HASH_DEPTH = (INDEX_BITS+1)'(DEPTH);\n\n    reg [WORD_BITS-1:0] key_mem [0:DEPTH-1];\n    reg [DEPTH-1:0] table_valid;\n    reg [COUNT_BITS-1:0] used_count;\n\n    reg [1:0] phase;\n    reg [WORD_BITS-1:0] search_key;\n    reg search_insert;\n    reg [INDEX_BITS-1:0] probe_index;\n    reg [COUNT_BITS-1:0] probes_left;\n\n    reg [WORD_BITS-1:0] bucket_word;\n    reg bucket_valid;\n    reg [2:0] lane_match;\n    reg before_clear;\n\n    wire [WORD_BITS-1:0] selected_word;\n    wire selected_valid;\n    wire terminal_probe;\n    wire response_space;\n\n    assign selected_word = key_mem[probe_index];\n    assign selected_valid = table_valid[probe_index];\n    assign terminal_probe = !bucket_valid || (&lane_match) ||\n                            (probes_left <= COUNT_ONE);\n    assign response_space = !o_rsp_valid || i_rsp_ready;\n\n    // Full tables refuse insert commands, but still accept lookups.\n    assign o_req_ready = (phase == PH_IDLE) && !i_clear &&\n                         (!i_req_insert || (used_count < DEPTH_COUNT));\n\n    // Clearing never cancels a request or an unconsumed response.\n    assign o_clear_ready = (phase == PH_IDLE) && !o_rsp_valid;\n\n    // A lightweight address hash, followed by linear probing.\n    function automatic [INDEX_BITS-1:0] bucket_hash;\n        input [WORD_BITS-1:0] key;\n        reg [INDEX_BITS:0] folded;\n        integer bit_index;\n        begin\n            folded = {(INDEX_BITS+1){1'b0}};\n            for (bit_index = 0; bit_index < WORD_BITS; bit_index = bit_index + 1)\n                folded[bit_index % INDEX_BITS] =\n                    folded[bit_index % INDEX_BITS] ^ key[bit_index];\n            if (folded >= HASH_DEPTH)\n                folded = folded - HASH_DEPTH;\n            bucket_hash = folded[INDEX_BITS-1:0];\n        end\n    endfunction\n\n    integer init_index;\n    initial begin\n        for (init_index = 0; init_index < DEPTH; init_index = init_index + 1)\n            key_mem[init_index] = {WORD_BITS{1'b0}};\n        table_valid = {DEPTH{1'b0}};\n        used_count = {COUNT_BITS{1'b0}};\n        phase = PH_IDLE;\n        search_key = {WORD_BITS{1'b0}};\n        search_insert = 1'b0;\n        probe_index = {INDEX_BITS{1'b0}};\n        probes_left = {COUNT_BITS{1'b0}};\n        bucket_word = {WORD_BITS{1'b0}};\n        bucket_valid = 1'b0;\n        lane_match = 3'b000;\n        before_clear = 1'b1;\n        o_rsp_valid = 1'b0;\n        o_rsp_key = {WORD_BITS{1'b0}};\n        o_hit = 1'b0;\n        o_miss = 1'b0;\n    end\n\n    // Each accepted command produces exactly one response. Insert commands\n    // report whether the key existed before insertion; an absent key is\n    // installed in the first empty bucket. A hit returns the stored key,\n    // and a miss echoes the requested key.\n    always @(posedge clk) begin\n        if (o_rsp_valid && i_rsp_ready)\n            o_rsp_valid <= 1'b0;\n\n        case (phase)\n            PH_IDLE: begin\n                if (i_clear && o_clear_ready) begin\n                    table_valid <= {DEPTH{1'b0}};\n                    used_count <= {COUNT_BITS{1'b0}};\n                    before_clear <= 1'b0;\n                end else if (i_req_valid && o_req_ready) begin\n                    search_key <= i_req_key;\n                    search_insert <= i_req_insert;\n                    probe_index <= bucket_hash(i_req_key);\n                    probes_left <= DEPTH_COUNT;\n                    phase <= PH_READ;\n                end\n            end\n\n            PH_READ: begin\n                // Registered memory sample and parallel key-compare lanes.\n                bucket_word <= selected_word;\n                bucket_valid <= selected_valid;\n                lane_match[0] <=\n                    (selected_word[LANE_BITS-1:0] ==\n                     search_key[LANE_BITS-1:0]);\n                lane_match[1] <=\n                    (selected_word[2*LANE_BITS-1:LANE_BITS] ==\n                     search_key[2*LANE_BITS-1:LANE_BITS]);\n                lane_match[2] <=\n                    (selected_word[WORD_BITS-1:2*LANE_BITS] ==\n                     search_key[WORD_BITS-1:2*LANE_BITS]);\n                phase <= PH_CHECK;\n            end\n\n            PH_CHECK: begin\n                if (terminal_probe) begin\n                    if (response_space) begin\n                        // Positive detection uses registered compare lanes;\n                        // negative detection uses the sampled bucket word.\n                        o_hit <= bucket_valid && (&lane_match);\n                        o_miss <= !bucket_valid || (bucket_word != search_key);\n                        o_rsp_key <= (bucket_valid && (&lane_match)) ?\n                                     bucket_word : search_key;\n                        o_rsp_valid <= 1'b1;\n\n                        if (search_insert && !bucket_valid &&\n                            (used_count < DEPTH_COUNT)) begin\n                            key_mem[probe_index] <= search_key;\n                            table_valid[probe_index] <= 1'b1;\n                            used_count <= used_count + COUNT_ONE;\n                        end\n                        phase <= PH_IDLE;\n                    end\n                    // A full response register stalls the completed probe.\n                    // With response ready low, this state, its array, and\n                    // every output register remain unchanged indefinitely.\n                end else begin\n                    if (probe_index == LAST_INDEX)\n                        probe_index <= {INDEX_BITS{1'b0}};\n                    else\n                        probe_index <= probe_index + INDEX_ONE;\n                    probes_left <= probes_left - COUNT_ONE;\n                    phase <= PH_READ;\n                end\n            end\n\n            default: phase <= PH_IDLE;\n        endcase\n    end\n\n    // Response generation does not require receiver ready when the response\n    // register is empty. Once valid, response data and status hold until read.\n    // The scope ends permanently at the first accepted table-clear event.\n    always @(posedge clk)\n        assert (!before_clear || !(o_hit && o_miss));\nendmodule\n",
+   "top_module": "probe_table_lookup"
+  }
+ ]
+}
