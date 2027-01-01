@@ -62,12 +62,18 @@ Leave out what you don't use. One change does one thing. It can:
 Mind the mix. Rishab wants memory designs to be 30 to 40% of the HARD designs and of the
 kept ones, not more and not fewer, and the others to be of many different kinds. A
 design is a memory design only when its property rests most directly on stored entries or
-a queue's pointers and counts, not whenever it holds a memory. `status` shows the mix.
-Reach it by making other kinds come out HARD more often, never by making fewer HARD memory
-designs. A change whose two batches together move the mix away from that range, to either
-side, is not kept. And one that does not get HARD up by 5 points is still kept when, on its
-two batches together, HARD is not lower than before and the memory share of the HARD
-designs is at least 15 points closer to that range.
+a queue's pointers and counts, not whenever it holds a memory, and not when it rests as
+much on something else, like a deadline or a countdown. `status` shows the mix. Reach it by
+making other kinds come out HARD more often, never by making fewer HARD memory designs. A
+change whose two batches together move the mix away from that range, to either side, is not
+kept. And one that does not get HARD up by 5 points is still kept when, on its two batches
+together, HARD is not lower than before and the memory share of the HARD designs is at
+least 15 points closer to that range. It gets that second batch only when the first alone
+is at least 10 points closer.
+
+Mind the kept share too. It may be at most 5 points under the starting setup's. Only when
+HARD is at least 10 points over the starting setup's may it be up to 10 points under, and
+then both batches are judged together.
 
 Then test that it fits, and take it as this run's job:
 

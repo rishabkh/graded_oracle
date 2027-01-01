@@ -391,8 +391,7 @@ def test_a_change_kept_against_the_rule_blocks(lab):
             "starting_setup": base}]})
     save(lab)
     text, code = said(lab)
-    assert code == 2 and "not judged by the rule" in text
-    assert "without clearing the bar on two batches" in text
+    assert code == 2 and "without clearing the bar on two batches" in text
 
 
 def test_a_change_set_aside_without_two_runs_in_vain_blocks(lab):

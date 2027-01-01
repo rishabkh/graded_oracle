@@ -261,6 +261,7 @@ def for_the_mix(state, r):
     now = mix.of(state.root, [b["run"] for b in r["batches"]],
                  state.scores)["hard"]["share"]
     return sprint.open_for_the_mix(r["batches"]) and \
+        not sprint.kept_together(r["batches"]) and \
         sprint.closer(r["batches"], was, then)[0] and \
         (now is None or abs(now - then) <= 1 - mix.ANSWERED + 1e-9)
 
@@ -279,11 +280,9 @@ def rule_problems(state, claim, now):
                                                        "hard", "variety")):
                 out.append(f"{name}: what was judged is not what "
                            f"{b['run']} scored")
-            elif sprint.compare(s, b["compared_with"], b["starting_setup"])[
-                    0] != b["passed"]:
-                out.append(f"{name}: {b['run']} was not judged by the rule")
-        if r["kept"] is True and not (len(r["batches"]) >= 2 and (
-                sprint.cleared(r["batches"]) or for_the_mix(state, r))):
+        if r["kept"] is True and not (
+                sprint.rightly_kept(state, name, r) or
+                len(r["batches"]) >= 2 and for_the_mix(state, r)):
             out.append(f"{name} is kept without clearing the bar on two "
                        "batches, and not for the mix either")
         tried = {c["run"] for c in state.claims if c["change"] == name}

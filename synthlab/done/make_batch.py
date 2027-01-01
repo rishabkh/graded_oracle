@@ -283,7 +283,8 @@ def what_is_asked(root, run, version, work):
         if not scores:
             sys.exit("no batch has been scored yet, so there are no reasons "
                      "to tell GPT; nothing was asked")
-        for program in ("initiator", "extender"):
+        for program in (("initiator",) if batch["common_reasons"] ==
+                        "initiator" else ("initiator", "extender")):
             add(program, reasons_text(scores, program))
     if batch.get("hard_examples"):
         pool, text = examples(root, run, batch["hard_examples"])
@@ -768,7 +769,8 @@ class Run:
         sprint.save(self.root, self.paths(), f"{self.run}: batch of "
                     f"{s['tries']} tries, {s['hard']} hard")
         got = sprint.settle(self.root)
-        self.say("\n".join(f"{n}: {sprint.verdict(r)}"
+        changes = sprint.State(self.root).changes
+        self.say("\n".join(f"{n}: {sprint.verdict(r, changes[n])}"
                            for n, r in got.items()) or "nothing to judge yet")
 
     def paths(self):

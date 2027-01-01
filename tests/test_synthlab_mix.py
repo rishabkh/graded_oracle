@@ -174,7 +174,8 @@ def test_the_status_tells_the_mix_of_each_batch_and_of_all(lab):
 # --- kept for the mix (31 Dec 2026, Rishab) ----------------------------------
 # A change that does not get HARD up by 5 points is still kept when HARD on
 # its two batches together is not lower than before, and the memory share of
-# the HARD designs is at least 15 points closer to 30 to 40%.
+# the HARD designs is at least 15 points closer to 30 to 40%. Its second batch
+# is paid for only when the first alone is 10 points closer (1 Jan 2027).
 
 def baselines(lab, hard=(15, 20), answered=1.0):
     """20% HARD, 75% of it memory: 35 points over the range."""
@@ -231,6 +232,41 @@ def test_a_change_that_brings_the_mix_closer_is_kept(
         assert any(why in w for w in r["why_not_the_mix"])
         assert why in sprint.status(lab.state, at(2, 15))
         assert lab.state.best() == []
+
+
+@pytest.mark.parametrize("first, goes_on", [
+    ((15, 20), False),                      # memory 75%: nothing moved
+    ((16, 24), False),                      # 67%: 8 points closer
+    ((13, 20), True),                       # 65%: 10 points closer
+    ((0, 20), False),                       # as far under as it was over
+    ((19, 25), True)])                      # 5 points more HARD: no matter
+def test_a_second_batch_for_the_mix_needs_a_first_one_that_is_closer(
+        lab, first, goes_on):
+    """Rishab, 1 Jan 2027: a change that does nothing should not cost a
+    second batch."""
+    lab.change("c")
+    baselines(lab)
+    tried(lab, 1, first)
+    r = judged(lab, at(1, 14))
+    assert lab.job(at(1, 15)) == (("second try", "c", ["c"]) if goes_on
+                                  else ("new change", None, []))
+    if goes_on:
+        assert r["kept"] is None
+    else:
+        assert r["kept"] is False
+        assert "less than 10 points closer" in r["why_not_the_mix"][0]
+        assert "first batch" in sprint.status(lab.state, at(1, 15))
+
+
+def test_a_first_batch_without_answers_waits_for_them(lab):
+    lab.change("c")
+    baselines(lab)
+    run = tried(lab, 1, (15, 20), answered=0)
+    r = judged(lab, at(1, 14))
+    assert r["kept"] is None and "not known yet" in sprint.verdict(r)
+    assert lab.job(at(1, 15))[1] is None        # no second batch meanwhile
+    batch(lab, run, (15, 20), (18, 50))
+    assert judged(lab, at(1, 16))["kept"] is False
 
 
 @pytest.mark.parametrize("batch_", [
