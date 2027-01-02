@@ -937,3 +937,74 @@ entries are in the branch `synthlab-first-three-runs`.
 - For the time: making the batch took 3 hours 10 minutes and scoring 35 minutes. The run looked at
   the progress of the batch several times a minute, more often than the 9 minutes the script waits
   by itself. Those looks only read a few small files.
+
+## 2027-01-02_run3
+- Changed: first try of `memories-whose-property-is-about-the-memory`: when the kind asked for is
+  itself a memory, the initiator is told to make the property about what is stored or about the
+  storage's own pointers and counts.
+- Before: the best version (`common-reasons-and-quick-proofs`), its three batches together (208
+  tries): 37.0% hard, 69.2% kept, variety 100%.
+- After: 60 tries (30 starts, 30 steps): 26.7% hard (16), 65.0% kept (39), variety 100%. Of the
+  starts 10 of 30 came out HARD (before: 44 of 104) and 26 were kept (before: 95 of 104). Of the
+  steps 6 of 30 came out HARD (before: 33 of 104) and 13 were kept (before: 49 of 104).
+- Kept: no. HARD had to go up by 5 points and went down by 10.3. That is one batch of 60, so part
+  of the drop can be luck, and 6 of its steps were lost to the fault below. Had all 6 come out
+  HARD, it would be 22 of 60 (36.7%), still no gain.
+- Memory designs: 3 of the 16 HARD ones (19%) and 4 of the 39 kept ones (10%), under 30 to 40%.
+  The HARD ones began as 10 kinds, the biggest family is storage blocks (44%), and at most 3 grew
+  from one start; the kept ones began as 26 kinds, 38% of them storage blocks, at most 4 from one
+  start. Asked to be about a memory: 28 tried, 16 kept, 7 hard. The change did not do what it was
+  for: of the 8 kept starts asked to be about a memory 2 rest on it (12 of 45 before). In three
+  more (d0_001, d0_010, d0_015) the property is about stored words or a stack pointer, but it
+  rests as much on masks, locks or a high-water mark. pdr solved 4 of these 5.
+- FAULT, for Rishab: a check throws good steps away, in `extender/step_checks.py`, which is closed
+  to the runs. `wrapper_regs` finds only registers declared with the word `reg`. In a design that
+  declares them with `logic` it finds none, so every new assertion of a step there is refused with
+  "the new property reads no register the existing ones do not already read" (P2_SAME_SUPPORT).
+  - The run asked the check again for all 31 steps refused this way in the sprint: in 30 of them it
+    sees no register in the whole design, and all 30 use `logic`. In 27 of the 30 the new assertion
+    plainly reads a register the step added, such as `o_trace_accepted == o_trace_emitted`; the
+    other 3 read wires, which the run did not trace.
+  - Of the steps with an assertion of their own, 30 of 35 were refused this way where no register
+    is found, and 1 of 240 where some are. 34 of the 380 kept starts are of the first sort.
+  - It took 6 of the 30 steps here (d0_003 and d0_005, three times each) and 3 or 4 in most batches
+    that had any. So the 22 steps in the entry of run2 were not repeated mistakes of the extender.
+    Its idea for a change (let such a start wait, or `most_from_one_start` 2) would only hide this.
+  - It matters for the next job: `steps-with-an-assertion-of-their-own` asks for more of just these
+    assertions, so the fault counts against it. It is best mended before that batch is judged.
+  - The run changed nothing there and went on, as the batch could still be made and judged.
+- Why designs failed: 21 of the 60 tries were not kept, and of the 39 kept ones 23 are not HARD.
+  - 16 kept designs were solved by pdr: 10 starts and 6 steps. That is the biggest reason. The run
+    read the property and facts of all 16, and three starts in full. Those three handle one thing
+    at a time: d0_001 (1678 bits) has one request under way, d0_010 (590 bits) one waiting write,
+    and d0_017 (1646 bits) has a queue of 64 places, but its property only looks at the output word.
+    Others limit a count (d0_000, d0_012) or say a flag is never set (d0_008).
+  - All 6 kept steps on a start that pdr had solved were solved too. 5 of them have the old property
+    word for word and no other. Of the 7 kept steps on a HARD design 6 came out HARD and one was
+    labeled "wrong". Over all scored batches, kept steps on a design that pdr had solved came out
+    HARD in 27 of 47 cases with a changed or added property and in 6 of 23 with the old one alone.
+    That is what `steps-with-an-assertion-of-their-own` is aimed at.
+  - 12 tries failed in their own proof, 4 starts and 8 steps. That is the second reason. 9 ran out of
+    time with their facts, one (on d0_011) ran out of time without them, and in two (on d0_014 and
+    d0_017) the facts do not hold together. The run read the facts of the 4 starts and the last five
+    of each of the 8 steps. 7 of the steps have a fact for each place of a queue or table, or one
+    that adds up all its places. Of the starts, the interrupt stack has a fact for each of 8 levels;
+    the other three have 6 to 9 facts.
+  - Steps by the length of their list of facts: with 10 or fewer 7 tried, 1 failed in its proof, 1
+    HARD. With 11 to 15: 9 tried, 1 failed, 2 HARD. With 16 or more: 14 tried, 6 failed, 3 HARD.
+  - The other 9 not kept are steps: 6 by the fault above, one described a stream in a way the tool
+    does not take, one could not be put into the parent's text, and one gets stuck.
+  - 5 kept designs were labeled "wrong". Three starts (d0_004, d0_018, d0_020) drop a finished result
+    while the clock enable is low. In a search by words, 53 of the 76 designs labeled "wrong" in the
+    sprint have a reason that speaks of a pause or the clock enable. The run did not read them all.
+  - One start (d0_011) got no answer without its facts, and d0_023 has an output that never changes.
+- Spent: $9.66, $0.16 per try, of the $11.09 it could spend. All 143 calls to GPT were answered.
+- Next: mend the fault, then `steps-with-an-assertion-of-their-own`, aimed at the biggest reason.
+  3 changes were waiting, and they already cover the two biggest reasons, so the run wrote none. An
+  idea for later: one plain rule about holding a finished result during a pause. By itself it is
+  small: 9 such designs in the 208 tries of the best version, so at most 4 points.
+- For Rishab: two HARD designs, d0_019 and d0_022, have fewer than 3 different facts once names and
+  numbers are hidden. They pass the definition as it is written.
+- For the time: making the batch took 2 hours 16 minutes and scoring 16 minutes. The run looked at
+  the progress of the batch several times a minute, more often than the 9 minutes the script waits by
+  itself. Those looks only read a few small files.
