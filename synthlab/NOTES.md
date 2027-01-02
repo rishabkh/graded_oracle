@@ -1009,3 +1009,72 @@ entries are in the branch `synthlab-first-three-runs`.
 - For the time: making the batch took 2 hours 16 minutes and scoring 16 minutes. The run looked at
   the progress of the batch several times a minute, more often than the 9 minutes the script waits by
   itself. Those looks only read a few small files.
+
+## 2027-01-02_run4
+- Changed: first try of `steps-with-an-assertion-of-their-own`: the extender is told to give the
+  part it adds an assertion of its own whenever the design's existing property is a simple one.
+- Before: the best version (`common-reasons-and-quick-proofs`), its three batches together (208
+  tries): 37.0% hard, 69.2% kept, variety 100%.
+- After: 64 tries (32 starts, 32 steps): 26.6% hard (17), 64.1% kept (41), variety 100%. Of the
+  starts 11 of 32 came out HARD (before: 44 of 104) and 31 were kept (before: 95 of 104). Of the
+  steps 6 of 32 came out HARD (before: 33 of 104) and 10 were kept (before: 49 of 104).
+- Kept: no. HARD had to go up by 5 points and went down by 10.4. The change does not touch the
+  starts, and they came out HARD less often too, so part of the drop is luck. But the steps, which
+  it does touch, did not gain either.
+  - The extender did what it was told. On starts that pdr had solved, 14 of 15 steps added an
+    assertion (before: 28 of 41). Of those 15 steps 4 were kept and 3 came out HARD (d1_000, d1_002
+    and d1_005), against 20 and 12 of 41 before. So the kept ones do come out HARD, as the change
+    hoped, but far fewer are kept.
+  - A likely reason: the new assertion brings more facts. 15 of the 32 steps had 16 facts or more
+    (before: 36 of 104), and 9 of those 15 failed in their own proof.
+- Memory designs: 3 of the 17 HARD ones (18%) and 6 of the 41 kept ones (15%), under 30 to 40%. The
+  HARD ones began as 14 kinds, the biggest family is storage blocks (41%), and at most 3 grew from
+  one start; the kept ones began as 31 kinds, 24% of them storage blocks, at most 4 from one start.
+  Asked to be about a memory: 23 tried, 12 kept, 8 hard. The 3 are the starts d0_003, d0_004 and
+  d0_024.
+- Why designs failed: 23 of the 64 tries were not kept, and of the 41 kept ones 24 are not HARD. Two
+  reasons are the biggest, with 13 each.
+  - 13 kept designs were solved by pdr: 12 starts and the step d1_003. The run read the property of
+    all 13, and three starts in full. d0_000 (88 bits) has one read under way at a time and only
+    limits a count. d0_002 (738 bits) handles one sample at a time and says that two output bits are
+    never both set. d0_013 (223 bits) has a queue of 16 places, but its property only compares the
+    word at the head with a copy of it. Of the others, d0_025 says two flags are never both set,
+    d0_027 limits two counts, and d0_011 says a flag is not set.
+  - 13 tries failed in their own proof, all out of time: 1 start and 12 steps. The run read the last
+    five facts of each of the 12 steps, and all facts of three of them (on d0_000, d0_006 and
+    d0_024). All 12 have a fact for each place of a queue or table, or one that adds up all its
+    places. The start, a branch predictor, has 3 short facts, but one adds up a table on the way.
+  - Steps by the length of their list of facts: with 10 or fewer 6 tried, 1 failed in its proof, 3
+    HARD. With 11 to 15: 11 tried, 2 failed, 1 HARD. With 16 or more: 15 tried, 9 failed, 2 HARD.
+    That is the same picture as in earlier runs, and a count of what the extender chose, not a test.
+  - The other 10 not kept are steps: 4 described a stream in a way the check does not take (on
+    d0_000, d0_002 twice and d0_014), 2 could not be put into the parent's text, one does not read
+    in yosys, one needs no new kind of fact, one keeps a copy of a register, and one was refused by
+    the fault below.
+  - 6 kept designs were labeled "wrong". The starts d0_001 and d0_022 drop a finished result during a
+    pause, the fault earlier runs saw, and d0_015 ends a packet at a pause. In d0_023 a waiting frame
+    may never be taken. The steps d1_008 and d2_000 change what their parent did.
+  - 3 starts failed the rule about busy designs: d0_009, d0_017 and d0_018 have no 30-cycle run that
+    changes enough registers. 2 more, d0_016 and d1_007, got no answer in time in the 1-step check.
+  - By kind of step: a memory 2 hard of 12 tried, a sub-unit 3 of 14, a second lane 1 of 6.
+- The fault of run3 (`wrapper_regs` in `extender/step_checks.py` sees no register declared with
+  `logic`) is still there. It took 1 step here: the third on d0_002, whose new assertion reads
+  `trace_replay`, a register the step added. 5 of the 31 kept starts are of that sort. Had that step
+  come out HARD, it would be 18 of 64 (28.1%), so the fault did not decide the verdict.
+- Spent: $9.94, $0.16 per try, of the $11.57 it could spend. All 148 calls to GPT were answered.
+- Next: `steps-with-ten-facts`. It is aimed at the 12 steps that ran out of time, and it asks for
+  running totals in place of a fact for each place, which is what all 12 had. 2 changes are waiting.
+  The run wrote none: its one idea, below, overlaps with a change that is on hold.
+- For Rishab: a count that may bear on `relations-for-kinds-without-a-memory`, which is on hold. In
+  the 7 batches whose starts were asked with the words about quick proofs, a start with at least one
+  fact that ties three or more registers together by adding or subtracting came out HARD 61 times
+  and was solved by pdr 33 times. One without came out HARD 33 times and was solved 43 times.
+  - It holds for designs of 300 bits or more (50 of 66 against 23 of 49), but not for smaller ones
+    (11 of 28 against 10 of 27). Of the starts asked to be about a memory, 22 of 36 kept ones with
+    such a fact came out HARD, and 15 of 35 without.
+  - The facts were sorted by a search in their text, and it was one of 8 features the run looked at,
+    so it is a hint and not a test.
+- For the time: making the batch took 3 hours 26 minutes and scoring 26 minutes. The run looked at
+  the progress of the batch about once a minute, more often than the 9 minutes the script waits by
+  itself. Those looks only read a few small files. The second checks of the HARD designs were
+  started before this entry was written, beside the study. All 17 came out the same.
