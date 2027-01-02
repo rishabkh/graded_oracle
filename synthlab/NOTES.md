@@ -960,7 +960,7 @@ entries are in the branch `synthlab-first-three-runs`.
   rests as much on masks, locks or a high-water mark. pdr solved 4 of these 5.
 - FAULT, for Rishab: a check throws good steps away, in `extender/step_checks.py`, which is closed
   to the runs. `wrapper_regs` finds only registers declared with the word `reg`. In a design that
-  declares them with `logic` it finds none, so every new assertion of a step there is refused with
+  declares them with `logic` it finds none, so most new assertions of steps there are refused with
   "the new property reads no register the existing ones do not already read" (P2_SAME_SUPPORT).
   - The run asked the check again for all 31 steps refused this way in the sprint: in 30 of them it
     sees no register in the whole design, and all 30 use `logic`. In 27 of the 30 the new assertion
