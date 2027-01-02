@@ -967,8 +967,8 @@ entries are in the branch `synthlab-first-three-runs`.
     other 3 read wires, which the run did not trace.
   - Of the steps with an assertion of their own, 30 of 35 were refused this way where no register
     is found, and 1 of 240 where some are. 34 of the 380 kept starts are of the first sort.
-  - It took 6 of the 30 steps here (d0_003 and d0_005, three times each) and 3 or 4 in most batches
-    that had any. So the 22 steps in the entry of run2 were not repeated mistakes of the extender.
+  - It took 6 of the 30 steps here (d0_003 and d0_005, three times each) and 3 or 4 in each of the
+    7 other batches that had any. So the 22 steps in the entry of run2 were not repeated mistakes of the extender.
     Its idea for a change (let such a start wait, or `most_from_one_start` 2) would only hide this.
   - It matters for the next job: `steps-with-an-assertion-of-their-own` asks for more of just these
     assertions, so the fault counts against it. It is best mended before that batch is judged.
@@ -987,8 +987,8 @@ entries are in the branch `synthlab-first-three-runs`.
   - 12 tries failed in their own proof, 4 starts and 8 steps. That is the second reason. 9 ran out of
     time with their facts, one (on d0_011) ran out of time without them, and in two (on d0_014 and
     d0_017) the facts do not hold together. The run read the facts of the 4 starts and the last five
-    of each of the 8 steps. 7 of the steps have a fact for each place of a queue or table, or one
-    that adds up all its places. Of the starts, the interrupt stack has a fact for each of 8 levels;
+    of each of the 8 steps. All 8 steps have a fact for each place of a queue or table, or one that
+    adds up all its places. Of the starts, the interrupt stack has a fact for each of 8 levels;
     the other three have 6 to 9 facts.
   - Steps by the length of their list of facts: with 10 or fewer 7 tried, 1 failed in its proof, 1
     HARD. With 11 to 15: 9 tried, 1 failed, 2 HARD. With 16 or more: 14 tried, 6 failed, 3 HARD.
@@ -1002,7 +1002,7 @@ entries are in the branch `synthlab-first-three-runs`.
 - Next: mend the fault, then `steps-with-an-assertion-of-their-own`, aimed at the biggest reason.
   3 changes were waiting, and they already cover the two biggest reasons, so the run wrote none. An
   idea for later: one plain rule about holding a finished result during a pause. By itself it is
-  small: 9 such designs in the 208 tries of the best version, so at most 4 points.
+  small: 9 such designs in the 208 tries of the best version, so about 4 points at the very most.
 - For Rishab: two HARD designs, d0_019 and d0_022, have fewer than 3 different facts once names and
   numbers are hidden. They pass the definition as it is written.
 - For the time: making the batch took 2 hours 16 minutes and scoring 16 minutes. The run looked at
