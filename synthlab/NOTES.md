@@ -944,16 +944,17 @@ entries are in the branch `synthlab-first-three-runs`.
   storage's own pointers and counts.
 - Before: the best version (`common-reasons-and-quick-proofs`), its three batches together (208
   tries): 37.0% hard, 69.2% kept, variety 100%.
-- After: 60 tries (30 starts, 30 steps): 26.7% hard (16), 65.0% kept (39), variety 100%. Of the
+- After: 60 tries (30 starts, 30 steps): 25.0% hard (15), 65.0% kept (39), variety 100%. Of the
   starts 10 of 30 came out HARD (before: 44 of 104) and 26 were kept (before: 95 of 104). Of the
-  steps 6 of 30 came out HARD (before: 33 of 104) and 13 were kept (before: 49 of 104).
-- Kept: no. HARD had to go up by 5 points and went down by 10.3. That is one batch of 60, so part
+  steps 5 of 30 came out HARD (before: 33 of 104) and 13 were kept (before: 49 of 104). It was 16 at
+  first: pdr solved the step d1_003 when the gate asked it again, and that claim is withdrawn.
+- Kept: no. HARD had to go up by 5 points and went down by 12.0. That is one batch of 60, so part
   of the drop can be luck, and 6 of its steps were lost to the fault below. Had all 6 come out
-  HARD, it would be 22 of 60 (36.7%), still no gain.
-- Memory designs: 3 of the 16 HARD ones (19%) and 4 of the 39 kept ones (10%), under 30 to 40%.
-  The HARD ones began as 10 kinds, the biggest family is storage blocks (44%), and at most 3 grew
+  HARD, it would be 21 of 60 (35.0%), still no gain.
+- Memory designs: 3 of the 15 HARD ones (20%) and 4 of the 39 kept ones (10%), under 30 to 40%.
+  The HARD ones began as 10 kinds, the biggest family is storage blocks (40%), and at most 3 grew
   from one start; the kept ones began as 26 kinds, 38% of them storage blocks, at most 4 from one
-  start. Asked to be about a memory: 28 tried, 16 kept, 7 hard. The change did not do what it was
+  start. Asked to be about a memory: 28 tried, 16 kept, 6 hard. The change did not do what it was
   for: of the 8 kept starts asked to be about a memory 2 rest on it (12 of 45 before). In three
   more (d0_001, d0_010, d0_015) the property is about stored words or a stack pointer, but it
   rests as much on masks, locks or a high-water mark. pdr solved 4 of these 5.
@@ -973,15 +974,15 @@ entries are in the branch `synthlab-first-three-runs`.
   - It matters for the next job: `steps-with-an-assertion-of-their-own` asks for more of just these
     assertions, so the fault counts against it. It is best mended before that batch is judged.
   - The run changed nothing there and went on, as the batch could still be made and judged.
-- Why designs failed: 21 of the 60 tries were not kept, and of the 39 kept ones 23 are not HARD.
-  - 16 kept designs were solved by pdr: 10 starts and 6 steps. That is the biggest reason. The run
-    read the property and facts of all 16, and three starts in full. Those three handle one thing
+- Why designs failed: 21 of the 60 tries were not kept, and of the 39 kept ones 24 are not HARD.
+  - 17 kept designs were solved by pdr: 10 starts and 7 steps. That is the biggest reason. The run
+    read the property and facts of all but d1_003, and three starts in full. Those three handle one thing
     at a time: d0_001 (1678 bits) has one request under way, d0_010 (590 bits) one waiting write,
     and d0_017 (1646 bits) has a queue of 64 places, but its property only looks at the output word.
     Others limit a count (d0_000, d0_012) or say a flag is never set (d0_008).
   - All 6 kept steps on a start that pdr had solved were solved too. 5 of them have the old property
-    word for word and no other. Of the 7 kept steps on a HARD design 6 came out HARD and one was
-    labeled "wrong". Over all scored batches, kept steps on a design that pdr had solved came out
+    word for word and no other. Of the 7 kept steps on a HARD design 5 came out HARD, one was
+    labeled "wrong", and one is d1_003. Over all scored batches, kept steps on a design that pdr had solved came out
     HARD in 27 of 47 cases with a changed or added property and in 6 of 23 with the old one alone.
     That is what `steps-with-an-assertion-of-their-own` is aimed at.
   - 12 tries failed in their own proof, 4 starts and 8 steps. That is the second reason. 9 ran out of
@@ -991,7 +992,7 @@ entries are in the branch `synthlab-first-three-runs`.
     adds up all its places. Of the starts, the interrupt stack has a fact for each of 8 levels;
     the other three have 6 to 9 facts.
   - Steps by the length of their list of facts: with 10 or fewer 7 tried, 1 failed in its proof, 1
-    HARD. With 11 to 15: 9 tried, 1 failed, 2 HARD. With 16 or more: 14 tried, 6 failed, 3 HARD.
+    HARD. With 11 to 15: 9 tried, 1 failed, 2 HARD. With 16 or more: 14 tried, 6 failed, 2 HARD.
   - The other 9 not kept are steps: 6 by the fault above, one described a stream in a way the tool
     does not take, one could not be put into the parent's text, and one gets stuck.
   - 5 kept designs were labeled "wrong". Three starts (d0_004, d0_018, d0_020) drop a finished result
