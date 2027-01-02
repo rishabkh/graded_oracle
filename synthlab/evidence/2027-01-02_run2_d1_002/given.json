@@ -1,0 +1,470 @@
+{
+ "row": {
+  "id": "2027-01-02_run2_d1_002",
+  "generation": 1,
+  "parent": "2027-01-02_run2_d0_005",
+  "parent2": null,
+  "source_extension_id": "2027-01-01_23h53m58s_t005",
+  "ext_type": "structural",
+  "move": "PEER",
+  "added": "Add a seven-coefficient peer FIFO: peer_mem, peer_rd, peer_wr and peer_count. Its independent peer_valid/peer_ready/peer_coefficient interface accepts single-coefficient jobs.",
+  "content_hash": "097e570e83189c13def32b1b1220bc168aa86029c9ee0eeae0a0c5442caae6bc",
+  "top_module": "coefficient_job_zigzag",
+  "clock": "clk",
+  "antecedents": [
+   "armed"
+  ],
+  "sanity_covers": [
+   "armed && out_valid && (released_slots == 32'd0)",
+   "armed && out_valid && (scan_row == LAST_LANE) && (scan_col == LAST_LANE)",
+   "armed && in_ready && !out_valid"
+  ],
+  "verilog": "module coefficient_job_zigzag #(\n    parameter integer DATA_W = 32'd32,\n    parameter integer SIDE = 32'd4,\n    parameter integer DEPTH = SIDE * SIDE,\n    parameter integer PEER_DEPTH = 32'd7\n) (\n    input  wire                         clk,\n    input  wire                         in_valid,\n    output wire                         in_ready,\n    input  wire [DEPTH*DATA_W-1:0]       in_coefficients,\n    output wire                         out_valid,\n    input  wire                         out_ready,\n    output wire [DATA_W-1:0]             out_coefficient,\n    output wire [31:0]                   out_scan_group,\n    output wire [31:0]                   out_scan_lane,\n    input  wire                         peer_valid,\n    output wire                         peer_ready,\n    input  wire [DATA_W-1:0]             peer_coefficient,\n    output wire                         out_peer,\n    output wire [$clog2(DEPTH+PEER_DEPTH+1)-1:0] pending_coefficients\n);\n    // Supported configurations have DEPTH == SIDE*SIDE.\n    // One input transaction contains an entire raster-ordered block.\n    // The default specializes the scan to sixteen 32-bit coefficients.\n    localparam [31:0] BLOCK_WORDS = DEPTH;\n    localparam [31:0] SIDE_WORDS = SIDE;\n    localparam [31:0] LAST_LANE = SIDE_WORDS - 32'd1;\n    localparam integer CHANNELS = 2;\n    localparam integer PEER_PTR_W = $clog2(PEER_DEPTH);\n    localparam integer PEER_COUNT_W = $clog2(PEER_DEPTH + 1);\n    localparam integer PENDING_W = $clog2(DEPTH + PEER_DEPTH + 1);\n\n    reg [DATA_W-1:0] block_mem [0:DEPTH-1];\n    wire [31:0] sequence_rom [0:DEPTH-1];\n\n    reg [31:0] retired_words;\n    reg [31:0] block_origin;\n    reg [31:0] scan_index;\n    reg [31:0] scan_row;\n    reg [31:0] scan_col;\n    reg active;\n    reg armed;\n    reg [DATA_W-1:0] peer_mem [0:PEER_DEPTH-1];\n    reg [PEER_PTR_W-1:0] peer_rd, peer_wr;\n    reg [PEER_COUNT_W-1:0] peer_count;\n    reg [PENDING_W-1:0] pending_words;\n    reg [$clog2(CHANNELS)-1:0] next_lane;\n    integer p;\n\n    // A wrapping lifetime counter and its block-start snapshot track\n    // released storage slots without resetting the lifetime counter.\n    wire [31:0] released_slots = retired_words - block_origin;\n    wire primary_request = active || ((released_slots == BLOCK_WORDS) && in_valid);\n    wire peer_selected = (peer_count != 0) && (!primary_request || (next_lane == 1'b1));\n    wire peer_push = peer_valid && peer_ready;\n    wire peer_pop = peer_selected && out_ready;\n\n    assign in_ready = (released_slots == BLOCK_WORDS) && !peer_selected;\n    assign out_valid = active || peer_selected;\n    assign out_coefficient = peer_selected ? peer_mem[peer_rd] : block_mem[sequence_rom[scan_index]];\n    assign peer_ready = (peer_count < PEER_DEPTH) || peer_pop;\n    assign out_peer = peer_selected;\n    assign pending_coefficients = pending_words;\n\n    // These tags identify groups and lanes in the scan schedule,\n    // rather than the raster coordinates of the selected coefficient.\n    assign out_scan_group = scan_row;\n    assign out_scan_lane = scan_col;\n\n    // Elaborated into a constant diagonal-zigzag index-sequence ROM.\n    function automatic [31:0] zigzag_entry;\n        input integer ordinal;\n        integer diagonal;\n        integer lane;\n        integer row_number;\n        integer column_number;\n        integer position;\n        begin\n            zigzag_entry = 32'd0;\n            position = 32'd0;\n            for (diagonal = 32'd0;\n                 diagonal < (32'd2 * SIDE - 32'd1);\n                 diagonal = diagonal + 32'd1) begin\n                for (lane = 32'd0; lane < SIDE;\n                     lane = lane + 32'd1) begin\n                    if ((diagonal % 32'd2) == 32'd0)\n                        row_number = SIDE - 32'd1 - lane;\n                    else\n                        row_number = lane;\n                    column_number = diagonal - row_number;\n                    if ((column_number >= 32'sd0) &&\n                        (column_number < SIDE)) begin\n                        if (position == ordinal)\n                            zigzag_entry = row_number * SIDE + column_number;\n                        position = position + 32'd1;\n                    end\n                end\n            end\n        end\n    endfunction\n\n    genvar g;\n    generate\n        for (g = 32'd0; g < DEPTH; g = g + 32'd1) begin : coefficient_storage\n            assign sequence_rom[g] = zigzag_entry(g);\n            initial block_mem[g] = {DATA_W{1'b0}};\n            always @(posedge clk) begin\n                if (in_valid && in_ready)\n                    block_mem[g] <= in_coefficients[g*DATA_W +: DATA_W];\n            end\n        end\n    endgenerate\n\n    initial begin\n        retired_words = 32'd0;\n        block_origin = 32'd0 - BLOCK_WORDS;\n        scan_index = 32'd0;\n        scan_row = 32'd0;\n        scan_col = 32'd0;\n        active = 1'b0;\n        armed = 1'b0;\n        peer_rd = {PEER_PTR_W{1'b0}};\n        peer_wr = {PEER_PTR_W{1'b0}};\n        peer_count = {PEER_COUNT_W{1'b0}};\n        pending_words = {PENDING_W{1'b0}};\n        next_lane = 1'b0;\n        for (p = 0; p < PEER_DEPTH; p = p + 1)\n            peer_mem[p] = {DATA_W{1'b0}};\n    end\n\n    always @(posedge clk) begin\n        if (peer_push) begin\n            peer_mem[peer_wr] <= peer_coefficient;\n            peer_wr <= (peer_wr == PEER_DEPTH - 1) ? {PEER_PTR_W{1'b0}} : peer_wr + 1'b1;\n        end\n        if (peer_pop)\n            peer_rd <= (peer_rd == PEER_DEPTH - 1) ? {PEER_PTR_W{1'b0}} : peer_rd + 1'b1;\n        case ({peer_push, peer_pop})\n            2'b10: peer_count <= peer_count + 1'b1;\n            2'b01: peer_count <= peer_count - 1'b1;\n        endcase\n        if (out_valid)\n            next_lane <= out_ready ? !peer_selected : peer_selected;\n        else if (in_valid && in_ready)\n            next_lane <= 1'b1;\n        pending_words <= pending_words + ((in_valid && in_ready) ? BLOCK_WORDS : 32'd0)\n                         + (peer_push ? 32'd1 : 32'd0)\n                         - ((out_valid && out_ready) ? 32'd1 : 32'd0);\n    end\n\n    // With both input valids low and out_ready=0, every state element holds.\n    // A complete block retains its scan state until its final word leaves;\n    // arbitration pauses that scan while peer coefficients use the output.\n    always @(posedge clk) begin\n        if (in_valid && in_ready) begin\n            block_origin <= retired_words;\n            scan_index <= 32'd0;\n            scan_row <= 32'd0;\n            scan_col <= 32'd0;\n            active <= 1'b1;\n            armed <= 1'b1;\n        end else if (out_valid && out_ready && !peer_selected) begin\n            retired_words <= retired_words + 32'd1;\n            if ((scan_row == LAST_LANE) &&\n                (scan_col == LAST_LANE)) begin\n                scan_index <= 32'd0;\n                scan_row <= 32'd0;\n                scan_col <= 32'd0;\n                active <= 1'b0;\n            end else begin\n                scan_index <= scan_index + 32'd1;\n                if (scan_col == LAST_LANE) begin\n                    scan_col <= 32'd0;\n                    scan_row <= scan_row + 32'd1;\n                end else begin\n                    scan_col <= scan_col + 32'd1;\n                end\n            end\n        end\n    end\n\n    // After the first accepted job, input and output ownership of the\n    // coefficient block must never be offered simultaneously.\n    always @(*) begin\n        if (armed)\n            assert (!(in_ready && out_valid));\n    end\n\n    always @(*) begin\n        assert (pending_words >= (BLOCK_WORDS - released_slots));\n    end\nendmodule\n",
+  "property": [
+   "!(in_ready && out_valid)",
+   "pending_words >= (BLOCK_WORDS - released_slots)"
+  ],
+  "invariants": [
+   "released_slots <= BLOCK_WORDS",
+   "scan_index < BLOCK_WORDS",
+   "scan_row < SIDE_WORDS",
+   "scan_col < SIDE_WORDS",
+   "scan_index == ((released_slots == BLOCK_WORDS) ? 32'd0 : released_slots)",
+   "scan_row == (scan_index / SIDE_WORDS)",
+   "scan_col == (scan_index % SIDE_WORDS)",
+   "armed || !active",
+   "active == (released_slots != BLOCK_WORDS)",
+   "peer_rd < PEER_DEPTH",
+   "peer_wr < PEER_DEPTH",
+   "pending_words <= (BLOCK_WORDS + PEER_DEPTH)",
+   "pending_words + released_slots == BLOCK_WORDS + peer_count"
+  ],
+  "metrics": {
+   "state_bits": 885,
+   "coi_ratio": 0.156,
+   "pdr_wall_s": 121.17081459099973,
+   "engine_alone": "timed_out",
+   "without_main_s": 20.8203804270006,
+   "clause_count": 13,
+   "invariant_templates": [
+    "id <= id",
+    "id < id",
+    "id < id",
+    "id < id",
+    "id == ( ( id == id ) ? N : id )",
+    "id == ( id / id )",
+    "id == ( id % id )",
+    "id || ! id",
+    "id == ( id != id )",
+    "id < id",
+    "id < id",
+    "id <= ( id + id )",
+    "id + id == id + id"
+   ]
+  }
+ },
+ "record": {
+  "extension_id": "2027-01-01_23h53m58s_t005",
+  "ext_type": "structural",
+  "move": "PEER",
+  "k": 1,
+  "parent_id": "2027-01-02_run2_d0_005",
+  "parent2_id": null,
+  "batch_task": 5,
+  "batch_attempt": 2,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "5e42e95afd52",
+  "retry_lesson": "delete line not found: '} else if (out_valid && out_ready) begin'.",
+  "usage": {
+   "input": 6408,
+   "output": 13103
+  },
+  "new_state": "Add a seven-coefficient peer FIFO: peer_mem, peer_rd, peer_wr and peer_count. Its independent peer_valid/peer_ready/peer_coefficient interface accepts single-coefficient jobs. next_lane arbitrates the existing coefficient output between the primary scan and the FIFO; a losing primary scan holds its counters, and a losing peer holds its FIFO head. Arbitration reserves the output during primary block admission, preserves a stalled output selection, and gives the other lane priority after service. out_peer identifies peer transfers. pending_words, exposed as pending_coefficients, reports the total coefficients awaiting delivery across both lanes. The new assertion says this shared-output backlog never underreports the primary block's remaining coefficients.",
+  "coupling": "The shared output's pending-word tally plus the primary lane's released slots must equal one complete primary block plus the coefficients held in the peer FIFO.",
+  "induction_gap": "At the default sizes, take retired_words=32'd0, block_origin=32'hfffffff0, scan_index=scan_row=scan_col=0, active=0, armed=1, peer_rd=peer_wr=peer_count=0, next_lane=0, and pending_words=5'd16. Both assertions hold. With in_valid=peer_valid=out_ready=0, this unreachable state stutters indefinitely, including throughout twenty induction steps. Then raise in_valid for one cycle while keeping peer_valid=out_ready=0. The primary block is accepted: released_slots becomes zero, while the five-bit pending_words adds sixteen and wraps to zero. The new assertion fails because zero does not cover the sixteen remaining primary coefficients.",
+  "why_parent_insufficient": "Every parent clause holds in the witness: released_slots is BLOCK_WORDS, all scan coordinates are zero, and active is false. None mentions pending_words or accounts for the combined workload of the two lanes. Even the new pointer bounds, backlog bound and active/released-slots relation permit this witness; the new whole-word accounting equality excludes it.",
+  "patch": "@@     parameter integer SIDE = 32'd4, @@\n-     parameter integer DEPTH = SIDE * SIDE\n+     parameter integer DEPTH = SIDE * SIDE,\n+     parameter integer PEER_DEPTH = 32'd7\n@@     output wire [31:0]                   out_scan_group, @@\n-     output wire [31:0]                   out_scan_lane\n+     output wire [31:0]                   out_scan_lane,\n+     input  wire                         peer_valid,\n+     output wire                         peer_ready,\n+     input  wire [DATA_W-1:0]             peer_coefficient,\n+     output wire                         out_peer,\n+     output wire [$clog2(DEPTH+PEER_DEPTH+1)-1:0] pending_coefficients\n@@     localparam [31:0] LAST_LANE = SIDE_WORDS - 32'd1; @@\n+     localparam integer CHANNELS = 2;\n+     localparam integer PEER_PTR_W = $clog2(PEER_DEPTH);\n+     localparam integer PEER_COUNT_W = $clog2(PEER_DEPTH + 1);\n+     localparam integer PENDING_W = $clog2(DEPTH + PEER_DEPTH + 1);\n@@     reg armed; @@\n+     reg [DATA_W-1:0] peer_mem [0:PEER_DEPTH-1];\n+     reg [PEER_PTR_W-1:0] peer_rd, peer_wr;\n+     reg [PEER_COUNT_W-1:0] peer_count;\n+     reg [PENDING_W-1:0] pending_words;\n+     reg [$clog2(CHANNELS)-1:0] next_lane;\n+     integer p;\n@@     wire [31:0] released_slots = retired_words - block_origin; @@\n+     wire primary_request = active || ((released_slots == BLOCK_WORDS) && in_valid);\n+     wire peer_selected = (peer_count != 0) && (!primary_request || (next_lane == 1'b1));\n+     wire peer_push = peer_valid && peer_ready;\n+     wire peer_pop = peer_selected && out_ready;\n-     assign in_ready = (released_slots == BLOCK_WORDS);\n+     assign in_ready = (released_slots == BLOCK_WORDS) && !peer_selected;\n-     assign out_valid = active;\n+     assign out_valid = active || peer_selected;\n-     assign out_coefficient = block_mem[sequence_rom[scan_index]];\n+     assign out_coefficient = peer_selected ? peer_mem[peer_rd] : block_mem[sequence_rom[scan_index]];\n+     assign peer_ready = (peer_count < PEER_DEPTH) || peer_pop;\n+     assign out_peer = peer_selected;\n+     assign pending_coefficients = pending_words;\n@@         armed = 1'b0; @@\n+         peer_rd = {PEER_PTR_W{1'b0}};\n+         peer_wr = {PEER_PTR_W{1'b0}};\n+         peer_count = {PEER_COUNT_W{1'b0}};\n+         pending_words = {PENDING_W{1'b0}};\n+         next_lane = 1'b0;\n+         for (p = 0; p < PEER_DEPTH; p = p + 1)\n+             peer_mem[p] = {DATA_W{1'b0}};\n=     end\n+\n+     always @(posedge clk) begin\n+         if (peer_push) begin\n+             peer_mem[peer_wr] <= peer_coefficient;\n+             peer_wr <= (peer_wr == PEER_DEPTH - 1) ? {PEER_PTR_W{1'b0}} : peer_wr + 1'b1;\n+         end\n+         if (peer_pop)\n+             peer_rd <= (peer_rd == PEER_DEPTH - 1) ? {PEER_PTR_W{1'b0}} : peer_rd + 1'b1;\n+         case ({peer_push, peer_pop})\n+             2'b10: peer_count <= peer_count + 1'b1;\n+             2'b01: peer_count <= peer_count - 1'b1;\n+         endcase\n+         if (out_valid)\n+             next_lane <= out_ready ? !peer_selected : peer_selected;\n+         else if (in_valid && in_ready)\n+             next_lane <= 1'b1;\n+         pending_words <= pending_words + ((in_valid && in_ready) ? BLOCK_WORDS : 32'd0)\n+                          + (peer_push ? 32'd1 : 32'd0)\n+                          - ((out_valid && out_ready) ? 32'd1 : 32'd0);\n+     end\n-     // With in_valid=0 and out_ready=0, every state element holds.\n-     // Accepting a complete block immediately exposes its first output;\n-     // subsequent outputs need no additional input transaction.\n+     // With both input valids low and out_ready=0, every state element holds.\n+     // A complete block retains its scan state until its final word leaves;\n+     // arbitration pauses that scan while peer coefficients use the output.\n@@             armed <= 1'b1; @@\n-         end else if (out_valid && out_ready) begin\n+         end else if (out_valid && out_ready && !peer_selected) begin\n@@             assert (!(in_ready && out_valid)); @@\n=     end\n+\n+     always @(*) begin\n+         assert (pending_words >= (BLOCK_WORDS - released_slots));\n+     end",
+  "dispositions": [
+   {
+    "reason": "Only primary-output transfers retire primary storage slots.",
+    "status": "kept",
+    "clause": "released_slots <= BLOCK_WORDS",
+    "replaced_by": []
+   },
+   {
+    "reason": "Peer grants pause the primary scan without changing its index.",
+    "status": "kept",
+    "clause": "scan_index < BLOCK_WORDS",
+    "replaced_by": []
+   },
+   {
+    "reason": "The primary row-update logic is unchanged.",
+    "status": "kept",
+    "clause": "scan_row < SIDE_WORDS",
+    "replaced_by": []
+   },
+   {
+    "reason": "The primary column-update logic is unchanged.",
+    "status": "kept",
+    "clause": "scan_col < SIDE_WORDS",
+    "replaced_by": []
+   },
+   {
+    "reason": "The primary scan index and released-slot count advance together only on primary transfers.",
+    "status": "kept",
+    "clause": "scan_index == ((released_slots == BLOCK_WORDS) ? 32'd0 : released_slots)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Arbitration stalls preserve the primary scan coordinates.",
+    "status": "kept",
+    "clause": "scan_row == (scan_index / SIDE_WORDS)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Arbitration stalls preserve the primary scan coordinates.",
+    "status": "kept",
+    "clause": "scan_col == (scan_index % SIDE_WORDS)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Only accepting a primary block activates the primary lane, and that acceptance still sets armed.",
+    "status": "kept",
+    "clause": "armed || !active",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "out_valid && out_ready && (out_peer || ((scan_row == LAST_LANE) && (scan_col == LAST_LANE)))",
+    "held": "(active ? 32'd1 : 32'd0) + peer_count",
+    "inputs": [
+     {
+      "offer": "in_valid",
+      "ready": "in_ready"
+     },
+     {
+      "offer": "peer_valid",
+      "ready": "peer_ready"
+     }
+    ],
+    "flush": "",
+    "name": "Primary block jobs and single-coefficient peer jobs through the shared output"
+   }
+  ],
+  "invariants": [
+   "released_slots <= BLOCK_WORDS",
+   "scan_index < BLOCK_WORDS",
+   "scan_row < SIDE_WORDS",
+   "scan_col < SIDE_WORDS",
+   "scan_index == ((released_slots == BLOCK_WORDS) ? 32'd0 : released_slots)",
+   "scan_row == (scan_index / SIDE_WORDS)",
+   "scan_col == (scan_index % SIDE_WORDS)",
+   "armed || !active",
+   "active == (released_slots != BLOCK_WORDS)",
+   "peer_rd < PEER_DEPTH",
+   "peer_wr < PEER_DEPTH",
+   "pending_words <= (BLOCK_WORDS + PEER_DEPTH)",
+   "pending_words + released_slots == BLOCK_WORDS + peer_count"
+  ],
+  "child_verilog": "module coefficient_job_zigzag #(\n    parameter integer DATA_W = 32'd32,\n    parameter integer SIDE = 32'd4,\n    parameter integer DEPTH = SIDE * SIDE,\n    parameter integer PEER_DEPTH = 32'd7\n) (\n    input  wire                         clk,\n    input  wire                         in_valid,\n    output wire                         in_ready,\n    input  wire [DEPTH*DATA_W-1:0]       in_coefficients,\n    output wire                         out_valid,\n    input  wire                         out_ready,\n    output wire [DATA_W-1:0]             out_coefficient,\n    output wire [31:0]                   out_scan_group,\n    output wire [31:0]                   out_scan_lane,\n    input  wire                         peer_valid,\n    output wire                         peer_ready,\n    input  wire [DATA_W-1:0]             peer_coefficient,\n    output wire                         out_peer,\n    output wire [$clog2(DEPTH+PEER_DEPTH+1)-1:0] pending_coefficients\n);\n    // Supported configurations have DEPTH == SIDE*SIDE.\n    // One input transaction contains an entire raster-ordered block.\n    // The default specializes the scan to sixteen 32-bit coefficients.\n    localparam [31:0] BLOCK_WORDS = DEPTH;\n    localparam [31:0] SIDE_WORDS = SIDE;\n    localparam [31:0] LAST_LANE = SIDE_WORDS - 32'd1;\n    localparam integer CHANNELS = 2;\n    localparam integer PEER_PTR_W = $clog2(PEER_DEPTH);\n    localparam integer PEER_COUNT_W = $clog2(PEER_DEPTH + 1);\n    localparam integer PENDING_W = $clog2(DEPTH + PEER_DEPTH + 1);\n\n    reg [DATA_W-1:0] block_mem [0:DEPTH-1];\n    wire [31:0] sequence_rom [0:DEPTH-1];\n\n    reg [31:0] retired_words;\n    reg [31:0] block_origin;\n    reg [31:0] scan_index;\n    reg [31:0] scan_row;\n    reg [31:0] scan_col;\n    reg active;\n    reg armed;\n    reg [DATA_W-1:0] peer_mem [0:PEER_DEPTH-1];\n    reg [PEER_PTR_W-1:0] peer_rd, peer_wr;\n    reg [PEER_COUNT_W-1:0] peer_count;\n    reg [PENDING_W-1:0] pending_words;\n    reg [$clog2(CHANNELS)-1:0] next_lane;\n    integer p;\n\n    // A wrapping lifetime counter and its block-start snapshot track\n    // released storage slots without resetting the lifetime counter.\n    wire [31:0] released_slots = retired_words - block_origin;\n    wire primary_request = active || ((released_slots == BLOCK_WORDS) && in_valid);\n    wire peer_selected = (peer_count != 0) && (!primary_request || (next_lane == 1'b1));\n    wire peer_push = peer_valid && peer_ready;\n    wire peer_pop = peer_selected && out_ready;\n\n    assign in_ready = (released_slots == BLOCK_WORDS) && !peer_selected;\n    assign out_valid = active || peer_selected;\n    assign out_coefficient = peer_selected ? peer_mem[peer_rd] : block_mem[sequence_rom[scan_index]];\n    assign peer_ready = (peer_count < PEER_DEPTH) || peer_pop;\n    assign out_peer = peer_selected;\n    assign pending_coefficients = pending_words;\n\n    // These tags identify groups and lanes in the scan schedule,\n    // rather than the raster coordinates of the selected coefficient.\n    assign out_scan_group = scan_row;\n    assign out_scan_lane = scan_col;\n\n    // Elaborated into a constant diagonal-zigzag index-sequence ROM.\n    function automatic [31:0] zigzag_entry;\n        input integer ordinal;\n        integer diagonal;\n        integer lane;\n        integer row_number;\n        integer column_number;\n        integer position;\n        begin\n            zigzag_entry = 32'd0;\n            position = 32'd0;\n            for (diagonal = 32'd0;\n                 diagonal < (32'd2 * SIDE - 32'd1);\n                 diagonal = diagonal + 32'd1) begin\n                for (lane = 32'd0; lane < SIDE;\n                     lane = lane + 32'd1) begin\n                    if ((diagonal % 32'd2) == 32'd0)\n                        row_number = SIDE - 32'd1 - lane;\n                    else\n                        row_number = lane;\n                    column_number = diagonal - row_number;\n                    if ((column_number >= 32'sd0) &&\n                        (column_number < SIDE)) begin\n                        if (position == ordinal)\n                            zigzag_entry = row_number * SIDE + column_number;\n                        position = position + 32'd1;\n                    end\n                end\n            end\n        end\n    endfunction\n\n    genvar g;\n    generate\n        for (g = 32'd0; g < DEPTH; g = g + 32'd1) begin : coefficient_storage\n            assign sequence_rom[g] = zigzag_entry(g);\n            initial block_mem[g] = {DATA_W{1'b0}};\n            always @(posedge clk) begin\n                if (in_valid && in_ready)\n                    block_mem[g] <= in_coefficients[g*DATA_W +: DATA_W];\n            end\n        end\n    endgenerate\n\n    initial begin\n        retired_words = 32'd0;\n        block_origin = 32'd0 - BLOCK_WORDS;\n        scan_index = 32'd0;\n        scan_row = 32'd0;\n        scan_col = 32'd0;\n        active = 1'b0;\n        armed = 1'b0;\n        peer_rd = {PEER_PTR_W{1'b0}};\n        peer_wr = {PEER_PTR_W{1'b0}};\n        peer_count = {PEER_COUNT_W{1'b0}};\n        pending_words = {PENDING_W{1'b0}};\n        next_lane = 1'b0;\n        for (p = 0; p < PEER_DEPTH; p = p + 1)\n            peer_mem[p] = {DATA_W{1'b0}};\n    end\n\n    always @(posedge clk) begin\n        if (peer_push) begin\n            peer_mem[peer_wr] <= peer_coefficient;\n            peer_wr <= (peer_wr == PEER_DEPTH - 1) ? {PEER_PTR_W{1'b0}} : peer_wr + 1'b1;\n        end\n        if (peer_pop)\n            peer_rd <= (peer_rd == PEER_DEPTH - 1) ? {PEER_PTR_W{1'b0}} : peer_rd + 1'b1;\n        case ({peer_push, peer_pop})\n            2'b10: peer_count <= peer_count + 1'b1;\n            2'b01: peer_count <= peer_count - 1'b1;\n        endcase\n        if (out_valid)\n            next_lane <= out_ready ? !peer_selected : peer_selected;\n        else if (in_valid && in_ready)\n            next_lane <= 1'b1;\n        pending_words <= pending_words + ((in_valid && in_ready) ? BLOCK_WORDS : 32'd0)\n                         + (peer_push ? 32'd1 : 32'd0)\n                         - ((out_valid && out_ready) ? 32'd1 : 32'd0);\n    end\n\n    // With both input valids low and out_ready=0, every state element holds.\n    // A complete block retains its scan state until its final word leaves;\n    // arbitration pauses that scan while peer coefficients use the output.\n    always @(posedge clk) begin\n        if (in_valid && in_ready) begin\n            block_origin <= retired_words;\n            scan_index <= 32'd0;\n            scan_row <= 32'd0;\n            scan_col <= 32'd0;\n            active <= 1'b1;\n            armed <= 1'b1;\n        end else if (out_valid && out_ready && !peer_selected) begin\n            retired_words <= retired_words + 32'd1;\n            if ((scan_row == LAST_LANE) &&\n                (scan_col == LAST_LANE)) begin\n                scan_index <= 32'd0;\n                scan_row <= 32'd0;\n                scan_col <= 32'd0;\n                active <= 1'b0;\n            end else begin\n                scan_index <= scan_index + 32'd1;\n                if (scan_col == LAST_LANE) begin\n                    scan_col <= 32'd0;\n                    scan_row <= scan_row + 32'd1;\n                end else begin\n                    scan_col <= scan_col + 32'd1;\n                end\n            end\n        end\n    end\n\n    // After the first accepted job, input and output ownership of the\n    // coefficient block must never be offered simultaneously.\n    always @(*) begin\n        if (armed)\n            assert (!(in_ready && out_valid));\n    end\n\n    always @(*) begin\n        assert (pending_words >= (BLOCK_WORDS - released_slots));\n    end\nendmodule\n",
+  "new_inputs": [
+   "peer_coefficient",
+   "peer_valid"
+  ],
+  "own_property": "pending_words >= (BLOCK_WORDS - released_slots)",
+  "p2_new_ids": [
+   "pending_words"
+  ],
+  "parent_state_bits": 646,
+  "child_state_bits": 885,
+  "state_grew": true,
+  "new_identifiers": [
+   "CHANNELS",
+   "PEER_COUNT_W",
+   "PEER_DEPTH",
+   "PEER_PTR_W",
+   "PENDING_W",
+   "clog2",
+   "next_lane",
+   "out_peer",
+   "p",
+   "peer_coefficient",
+   "peer_count",
+   "peer_mem",
+   "peer_pop",
+   "peer_push",
+   "peer_rd",
+   "peer_ready",
+   "peer_selected",
+   "peer_valid",
+   "peer_wr",
+   "pending_coefficients",
+   "pending_words",
+   "primary_request"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2027-01-01_23h53m58s_t005_d0_005_1d7a7f",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 24.3,
+   "reset": null,
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run2/grow/proofs/2027-01-01_23h53m58s_t005_d0_005_1d7a7f/nothing_lost/nothing_lost_bmc_9c63fe31/job"
+  },
+  "freeze_check": {
+   "result": "moves",
+   "moved": 1995,
+   "still": 0,
+   "last_move": 1999,
+   "quiet": {
+    "bursts": [
+     1,
+     2,
+     4
+    ],
+    "stuck": false
+   },
+   "channels": [
+    {
+     "name": "in",
+     "valid": "in_valid",
+     "ready": "in_ready",
+     "side": "in"
+    },
+    {
+     "name": "out",
+     "valid": "out_valid",
+     "ready": "out_ready",
+     "side": "out"
+    },
+    {
+     "name": "peer",
+     "valid": "peer_valid",
+     "ready": "peer_ready",
+     "side": "in"
+    }
+   ]
+  },
+  "p2_unaided_tier": "NOT_INDUCTIVE",
+  "p2_unaided_result": {
+   "tier": 4,
+   "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+   "runs": [
+    {
+     "mode": "prove",
+     "rc": 4,
+     "depth": 20,
+     "engine": "smtbmc yices",
+     "duration_s": 20.058586990999174,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run2/grow/proofs/2027-01-01_23h53m58s_t005_d0_005_1d7a7f/p2_alone/coefficient_job_zigzag_prove_51e279ad/job",
+     "log_excerpt": "SBY  0:10:04 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY  0:10:04 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY  0:10:04 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY  0:10:04 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY  0:10:04 [job] engine_0.induction: ##   0:00:00  Assert failed in coefficient_job_zigzag: coefficient_job_zigzag.sv:190.9-190.65 (_witness_.check_assert_coefficient_job_zigzag_sv_190_90)\nSBY  0:10:04 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  0:10:04 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 11..\nSBY  0:10:04 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 11..\nSBY  0:10:04 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  0:10:04 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  0:10:04 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  0:10:04 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY  0:10:04 [job] engine_0.induction: finished (returncode=1)\nSBY  0:10:04 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  0:10:04 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 12..\nSBY  0:10:04 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 12..\nSBY  0:10:04 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 13..\nSBY  0:10:04 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 13..\nSBY  0:10:05 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 14..\nSBY  0:10:05 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 14..\nSBY  0:10:06 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 15..\nSBY  0:10:06 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 15..\nSBY  0:10:07 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 16..\nSBY  0:10:07 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 16..\nSBY  0:10:10 [job] engine_0.basecase: ##   0:00:06  Checking assumptions in step 17..\nSBY  0:10:10 [job] engine_0.basecase: ##   0:00:06  Checking assertions in step 17..\nSBY  0:10:13 [job] engine_0.basecase: ##   0:00:09  Checking assumptions in step 18..\nSBY  0:10:13 [job] engine_0.basecase: ##   0:00:09  Checking assertions in step 18..\nSBY  0:10:17 [job] engine_0.basecase: ##   0:00:13  Checking assumptions in step 19..\nSBY  0:10:17 [job] engine_0.basecase: ##   0:00:13  Checking assertions in step 19..\nSBY  0:10:23 [job] engine_0.basecase: ##   0:00:19  Status: passed\nSBY  0:10:23 [job] engine_0.basecase: finished (returncode=0)\nSBY  0:10:23 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  0:10:23 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:19 (19)\nSBY  0:10:23 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:18 (18)\nSBY  0:10:23 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  0:10:23 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  0:10:23 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  0:10:23 [job] summary:   failed assertion coefficient_job_zigzag._witness_.check_assert_coefficient_job_zigzag_sv_190_90 at coefficient_job_zigzag.sv:190.9-190.65\nSBY  0:10:23 [job] DONE (UNKNOWN, rc=4)",
+     "trace_paths": [
+      "/home/user/graded_oracle/runs/synthlab/2027-01-02_run2/grow/proofs/2027-01-01_23h53m58s_t005_d0_005_1d7a7f/p2_alone/coefficient_job_zigzag_prove_51e279ad/job/engine_0/trace_induct.vcd"
+     ],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": null,
+     "notes": [
+      "vacuity_check: not_applicable (no antecedent)"
+     ],
+     "failed_assert_lines": [
+      190
+     ],
+     "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    active = 0\n    block_mem<0> = 32'h00000000\n    block_mem<10> = 32'h00000000\n    block_mem<11> = 32'h00000000\n    block_mem<12> = 32'h00000000\n    block_mem<13> = 32'h00000000\n    block_mem<14> = 32'h00000000\n    block_mem<15> = 32'h00000000\n    block_mem<1> = 32'h00000000\n    block_mem<2> = 32'h00000000\n    block_mem<3> = 32'h00000000\n    block_mem<4> = 32'h00000000\n    block_mem<5> = 32'h00000000\n    block_mem<6> = 32'h00000000\n    block_mem<7> = 32'h00000000\n    block_mem<8> = 32'h00000000\n    block_mem<9> = 32'h00000000\n    block_origin = 32'h00000000\n    clk = 1\n    in_coefficients = 512'h00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000\n    in_ready = 0\n    in_valid = 0\n    next_lane = 0\n    out_coefficient = 32'h00000000\n    out_peer = 1\n    out_ready = 1\n    out_scan_group = 32'h00000000\n    out_scan_lane = 32'h00000000\n    out_valid = 1\n    p = 32'h00000007\n    peer_coefficient = 32'h00000000\n    peer_count = 3'h4\n    peer_mem<0> = 32'h00000000\n    peer_mem<1> = 32'h00000000\n    peer_mem<2> = 32'h00000000\n    peer_mem<3> = 32'h00000000\n    peer_mem<4> = 32'h00000000\n    peer_mem<5> = 32'h00000000\n    peer_mem<6> = 32'h00000000\n    peer_pop = 1\n    peer_push = 1\n    peer_rd = 3'h0\n    peer_ready = 1\n    peer_selected = 1\n    peer_valid = 1\n    peer_wr = 3'h0\n    pending_coefficients = 5'h1f\n    pending_words = 5'h1f\n    primary_request = 0\n    released_slots = 32'h00000000\n    retired_words = 32'h00000000\n    scan_col = 32'h00000000\n    scan_index = 32'h00000000\n    scan_row = 32'h00000000\n    sequence_rom<0> = 32'h00000000\n    sequence_rom<10> = 32'h0000000d\n    sequence_rom<11> = 32'h0000000a\n    sequence_rom<12> = 32'h00000007\n    sequence_rom<13> = 32'h0000000b\n    sequence_rom<14> = 32'h0000000e\n    sequence_rom<15> = 32'h0000000f\n    sequence_rom<1> = 32'h00000001\n    sequence_rom<2> = 32'h00000004\n    sequence_rom<3> = 32'h00000008\n    sequence_rom<4> = 32'h00000005\n    sequence_rom<5> = 32'h00000002\n    sequence_rom<6> = 32'h00000003\n    sequence_rom<7> = 32'h00000006\n    sequence_rom<8> = 32'h00000009\n    sequence_rom<9> = 32'h0000000c\n  At failure (step 21):\n    active = 0\n    block_mem<0> = 32'h00000000\n    block_mem<10> = 32'h00000000\n    block_mem<11> = 32'h00000000\n    block_mem<12> = 32'h00000000\n    block_mem<13> = 32'h00000000\n    block_mem<14> = 32'h00000000\n    block_mem<15> = 32'h00000000\n    block_mem<1> = 32'h00000000\n    block_mem<2> = 32'h00000000\n    block_mem<3> = 32'h00000000\n    block_mem<4> = 32'h00000000\n    block_mem<5> = 32'h00000000\n    block_mem<6> = 32'h00000000\n    block_mem<7> = 32'h00000000\n    block_mem<8> = 32'h00000000\n    block_mem<9> = 32'h00000000\n    block_origin = 32'h00000000\n    clk = 1\n    in_coefficients = 512'h00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000\n    in_ready = 0\n    in_valid = 0\n    next_lane = 1\n    out_coefficient = 32'h00000000\n    out_peer = 1\n    out_ready = 0\n    out_scan_group = 32'h00000000\n    out_scan_lane = 32'h00000000\n    out_valid = 1\n    p = 32'h00000007\n    peer_coefficient = 32'h00000000\n    peer_count = 3'h5\n    peer_mem<0> = 32'h00000000\n    peer_mem<1> = 32'h00000000\n    peer_mem<2> = 32'h00000000\n    peer_mem<3> = 32'h00000000\n    peer_mem<4> = 32'h00000000\n    peer_mem<5> = 32'h00000000\n    peer_mem<6> = 32'h00000000\n    peer_pop = 0\n    peer_push = 0\n    peer_rd = 3'h5\n    peer_ready = 1\n    peer_selected = 1\n    peer_valid = 0\n    peer_wr = 3'h6\n    pending_coefficients = 5'h00\n    pending_words = 5'h00\n    primary_request = 0\n    released_slots = 32'h00000000\n    retired_words = 32'h00000000\n    scan_col = 32'h00000000\n    scan_index = 32'h00000000\n    scan_row = 32'h00000000\n    sequence_rom<0> = 32'h00000000\n    sequence_rom<10> = 32'h0000000d\n    sequence_rom<11> = 32'h0000000a\n    sequence_rom<12> = 32'h00000007\n    sequence_rom<13> = 32'h0000000b\n    sequence_rom<14> = 32'h0000000e\n    sequence_rom<15> = 32'h0000000f\n    sequence_rom<1> = 32'h00000001\n    sequence_rom<2> = 32'h00000004\n    sequence_rom<3> = 32'h00000008\n    sequence_rom<4> = 32'h00000005\n    sequence_rom<5> = 32'h00000002\n    sequence_rom<6> = 32'h00000003\n    sequence_rom<7> = 32'h00000006\n    sequence_rom<8> = 32'h00000009\n    sequence_rom<9> = 32'h0000000c",
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run2/grow/proofs/2027-01-01_23h53m58s_t005_d0_005_1d7a7f/p2_alone/coefficient_job_zigzag_prove_51e279ad/job/logfile.txt"
+    },
+    {
+     "mode": "prove",
+     "rc": 8,
+     "depth": 20,
+     "engine": "abc pdr",
+     "duration_s": 121.12312516099973,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run2/grow/proofs/2027-01-01_23h53m58s_t005_d0_005_1d7a7f/p2_alone/coefficient_job_zigzag_pdr2nd_prove_46a9b66f/job",
+     "log_excerpt": "SBY  0:12:19 [job] engine_0: 334 : ... 2 2 1 2 2 2 2 2 2 2 2 2 2 7 1 1 1 1 1 1 1 8 6 1 1 206 ~685       0     0     41.20 sec  T/O =  0  PRV =  0\nSBY  0:12:19 [job] engine_0: 335 : ... 2 1 2 2 2 2 2 2 2 2 2 2 7 1 1 1 1 1 1 1 8 6 1 1 1 205 ~685       0     0     41.35 sec  T/O =  0  PRV =  0\nSBY  0:12:19 [job] engine_0: 336 : ... 1 2 2 2 2 2 2 2 2 2 2 7 1 1 1 1 1 1 1 8 6 1 1 1 2 203 ~685       0     0     41.50 sec  T/O =  0  PRV =  0\nSBY  0:12:19 [job] engine_0: 337 : ... 2 2 2 2 2 2 2 2 2 2 7 1 1 1 1 1 1 1 8 6 1 1 1 2 2 201 ~685       0     0     41.64 sec  T/O =  0  PRV =  0\nSBY  0:12:19 [job] engine_0: 338 : ... 2 2 2 2 2 2 2 2 2 7 1 1 1 1 1 1 1 8 6 1 1 1 2 2 2 199 ~685       0     0     41.79 sec  T/O =  0  PRV =  0\nSBY  0:12:20 [job] engine_0: 339 : ... 2 2 2 2 2 2 2 2 7 1 1 1 1 1 1 1 8 6 1 1 1 2 2 2 2 197 ~685       0     0     41.94 sec  T/O =  0  PRV =  0\nSBY  0:12:20 [job] engine_0: 340 : ... 2 2 2 2 2 2 2 7 1 1 1 1 1 1 1 8 6 1 1 1 2 2 2 2 2 195 ~685       0     0     42.09 sec  T/O =  0  PRV =  0\nSBY  0:12:20 [job] engine_0: 341 : ... 2 2 2 2 2 2 7 1 1 1 1 1 1 1 8 6 1 1 1 2 2 2 2 2 2 193 ~685       0     0     42.23 sec  T/O =  0  PRV =  0\nSBY  0:12:20 [job] engine_0: 342 : ... 2 2 2 2 2 7 1 1 1 1 1 1 1 8 6 1 1 1 2 2 2 2 2 2 2 191 ~685       0     0     42.38 sec  T/O =  0  PRV =  0\nSBY  0:12:20 [job] engine_0: 343 : ... 2 2 2 2 7 1 1 1 1 1 1 1 8 6 1 1 1 2 2 2 2 2 2 2 2 189 ~685       0     0     42.53 sec  T/O =  0  PRV =  0\nSBY  0:12:20 [job] engine_0: 344 : ... 2 2 2 7 1 1 1 1 1 1 1 8 6 1 1 1 2 2 2 2 2 2 2 2 1 188 ~685       0     0     42.67 sec  T/O =  0  PRV =  0\nSBY  0:12:20 [job] engine_0: 345 : ... 2 2 7 1 1 1 1 1 1 1 8 6 1 1 1 2 2 2 2 2 2 2 2 1 7 181 ~685       0     0     42.82 sec  T/O =  0  PRV =  0\nSBY  0:12:21 [job] engine_0: 346 : ... 2 7 1 1 1 1 1 1 1 8 6 1 1 1 2 2 2 2 2 2 2 2 1 7 10 171 ~685      0     0     42.97 sec  T/O =  0  PRV =  0\nSBY  0:12:21 [job] engine_0: 347 : ... 7 1 1 1 1 1 1 1 8 6 1 1 1 2 2 2 2 2 2 2 2 1 7 10 2 169 ~685      0     0     43.11 sec  T/O =  0  PRV =  0\nSBY  0:12:21 [job] engine_0: 348 : ... 1 1 1 1 1 1 1 8 6 1 1 1 2 2 2 2 2 2 2 2 1 7 10 2 2 167 ~685      0     0     43.27 sec  T/O =  0  PRV =  0\nSBY  0:12:21 [job] engine_0: 349 : ... 1 1 1 1 1 1 8 6 1 1 1 2 2 2 2 2 2 2 2 1 7 10 2 2 2 165 ~685      0     0     43.41 sec  T/O =  0  PRV =  0\nSBY  0:12:21 [job] engine_0: 350 : ... 1 1 1 1 1 8 6 1 1 1 2 2 2 2 2 2 2 2 1 7 10 2 2 2 1 165 ~685      1     4     43.56 sec  T/O =  0  PRV =  0\nSBY  0:12:21 [job] engine_0: 351 : ... 1 1 1 1 8 6 1 1 1 2 2 2 2 2 2 2 2 1 7 10 2 2 2 1 1 165 ~685      1     5     43.76 sec  T/O =  0  PRV =  0\nSBY  0:12:22 [job] engine_0: 352 : ... 1 1 1 8 6 1 1 1 2 2 2 2 2 2 2 2 1 7 10 2 2 2 1 1 2 164 ~686      1     8     43.98 sec  T/O =  0  PRV =  0\nSBY  0:12:22 [job] engine_0: 353 : ... 1 1 8 6 1 1 1 2 2 2 2 2 2 2 2 1 7 10 2 2 2 1 1 2 8 165 ~686      1    16     44.19 sec  T/O =  0  PRV =  0\nSBY  0:12:22 [job] engine_0: 354 : ... 1 8 6 1 1 1 2 2 2 2 2 2 2 2 1 7 10 2 2 2 1 1 2 8 1 165 ~686      1    16     44.39 sec  T/O =  0  PRV =  0\nSBY  0:12:22 [job] engine_0: 355 : ... 8 6 1 1 1 2 2 2 2 2 2 2 2 1 7 10 2 2 2 1 1 2 8 1 2 165 ~686      1    16     44.60 sec  T/O =  0  PRV =  0\nSBY  0:12:22 [job] engine_0: 356 : ... 6 1 1 1 2 2 2 2 2 2 2 2 1 7 10 2 2 2 1 1 2 8 1 2 1 161 ~689      0    16     44.82 sec  T/O =  0  PRV =  0\nSBY  0:12:23 [job] engine_0: 357 : ... 1 1 1 2 2 2 2 2 2 2 2 1 7 10 2 2 2 1 1 2 8 1 2 1 2 161 ~689      1    17     44.96 sec  T/O =  0  PRV =  0\nSBY  0:12:23 [job] engine_0: 358 : ... 1 1 2 2 2 2 2 2 2 2 1 7 10 2 2 2 1 1 2 8 1 2 1 2 2 159 ~691      1    18     45.19 sec  T/O =  0  PRV =  0\nSBY  0:12:23 [job] engine_0: 359 : ... 1 2 2 2 2 2 2 2 2 1 7 10 2 2 2 1 1 2 8 1 2 1 2 2 2 156 ~693      1    19     45.41 sec  T/O =  0  PRV =  0\nSBY  0:12:23 [job] engine_0: 360 : ... 2 2 2 2 2 2 2 2 1 7 10 2 2 2 1 1 2 8 1 2 1 2 2 2 2 154 ~694      1    20     45.62 sec  T/O =  0  PRV =  0\nSBY  0:12:23 [job] engine_0: 361 : ... 2 2 2 2 2 2 2 1 7 10 2 2 2 1 1 2 8 1 2 1 2 2 2 2 2 152 ~695      1    21     45.82 sec  T/O =  0  PRV =  0\nSBY  0:12:24 [job] engine_0: 362 : ... 2 2 2 2 2 2 1 7 10 2 2 2 1 1 2 8 1 2 1 2 2 2 2 2 2 150 ~696      1    22     46.05 sec  T/O =  0  PRV =  0\nSBY  0:12:24 [job] engine_0: 363 : ... 2 2 2 2 2 1 7 10 2 2 2 1 1 2 8 1 2 1 2 2 2 2 2 2 2 148 ~697      1    23     46.26 sec  T/O =  0  PRV =  0\nSBY  0:12:24 [job] engine_0: 364 : ... 2 2 2 2 1 7 10 2 2 2 1 1 2 8 1 2 1 2 2 2 2 2 2 2 2 146 ~698      1    24     46.46 sec  T/O =  0  PRV =  0\nSBY  0:12:24 [job] engine_0: 365 : ... 2 2 2 1 7 10 2 2 2 1 1 2 8 1 2 1 2 2 2 2 2 2 2 2 2 144 ~699      1    25     46.65 sec  T/O =  0  PRV =  0\nSBY  0:12:24 [job] engine_0: 366 : ... 2 2 1 7 10 2 2 2 1 1 2 8 1 2 1 2 2 2 2 2 2 2 2 2 2 142 ~700      1    26     46.85 sec  T/O =  0  PRV =  0\nSBY  0:12:24 [job] Reached TIMEOUT (120 seconds). Terminating all subprocesses.\nSBY  0:12:24 [job] engine_0: terminating process\nSBY  0:12:24 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:02:01 (121)\nSBY  0:12:24 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  0:12:24 [job] summary: engine_0 (abc pdr) did not return a status\nSBY  0:12:24 [job] summary: engine_0 did not produce any traces\nSBY  0:12:24 [job] DONE (TIMEOUT, rc=8)",
+     "trace_paths": [],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": null,
+     "notes": [
+      "pdr_second_opinion: inconclusive (rc=8) - NOT_INDUCTIVE retained; safe error direction is yield, not contamination"
+     ],
+     "failed_assert_lines": [],
+     "trace_text": null,
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run2/grow/proofs/2027-01-01_23h53m58s_t005_d0_005_1d7a7f/p2_alone/coefficient_job_zigzag_pdr2nd_prove_46a9b66f/job/logfile.txt"
+    }
+   ]
+  },
+  "grade_wall_s": 143.94,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.985038839000481,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run2/grow/proofs/2027-01-01_23h53m58s_t005_d0_005_1d7a7f/with/coefficient_job_zigzag_prove_e851280d/job",
+      "log_excerpt": "SBY  0:12:25 [job] engine_0.induction: ##   0:00:00  Temporal induction successful.\nSBY  0:12:25 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY  0:12:25 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY  0:12:25 [job] engine_0.induction: ##   0:00:00  Status: passed\nSBY  0:12:25 [job] engine_0.induction: finished (returncode=0)\nSBY  0:12:25 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY  0:12:25 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY  0:12:25 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY  0:12:25 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY  0:12:25 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 9..\nSBY  0:12:25 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 10..\nSBY  0:12:25 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 10..\nSBY  0:12:25 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 11..\nSBY  0:12:25 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 11..\nSBY  0:12:25 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 12..\nSBY  0:12:25 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 12..\nSBY  0:12:25 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 13..\nSBY  0:12:25 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 13..\nSBY  0:12:25 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 14..\nSBY  0:12:25 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 14..\nSBY  0:12:25 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 15..\nSBY  0:12:25 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 15..\nSBY  0:12:25 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 16..\nSBY  0:12:25 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 16..\nSBY  0:12:25 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 17..\nSBY  0:12:25 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 17..\nSBY  0:12:25 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 18..\nSBY  0:12:25 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 18..\nSBY  0:12:25 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 19..\nSBY  0:12:25 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 19..\nSBY  0:12:25 [job] engine_0.basecase: ##   0:00:00  Status: passed\nSBY  0:12:25 [job] engine_0.basecase: finished (returncode=0)\nSBY  0:12:25 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  0:12:25 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  0:12:25 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  0:12:25 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  0:12:25 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY  0:12:25 [job] summary: engine_0 did not produce any traces\nSBY  0:12:25 [job] summary: successful proof by k-induction.\nSBY  0:12:25 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run2/grow/proofs/2027-01-01_23h53m58s_t005_d0_005_1d7a7f/with/coefficient_job_zigzag_prove_e851280d/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.7035087929998554,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run2/grow/proofs/2027-01-01_23h53m58s_t005_d0_005_1d7a7f/with/coefficient_job_zigzag_cover_dbcd3140/job",
+      "log_excerpt": "SBY  0:12:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY  0:12:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY  0:12:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY  0:12:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 7..\nSBY  0:12:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 8..\nSBY  0:12:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 9..\nSBY  0:12:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 10..\nSBY  0:12:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 11..\nSBY  0:12:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 12..\nSBY  0:12:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 13..\nSBY  0:12:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 14..\nSBY  0:12:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 15..\nSBY  0:12:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 16..\nSBY  0:12:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 17..\nSBY  0:12:26 [job] engine_0: ##   0:00:00  Reached cover statement in step 17 at coefficient_job_zigzag: coefficient_job_zigzag.sv:212.5-212.85 (_witness_.check_cover_coefficient_job_zigzag_sv_212_137)\nSBY  0:12:26 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY  0:12:26 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY  0:12:26 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY  0:12:26 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY  0:12:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 17..\nSBY  0:12:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 18..\nSBY  0:12:26 [job] engine_0: ##   0:00:00  Reached cover statement in step 18 at coefficient_job_zigzag: coefficient_job_zigzag.sv:213.5-213.44 (_witness_.check_cover_coefficient_job_zigzag_sv_213_143)\nSBY  0:12:26 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY  0:12:26 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY  0:12:26 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY  0:12:26 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY  0:12:26 [job] engine_0: ##   0:00:00  Status: passed\nSBY  0:12:26 [job] engine_0: finished (returncode=0)\nSBY  0:12:26 [job] engine_0: Status returned by engine: pass\nSBY  0:12:26 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  0:12:26 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  0:12:26 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY  0:12:26 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY  0:12:26 [job] summary:   reached cover statement coefficient_job_zigzag._witness_.check_cover_coefficient_job_zigzag_sv_210_132 at coefficient_job_zigzag.sv:210.5-210.18 step 2\nSBY  0:12:26 [job] summary:   reached cover statement coefficient_job_zigzag._witness_.check_cover_coefficient_job_zigzag_sv_211_133 at coefficient_job_zigzag.sv:211.5-211.60 step 2\nSBY  0:12:26 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY  0:12:26 [job] summary:   reached cover statement coefficient_job_zigzag._witness_.check_cover_coefficient_job_zigzag_sv_212_137 at coefficient_job_zigzag.sv:212.5-212.85 step 17\nSBY  0:12:26 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY  0:12:26 [job] summary:   reached cover statement coefficient_job_zigzag._witness_.check_cover_coefficient_job_zigzag_sv_213_143 at coefficient_job_zigzag.sv:213.5-213.44 step 18\nSBY  0:12:26 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run2/grow/proofs/2027-01-01_23h53m58s_t005_d0_005_1d7a7f/with/coefficient_job_zigzag_cover_dbcd3140/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run2/grow/proofs/2027-01-01_23h53m58s_t005_d0_005_1d7a7f/with/coefficient_job_zigzag_cover_dbcd3140/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run2/grow/proofs/2027-01-01_23h53m58s_t005_d0_005_1d7a7f/with/coefficient_job_zigzag_cover_dbcd3140/job/engine_0/trace2.vcd"
+      ],
+      "reached_covers": [
+       "armed",
+       "armed && out_valid && (released_slots == 32'd0)",
+       "armed && out_valid && (scan_row == LAST_LANE) && (scan_col == LAST_LANE)",
+       "armed && in_ready && !out_valid"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    active = 0\n    armed = 0\n    block_mem<0> = 32'h00000000\n    block_mem<10> = 32'h00000000\n    block_mem<11> = 32'h00000000\n    block_mem<12> = 32'h00000000\n    block_mem<13> = 32'h00000000\n    block_mem<14> = 32'h00000000\n    block_mem<15> = 32'h00000000\n    block_mem<1> = 32'h00000000\n    block_mem<2> = 32'h00000000\n    block_mem<3> = 32'h00000000\n    block_mem<4> = 32'h00000000\n    block_mem<5> = 32'h00000000\n    block_mem<6> = 32'h00000000\n    block_mem<7> = 32'h00000000\n    block_mem<8> = 32'h00000000\n    block_mem<9> = 32'h00000000\n    block_origin = 32'hfffffff0\n    clk = 1\n    in_coefficients = 512'h00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000\n    in_ready = 1\n    in_valid = 1\n    next_lane = 0\n    out_coefficient = 32'h00000000\n    out_peer = 0\n    out_ready = 0\n    out_scan_group = 32'h00000000\n    out_scan_lane = 32'h00000000\n    out_valid = 0\n    p = 32'h00000007\n    peer_coefficient = 32'h00000000\n    peer_count = 3'h0\n    peer_mem<0> = 32'h00000000\n    peer_pop = 0\n    peer_push = 0\n    peer_rd = 3'h0\n    peer_ready = 1\n    peer_selected = 0\n    peer_valid = 0\n    peer_wr = 3'h0\n    pending_coefficients = 5'h00\n    pending_words = 5'h00\n    primary_request = 1\n    released_slots = 32'h00000010\n    retired_words = 32'h00000000\n    scan_col = 32'h00000000\n    scan_index = 32'h00000000\n    scan_row = 32'h00000000\n    sequence_rom<0> = 32'h00000000\n    sequence_rom<10> = 32'h0000000d\n    sequence_rom<11> = 32'h0000000a\n    sequence_rom<12> = 32'h00000007\n    sequence_rom<13> = 32'h0000000b\n    sequence_rom<14> = 32'h0000000e\n    sequence_rom<15> = 32'h0000000f\n    sequence_rom<1> = 32'h00000001\n    sequence_rom<2> = 32'h00000004\n    sequence_rom<3> = 32'h00000008\n    sequence_rom<4> = 32'h00000005\n    sequence_rom<5> = 32'h00000002\n    sequence_rom<6> = 32'h00000003\n    sequence_rom<7> = 32'h00000006\n    sequence_rom<8> = 32'h00000009\n    sequence_rom<9> = 32'h0000000c\n  At cover reached (step 3):\n    active = 1\n    armed = 1\n    block_mem<0> = 32'h00000000\n    block_mem<10> = 32'h00000000\n    block_mem<11> = 32'h00000000\n    block_mem<12> = 32'h00000000\n    block_mem<13> = 32'h00000000\n    block_mem<14> = 32'h00000000\n    block_mem<15> = 32'h00000000\n    block_mem<1> = 32'h00000000\n    block_mem<2> = 32'h00000000\n    block_mem<3> = 32'h00000000\n    block_mem<4> = 32'h00000000\n    block_mem<5> = 32'h00000000\n    block_mem<6> = 32'h00000000\n    block_mem<7> = 32'h00000000\n    block_mem<8> = 32'h00000000\n    block_mem<9> = 32'h00000000\n    block_origin = 32'h00000000\n    clk = 1\n    in_coefficients = 512'h00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000\n    in_ready = 0\n    in_valid = 0\n    next_lane = 0\n    out_coefficient = 32'h00000000\n    out_peer = 0\n    out_ready = 0\n    out_scan_group = 32'h00000000\n    out_scan_lane = 32'h00000000\n    out_valid = 1\n    p = 32'h00000007\n    peer_coefficient = 32'h00000000\n    peer_count = 3'h0\n    peer_mem<0> = 32'h00000000\n    peer_pop = 0\n    peer_push = 0\n    peer_rd = 3'h0\n    peer_ready = 1\n    peer_selected = 0\n    peer_valid = 0\n    peer_wr = 3'h0\n    pending_coefficients = 5'h10\n    pending_words = 5'h10\n    primary_request = 1\n    released_slots = 32'h00000000\n    retired_words = 32'h00000000\n    scan_col = 32'h00000000\n    scan_index = 32'h00000000\n    scan_row = 32'h00000000\n    sequence_rom<0> = 32'h00000000\n    sequence_rom<10> = 32'h0000000d\n    sequence_rom<11> = 32'h0000000a\n    sequence_rom<12> = 32'h00000007\n    sequence_rom<13> = 32'h0000000b\n    sequence_rom<14> = 32'h0000000e\n    sequence_rom<15> = 32'h0000000f\n    sequence_rom<1> = 32'h00000001\n    sequence_rom<2> = 32'h00000004\n    sequence_rom<3> = 32'h00000008\n    sequence_rom<4> = 32'h00000005\n    sequence_rom<5> = 32'h00000002\n    sequence_rom<6> = 32'h00000003\n    sequence_rom<7> = 32'h00000006\n    sequence_rom<8> = 32'h00000009\n    sequence_rom<9> = 32'h0000000c",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run2/grow/proofs/2027-01-01_23h53m58s_t005_d0_005_1d7a7f/with/coefficient_job_zigzag_cover_dbcd3140/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 4,
+    "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 4,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 20.8203804270006,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run2/grow/proofs/2027-01-01_23h53m58s_t005_d0_005_1d7a7f/without/coefficient_job_zigzag_prove_f6a3b17b/job",
+      "log_excerpt": "SBY  0:12:27 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY  0:12:27 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY  0:12:27 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY  0:12:27 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY  0:12:27 [job] engine_0.induction: ##   0:00:00  Assert failed in coefficient_job_zigzag: coefficient_job_zigzag.sv:190.9-190.65 (_witness_.check_assert_coefficient_job_zigzag_sv_190_93)\nSBY  0:12:27 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  0:12:27 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 11..\nSBY  0:12:27 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 11..\nSBY  0:12:27 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  0:12:27 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  0:12:27 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  0:12:27 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY  0:12:27 [job] engine_0.induction: finished (returncode=1)\nSBY  0:12:27 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  0:12:27 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 12..\nSBY  0:12:27 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 12..\nSBY  0:12:28 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 13..\nSBY  0:12:28 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 13..\nSBY  0:12:28 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 14..\nSBY  0:12:28 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 14..\nSBY  0:12:29 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 15..\nSBY  0:12:29 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 15..\nSBY  0:12:31 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 16..\nSBY  0:12:31 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 16..\nSBY  0:12:33 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 17..\nSBY  0:12:33 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 17..\nSBY  0:12:36 [job] engine_0.basecase: ##   0:00:09  Checking assumptions in step 18..\nSBY  0:12:36 [job] engine_0.basecase: ##   0:00:09  Checking assertions in step 18..\nSBY  0:12:41 [job] engine_0.basecase: ##   0:00:13  Checking assumptions in step 19..\nSBY  0:12:41 [job] engine_0.basecase: ##   0:00:13  Checking assertions in step 19..\nSBY  0:12:47 [job] engine_0.basecase: ##   0:00:20  Status: passed\nSBY  0:12:47 [job] engine_0.basecase: finished (returncode=0)\nSBY  0:12:47 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  0:12:47 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:20 (20)\nSBY  0:12:47 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:20 (20)\nSBY  0:12:47 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  0:12:47 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  0:12:47 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  0:12:47 [job] summary:   failed assertion coefficient_job_zigzag._witness_.check_assert_coefficient_job_zigzag_sv_190_93 at coefficient_job_zigzag.sv:190.9-190.65\nSBY  0:12:47 [job] DONE (UNKNOWN, rc=4)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run2/grow/proofs/2027-01-01_23h53m58s_t005_d0_005_1d7a7f/without/coefficient_job_zigzag_prove_f6a3b17b/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "vacuity_check: not_applicable (no antecedent)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       190
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    active = 0\n    armed = 0\n    block_mem<0> = 32'h00000000\n    block_mem<10> = 32'h00000000\n    block_mem<11> = 32'h00000000\n    block_mem<12> = 32'h00000000\n    block_mem<13> = 32'h00000000\n    block_mem<14> = 32'h00000000\n    block_mem<15> = 32'h00000000\n    block_mem<1> = 32'h00000000\n    block_mem<2> = 32'h00000000\n    block_mem<3> = 32'h00000000\n    block_mem<4> = 32'h00000000\n    block_mem<5> = 32'h00000000\n    block_mem<6> = 32'h00000000\n    block_mem<7> = 32'h00000000\n    block_mem<8> = 32'h00000000\n    block_mem<9> = 32'h00000000\n    block_origin = 32'h6af6c9d1\n    clk = 1\n    in_coefficients = 512'h00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000\n    in_ready = 0\n    in_valid = 0\n    next_lane = 0\n    out_coefficient = 32'h00000000\n    out_peer = 1\n    out_ready = 1\n    out_scan_group = 32'h00000003\n    out_scan_lane = 32'h00000003\n    out_valid = 1\n    p = 32'h00000007\n    peer_coefficient = 32'h00000000\n    peer_count = 3'h5\n    peer_mem<0> = 32'h00000000\n    peer_mem<1> = 32'h00000000\n    peer_mem<2> = 32'h00000000\n    peer_mem<3> = 32'h00000000\n    peer_mem<4> = 32'h00000000\n    peer_mem<5> = 32'h00000000\n    peer_mem<6> = 32'h00000000\n    peer_pop = 1\n    peer_push = 1\n    peer_rd = 3'h0\n    peer_ready = 1\n    peer_selected = 1\n    peer_valid = 1\n    peer_wr = 3'h0\n    pending_coefficients = 5'h1f\n    pending_words = 5'h1f\n    primary_request = 0\n    released_slots = 32'hffffffff\n    retired_words = 32'h6af6c9d0\n    scan_col = 32'h00000003\n    scan_index = 32'h00000000\n    scan_row = 32'h00000003\n    sequence_rom<0> = 32'h00000000\n    sequence_rom<10> = 32'h0000000d\n    sequence_rom<11> = 32'h0000000a\n    sequence_rom<12> = 32'h00000007\n    sequence_rom<13> = 32'h0000000b\n    sequence_rom<14> = 32'h0000000e\n    sequence_rom<15> = 32'h0000000f\n    sequence_rom<1> = 32'h00000001\n    sequence_rom<2> = 32'h00000004\n    sequence_rom<3> = 32'h00000008\n    sequence_rom<4> = 32'h00000005\n    sequence_rom<5> = 32'h00000002\n    sequence_rom<6> = 32'h00000003\n    sequence_rom<7> = 32'h00000006\n    sequence_rom<8> = 32'h00000009\n    sequence_rom<9> = 32'h0000000c\n  At failure (step 21):\n    active = 0\n    armed = 0\n    block_mem<0> = 32'h00000000\n    block_mem<10> = 32'h00000000\n    block_mem<11> = 32'h00000000\n    block_mem<12> = 32'h00000000\n    block_mem<13> = 32'h00000000\n    block_mem<14> = 32'h00000000\n    block_mem<15> = 32'h00000000\n    block_mem<1> = 32'h00000000\n    block_mem<2> = 32'h00000000\n    block_mem<3> = 32'h00000000\n    block_mem<4> = 32'h00000000\n    block_mem<5> = 32'h00000000\n    block_mem<6> = 32'h00000000\n    block_mem<7> = 32'h00000000\n    block_mem<8> = 32'h00000000\n    block_mem<9> = 32'h00000000\n    block_origin = 32'h6af6c9d1\n    clk = 1\n    in_coefficients = 512'h00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000\n    in_ready = 0\n    in_valid = 0\n    next_lane = 1\n    out_coefficient = 32'h00000000\n    out_peer = 1\n    out_ready = 0\n    out_scan_group = 32'h00000003\n    out_scan_lane = 32'h00000003\n    out_valid = 1\n    p = 32'h00000007\n    peer_coefficient = 32'h00000000\n    peer_count = 3'h6\n    peer_mem<0> = 32'h00000000\n    peer_mem<1> = 32'h00000000\n    peer_mem<2> = 32'h00000000\n    peer_mem<3> = 32'h00000000\n    peer_mem<4> = 32'h00000000\n    peer_mem<5> = 32'h00000000\n    peer_mem<6> = 32'h00000000\n    peer_pop = 0\n    peer_push = 0\n    peer_rd = 3'h5\n    peer_ready = 1\n    peer_selected = 1\n    peer_valid = 0\n    peer_wr = 3'h6\n    pending_coefficients = 5'h00\n    pending_words = 5'h00\n    primary_request = 0\n    released_slots = 32'hffffffff\n    retired_words = 32'h6af6c9d0\n    scan_col = 32'h00000003\n    scan_index = 32'h00000000\n    scan_row = 32'h00000003\n    sequence_rom<0> = 32'h00000000\n    sequence_rom<10> = 32'h0000000d\n    sequence_rom<11> = 32'h0000000a\n    sequence_rom<12> = 32'h00000007\n    sequence_rom<13> = 32'h0000000b\n    sequence_rom<14> = 32'h0000000e\n    sequence_rom<15> = 32'h0000000f\n    sequence_rom<1> = 32'h00000001\n    sequence_rom<2> = 32'h00000004\n    sequence_rom<3> = 32'h00000008\n    sequence_rom<4> = 32'h00000005\n    sequence_rom<5> = 32'h00000002\n    sequence_rom<6> = 32'h00000003\n    sequence_rom<7> = 32'h00000006\n    sequence_rom<8> = 32'h00000009\n    sequence_rom<9> = 32'h0000000c",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run2/grow/proofs/2027-01-01_23h53m58s_t005_d0_005_1d7a7f/without/coefficient_job_zigzag_prove_f6a3b17b/job/logfile.txt"
+     },
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "abc pdr",
+      "duration_s": 121.17081459099973,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run2/grow/proofs/2027-01-01_23h53m58s_t005_d0_005_1d7a7f/without/coefficient_job_zigzag_pdr2nd_prove_2f91da30/job",
+      "log_excerpt": "SBY  0:14:42 [job] engine_0: 658 : ... 2 1 1 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 1 1 1 1 1 1 169 ~978       1    66    101.84 sec  T/O =  0  PRV =  1\nSBY  0:14:42 [job] engine_0: 659 : ... 1 1 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 1 1 1 1 1 1 1 167 ~979       0    66    102.08 sec  T/O =  0  PRV =  1\nSBY  0:14:43 [job] engine_0: 660 : ... 1 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 1 1 1 1 1 1 1 1 167 ~979       1    66    102.25 sec  T/O =  0  PRV =  1\nSBY  0:14:43 [job] engine_0: 661 : ... 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 1 1 1 1 1 1 1 1 1 167 ~979       1    66    102.45 sec  T/O =  0  PRV =  1\nSBY  0:14:43 [job] engine_0: 662 : ... 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 1 1 1 1 1 1 1 1 1 1 165 ~980       0    66    102.69 sec  T/O =  0  PRV =  1\nSBY  0:14:43 [job] engine_0: 663 : ... 2 2 2 2 2 2 2 2 2 2 2 2 2 2 1 1 1 1 1 1 1 1 1 1 1 164 ~980       0    66    102.85 sec  T/O =  0  PRV =  1\nSBY  0:14:43 [job] engine_0: 664 : ... 2 2 2 2 2 2 2 2 2 2 2 2 2 1 1 1 1 1 1 1 1 1 1 1 1 163 ~980       0    66    103.00 sec  T/O =  0  PRV =  1\nSBY  0:14:43 [job] engine_0: 665 : ... 2 2 2 2 2 2 2 2 2 2 2 2 1 1 1 1 1 1 1 1 1 1 1 1 1 162 ~980       0    66    103.15 sec  T/O =  0  PRV =  1\nSBY  0:14:44 [job] engine_0: 666 : ... 2 2 2 2 2 2 2 2 2 2 2 1 1 1 1 1 1 1 1 1 1 1 1 1 1 161 ~980       0    66    103.32 sec  T/O =  0  PRV =  1\nSBY  0:14:44 [job] engine_0: 667 : ... 2 2 2 2 2 2 2 2 2 2 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 160 ~980       0    66    103.48 sec  T/O =  0  PRV =  1\nSBY  0:14:44 [job] engine_0: 668 : ... 2 2 2 2 2 2 2 2 2 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 2 159 ~980       1    66    103.64 sec  T/O =  0  PRV =  1\nSBY  0:14:44 [job] engine_0: 669 : ... 2 2 2 2 2 2 2 2 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 2 2 158 ~980       1    66    103.84 sec  T/O =  0  PRV =  1\nSBY  0:14:44 [job] engine_0: 670 : ... 2 2 2 2 2 2 2 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 2 2 2 156 ~981       1    66    104.08 sec  T/O =  0  PRV =  1\nSBY  0:14:45 [job] engine_0: 671 : ... 2 2 2 2 2 2 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 2 2 2 3 155 ~981       1    66    104.28 sec  T/O =  0  PRV =  1\nSBY  0:14:45 [job] engine_0: 672 : ... 2 2 2 2 2 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 2 2 2 3 3 152 ~982       1    66    104.49 sec  T/O =  0  PRV =  1\nSBY  0:14:45 [job] engine_0: 673 : ... 2 2 2 2 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 2 2 2 3 3 1 151 ~983       1    66    104.68 sec  T/O =  0  PRV =  1\nSBY  0:14:45 [job] engine_0: 674 : ... 2 2 2 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 2 2 2 3 3 1 2 151 ~983       1    66    104.85 sec  T/O =  0  PRV =  1\nSBY  0:14:45 [job] engine_0: 675 : ... 2 2 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 2 2 2 3 3 1 2 2 151 ~984       1    66    105.06 sec  T/O =  0  PRV =  1\nSBY  0:14:46 [job] engine_0: 676 : ... 2 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 2 2 2 3 3 1 2 2 1 152 ~984       1    66    105.26 sec  T/O =  0  PRV =  1\nSBY  0:14:46 [job] engine_0: 677 : ... 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 2 2 2 3 3 1 2 2 1 3 152 ~984       1    66    105.45 sec  T/O =  0  PRV =  1\nSBY  0:14:46 [job] engine_0: 678 : ... 1 1 1 1 1 1 1 1 1 1 1 1 1 1 2 2 2 3 3 1 2 2 1 3 1 149 ~986       0    66    105.66 sec  T/O =  0  PRV =  1\nSBY  0:14:46 [job] engine_0: 679 : ... 1 1 1 1 1 1 1 1 1 1 1 1 1 2 2 2 3 3 1 2 2 1 3 1 2 150 ~986       1    66    105.83 sec  T/O =  0  PRV =  1\nSBY  0:14:46 [job] engine_0: 680 : ... 1 1 1 1 1 1 1 1 1 1 1 1 2 2 2 3 3 1 2 2 1 3 1 2 2 148 ~988       1    66    106.05 sec  T/O =  0  PRV =  1\nSBY  0:14:47 [job] engine_0: 681 : ... 1 1 1 1 1 1 1 1 1 1 1 2 2 2 3 3 1 2 2 1 3 1 2 2 1 147 ~989       1    66    106.28 sec  T/O =  0  PRV =  1\nSBY  0:14:47 [job] engine_0: 682 : ... 1 1 1 1 1 1 1 1 1 1 2 2 2 3 3 1 2 2 1 3 1 2 2 1 9 178 ~989       1    67    106.51 sec  T/O =  0  PRV =  1\nSBY  0:14:47 [job] engine_0: 683 : ... 1 1 1 1 1 1 1 1 1 2 2 2 3 3 1 2 2 1 3 1 2 2 1 9 5 176 ~990       1    67    106.76 sec  T/O =  0  PRV =  1\nSBY  0:14:47 [job] engine_0: 684 : ... 1 1 1 1 1 1 1 1 2 2 2 3 3 1 2 2 1 3 1 2 2 1 9 5 1 173 ~992       0    67    107.02 sec  T/O =  0  PRV =  1\nSBY  0:14:47 [job] engine_0: 685 : ... 1 1 1 1 1 1 1 2 2 2 3 3 1 2 2 1 3 1 2 2 1 9 5 1 1 172 ~992       0    67    107.18 sec  T/O =  0  PRV =  1\nSBY  0:14:48 [job] engine_0: 686 : ... 1 1 1 1 1 1 2 2 2 3 3 1 2 2 1 3 1 2 2 1 9 5 1 1 1 171 ~992       0    67    107.35 sec  T/O =  0  PRV =  1\nSBY  0:14:48 [job] engine_0: 687 : ... 1 1 1 1 1 2 2 2 3 3 1 2 2 1 3 1 2 2 1 9 5 1 1 1 1 170 ~992       0    67    107.51 sec  T/O =  0  PRV =  1\nSBY  0:14:48 [job] engine_0: 688 : ... 1 1 1 1 2 2 2 3 3 1 2 2 1 3 1 2 2 1 9 5 1 1 1 1 2 174 ~992       1    67    107.68 sec  T/O =  0  PRV =  1\nSBY  0:14:48 [job] engine_0: 689 : ... 1 1 1 2 2 2 3 3 1 2 2 1 3 1 2 2 1 9 5 1 1 1 1 2 2 174 ~992       1    67    107.91 sec  T/O =  0  PRV =  1\nSBY  0:14:48 [job] engine_0: 690 : ... 1 1 2 2 2 3 3 1 2 2 1 3 1 2 2 1 9 5 1 1 1 1 2 2 1 171 ~994       0    67    108.16 sec  T/O =  0  PRV =  1\nSBY  0:14:48 [job] Reached TIMEOUT (120 seconds). Terminating all subprocesses.\nSBY  0:14:48 [job] engine_0: terminating process\nSBY  0:14:48 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:02:01 (121)\nSBY  0:14:48 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  0:14:48 [job] summary: engine_0 (abc pdr) did not return a status\nSBY  0:14:48 [job] summary: engine_0 did not produce any traces\nSBY  0:14:48 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "pdr_second_opinion: inconclusive (rc=8) - NOT_INDUCTIVE retained; safe error direction is yield, not contamination"
+      ],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run2/grow/proofs/2027-01-01_23h53m58s_t005_d0_005_1d7a7f/without/coefficient_job_zigzag_pdr2nd_prove_2f91da30/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "new_shapes": [
+   "id + id == id + id",
+   "id <= ( id + id )",
+   "id == ( id != id )"
+  ],
+  "grew_by": 0.505,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2027-01-02_run2_d1_002",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 5647,
+   "output": 792
+  },
+  "stop": "ok",
+  "parent_key": "2027-01-02_run2_d0_005",
+  "parent_label": "good",
+  "reason": "The step adds a useful independent coefficient queue with fair output sharing and helper facts that relate queued work to remaining block work.",
+  "concern": "Checked that full-queue simultaneous insertion and removal preserve occupancy, and that arbitration preserves stalled output selections without starving either source.",
+  "stored_data_facts": false,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "Zigzag scan reorder buffer: Reorders an 8x8 coefficient block between raster and zigzag order using a block memory and an index-sequence ROM."
+ ],
+ "parents": [
+  {
+   "id": "2027-01-02_run2_d0_005",
+   "invariants": [
+    "released_slots <= BLOCK_WORDS",
+    "scan_index < BLOCK_WORDS",
+    "scan_row < SIDE_WORDS",
+    "scan_col < SIDE_WORDS",
+    "scan_index == ((released_slots == BLOCK_WORDS) ? 32'd0 : released_slots)",
+    "scan_row == (scan_index / SIDE_WORDS)",
+    "scan_col == (scan_index % SIDE_WORDS)",
+    "armed || !active"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2027-01-02_run2_d0_005",
+  "verilog": "module coefficient_job_zigzag #(\n    parameter integer DATA_W = 32'd32,\n    parameter integer SIDE = 32'd4,\n    parameter integer DEPTH = SIDE * SIDE\n) (\n    input  wire                         clk,\n    input  wire                         in_valid,\n    output wire                         in_ready,\n    input  wire [DEPTH*DATA_W-1:0]       in_coefficients,\n    output wire                         out_valid,\n    input  wire                         out_ready,\n    output wire [DATA_W-1:0]             out_coefficient,\n    output wire [31:0]                   out_scan_group,\n    output wire [31:0]                   out_scan_lane\n);\n    // Supported configurations have DEPTH == SIDE*SIDE.\n    // One input transaction contains an entire raster-ordered block.\n    // The default specializes the scan to sixteen 32-bit coefficients.\n    localparam [31:0] BLOCK_WORDS = DEPTH;\n    localparam [31:0] SIDE_WORDS = SIDE;\n    localparam [31:0] LAST_LANE = SIDE_WORDS - 32'd1;\n\n    reg [DATA_W-1:0] block_mem [0:DEPTH-1];\n    wire [31:0] sequence_rom [0:DEPTH-1];\n\n    reg [31:0] retired_words;\n    reg [31:0] block_origin;\n    reg [31:0] scan_index;\n    reg [31:0] scan_row;\n    reg [31:0] scan_col;\n    reg active;\n    reg armed;\n\n    // A wrapping lifetime counter and its block-start snapshot track\n    // released storage slots without resetting the lifetime counter.\n    wire [31:0] released_slots = retired_words - block_origin;\n\n    assign in_ready = (released_slots == BLOCK_WORDS);\n    assign out_valid = active;\n    assign out_coefficient = block_mem[sequence_rom[scan_index]];\n\n    // These tags identify groups and lanes in the scan schedule,\n    // rather than the raster coordinates of the selected coefficient.\n    assign out_scan_group = scan_row;\n    assign out_scan_lane = scan_col;\n\n    // Elaborated into a constant diagonal-zigzag index-sequence ROM.\n    function automatic [31:0] zigzag_entry;\n        input integer ordinal;\n        integer diagonal;\n        integer lane;\n        integer row_number;\n        integer column_number;\n        integer position;\n        begin\n            zigzag_entry = 32'd0;\n            position = 32'd0;\n            for (diagonal = 32'd0;\n                 diagonal < (32'd2 * SIDE - 32'd1);\n                 diagonal = diagonal + 32'd1) begin\n                for (lane = 32'd0; lane < SIDE;\n                     lane = lane + 32'd1) begin\n                    if ((diagonal % 32'd2) == 32'd0)\n                        row_number = SIDE - 32'd1 - lane;\n                    else\n                        row_number = lane;\n                    column_number = diagonal - row_number;\n                    if ((column_number >= 32'sd0) &&\n                        (column_number < SIDE)) begin\n                        if (position == ordinal)\n                            zigzag_entry = row_number * SIDE + column_number;\n                        position = position + 32'd1;\n                    end\n                end\n            end\n        end\n    endfunction\n\n    genvar g;\n    generate\n        for (g = 32'd0; g < DEPTH; g = g + 32'd1) begin : coefficient_storage\n            assign sequence_rom[g] = zigzag_entry(g);\n            initial block_mem[g] = {DATA_W{1'b0}};\n            always @(posedge clk) begin\n                if (in_valid && in_ready)\n                    block_mem[g] <= in_coefficients[g*DATA_W +: DATA_W];\n            end\n        end\n    endgenerate\n\n    initial begin\n        retired_words = 32'd0;\n        block_origin = 32'd0 - BLOCK_WORDS;\n        scan_index = 32'd0;\n        scan_row = 32'd0;\n        scan_col = 32'd0;\n        active = 1'b0;\n        armed = 1'b0;\n    end\n\n    // With in_valid=0 and out_ready=0, every state element holds.\n    // Accepting a complete block immediately exposes its first output;\n    // subsequent outputs need no additional input transaction.\n    always @(posedge clk) begin\n        if (in_valid && in_ready) begin\n            block_origin <= retired_words;\n            scan_index <= 32'd0;\n            scan_row <= 32'd0;\n            scan_col <= 32'd0;\n            active <= 1'b1;\n            armed <= 1'b1;\n        end else if (out_valid && out_ready) begin\n            retired_words <= retired_words + 32'd1;\n            if ((scan_row == LAST_LANE) &&\n                (scan_col == LAST_LANE)) begin\n                scan_index <= 32'd0;\n                scan_row <= 32'd0;\n                scan_col <= 32'd0;\n                active <= 1'b0;\n            end else begin\n                scan_index <= scan_index + 32'd1;\n                if (scan_col == LAST_LANE) begin\n                    scan_col <= 32'd0;\n                    scan_row <= scan_row + 32'd1;\n                end else begin\n                    scan_col <= scan_col + 32'd1;\n                end\n            end\n        end\n    end\n\n    // After the first accepted job, input and output ownership of the\n    // coefficient block must never be offered simultaneously.\n    always @(*) begin\n        if (armed)\n            assert (!(in_ready && out_valid));\n    end\nendmodule\n"
+ },
+ "closest_logic": [
+  {
+   "id": "2027-01-02_run2_d0_005",
+   "verilog": "module coefficient_job_zigzag #(\n    parameter integer DATA_W = 32'd32,\n    parameter integer SIDE = 32'd4,\n    parameter integer DEPTH = SIDE * SIDE\n) (\n    input  wire                         clk,\n    input  wire                         in_valid,\n    output wire                         in_ready,\n    input  wire [DEPTH*DATA_W-1:0]       in_coefficients,\n    output wire                         out_valid,\n    input  wire                         out_ready,\n    output wire [DATA_W-1:0]             out_coefficient,\n    output wire [31:0]                   out_scan_group,\n    output wire [31:0]                   out_scan_lane\n);\n    // Supported configurations have DEPTH == SIDE*SIDE.\n    // One input transaction contains an entire raster-ordered block.\n    // The default specializes the scan to sixteen 32-bit coefficients.\n    localparam [31:0] BLOCK_WORDS = DEPTH;\n    localparam [31:0] SIDE_WORDS = SIDE;\n    localparam [31:0] LAST_LANE = SIDE_WORDS - 32'd1;\n\n    reg [DATA_W-1:0] block_mem [0:DEPTH-1];\n    wire [31:0] sequence_rom [0:DEPTH-1];\n\n    reg [31:0] retired_words;\n    reg [31:0] block_origin;\n    reg [31:0] scan_index;\n    reg [31:0] scan_row;\n    reg [31:0] scan_col;\n    reg active;\n    reg armed;\n\n    // A wrapping lifetime counter and its block-start snapshot track\n    // released storage slots without resetting the lifetime counter.\n    wire [31:0] released_slots = retired_words - block_origin;\n\n    assign in_ready = (released_slots == BLOCK_WORDS);\n    assign out_valid = active;\n    assign out_coefficient = block_mem[sequence_rom[scan_index]];\n\n    // These tags identify groups and lanes in the scan schedule,\n    // rather than the raster coordinates of the selected coefficient.\n    assign out_scan_group = scan_row;\n    assign out_scan_lane = scan_col;\n\n    // Elaborated into a constant diagonal-zigzag index-sequence ROM.\n    function automatic [31:0] zigzag_entry;\n        input integer ordinal;\n        integer diagonal;\n        integer lane;\n        integer row_number;\n        integer column_number;\n        integer position;\n        begin\n            zigzag_entry = 32'd0;\n            position = 32'd0;\n            for (diagonal = 32'd0;\n                 diagonal < (32'd2 * SIDE - 32'd1);\n                 diagonal = diagonal + 32'd1) begin\n                for (lane = 32'd0; lane < SIDE;\n                     lane = lane + 32'd1) begin\n                    if ((diagonal % 32'd2) == 32'd0)\n                        row_number = SIDE - 32'd1 - lane;\n                    else\n                        row_number = lane;\n                    column_number = diagonal - row_number;\n                    if ((column_number >= 32'sd0) &&\n                        (column_number < SIDE)) begin\n                        if (position == ordinal)\n                            zigzag_entry = row_number * SIDE + column_number;\n                        position = position + 32'd1;\n                    end\n                end\n            end\n        end\n    endfunction\n\n    genvar g;\n    generate\n        for (g = 32'd0; g < DEPTH; g = g + 32'd1) begin : coefficient_storage\n            assign sequence_rom[g] = zigzag_entry(g);\n            initial block_mem[g] = {DATA_W{1'b0}};\n            always @(posedge clk) begin\n                if (in_valid && in_ready)\n                    block_mem[g] <= in_coefficients[g*DATA_W +: DATA_W];\n            end\n        end\n    endgenerate\n\n    initial begin\n        retired_words = 32'd0;\n        block_origin = 32'd0 - BLOCK_WORDS;\n        scan_index = 32'd0;\n        scan_row = 32'd0;\n        scan_col = 32'd0;\n        active = 1'b0;\n        armed = 1'b0;\n    end\n\n    // With in_valid=0 and out_ready=0, every state element holds.\n    // Accepting a complete block immediately exposes its first output;\n    // subsequent outputs need no additional input transaction.\n    always @(posedge clk) begin\n        if (in_valid && in_ready) begin\n            block_origin <= retired_words;\n            scan_index <= 32'd0;\n            scan_row <= 32'd0;\n            scan_col <= 32'd0;\n            active <= 1'b1;\n            armed <= 1'b1;\n        end else if (out_valid && out_ready) begin\n            retired_words <= retired_words + 32'd1;\n            if ((scan_row == LAST_LANE) &&\n                (scan_col == LAST_LANE)) begin\n                scan_index <= 32'd0;\n                scan_row <= 32'd0;\n                scan_col <= 32'd0;\n                active <= 1'b0;\n            end else begin\n                scan_index <= scan_index + 32'd1;\n                if (scan_col == LAST_LANE) begin\n                    scan_col <= 32'd0;\n                    scan_row <= scan_row + 32'd1;\n                end else begin\n                    scan_col <= scan_col + 32'd1;\n                end\n            end\n        end\n    end\n\n    // After the first accepted job, input and output ownership of the\n    // coefficient block must never be offered simultaneously.\n    always @(*) begin\n        if (armed)\n            assert (!(in_ready && out_valid));\n    end\nendmodule\n",
+   "top_module": "coefficient_job_zigzag"
+  }
+ ]
+}

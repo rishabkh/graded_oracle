@@ -1,0 +1,513 @@
+{
+ "row": {
+  "id": "2027-01-02_run2_d1_001",
+  "generation": 1,
+  "parent": "2027-01-02_run2_d0_006",
+  "parent2": null,
+  "source_extension_id": "2027-01-01_23h48m59s_t006",
+  "ext_type": "structural",
+  "move": "STORAGE",
+  "added": "Add a four-entry deposit-census FIFO, wrap-bit read/write pointers, a registered prefetch stage, and a serial denomination scanner with a two-bit probe. Deposits update credit and step_count immediately; scanner completion updates the existing coin_one_count, coin_two_count, or coin_five_count.",
+  "content_hash": "2aa9ef4b78c02ab7d0afa8a980f771c4ee5f26a979d486f4a5d62efe433ac92d",
+  "top_module": "vending_receipt64",
+  "clock": "clk",
+  "antecedents": [
+   "pv && out_valid && out_vend"
+  ],
+  "sanity_covers": [
+   "pv && out_valid && out_vend && out_change == 64'd2",
+   "step_count == MAX_COINS && credit == MAX_CREDIT"
+  ],
+  "verilog": "module vending_receipt64 #(\n    parameter integer WORD_W = 64,\nparameter [WORD_W-1:0] MAX_COINS = 64'd8,\nparameter integer TALLY_DEPTH = 4\n) (\n    input  wire                  clk,\n    input  wire                  in_valid,\n    output reg                   in_ready,\n    input  wire [2:0]            in_cmd,\n    input  wire [WORD_W-1:0]     in_data,\n    output wire                  out_valid,\n    input  wire                  out_ready,\n    output wire                  out_vend,\n    output wire [WORD_W-1:0]     out_change,\noutput wire [WORD_W-1:0]     out_receipt_value,\noutput wire [WORD_W-1:0]     out_tallied_value,\noutput wire [WORD_W-1:0]     out_untallied_value,\noutput wire [$clog2(TALLY_DEPTH):0] out_tally_pending,\noutput wire [WORD_W-1:0]     out_coin_one_count,\noutput wire [WORD_W-1:0]     out_coin_two_count,\noutput wire [WORD_W-1:0]     out_coin_five_count,\noutput wire                  out_tally_busy\n);\n    localparam [2:0] CMD_LOAD   = 3'd0;\n    localparam [2:0] CMD_ONE    = 3'd1;\n    localparam [2:0] CMD_TWO    = 3'd2;\n    localparam [2:0] CMD_FIVE   = 3'd3;\n    localparam [2:0] CMD_SELECT = 3'd4;\n    localparam [2:0] CMD_RETURN = 3'd5;\n\n   localparam integer TALLY_ADDR_W = $clog2(TALLY_DEPTH);\n   localparam integer TALLY_PTR_W = TALLY_ADDR_W + 1;\n   localparam [1:0] PROBE_ONE = 2'd0;\n   localparam [1:0] PROBE_TWO = 2'd1;\n   localparam [1:0] PROBE_FIVE = 2'd2;\n\n    localparam [WORD_W-1:0] ST_COLLECT = 64'd0;\n    localparam [WORD_W-1:0] ST_REPLY   = 64'd1;\n    localparam [WORD_W-1:0] MAX_CREDIT =\n        (MAX_COINS << 3'd2) + MAX_COINS;\n\n    reg [WORD_W-1:0] state;\n    reg [WORD_W-1:0] step_count;\n    reg [WORD_W-1:0] credit;\n    reg [WORD_W-1:0] price;\n    reg [WORD_W-1:0] coin_one_count;\n    reg [WORD_W-1:0] coin_two_count;\n    reg [WORD_W-1:0] coin_five_count;\n    reg [WORD_W-1:0] change_reg;\n    reg [WORD_W-1:0] receipt_reg;\n    reg vend_tag;\n    reg pv;\n\n   // Deposit acceptance is decoupled from the serial denomination census.\n   reg [WORD_W-1:0] tally_mem [0:TALLY_DEPTH-1];\n   reg [TALLY_PTR_W-1:0] tally_rd_ptr;\n   reg [TALLY_PTR_W-1:0] tally_wr_ptr;\n   reg [WORD_W-1:0] tally_head_word;\n   reg tally_head_valid;\n   reg [WORD_W-1:0] tally_word;\n   reg tally_valid;\n   reg [1:0] tally_probe;\n   reg [WORD_W-1:0] tally_probe_value;\n   reg [TALLY_DEPTH-1:0] tally_live;\n   reg [WORD_W+2:0] tally_value_sum;\n   integer tally_i;\n   integer tally_init_i;\n\n   wire [TALLY_PTR_W-1:0] tally_used = tally_wr_ptr - tally_rd_ptr;\n   wire tally_empty = (tally_wr_ptr == tally_rd_ptr);\n   wire tally_full =\n       (tally_rd_ptr[TALLY_ADDR_W-1:0] == tally_wr_ptr[TALLY_ADDR_W-1:0]) &&\n       (tally_rd_ptr[TALLY_ADDR_W] != tally_wr_ptr[TALLY_ADDR_W]);\n   wire [TALLY_PTR_W-1:0] tally_pending =\n       tally_used + {{(TALLY_PTR_W-1){1'b0}}, tally_head_valid} +\n       {{(TALLY_PTR_W-1){1'b0}}, tally_valid};\n   wire tally_commit = tally_valid && (tally_word == tally_probe_value);\n   wire tally_dispatch = tally_head_valid && (!tally_valid || tally_commit);\n   wire tally_pop = !tally_empty && (!tally_head_valid || tally_dispatch);\n   wire tally_can_push = !tally_full || tally_pop;\n   wire tally_drained = tally_empty && !tally_head_valid && !tally_valid;\n\n   always @(*) begin\n       case (tally_probe)\n           PROBE_ONE: tally_probe_value = 64'd1;\n           PROBE_TWO: tally_probe_value = 64'd2;\n           default: tally_probe_value = 64'd5;\n       endcase\n   end\n\n   always @(*) begin\n       tally_live = {TALLY_DEPTH{1'b0}};\n       tally_value_sum = {(WORD_W+3){1'b0}};\n       for (tally_i = 0; tally_i < TALLY_DEPTH; tally_i = tally_i + 1) begin\n           tally_live[tally_i] =\n               (((tally_i - tally_rd_ptr[TALLY_ADDR_W-1:0]) &\n                 (TALLY_DEPTH-1)) < tally_used);\n           if (tally_live[tally_i])\n               tally_value_sum = tally_value_sum + {3'b000, tally_mem[tally_i]};\n       end\n       if (tally_head_valid)\n           tally_value_sum = tally_value_sum + {3'b000, tally_head_word};\n       if (tally_valid)\n           tally_value_sum = tally_value_sum + {3'b000, tally_word};\n   end\n\n    // Exact widened audit totals: neither sum can wrap.\n    wire [WORD_W+1:0] coin_count_sum =\n        {2'b00, coin_one_count} +\n        {2'b00, coin_two_count} +\n        {2'b00, coin_five_count};\n\n    wire [WORD_W+2:0] coin_value_sum =\n        {3'b000, coin_one_count} +\n        ({3'b000, coin_two_count} << 2'd1) +\n        ({3'b000, coin_five_count} << 3'd2) +\n        {3'b000, coin_five_count};\n\n    wire [WORD_W-1:0] coin_amount =\n        (in_cmd == CMD_ONE)  ? 64'd1 :\n        (in_cmd == CMD_TWO)  ? 64'd2 :\n        (in_cmd == CMD_FIVE) ? 64'd5 : 64'd0;\n\n    assign out_valid = (state == ST_REPLY);\n    assign out_vend = vend_tag;\n    assign out_change = change_reg;\n    assign out_receipt_value = receipt_reg;\n   assign out_tallied_value = coin_value_sum[WORD_W-1:0];\n   assign out_untallied_value = tally_value_sum[WORD_W-1:0];\n   assign out_tally_pending = tally_pending;\n   assign out_coin_one_count = coin_one_count;\n   assign out_coin_two_count = coin_two_count;\n   assign out_coin_five_count = coin_five_count;\n   assign out_tally_busy = !tally_drained;\n\n    wire in_fire = in_valid && in_ready;\n    wire out_fire = out_valid && out_ready;\n   wire tally_push = in_fire &&\n       ((in_cmd == CMD_ONE) || (in_cmd == CMD_TWO) || (in_cmd == CMD_FIVE));\n\n    // Every accepted command receives one response, including coin receipts.\n    // A response occupies the controller until its valid/ready transfer.\n    always @(*) begin\n        in_ready = 1'b0;\n        if (state == ST_COLLECT) begin\n            case (in_cmd)\n                CMD_LOAD:\n                   in_ready = (step_count == 64'd0) && tally_drained;\n                CMD_ONE, CMD_TWO, CMD_FIVE:\n                   in_ready = (step_count < MAX_COINS) && tally_can_push;\n                CMD_SELECT:\n                   in_ready = (credit >= price) && tally_drained;\n                CMD_RETURN:\n                   in_ready = tally_drained;\n                default:\n                    in_ready = 1'b0;\n            endcase\n        end\n    end\n\n    initial begin\n        state = ST_COLLECT;\n        step_count = 64'd0;\n        credit = 64'd0;\n        price = 64'd1;\n        coin_one_count = 64'd0;\n        coin_two_count = 64'd0;\n        coin_five_count = 64'd0;\n        change_reg = 64'd0;\n        receipt_reg = 64'd0;\n        vend_tag = 1'b0;\n        pv = 1'b0;\n       tally_rd_ptr = {TALLY_PTR_W{1'b0}};\n       tally_wr_ptr = {TALLY_PTR_W{1'b0}};\n       tally_head_word = 64'd0;\n       tally_head_valid = 1'b0;\n       tally_word = 64'd0;\n       tally_valid = 1'b0;\n       tally_probe = PROBE_ONE;\n       for (tally_init_i = 0; tally_init_i < TALLY_DEPTH; tally_init_i = tally_init_i + 1) begin\n           tally_mem[tally_init_i] = 64'd0;\n       end\n    end\n\n   // Registered prefetch isolates the memory read from denomination scanning.\n   always @(posedge clk) begin\n       if (tally_push) begin\n           tally_mem[tally_wr_ptr[TALLY_ADDR_W-1:0]] <= coin_amount;\n           tally_wr_ptr <= tally_wr_ptr + 1'b1;\n       end\n       if (tally_commit)\n           tally_valid <= 1'b0;\n       if (tally_valid && !tally_commit && tally_probe != PROBE_FIVE)\n           tally_probe <= tally_probe + 2'd1;\n       if (tally_dispatch) begin\n           tally_head_valid <= 1'b0;\n           tally_word <= tally_head_word;\n           tally_valid <= 1'b1;\n           tally_probe <= PROBE_ONE;\n       end\n       if (tally_pop) begin\n           tally_head_word <= tally_mem[tally_rd_ptr[TALLY_ADDR_W-1:0]];\n           tally_head_valid <= 1'b1;\n           tally_rd_ptr <= tally_rd_ptr + 1'b1;\n       end\n   end\n\n    always @(posedge clk) begin\n        // Sampling validity freezes during complete interface inactivity.\n        if (in_fire || out_fire)\n            pv <= 1'b1;\n\n       if (tally_commit) begin\n           case (tally_probe)\n               PROBE_ONE:\n                   coin_one_count <= coin_one_count + 64'd1;\n               PROBE_TWO:\n                   coin_two_count <= coin_two_count + 64'd1;\n               PROBE_FIVE:\n                   coin_five_count <= coin_five_count + 64'd1;\n           endcase\n       end\n\n        if (out_fire)\n            state <= ST_COLLECT;\n\n        if (in_fire) begin\n            state <= ST_REPLY;\n            vend_tag <= 1'b0;\n            change_reg <= 64'd0;\n\n            case (in_cmd)\n                CMD_LOAD: begin\n                    // Configuration is accepted only with empty escrow.\n                    price <= in_data;\n                    receipt_reg <= in_data;\n                end\n\n                CMD_ONE, CMD_TWO, CMD_FIVE: begin\n                    step_count <= step_count + 64'd1;\n                    credit <= credit + coin_amount;\n                   receipt_reg <= credit + coin_amount;\n                end\n\n                CMD_SELECT: begin\n                    vend_tag <= 1'b1;\n                    change_reg <= credit - price;\n                    receipt_reg <= coin_value_sum[WORD_W-1:0];\n                    credit <= 64'd0;\n                    step_count <= 64'd0;\n                    coin_one_count <= 64'd0;\n                    coin_two_count <= 64'd0;\n                    coin_five_count <= 64'd0;\n                end\n\n                CMD_RETURN: begin\n                    change_reg <= credit;\n                    receipt_reg <= coin_value_sum[WORD_W-1:0];\n                    credit <= 64'd0;\n                    step_count <= 64'd0;\n                    coin_one_count <= 64'd0;\n                    coin_two_count <= 64'd0;\n                    coin_five_count <= 64'd0;\n                end\n\n                default: begin\n                    receipt_reg <= 64'd0;\n                end\n            endcase\n        end\n    end\n\n    // Globally, every presented vend response checks the preceding escrow.\n    // The three monetary facts are all needed to establish this real bound.\n    always @(posedge clk)\n        if (pv && out_valid && out_vend)\n            assert ($past(credit) <= MAX_CREDIT);\n\n   always @(posedge clk)\n       if (pv && out_fire && tally_valid)\n           assert (tally_word <= credit);\nendmodule\n",
+  "property": [
+   "$past(credit) <= MAX_CREDIT",
+   "tally_word <= credit"
+  ],
+  "invariants": [
+   "({1'b0, coin_value_sum} + {1'b0, tally_value_sum}) == {4'b0000, credit}",
+   "(coin_count_sum + tally_pending) == {2'b00, step_count}",
+   "step_count <= MAX_COINS",
+   "state <= ST_REPLY",
+   "tally_used <= TALLY_DEPTH",
+   "tally_probe <= PROBE_FIVE",
+   "tally_mem[0] <= 64'd5",
+   "tally_mem[1] <= 64'd5",
+   "tally_mem[2] <= 64'd5",
+   "tally_mem[3] <= 64'd5",
+   "tally_head_word <= 64'd5",
+   "tally_word <= 64'd5"
+  ],
+  "metrics": {
+   "state_bits": 613,
+   "coi_ratio": 0.17,
+   "pdr_wall_s": 121.3020429040007,
+   "engine_alone": "timed_out",
+   "without_main_s": 12.492087700000411,
+   "clause_count": 12,
+   "invariant_templates": [
+    "( id + id ) == id",
+    "( id + id ) == id",
+    "id <= id",
+    "id <= id",
+    "id <= id",
+    "id <= id",
+    "id [ N ] <= N",
+    "id [ N ] <= N",
+    "id [ N ] <= N",
+    "id [ N ] <= N",
+    "id <= N",
+    "id <= N"
+   ]
+  },
+  "invariants_compact": [
+   "({1'b0, coin_value_sum} + {1'b0, tally_value_sum}) == {4'b0000, credit}",
+   "(coin_count_sum + tally_pending) == {2'b00, step_count}",
+   "step_count <= MAX_COINS",
+   "state <= ST_REPLY",
+   "tally_used <= TALLY_DEPTH",
+   "tally_probe <= PROBE_FIVE",
+   "forall k in 0..3: tally_mem[k] <= 64'd5",
+   "tally_head_word <= 64'd5",
+   "tally_word <= 64'd5"
+  ]
+ },
+ "record": {
+  "extension_id": "2027-01-01_23h48m59s_t006",
+  "ext_type": "structural",
+  "move": "STORAGE",
+  "k": 1,
+  "parent_id": "2027-01-02_run2_d0_006",
+  "parent2_id": null,
+  "batch_task": 6,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "5e42e95afd52",
+  "usage": {
+   "input": 6404,
+   "output": 19581
+  },
+  "new_state": "Add a four-entry deposit-census FIFO, wrap-bit read/write pointers, a registered prefetch stage, and a serial denomination scanner with a two-bit probe. Deposits update credit and step_count immediately; scanner completion updates the existing coin_one_count, coin_two_count, or coin_five_count. FIFO capacity gates coin-command in_ready, and outstanding census work gates configuration and transaction-closing commands. New outputs expose posted totals, outstanding work, and denomination counts. The new assertion reads the scanner word and existing credit: whenever a response transfers while a coin is being scanned, that coin's value must not exceed the live escrow.",
+  "coupling": "Accepted escrow equals the posted denomination value plus all queued, prefetched, and scanning coin values, while accepted coin count equals posted denomination count plus outstanding census work.",
+  "induction_gap": "Use the new-part assertion. Set state=ST_REPLY, pv=1, vend_tag=0, credit=0, step_count=0, all denomination counts=0, and both FIFO pointers=0. Set tally_head_valid=0, tally_valid=1, tally_word=1, and tally_probe=PROBE_FIVE; initialize unused memory and other monetary registers to zero. With in_valid=0 and out_ready=0, the empty FIFO cannot supply work, the scanner compares 1 against 5 and remains at its final probe, and the response waits. This unreachable state is stationary indefinitely and both assertions remain disabled, including throughout a twenty-step induction window. Raising out_ready makes the new assertion check 1 <= 0 at that clock edge.",
+  "why_parent_insufficient": "All four parent clauses hold in the stated ghost-work state: posted counts, step_count, and credit are zero, and the controller is in ST_REPLY. None constrains the scanner's outstanding coin or relates it to escrow. Moreover, the two parent equalities cease to hold during ordinary deferred posting, so they must become conservation equalities covering the FIFO and both stages.",
+  "patch": "@@ parameter integer WORD_W = 64, @@\n- parameter [WORD_W-1:0] MAX_COINS = 64'd8\n+ parameter [WORD_W-1:0] MAX_COINS = 64'd8,\n+ parameter integer TALLY_DEPTH = 4\n@@ output wire [WORD_W-1:0]     out_change, @@\n- output wire [WORD_W-1:0]     out_receipt_value\n+ output wire [WORD_W-1:0]     out_receipt_value,\n+ output wire [WORD_W-1:0]     out_tallied_value,\n+ output wire [WORD_W-1:0]     out_untallied_value,\n+ output wire [$clog2(TALLY_DEPTH):0] out_tally_pending,\n+ output wire [WORD_W-1:0]     out_coin_one_count,\n+ output wire [WORD_W-1:0]     out_coin_two_count,\n+ output wire [WORD_W-1:0]     out_coin_five_count,\n+ output wire                  out_tally_busy\n@@ localparam [2:0] CMD_RETURN = 3'd5; @@\n+\n+    localparam integer TALLY_ADDR_W = $clog2(TALLY_DEPTH);\n+    localparam integer TALLY_PTR_W = TALLY_ADDR_W + 1;\n+    localparam [1:0] PROBE_ONE = 2'd0;\n+    localparam [1:0] PROBE_TWO = 2'd1;\n+    localparam [1:0] PROBE_FIVE = 2'd2;\n@@ reg pv; @@\n+\n+    // Deposit acceptance is decoupled from the serial denomination census.\n+    reg [WORD_W-1:0] tally_mem [0:TALLY_DEPTH-1];\n+    reg [TALLY_PTR_W-1:0] tally_rd_ptr;\n+    reg [TALLY_PTR_W-1:0] tally_wr_ptr;\n+    reg [WORD_W-1:0] tally_head_word;\n+    reg tally_head_valid;\n+    reg [WORD_W-1:0] tally_word;\n+    reg tally_valid;\n+    reg [1:0] tally_probe;\n+    reg [WORD_W-1:0] tally_probe_value;\n+    reg [TALLY_DEPTH-1:0] tally_live;\n+    reg [WORD_W+2:0] tally_value_sum;\n+    integer tally_i;\n+    integer tally_init_i;\n+\n+    wire [TALLY_PTR_W-1:0] tally_used = tally_wr_ptr - tally_rd_ptr;\n+    wire tally_empty = (tally_wr_ptr == tally_rd_ptr);\n+    wire tally_full =\n+        (tally_rd_ptr[TALLY_ADDR_W-1:0] == tally_wr_ptr[TALLY_ADDR_W-1:0]) &&\n+        (tally_rd_ptr[TALLY_ADDR_W] != tally_wr_ptr[TALLY_ADDR_W]);\n+    wire [TALLY_PTR_W-1:0] tally_pending =\n+        tally_used + {{(TALLY_PTR_W-1){1'b0}}, tally_head_valid} +\n+        {{(TALLY_PTR_W-1){1'b0}}, tally_valid};\n+    wire tally_commit = tally_valid && (tally_word == tally_probe_value);\n+    wire tally_dispatch = tally_head_valid && (!tally_valid || tally_commit);\n+    wire tally_pop = !tally_empty && (!tally_head_valid || tally_dispatch);\n+    wire tally_can_push = !tally_full || tally_pop;\n+    wire tally_drained = tally_empty && !tally_head_valid && !tally_valid;\n+\n+    always @(*) begin\n+        case (tally_probe)\n+            PROBE_ONE: tally_probe_value = 64'd1;\n+            PROBE_TWO: tally_probe_value = 64'd2;\n+            default: tally_probe_value = 64'd5;\n+        endcase\n+    end\n+\n+    always @(*) begin\n+        tally_live = {TALLY_DEPTH{1'b0}};\n+        tally_value_sum = {(WORD_W+3){1'b0}};\n+        for (tally_i = 0; tally_i < TALLY_DEPTH; tally_i = tally_i + 1) begin\n+            tally_live[tally_i] =\n+                (((tally_i - tally_rd_ptr[TALLY_ADDR_W-1:0]) &\n+                  (TALLY_DEPTH-1)) < tally_used);\n+            if (tally_live[tally_i])\n+                tally_value_sum = tally_value_sum + {3'b000, tally_mem[tally_i]};\n+        end\n+        if (tally_head_valid)\n+            tally_value_sum = tally_value_sum + {3'b000, tally_head_word};\n+        if (tally_valid)\n+            tally_value_sum = tally_value_sum + {3'b000, tally_word};\n+    end\n@@ assign out_receipt_value = receipt_reg; @@\n+    assign out_tallied_value = coin_value_sum[WORD_W-1:0];\n+    assign out_untallied_value = tally_value_sum[WORD_W-1:0];\n+    assign out_tally_pending = tally_pending;\n+    assign out_coin_one_count = coin_one_count;\n+    assign out_coin_two_count = coin_two_count;\n+    assign out_coin_five_count = coin_five_count;\n+    assign out_tally_busy = !tally_drained;\n@@ wire out_fire = out_valid && out_ready; @@\n+    wire tally_push = in_fire &&\n+        ((in_cmd == CMD_ONE) || (in_cmd == CMD_TWO) || (in_cmd == CMD_FIVE));\n@@ if (state == ST_COLLECT) begin @@\n= case (in_cmd)\n= CMD_LOAD:\n- in_ready = (step_count == 64'd0);\n+                    in_ready = (step_count == 64'd0) && tally_drained;\n= CMD_ONE, CMD_TWO, CMD_FIVE:\n- in_ready = (step_count < MAX_COINS);\n+                    in_ready = (step_count < MAX_COINS) && tally_can_push;\n= CMD_SELECT:\n- in_ready = (credit >= price);\n+                    in_ready = (credit >= price) && tally_drained;\n= CMD_RETURN:\n- in_ready = 1'b1;\n+                    in_ready = tally_drained;\n@@ pv = 1'b0; @@\n+        tally_rd_ptr = {TALLY_PTR_W{1'b0}};\n+        tally_wr_ptr = {TALLY_PTR_W{1'b0}};\n+        tally_head_word = 64'd0;\n+        tally_head_valid = 1'b0;\n+        tally_word = 64'd0;\n+        tally_valid = 1'b0;\n+        tally_probe = PROBE_ONE;\n+        for (tally_init_i = 0; tally_init_i < TALLY_DEPTH; tally_init_i = tally_init_i + 1) begin\n+            tally_mem[tally_init_i] = 64'd0;\n+        end\n= end\n+\n+    // Registered prefetch isolates the memory read from denomination scanning.\n+    always @(posedge clk) begin\n+        if (tally_push) begin\n+            tally_mem[tally_wr_ptr[TALLY_ADDR_W-1:0]] <= coin_amount;\n+            tally_wr_ptr <= tally_wr_ptr + 1'b1;\n+        end\n+        if (tally_commit)\n+            tally_valid <= 1'b0;\n+        if (tally_valid && !tally_commit && tally_probe != PROBE_FIVE)\n+            tally_probe <= tally_probe + 2'd1;\n+        if (tally_dispatch) begin\n+            tally_head_valid <= 1'b0;\n+            tally_word <= tally_head_word;\n+            tally_valid <= 1'b1;\n+            tally_probe <= PROBE_ONE;\n+        end\n+        if (tally_pop) begin\n+            tally_head_word <= tally_mem[tally_rd_ptr[TALLY_ADDR_W-1:0]];\n+            tally_head_valid <= 1'b1;\n+            tally_rd_ptr <= tally_rd_ptr + 1'b1;\n+        end\n+    end\n@@ pv <= 1'b1; @@\n+\n+        if (tally_commit) begin\n+            case (tally_probe)\n+                PROBE_ONE:\n+                    coin_one_count <= coin_one_count + 64'd1;\n+                PROBE_TWO:\n+                    coin_two_count <= coin_two_count + 64'd1;\n+                PROBE_FIVE:\n+                    coin_five_count <= coin_five_count + 64'd1;\n+            endcase\n+        end\n@@ CMD_ONE, CMD_TWO, CMD_FIVE: begin @@\n= step_count <= step_count + 64'd1;\n= credit <= credit + coin_amount;\n- receipt_reg <= coin_value_sum[WORD_W-1:0] + coin_amount;\n+                    receipt_reg <= credit + coin_amount;\n- if (in_cmd == CMD_ONE)\n- coin_one_count <= coin_one_count + 64'd1;\n- if (in_cmd == CMD_TWO)\n- coin_two_count <= coin_two_count + 64'd1;\n- if (in_cmd == CMD_FIVE)\n- coin_five_count <= coin_five_count + 64'd1;\n@@ assert ($past(credit) <= MAX_CREDIT); @@\n+\n+    always @(posedge clk)\n+        if (pv && out_fire && tally_valid)\n+            assert (tally_word <= credit);",
+  "dispositions": [
+   {
+    "reason": "Denomination posting now trails deposit acceptance, so exact monetary conservation includes outstanding census work.",
+    "status": "superseded",
+    "clause": "coin_value_sum == {3'b000, credit}",
+    "replaced_by": [
+     "({1'b0, coin_value_sum} + {1'b0, tally_value_sum}) == {4'b0000, credit}"
+    ]
+   },
+   {
+    "reason": "Accepted coins include coins still awaiting denomination posting.",
+    "status": "superseded",
+    "clause": "coin_count_sum == {2'b00, step_count}",
+    "replaced_by": [
+     "(coin_count_sum + tally_pending) == {2'b00, step_count}"
+    ]
+   },
+   {
+    "reason": "The existing acceptance limit remains unchanged.",
+    "status": "kept",
+    "clause": "step_count <= MAX_COINS",
+    "replaced_by": []
+   },
+   {
+    "reason": "The response controller retains its two existing states.",
+    "status": "kept",
+    "clause": "state <= ST_REPLY",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "tally_commit",
+    "held": "tally_pending",
+    "inputs": [
+     {
+      "offer": "in_valid && ((in_cmd == 3'd1) || (in_cmd == 3'd2) || (in_cmd == 3'd3))",
+      "ready": "in_ready"
+     }
+    ],
+    "flush": "",
+    "name": "accepted coins awaiting denomination posting"
+   },
+   {
+    "delivered": "out_fire",
+    "held": "(state == ST_REPLY)",
+    "inputs": [
+     {
+      "offer": "in_valid",
+      "ready": "in_ready"
+     }
+    ],
+    "flush": "",
+    "name": "command responses"
+   }
+  ],
+  "invariants": [
+   "({1'b0, coin_value_sum} + {1'b0, tally_value_sum}) == {4'b0000, credit}",
+   "(coin_count_sum + tally_pending) == {2'b00, step_count}",
+   "step_count <= MAX_COINS",
+   "state <= ST_REPLY",
+   "tally_used <= TALLY_DEPTH",
+   "tally_probe <= PROBE_FIVE",
+   "tally_mem[0] <= 64'd5",
+   "tally_mem[1] <= 64'd5",
+   "tally_mem[2] <= 64'd5",
+   "tally_mem[3] <= 64'd5",
+   "tally_head_word <= 64'd5",
+   "tally_word <= 64'd5"
+  ],
+  "invariants_compact": [
+   "({1'b0, coin_value_sum} + {1'b0, tally_value_sum}) == {4'b0000, credit}",
+   "(coin_count_sum + tally_pending) == {2'b00, step_count}",
+   "step_count <= MAX_COINS",
+   "state <= ST_REPLY",
+   "tally_used <= TALLY_DEPTH",
+   "tally_probe <= PROBE_FIVE",
+   "forall k in 0..3: tally_mem[k] <= 64'd5",
+   "tally_head_word <= 64'd5",
+   "tally_word <= 64'd5"
+  ],
+  "child_verilog": "module vending_receipt64 #(\n    parameter integer WORD_W = 64,\nparameter [WORD_W-1:0] MAX_COINS = 64'd8,\nparameter integer TALLY_DEPTH = 4\n) (\n    input  wire                  clk,\n    input  wire                  in_valid,\n    output reg                   in_ready,\n    input  wire [2:0]            in_cmd,\n    input  wire [WORD_W-1:0]     in_data,\n    output wire                  out_valid,\n    input  wire                  out_ready,\n    output wire                  out_vend,\n    output wire [WORD_W-1:0]     out_change,\noutput wire [WORD_W-1:0]     out_receipt_value,\noutput wire [WORD_W-1:0]     out_tallied_value,\noutput wire [WORD_W-1:0]     out_untallied_value,\noutput wire [$clog2(TALLY_DEPTH):0] out_tally_pending,\noutput wire [WORD_W-1:0]     out_coin_one_count,\noutput wire [WORD_W-1:0]     out_coin_two_count,\noutput wire [WORD_W-1:0]     out_coin_five_count,\noutput wire                  out_tally_busy\n);\n    localparam [2:0] CMD_LOAD   = 3'd0;\n    localparam [2:0] CMD_ONE    = 3'd1;\n    localparam [2:0] CMD_TWO    = 3'd2;\n    localparam [2:0] CMD_FIVE   = 3'd3;\n    localparam [2:0] CMD_SELECT = 3'd4;\n    localparam [2:0] CMD_RETURN = 3'd5;\n\n   localparam integer TALLY_ADDR_W = $clog2(TALLY_DEPTH);\n   localparam integer TALLY_PTR_W = TALLY_ADDR_W + 1;\n   localparam [1:0] PROBE_ONE = 2'd0;\n   localparam [1:0] PROBE_TWO = 2'd1;\n   localparam [1:0] PROBE_FIVE = 2'd2;\n\n    localparam [WORD_W-1:0] ST_COLLECT = 64'd0;\n    localparam [WORD_W-1:0] ST_REPLY   = 64'd1;\n    localparam [WORD_W-1:0] MAX_CREDIT =\n        (MAX_COINS << 3'd2) + MAX_COINS;\n\n    reg [WORD_W-1:0] state;\n    reg [WORD_W-1:0] step_count;\n    reg [WORD_W-1:0] credit;\n    reg [WORD_W-1:0] price;\n    reg [WORD_W-1:0] coin_one_count;\n    reg [WORD_W-1:0] coin_two_count;\n    reg [WORD_W-1:0] coin_five_count;\n    reg [WORD_W-1:0] change_reg;\n    reg [WORD_W-1:0] receipt_reg;\n    reg vend_tag;\n    reg pv;\n\n   // Deposit acceptance is decoupled from the serial denomination census.\n   reg [WORD_W-1:0] tally_mem [0:TALLY_DEPTH-1];\n   reg [TALLY_PTR_W-1:0] tally_rd_ptr;\n   reg [TALLY_PTR_W-1:0] tally_wr_ptr;\n   reg [WORD_W-1:0] tally_head_word;\n   reg tally_head_valid;\n   reg [WORD_W-1:0] tally_word;\n   reg tally_valid;\n   reg [1:0] tally_probe;\n   reg [WORD_W-1:0] tally_probe_value;\n   reg [TALLY_DEPTH-1:0] tally_live;\n   reg [WORD_W+2:0] tally_value_sum;\n   integer tally_i;\n   integer tally_init_i;\n\n   wire [TALLY_PTR_W-1:0] tally_used = tally_wr_ptr - tally_rd_ptr;\n   wire tally_empty = (tally_wr_ptr == tally_rd_ptr);\n   wire tally_full =\n       (tally_rd_ptr[TALLY_ADDR_W-1:0] == tally_wr_ptr[TALLY_ADDR_W-1:0]) &&\n       (tally_rd_ptr[TALLY_ADDR_W] != tally_wr_ptr[TALLY_ADDR_W]);\n   wire [TALLY_PTR_W-1:0] tally_pending =\n       tally_used + {{(TALLY_PTR_W-1){1'b0}}, tally_head_valid} +\n       {{(TALLY_PTR_W-1){1'b0}}, tally_valid};\n   wire tally_commit = tally_valid && (tally_word == tally_probe_value);\n   wire tally_dispatch = tally_head_valid && (!tally_valid || tally_commit);\n   wire tally_pop = !tally_empty && (!tally_head_valid || tally_dispatch);\n   wire tally_can_push = !tally_full || tally_pop;\n   wire tally_drained = tally_empty && !tally_head_valid && !tally_valid;\n\n   always @(*) begin\n       case (tally_probe)\n           PROBE_ONE: tally_probe_value = 64'd1;\n           PROBE_TWO: tally_probe_value = 64'd2;\n           default: tally_probe_value = 64'd5;\n       endcase\n   end\n\n   always @(*) begin\n       tally_live = {TALLY_DEPTH{1'b0}};\n       tally_value_sum = {(WORD_W+3){1'b0}};\n       for (tally_i = 0; tally_i < TALLY_DEPTH; tally_i = tally_i + 1) begin\n           tally_live[tally_i] =\n               (((tally_i - tally_rd_ptr[TALLY_ADDR_W-1:0]) &\n                 (TALLY_DEPTH-1)) < tally_used);\n           if (tally_live[tally_i])\n               tally_value_sum = tally_value_sum + {3'b000, tally_mem[tally_i]};\n       end\n       if (tally_head_valid)\n           tally_value_sum = tally_value_sum + {3'b000, tally_head_word};\n       if (tally_valid)\n           tally_value_sum = tally_value_sum + {3'b000, tally_word};\n   end\n\n    // Exact widened audit totals: neither sum can wrap.\n    wire [WORD_W+1:0] coin_count_sum =\n        {2'b00, coin_one_count} +\n        {2'b00, coin_two_count} +\n        {2'b00, coin_five_count};\n\n    wire [WORD_W+2:0] coin_value_sum =\n        {3'b000, coin_one_count} +\n        ({3'b000, coin_two_count} << 2'd1) +\n        ({3'b000, coin_five_count} << 3'd2) +\n        {3'b000, coin_five_count};\n\n    wire [WORD_W-1:0] coin_amount =\n        (in_cmd == CMD_ONE)  ? 64'd1 :\n        (in_cmd == CMD_TWO)  ? 64'd2 :\n        (in_cmd == CMD_FIVE) ? 64'd5 : 64'd0;\n\n    assign out_valid = (state == ST_REPLY);\n    assign out_vend = vend_tag;\n    assign out_change = change_reg;\n    assign out_receipt_value = receipt_reg;\n   assign out_tallied_value = coin_value_sum[WORD_W-1:0];\n   assign out_untallied_value = tally_value_sum[WORD_W-1:0];\n   assign out_tally_pending = tally_pending;\n   assign out_coin_one_count = coin_one_count;\n   assign out_coin_two_count = coin_two_count;\n   assign out_coin_five_count = coin_five_count;\n   assign out_tally_busy = !tally_drained;\n\n    wire in_fire = in_valid && in_ready;\n    wire out_fire = out_valid && out_ready;\n   wire tally_push = in_fire &&\n       ((in_cmd == CMD_ONE) || (in_cmd == CMD_TWO) || (in_cmd == CMD_FIVE));\n\n    // Every accepted command receives one response, including coin receipts.\n    // A response occupies the controller until its valid/ready transfer.\n    always @(*) begin\n        in_ready = 1'b0;\n        if (state == ST_COLLECT) begin\n            case (in_cmd)\n                CMD_LOAD:\n                   in_ready = (step_count == 64'd0) && tally_drained;\n                CMD_ONE, CMD_TWO, CMD_FIVE:\n                   in_ready = (step_count < MAX_COINS) && tally_can_push;\n                CMD_SELECT:\n                   in_ready = (credit >= price) && tally_drained;\n                CMD_RETURN:\n                   in_ready = tally_drained;\n                default:\n                    in_ready = 1'b0;\n            endcase\n        end\n    end\n\n    initial begin\n        state = ST_COLLECT;\n        step_count = 64'd0;\n        credit = 64'd0;\n        price = 64'd1;\n        coin_one_count = 64'd0;\n        coin_two_count = 64'd0;\n        coin_five_count = 64'd0;\n        change_reg = 64'd0;\n        receipt_reg = 64'd0;\n        vend_tag = 1'b0;\n        pv = 1'b0;\n       tally_rd_ptr = {TALLY_PTR_W{1'b0}};\n       tally_wr_ptr = {TALLY_PTR_W{1'b0}};\n       tally_head_word = 64'd0;\n       tally_head_valid = 1'b0;\n       tally_word = 64'd0;\n       tally_valid = 1'b0;\n       tally_probe = PROBE_ONE;\n       for (tally_init_i = 0; tally_init_i < TALLY_DEPTH; tally_init_i = tally_init_i + 1) begin\n           tally_mem[tally_init_i] = 64'd0;\n       end\n    end\n\n   // Registered prefetch isolates the memory read from denomination scanning.\n   always @(posedge clk) begin\n       if (tally_push) begin\n           tally_mem[tally_wr_ptr[TALLY_ADDR_W-1:0]] <= coin_amount;\n           tally_wr_ptr <= tally_wr_ptr + 1'b1;\n       end\n       if (tally_commit)\n           tally_valid <= 1'b0;\n       if (tally_valid && !tally_commit && tally_probe != PROBE_FIVE)\n           tally_probe <= tally_probe + 2'd1;\n       if (tally_dispatch) begin\n           tally_head_valid <= 1'b0;\n           tally_word <= tally_head_word;\n           tally_valid <= 1'b1;\n           tally_probe <= PROBE_ONE;\n       end\n       if (tally_pop) begin\n           tally_head_word <= tally_mem[tally_rd_ptr[TALLY_ADDR_W-1:0]];\n           tally_head_valid <= 1'b1;\n           tally_rd_ptr <= tally_rd_ptr + 1'b1;\n       end\n   end\n\n    always @(posedge clk) begin\n        // Sampling validity freezes during complete interface inactivity.\n        if (in_fire || out_fire)\n            pv <= 1'b1;\n\n       if (tally_commit) begin\n           case (tally_probe)\n               PROBE_ONE:\n                   coin_one_count <= coin_one_count + 64'd1;\n               PROBE_TWO:\n                   coin_two_count <= coin_two_count + 64'd1;\n               PROBE_FIVE:\n                   coin_five_count <= coin_five_count + 64'd1;\n           endcase\n       end\n\n        if (out_fire)\n            state <= ST_COLLECT;\n\n        if (in_fire) begin\n            state <= ST_REPLY;\n            vend_tag <= 1'b0;\n            change_reg <= 64'd0;\n\n            case (in_cmd)\n                CMD_LOAD: begin\n                    // Configuration is accepted only with empty escrow.\n                    price <= in_data;\n                    receipt_reg <= in_data;\n                end\n\n                CMD_ONE, CMD_TWO, CMD_FIVE: begin\n                    step_count <= step_count + 64'd1;\n                    credit <= credit + coin_amount;\n                   receipt_reg <= credit + coin_amount;\n                end\n\n                CMD_SELECT: begin\n                    vend_tag <= 1'b1;\n                    change_reg <= credit - price;\n                    receipt_reg <= coin_value_sum[WORD_W-1:0];\n                    credit <= 64'd0;\n                    step_count <= 64'd0;\n                    coin_one_count <= 64'd0;\n                    coin_two_count <= 64'd0;\n                    coin_five_count <= 64'd0;\n                end\n\n                CMD_RETURN: begin\n                    change_reg <= credit;\n                    receipt_reg <= coin_value_sum[WORD_W-1:0];\n                    credit <= 64'd0;\n                    step_count <= 64'd0;\n                    coin_one_count <= 64'd0;\n                    coin_two_count <= 64'd0;\n                    coin_five_count <= 64'd0;\n                end\n\n                default: begin\n                    receipt_reg <= 64'd0;\n                end\n            endcase\n        end\n    end\n\n    // Globally, every presented vend response checks the preceding escrow.\n    // The three monetary facts are all needed to establish this real bound.\n    always @(posedge clk)\n        if (pv && out_valid && out_vend)\n            assert ($past(credit) <= MAX_CREDIT);\n\n   always @(posedge clk)\n       if (pv && out_fire && tally_valid)\n           assert (tally_word <= credit);\nendmodule\n",
+  "new_inputs": [],
+  "own_property": "tally_word <= credit",
+  "p2_new_ids": [
+   "tally_word"
+  ],
+  "parent_state_bits": 578,
+  "child_state_bits": 613,
+  "state_grew": true,
+  "new_identifiers": [
+   "PROBE_FIVE",
+   "PROBE_ONE",
+   "PROBE_TWO",
+   "TALLY_ADDR_W",
+   "TALLY_DEPTH",
+   "TALLY_PTR_W",
+   "clog2",
+   "for",
+   "out_coin_five_count",
+   "out_coin_one_count",
+   "out_coin_two_count",
+   "out_tallied_value",
+   "out_tally_busy",
+   "out_tally_pending",
+   "out_untallied_value",
+   "tally_can_push",
+   "tally_commit",
+   "tally_dispatch",
+   "tally_drained",
+   "tally_empty",
+   "tally_full",
+   "tally_head_valid",
+   "tally_head_word",
+   "tally_i",
+   "tally_init_i",
+   "tally_live",
+   "tally_mem",
+   "tally_pending",
+   "tally_pop",
+   "tally_probe",
+   "tally_probe_value",
+   "tally_push",
+   "tally_rd_ptr",
+   "tally_used",
+   "tally_valid",
+   "tally_value_sum",
+   "tally_word",
+   "tally_wr_ptr"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2027-01-01_23h48m59s_t006_d0_006_1de92a",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 2.9,
+   "reset": null,
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run2/grow/proofs/2027-01-01_23h48m59s_t006_d0_006_1de92a/nothing_lost/nothing_lost_bmc_2ed2df50/job"
+  },
+  "freeze_check": {
+   "result": "moves",
+   "moved": 0,
+   "still": 0,
+   "last_move": 9,
+   "quiet": {
+    "bursts": [
+     1,
+     2,
+     4
+    ],
+    "stuck": false
+   },
+   "channels": [
+    {
+     "name": "in",
+     "valid": "in_valid",
+     "ready": "in_ready",
+     "side": "in"
+    },
+    {
+     "name": "out",
+     "valid": "out_valid",
+     "ready": "out_ready",
+     "side": "out"
+    }
+   ]
+  },
+  "p2_unaided_tier": "NOT_INDUCTIVE",
+  "p2_unaided_result": {
+   "tier": 4,
+   "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+   "runs": [
+    {
+     "mode": "prove",
+     "rc": 4,
+     "depth": 20,
+     "engine": "smtbmc yices",
+     "duration_s": 10.938892619999933,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run2/grow/proofs/2027-01-01_23h48m59s_t006_d0_006_1de92a/p2_alone/vending_receipt64_prove_5c152359/job",
+     "log_excerpt": "SBY 23:55:03 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 12..\nSBY 23:55:03 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 12..\nSBY 23:55:03 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 13..\nSBY 23:55:03 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 13..\nSBY 23:55:03 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 14..\nSBY 23:55:03 [job] engine_0.induction: ##   0:00:01  Trying induction in step 4..\nSBY 23:55:03 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 14..\nSBY 23:55:03 [job] engine_0.induction: ##   0:00:01  Trying induction in step 3..\nSBY 23:55:03 [job] engine_0.induction: ##   0:00:01  Trying induction in step 2..\nSBY 23:55:04 [job] engine_0.induction: ##   0:00:01  Trying induction in step 1..\nSBY 23:55:04 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 15..\nSBY 23:55:04 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 15..\nSBY 23:55:04 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 16..\nSBY 23:55:04 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 16..\nSBY 23:55:05 [job] engine_0.induction: ##   0:00:02  Trying induction in step 0..\nSBY 23:55:05 [job] engine_0.induction: ##   0:00:03  Temporal induction failed!\nSBY 23:55:05 [job] engine_0.induction: ##   0:00:03  Assert failed in vending_receipt64: vending_receipt64.sv:281.12-281.41 (_witness_.check_assert_vending_receipt64_sv_281_115)\nSBY 23:55:05 [job] engine_0.induction: ##   0:00:03  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY 23:55:05 [job] engine_0.induction: ##   0:00:03  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY 23:55:05 [job] engine_0.induction: ##   0:00:03  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY 23:55:05 [job] engine_0.induction: ##   0:00:03  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY 23:55:05 [job] engine_0.induction: ##   0:00:03  Status: failed\nSBY 23:55:05 [job] engine_0.induction: finished (returncode=1)\nSBY 23:55:05 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY 23:55:06 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 17..\nSBY 23:55:06 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 17..\nSBY 23:55:07 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 18..\nSBY 23:55:07 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 18..\nSBY 23:55:09 [job] engine_0.basecase: ##   0:00:07  Checking assumptions in step 19..\nSBY 23:55:10 [job] engine_0.basecase: ##   0:00:07  Checking assertions in step 19..\nSBY 23:55:12 [job] engine_0.basecase: ##   0:00:10  Status: passed\nSBY 23:55:12 [job] engine_0.basecase: finished (returncode=0)\nSBY 23:55:12 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY 23:55:12 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:10 (10)\nSBY 23:55:12 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:12 (12)\nSBY 23:55:12 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY 23:55:12 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY 23:55:12 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY 23:55:12 [job] summary:   failed assertion vending_receipt64._witness_.check_assert_vending_receipt64_sv_281_115 at vending_receipt64.sv:281.12-281.41\nSBY 23:55:12 [job] DONE (UNKNOWN, rc=4)",
+     "trace_paths": [
+      "/home/user/graded_oracle/runs/synthlab/2027-01-02_run2/grow/proofs/2027-01-01_23h48m59s_t006_d0_006_1de92a/p2_alone/vending_receipt64_prove_5c152359/job/engine_0/trace_induct.vcd"
+     ],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": null,
+     "notes": [
+      "vacuity_check: not_applicable (no antecedent)"
+     ],
+     "failed_assert_lines": [
+      281
+     ],
+     "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    change_reg = 64'h0000000000000000\n    clk = 1\n    coin_amount = 3'h5\n    coin_five_count = 64'h0000000000000000\n    coin_one_count = 64'h0000000000000000\n    coin_two_count = 64'h0000000000000000\n    coin_value_sum = 67'h00000000000000000\n    credit = 64'hfffffffffffffff0\n    in_cmd = 3'h3\n    in_data = 64'h0000000000000000\n    in_fire = 1\n    in_ready = 1\n    in_valid = 1\n    out_change = 64'h0000000000000000\n    out_coin_five_count = 64'h0000000000000000\n    out_coin_one_count = 64'h0000000000000000\n    out_coin_two_count = 64'h0000000000000000\n    out_fire = 0\n    out_ready = 0\n    out_receipt_value = 64'h0000000000000000\n    out_tallied_value = 64'h0000000000000000\n    out_tally_busy = 1\n    out_tally_pending = 3'h0\n    out_untallied_value = 64'h000000000000000e\n    out_valid = 0\n    out_vend = 0\n    price = 64'h0000000000000000\n    pv = 0\n    receipt_reg = 64'h0000000000000000\n    state = 64'h0000000000000000\n    step_count = 64'h0000000000000000\n    tally_can_push = 1\n    tally_commit = 0\n    tally_dispatch = 0\n    tally_drained = 0\n    tally_empty = 0\n    tally_full = 0\n    tally_head_valid = 0\n    tally_head_word = 64'h0000000000000001\n    tally_i = 32'h00000004\n    tally_init_i = 32'h00000004\n    tally_live = 4'hf\n    tally_mem<0> = 64'h0000000000000002\n    tally_mem<1> = 64'h0000000000000005\n    tally_mem<2> = 64'h0000000000000001\n    tally_mem<3> = 64'h0000000000000001\n    tally_pending = 3'h0\n    tally_pop = 1\n    tally_probe = 2'h0\n    tally_probe_value = 3'h1\n    tally_push = 1\n    tally_rd_ptr = 3'h2\n    tally_used = 3'h7\n    tally_valid = 1\n    tally_value_sum = 67'h0000000000000000e\n    tally_word = 64'h0000000000000005\n    tally_wr_ptr = 3'h1\n    vend_tag = 0\n  At failure (step 21):\n    change_reg = 64'h0000000000000000\n    clk = 1\n    coin_amount = 3'h0\n    coin_five_count = 64'h0000000000000004\n    coin_one_count = 64'h0000000000000002\n    coin_two_count = 64'h0000000000000003\n    coin_value_sum = 67'h0000000000000001c\n    credit = 64'h0000000000000000\n    in_cmd = 3'h0\n    in_data = 64'h0000000000000000\n    in_fire = 0\n    in_ready = 0\n    in_valid = 0\n    out_change = 64'h0000000000000000\n    out_coin_five_count = 64'h0000000000000004\n    out_coin_one_count = 64'h0000000000000002\n    out_coin_two_count = 64'h0000000000000003\n    out_fire = 0\n    out_ready = 0\n    out_receipt_value = 64'h0000000000000000\n    out_tallied_value = 64'h000000000000001c\n    out_tally_busy = 1\n    out_tally_pending = 3'h4\n    out_untallied_value = 64'h000000000000000b\n    out_valid = 0\n    out_vend = 0\n    price = 64'h0000000000000000\n    pv = 1\n    receipt_reg = 64'h0000000000000000\n    state = 64'h0000000000000000\n    step_count = 64'h0000000000000005\n    tally_can_push = 1\n    tally_commit = 0\n    tally_dispatch = 0\n    tally_drained = 0\n    tally_empty = 0\n    tally_full = 0\n    tally_head_valid = 1\n    tally_head_word = 64'h0000000000000002\n    tally_i = 32'h00000004\n    tally_init_i = 32'h00000004\n    tally_live = 4'h3\n    tally_mem<0> = 64'h0000000000000002\n    tally_mem<1> = 64'h0000000000000002\n    tally_mem<2> = 64'h0000000000000005\n    tally_mem<3> = 64'h0000000000000002\n    tally_pending = 3'h4\n    tally_pop = 0\n    tally_probe = 2'h0\n    tally_probe_value = 3'h1\n    tally_push = 0\n    tally_rd_ptr = 3'h4\n    tally_used = 3'h2\n    tally_valid = 1\n    tally_value_sum = 67'h0000000000000000b\n    tally_word = 64'h0000000000000005\n    tally_wr_ptr = 3'h6\n    vend_tag = 0",
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run2/grow/proofs/2027-01-01_23h48m59s_t006_d0_006_1de92a/p2_alone/vending_receipt64_prove_5c152359/job/logfile.txt"
+    },
+    {
+     "mode": "prove",
+     "rc": 0,
+     "depth": 20,
+     "engine": "abc pdr",
+     "duration_s": 45.416777474999435,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run2/grow/proofs/2027-01-01_23h48m59s_t006_d0_006_1de92a/p2_alone/vending_receipt64_pdr2nd_prove_8223c9c6/job",
+     "log_excerpt": "SBY 23:55:50 [job] engine_0: 52 : ... 1 1 1 1 1 1 1 2 1 2 1 1 2 9 8 15 10 134 4 -214 ~453       12    87     18.89 sec  T/O =  0  PRV =  0\nSBY 23:55:50 [job] engine_0: 52 : ... 1 1 1 1 1 1 1 2 1 2 1 1 2 9 8 15 11 138 27 -186 ~453      10    91     19.17 sec  T/O =  0  PRV =  0\nSBY 23:55:50 [job] engine_0: 52 : ... 1 1 1 1 1 1 1 2 1 2 1 1 2 9 8 15 11 138 49 -148 ~453       7    91     19.61 sec  T/O =  0  PRV =  0\nSBY 23:55:51 [job] engine_0: 52 : ... 1 1 1 1 1 1 1 2 1 2 1 1 2 9 8 15 11 138 59 -126 ~453       6    91     19.81 sec  T/O =  0  PRV =  0\nSBY 23:55:51 [job] engine_0: 53 : ... 10 1 1 1 1 1 1 1 2 1 2 1 1 1 2 3 4 4 3 3 90 -204 ~480      0    91     20.16 sec  T/O =  0  PRV =  0\nSBY 23:55:51 [job] engine_0: 54 : ... 1 1 1 1 1 1 1 2 1 2 1 1 1 2 3 6 6 6 7 91 61 -240 ~480     10    91     20.56 sec  T/O =  0  PRV =  0\nSBY 23:55:52 [job] engine_0: 54 : ... 1 1 1 1 1 1 1 2 1 2 1 1 1 2 3 6 6 6 7 98 76 -216 ~480     17    92     20.76 sec  T/O =  0  PRV =  0\nSBY 23:55:52 [job] engine_0: 54 : ... 1 1 1 1 1 1 1 2 1 2 1 1 1 2 3 6 6 6 7 98 78 -207 ~480      4    92     20.82 sec  T/O =  0  PRV =  0\nSBY 23:55:52 [job] engine_0: 55 : ... 1 1 1 1 1 1 2 1 2 1 1 1 2 3 5 4 2 2 10 9 4 -134 ~483       0    92     21.15 sec  T/O =  0  PRV =  0\nSBY 23:55:52 [job] engine_0: 56 : ... 1 1 1 1 2 1 2 1 1 1 2 3 5 4 2 2 10 9 4 129 -263 ~483       0    92     21.46 sec  T/O =  0  PRV =  0\nSBY 23:55:53 [job] engine_0: 57 : ... 1 1 1 2 1 2 1 1 1 2 3 5 4 2 2 10 9 4 131 29 -235 ~483      8    92     22.39 sec  T/O =  0  PRV =  0\nSBY 23:55:54 [job] engine_0: 57 : ... 1 1 1 2 1 2 1 1 1 2 3 5 4 2 2 10 9 4 131 56 -199 ~483      7    92     23.10 sec  T/O =  0  PRV =  0\nSBY 23:55:54 [job] engine_0: 57 : ... 1 1 1 2 1 2 1 1 1 2 3 5 4 2 2 10 9 4 131 61 -181 ~483      7    92     23.34 sec  T/O =  0  PRV =  0\nSBY 23:55:55 [job] engine_0: 58 : ... 1 1 1 2 1 2 1 1 1 2 3 5 4 2 2 10 9 4 2 2 56 -175 ~480      0    92     23.82 sec  T/O =  0  PRV =  0\nSBY 23:55:55 [job] engine_0: 59 : ... 1 2 1 2 1 1 1 2 3 5 4 2 2 10 9 4 4 4 56 105 -253 ~480      8    92     24.29 sec  T/O =  0  PRV =  0\nSBY 23:55:55 [job] engine_0: 60 : ... 2 1 2 1 1 1 2 3 5 4 2 2 10 9 4 2 3 2 3 124 -244 ~486       0    92     24.64 sec  T/O =  0  PRV =  0\nSBY 23:55:56 [job] engine_0: 61 : ... 1 2 1 1 1 2 3 5 4 2 2 10 9 4 2 3 4 6 123 35 -228 ~486     11    92     25.20 sec  T/O =  0  PRV =  0\nSBY 23:55:56 [job] engine_0: 61 : ... 1 2 1 1 1 2 3 5 4 2 2 10 9 4 2 3 4 6 123 54 -196 ~486      6    92     25.52 sec  T/O =  0  PRV =  0\nSBY 23:55:58 [job] engine_0: 62 : ... 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 84 ~509      0    92     27.08 sec  T/O =  0  PRV =  0\nSBY 23:55:58 [job] engine_0: Proved output 0 in frame 1 (converged).\nSBY 23:55:58 [job] engine_0: Block =   50  Oblig = 12847  Clause =  7486  Call =414807 (sat=85.0%)  Cex =   0  Start =1304\nSBY 23:55:58 [job] engine_0: SAT solving =    34.90 sec ( 77.97 %)\nSBY 23:55:58 [job] engine_0: unsat     =     3.21 sec (  7.17 %)\nSBY 23:55:58 [job] engine_0: sat       =    31.69 sec ( 70.80 %)\nSBY 23:55:58 [job] engine_0: Generalize  =    22.89 sec ( 51.15 %)\nSBY 23:55:58 [job] engine_0: Push clause =    16.45 sec ( 36.76 %)\nSBY 23:55:58 [job] engine_0: Ternary sim =     2.10 sec (  4.69 %)\nSBY 23:55:58 [job] engine_0: Containment =     0.87 sec (  1.94 %)\nSBY 23:55:58 [job] engine_0: CNF compute =     1.80 sec (  4.02 %)\nSBY 23:55:58 [job] engine_0: Refinement  =     0.00 sec (  0.00 %)\nSBY 23:55:58 [job] engine_0: TOTAL       =    44.76 sec (100.00 %)\nSBY 23:55:58 [job] engine_0: Property proved.  Time =    44.78 sec\nSBY 23:55:58 [job] engine_0: Counter-example is not available.\nSBY 23:55:58 [job] engine_0: finished (returncode=0)\nSBY 23:55:58 [job] engine_0: Status returned by engine: PASS\nSBY 23:55:58 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:45 (45)\nSBY 23:55:58 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:44 (44)\nSBY 23:55:58 [job] summary: engine_0 (abc pdr) returned PASS\nSBY 23:55:58 [job] summary: engine_0 did not produce any traces\nSBY 23:55:58 [job] DONE (PASS, rc=0)",
+     "trace_paths": [],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": null,
+     "notes": [
+      "pdr_second_opinion: property proven true (unbounded) by abc pdr \u2014 induction failure is a strengthening gap, not falsity"
+     ],
+     "failed_assert_lines": [],
+     "trace_text": null,
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run2/grow/proofs/2027-01-01_23h48m59s_t006_d0_006_1de92a/p2_alone/vending_receipt64_pdr2nd_prove_8223c9c6/job/logfile.txt"
+    }
+   ]
+  },
+  "grade_wall_s": 545.84,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 411.00334205799936,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run2/grow/proofs/2027-01-01_23h48m59s_t006_d0_006_1de92a/recheck/with/vending_receipt64_prove_22f3e810/job",
+      "log_excerpt": "SBY  0:01:01 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY  0:01:01 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 9..\nSBY  0:01:01 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 9..\nSBY  0:01:03 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 10..\nSBY  0:01:03 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 10..\nSBY  0:01:06 [job] engine_0.basecase: ##   0:00:06  Checking assumptions in step 11..\nSBY  0:01:06 [job] engine_0.basecase: ##   0:00:06  Checking assertions in step 11..\nSBY  0:01:09 [job] engine_0.basecase: ##   0:00:09  Checking assumptions in step 12..\nSBY  0:01:09 [job] engine_0.basecase: ##   0:00:09  Checking assertions in step 12..\nSBY  0:01:18 [job] engine_0.basecase: ##   0:00:18  Checking assumptions in step 13..\nSBY  0:01:18 [job] engine_0.basecase: ##   0:00:18  Checking assertions in step 13..\nSBY  0:02:00 [job] engine_0.induction: ##   0:01:00  waiting for solver (1 minute)\nSBY  0:02:13 [job] engine_0.basecase: ##   0:01:13  Checking assumptions in step 14..\nSBY  0:02:13 [job] engine_0.basecase: ##   0:01:13  Checking assertions in step 14..\nSBY  0:02:44 [job] engine_0.basecase: ##   0:01:44  Checking assumptions in step 15..\nSBY  0:02:44 [job] engine_0.basecase: ##   0:01:44  Checking assertions in step 15..\nSBY  0:03:07 [job] engine_0.induction: ##   0:02:07  Temporal induction successful.\nSBY  0:03:07 [job] engine_0.induction: ##   0:02:07  Status: passed\nSBY  0:03:07 [job] engine_0.induction: finished (returncode=0)\nSBY  0:03:07 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY  0:03:34 [job] engine_0.basecase: ##   0:02:34  Checking assumptions in step 16..\nSBY  0:03:35 [job] engine_0.basecase: ##   0:02:34  Checking assertions in step 16..\nSBY  0:04:31 [job] engine_0.basecase: ##   0:03:31  Checking assumptions in step 17..\nSBY  0:04:31 [job] engine_0.basecase: ##   0:03:31  Checking assertions in step 17..\nSBY  0:05:31 [job] engine_0.basecase: ##   0:04:31  waiting for solver (1 minute)\nSBY  0:05:59 [job] engine_0.basecase: ##   0:04:59  Checking assumptions in step 18..\nSBY  0:05:59 [job] engine_0.basecase: ##   0:04:59  Checking assertions in step 18..\nSBY  0:06:59 [job] engine_0.basecase: ##   0:05:59  waiting for solver (1 minute)\nSBY  0:07:08 [job] engine_0.basecase: ##   0:06:07  Checking assumptions in step 19..\nSBY  0:07:08 [job] engine_0.basecase: ##   0:06:07  Checking assertions in step 19..\nSBY  0:07:50 [job] engine_0.basecase: ##   0:06:50  Status: passed\nSBY  0:07:50 [job] engine_0.basecase: finished (returncode=0)\nSBY  0:07:50 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  0:07:50 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:06:50 (410)\nSBY  0:07:50 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:07:29 (449)\nSBY  0:07:50 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  0:07:50 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY  0:07:50 [job] summary: engine_0 did not produce any traces\nSBY  0:07:50 [job] summary: successful proof by k-induction.\nSBY  0:07:50 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run2/grow/proofs/2027-01-01_23h48m59s_t006_d0_006_1de92a/recheck/with/vending_receipt64_prove_22f3e810/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.7989265249998425,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run2/grow/proofs/2027-01-01_23h48m59s_t006_d0_006_1de92a/recheck/with/vending_receipt64_cover_1bee6649/job",
+      "log_excerpt": "SBY  0:07:51 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace0_tb.v\nSBY  0:07:51 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace0.smtc\nSBY  0:07:51 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace0.yw\nSBY  0:07:51 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY  0:07:51 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY  0:07:51 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY  0:07:51 [job] engine_0: ##   0:00:00  Checking cover reachability in step 7..\nSBY  0:07:51 [job] engine_0: ##   0:00:00  Checking cover reachability in step 8..\nSBY  0:07:51 [job] engine_0: ##   0:00:00  Reached cover statement in step 8 at vending_receipt64: vending_receipt64.sv:300.5-300.63 (_witness_.check_cover_vending_receipt64_sv_300_156)\nSBY  0:07:51 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY  0:07:51 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY  0:07:51 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY  0:07:51 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY  0:07:51 [job] engine_0: ##   0:00:00  Checking cover reachability in step 8..\nSBY  0:07:51 [job] engine_0: ##   0:00:00  Checking cover reachability in step 9..\nSBY  0:07:51 [job] engine_0: ##   0:00:00  Checking cover reachability in step 10..\nSBY  0:07:51 [job] engine_0: ##   0:00:00  Checking cover reachability in step 11..\nSBY  0:07:51 [job] engine_0: ##   0:00:00  Checking cover reachability in step 12..\nSBY  0:07:51 [job] engine_0: ##   0:00:00  Checking cover reachability in step 13..\nSBY  0:07:51 [job] engine_0: ##   0:00:00  Checking cover reachability in step 14..\nSBY  0:07:51 [job] engine_0: ##   0:00:00  Checking cover reachability in step 15..\nSBY  0:07:51 [job] engine_0: ##   0:00:00  Checking cover reachability in step 16..\nSBY  0:07:51 [job] engine_0: ##   0:00:00  Reached cover statement in step 16 at vending_receipt64: vending_receipt64.sv:301.5-301.60 (_witness_.check_cover_vending_receipt64_sv_301_161)\nSBY  0:07:51 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY  0:07:51 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY  0:07:51 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY  0:07:51 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY  0:07:51 [job] engine_0: ##   0:00:00  Status: passed\nSBY  0:07:51 [job] engine_0: finished (returncode=0)\nSBY  0:07:51 [job] engine_0: Status returned by engine: pass\nSBY  0:07:51 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  0:07:51 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  0:07:51 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY  0:07:51 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY  0:07:51 [job] summary:   reached cover statement vending_receipt64._witness_.check_cover_vending_receipt64_sv_299_153 at vending_receipt64.sv:299.5-299.40 step 4\nSBY  0:07:51 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY  0:07:51 [job] summary:   reached cover statement vending_receipt64._witness_.check_cover_vending_receipt64_sv_300_156 at vending_receipt64.sv:300.5-300.63 step 8\nSBY  0:07:51 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY  0:07:51 [job] summary:   reached cover statement vending_receipt64._witness_.check_cover_vending_receipt64_sv_301_161 at vending_receipt64.sv:301.5-301.60 step 16\nSBY  0:07:51 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run2/grow/proofs/2027-01-01_23h48m59s_t006_d0_006_1de92a/recheck/with/vending_receipt64_cover_1bee6649/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run2/grow/proofs/2027-01-01_23h48m59s_t006_d0_006_1de92a/recheck/with/vending_receipt64_cover_1bee6649/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run2/grow/proofs/2027-01-01_23h48m59s_t006_d0_006_1de92a/recheck/with/vending_receipt64_cover_1bee6649/job/engine_0/trace2.vcd"
+      ],
+      "reached_covers": [
+       "pv && out_valid && out_vend",
+       "pv && out_valid && out_vend && out_change == 64'd2",
+       "step_count == MAX_COINS && credit == MAX_CREDIT"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    change_reg = 64'h0000000000000000\n    clk = 1\n    coin_amount = 3'h0\n    coin_five_count = 64'h0000000000000000\n    coin_one_count = 64'h0000000000000000\n    coin_two_count = 64'h0000000000000000\n    coin_value_sum = 67'h00000000000000000\n    credit = 64'h0000000000000000\n    in_cmd = 3'h0\n    in_data = 64'h0000000000000000\n    in_fire = 1\n    in_ready = 1\n    in_valid = 1\n    out_change = 64'h0000000000000000\n    out_coin_five_count = 64'h0000000000000000\n    out_coin_one_count = 64'h0000000000000000\n    out_coin_two_count = 64'h0000000000000000\n    out_fire = 0\n    out_ready = 0\n    out_receipt_value = 64'h0000000000000000\n    out_tallied_value = 64'h0000000000000000\n    out_tally_busy = 0\n    out_tally_pending = 3'h0\n    out_untallied_value = 64'h0000000000000000\n    out_valid = 0\n    out_vend = 0\n    price = 64'h0000000000000001\n    pv = 0\n    receipt_reg = 64'h0000000000000000\n    state = 64'h0000000000000000\n    step_count = 64'h0000000000000000\n    tally_can_push = 1\n    tally_commit = 0\n    tally_dispatch = 0\n    tally_drained = 1\n    tally_empty = 1\n    tally_full = 0\n    tally_head_valid = 0\n    tally_head_word = 64'h0000000000000000\n    tally_i = 32'h00000004\n    tally_init_i = 32'h00000004\n    tally_live = 4'h0\n    tally_mem<0> = 64'h0000000000000000\n    tally_mem<1> = 64'h0000000000000000\n    tally_mem<2> = 64'h0000000000000000\n    tally_mem<3> = 64'h0000000000000000\n    tally_pending = 3'h0\n    tally_pop = 0\n    tally_probe = 2'h0\n    tally_probe_value = 3'h1\n    tally_push = 0\n    tally_rd_ptr = 3'h0\n    tally_used = 3'h0\n    tally_valid = 0\n    tally_value_sum = 67'h00000000000000000\n    tally_word = 64'h0000000000000000\n    tally_wr_ptr = 3'h0\n    vend_tag = 0\n  At cover reached (step 5):\n    change_reg = 64'h0000000000000000\n    clk = 1\n    coin_amount = 3'h0\n    coin_five_count = 64'h0000000000000000\n    coin_one_count = 64'h0000000000000000\n    coin_two_count = 64'h0000000000000000\n    coin_value_sum = 67'h00000000000000000\n    credit = 64'h0000000000000000\n    in_cmd = 3'h0\n    in_data = 64'h0000000000000000\n    in_fire = 0\n    in_ready = 0\n    in_valid = 0\n    out_change = 64'h0000000000000000\n    out_coin_five_count = 64'h0000000000000000\n    out_coin_one_count = 64'h0000000000000000\n    out_coin_two_count = 64'h0000000000000000\n    out_fire = 0\n    out_ready = 0\n    out_receipt_value = 64'h0000000000000000\n    out_tallied_value = 64'h0000000000000000\n    out_tally_busy = 0\n    out_tally_pending = 3'h0\n    out_untallied_value = 64'h0000000000000000\n    out_valid = 1\n    out_vend = 1\n    price = 64'h0000000000000000\n    pv = 1\n    receipt_reg = 64'h0000000000000000\n    state = 64'h0000000000000001\n    step_count = 64'h0000000000000000\n    tally_can_push = 1\n    tally_commit = 0\n    tally_dispatch = 0\n    tally_drained = 1\n    tally_empty = 1\n    tally_full = 0\n    tally_head_valid = 0\n    tally_head_word = 64'h0000000000000000\n    tally_i = 32'h00000004\n    tally_init_i = 32'h00000004\n    tally_live = 4'h0\n    tally_mem<0> = 64'h0000000000000000\n    tally_mem<1> = 64'h0000000000000000\n    tally_mem<2> = 64'h0000000000000000\n    tally_mem<3> = 64'h0000000000000000\n    tally_pending = 3'h0\n    tally_pop = 0\n    tally_probe = 2'h0\n    tally_probe_value = 3'h1\n    tally_push = 0\n    tally_rd_ptr = 3'h0\n    tally_used = 3'h0\n    tally_valid = 0\n    tally_value_sum = 67'h00000000000000000\n    tally_word = 64'h0000000000000000\n    tally_wr_ptr = 3'h0\n    vend_tag = 1",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run2/grow/proofs/2027-01-01_23h48m59s_t006_d0_006_1de92a/recheck/with/vending_receipt64_cover_1bee6649/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 4,
+    "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 4,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 12.492087700000411,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run2/grow/proofs/2027-01-01_23h48m59s_t006_d0_006_1de92a/recheck/without/vending_receipt64_prove_c2bf394d/job",
+      "log_excerpt": "SBY  0:07:52 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 13..\nSBY  0:07:52 [job] engine_0.induction: ##   0:00:00  Trying induction in step 7..\nSBY  0:07:53 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY  0:07:53 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY  0:07:53 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 14..\nSBY  0:07:53 [job] engine_0.induction: ##   0:00:01  Trying induction in step 4..\nSBY  0:07:53 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 14..\nSBY  0:07:53 [job] engine_0.induction: ##   0:00:01  Trying induction in step 3..\nSBY  0:07:53 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 15..\nSBY  0:07:53 [job] engine_0.induction: ##   0:00:01  Trying induction in step 2..\nSBY  0:07:53 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 15..\nSBY  0:07:53 [job] engine_0.induction: ##   0:00:01  Trying induction in step 1..\nSBY  0:07:54 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 16..\nSBY  0:07:54 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 16..\nSBY  0:07:56 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 17..\nSBY  0:07:56 [job] engine_0.induction: ##   0:00:03  Trying induction in step 0..\nSBY  0:07:56 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 17..\nSBY  0:07:57 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 18..\nSBY  0:07:57 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 18..\nSBY  0:08:00 [job] engine_0.induction: ##   0:00:07  Temporal induction failed!\nSBY  0:08:00 [job] engine_0.induction: ##   0:00:07  Assert failed in vending_receipt64: vending_receipt64.sv:281.12-281.41 (_witness_.check_assert_vending_receipt64_sv_281_119)\nSBY  0:08:00 [job] engine_0.induction: ##   0:00:07  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  0:08:00 [job] engine_0.induction: ##   0:00:07  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  0:08:00 [job] engine_0.induction: ##   0:00:07  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  0:08:00 [job] engine_0.induction: ##   0:00:07  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  0:08:00 [job] engine_0.induction: ##   0:00:07  Status: failed\nSBY  0:08:00 [job] engine_0.induction: finished (returncode=1)\nSBY  0:08:00 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  0:08:00 [job] engine_0.basecase: ##   0:00:08  Checking assumptions in step 19..\nSBY  0:08:00 [job] engine_0.basecase: ##   0:00:08  Checking assertions in step 19..\nSBY  0:08:04 [job] engine_0.basecase: ##   0:00:12  Status: passed\nSBY  0:08:04 [job] engine_0.basecase: finished (returncode=0)\nSBY  0:08:04 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  0:08:04 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:12 (12)\nSBY  0:08:04 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:16 (16)\nSBY  0:08:04 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  0:08:04 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  0:08:04 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  0:08:04 [job] summary:   failed assertion vending_receipt64._witness_.check_assert_vending_receipt64_sv_281_119 at vending_receipt64.sv:281.12-281.41\nSBY  0:08:04 [job] DONE (UNKNOWN, rc=4)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run2/grow/proofs/2027-01-01_23h48m59s_t006_d0_006_1de92a/recheck/without/vending_receipt64_prove_c2bf394d/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "vacuity_check: not_applicable (no antecedent)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       281
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    anyinit_procdff_279 = 64'h8000000000000000\n    change_reg = 64'h0000000000000000\n    clk = 1\n    coin_amount = 3'h1\n    coin_five_count = 64'h0000000000000000\n    coin_one_count = 64'h0000000000000000\n    coin_two_count = 64'h0000000000000000\n    coin_value_sum = 67'h00000000000000000\n    credit = 64'hfffffffffffffff1\n    in_cmd = 3'h1\n    in_data = 64'h0000000000000000\n    in_fire = 1\n    in_ready = 1\n    in_valid = 1\n    out_change = 64'h0000000000000000\n    out_coin_five_count = 64'h0000000000000000\n    out_coin_one_count = 64'h0000000000000000\n    out_coin_two_count = 64'h0000000000000000\n    out_fire = 0\n    out_ready = 0\n    out_receipt_value = 64'h0000000000000000\n    out_tallied_value = 64'h0000000000000000\n    out_tally_busy = 1\n    out_tally_pending = 3'h7\n    out_untallied_value = 64'h4000000000000020\n    out_valid = 0\n    out_vend = 0\n    price = 64'ha000000000000000\n    pv = 0\n    receipt_reg = 64'h0000000000000000\n    state = 64'h0000000000000000\n    step_count = 64'h0000000000000001\n    tally_can_push = 1\n    tally_commit = 0\n    tally_dispatch = 0\n    tally_drained = 0\n    tally_empty = 0\n    tally_full = 0\n    tally_head_valid = 1\n    tally_head_word = 64'h4000000000000005\n    tally_i = 32'h00000004\n    tally_init_i = 32'h00000004\n    tally_live = 4'hf\n    tally_mem<0> = 64'h0000000000000005\n    tally_mem<1> = 64'h0000000000000005\n    tally_mem<2> = 64'h0000000000000005\n    tally_mem<3> = 64'h0000000000000005\n    tally_pending = 3'h7\n    tally_pop = 0\n    tally_probe = 2'h3\n    tally_probe_value = 3'h5\n    tally_push = 1\n    tally_rd_ptr = 3'h5\n    tally_used = 3'h5\n    tally_valid = 1\n    tally_value_sum = 67'h04000000000000020\n    tally_word = 64'h0000000000000007\n    tally_wr_ptr = 3'h2\n    vend_tag = 0\n  At failure (step 21):\n    anyinit_procdff_279 = 64'h0000000000000002\n    change_reg = 64'h0000000000000000\n    clk = 1\n    coin_amount = 3'h0\n    coin_five_count = 64'h0000000000000000\n    coin_one_count = 64'h0000000000000000\n    coin_two_count = 64'h0000000000000000\n    coin_value_sum = 67'h00000000000000000\n    credit = 64'h0000000000000002\n    in_cmd = 3'h0\n    in_data = 64'h0000000000000000\n    in_fire = 0\n    in_ready = 0\n    in_valid = 0\n    out_change = 64'h0000000000000000\n    out_coin_five_count = 64'h0000000000000000\n    out_coin_one_count = 64'h0000000000000000\n    out_coin_two_count = 64'h0000000000000000\n    out_fire = 0\n    out_ready = 0\n    out_receipt_value = 64'h0000000000000002\n    out_tallied_value = 64'h0000000000000000\n    out_tally_busy = 1\n    out_tally_pending = 3'h4\n    out_untallied_value = 64'h4000000000000012\n    out_valid = 0\n    out_vend = 0\n    price = 64'ha000000000000000\n    pv = 1\n    receipt_reg = 64'h0000000000000002\n    state = 64'h0000000000000000\n    step_count = 64'h0000000000000006\n    tally_can_push = 1\n    tally_commit = 0\n    tally_dispatch = 0\n    tally_drained = 0\n    tally_empty = 0\n    tally_full = 0\n    tally_head_valid = 1\n    tally_head_word = 64'h4000000000000005\n    tally_i = 32'h00000004\n    tally_init_i = 32'h00000004\n    tally_live = 4'h6\n    tally_mem<0> = 64'h0000000000000005\n    tally_mem<1> = 64'h0000000000000001\n    tally_mem<2> = 64'h0000000000000005\n    tally_mem<3> = 64'h0000000000000005\n    tally_pending = 3'h4\n    tally_pop = 0\n    tally_probe = 2'h2\n    tally_probe_value = 3'h5\n    tally_push = 0\n    tally_rd_ptr = 3'h5\n    tally_used = 3'h2\n    tally_valid = 1\n    tally_value_sum = 67'h04000000000000012\n    tally_word = 64'h0000000000000007\n    tally_wr_ptr = 3'h7\n    vend_tag = 0",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run2/grow/proofs/2027-01-01_23h48m59s_t006_d0_006_1de92a/recheck/without/vending_receipt64_prove_c2bf394d/job/logfile.txt"
+     },
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "abc pdr",
+      "duration_s": 121.3020429040007,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run2/grow/proofs/2027-01-01_23h48m59s_t006_d0_006_1de92a/recheck/without/vending_receipt64_pdr2nd_prove_408fef26/job",
+      "log_excerpt": "SBY  0:09:59 [job] engine_0: 6 : 0 9 7 8 16 9 3238 ~613                                               0     0      6.14 sec  T/O =  0  PRV =  0\nSBY  0:09:59 [job] engine_0: 7 : 0 9 7 8 16 9 12 3226 ~613                                            0     0      6.19 sec  T/O =  0  PRV =  0\nSBY  0:09:59 [job] engine_0: 8 : 0 9 7 8 16 9 12 24 3202 ~613                                         0     0      6.24 sec  T/O =  0  PRV =  0\nSBY  0:09:59 [job] engine_0: 9 : 0 9 7 8 16 9 12 24 38 3164 ~613                                      0     0      6.30 sec  T/O =  0  PRV =  0\nSBY  0:09:59 [job] engine_0: 10 : 0 9 7 8 16 9 12 24 38 43 3121 ~613                                   0     0      6.35 sec  T/O =  0  PRV =  0\nSBY  0:09:59 [job] engine_0: 11 : 0 9 7 8 16 9 12 24 38 43 75 3046 ~613                                0     0      6.41 sec  T/O =  0  PRV =  0\nSBY  0:09:59 [job] engine_0: 12 : 0 9 7 8 16 9 12 24 38 43 75 76 2970 ~613                             0     0      6.53 sec  T/O =  0  PRV =  0\nSBY  0:09:59 [job] engine_0: 13 : 0 9 7 8 16 9 12 24 38 43 75 76 78 2892 ~613                          0     0      6.66 sec  T/O =  0  PRV =  0\nSBY  0:10:00 [job] engine_0: 14 : 0 9 7 8 16 9 12 24 38 43 75 76 78 100 2792 ~613                      0     0      6.81 sec  T/O =  0  PRV =  0\nSBY  0:10:00 [job] engine_0: 15 : 0 9 7 8 16 9 12 24 38 43 75 76 78 100 114 2678 ~613                  0     0      6.99 sec  T/O =  0  PRV =  0\nSBY  0:10:00 [job] engine_0: 16 : 0 9 7 8 16 9 12 24 38 43 75 76 78 100 114 128 2550 ~613              0     0      7.08 sec  T/O =  0  PRV =  0\nSBY  0:10:00 [job] engine_0: 17 : 0 9 7 8 16 9 12 24 38 43 75 76 78 100 114 128 140 2410 ~613          0     0      7.18 sec  T/O =  0  PRV =  0\nSBY  0:10:00 [job] engine_0: 18 : ... 7 8 16 9 12 24 38 43 75 76 78 100 114 128 140 179 2231 ~613      0     0      7.31 sec  T/O =  0  PRV =  0\nSBY  0:10:00 [job] engine_0: 19 : ... 16 9 12 24 38 43 75 76 78 100 114 128 140 179 173 2058 ~613      0     0      7.44 sec  T/O =  0  PRV =  0\nSBY  0:10:01 [job] engine_0: 20 : ... 12 24 38 43 75 76 78 100 114 128 140 179 173 326 1732 ~613       0     0      7.76 sec  T/O =  0  PRV =  0\nSBY  0:10:01 [job] engine_0: 21 : ... 24 38 43 75 76 78 100 114 128 140 179 173 326 451 1281 ~613      0     0      7.94 sec  T/O =  0  PRV =  0\nSBY  0:10:01 [job] engine_0: 22 : ... 38 43 75 77 83 108 121 139 155 185 174 326 451 320 961 ~613     38    20      8.60 sec  T/O =  0  PRV =  0\nSBY  0:10:02 [job] engine_0: 22 : ... 38 45 80 86 96 123 135 150 156 185 174 326 451 320 961 ~613     61    23      8.87 sec  T/O =  0  PRV =  0\nSBY  0:10:02 [job] engine_0: 22 : ... 38 45 80 87 96 130 153 177 163 185 174 326 451 320 961 ~613     67    23      9.25 sec  T/O =  0  PRV =  0\nSBY  0:10:02 [job] engine_0: 22 : ... 38 45 80 87 96 130 155 181 190 209 176 326 451 320 961 ~613     70    24      9.50 sec  T/O =  0  PRV =  0\nSBY  0:10:02 [job] engine_0: 22 : ... 38 45 80 87 96 130 155 181 193 230 212 333 451 320 961 ~613     58    26      9.68 sec  T/O =  0  PRV =  0\nSBY  0:10:03 [job] engine_0: 22 : ... 38 45 80 87 96 130 155 181 193 230 218 375 471 321 962 ~613     54    28      9.86 sec  T/O =  0  PRV =  0\nSBY  0:10:03 [job] engine_0: 22 : ... 38 45 80 87 96 130 155 181 193 230 219 379 500 348 964 ~613     55    30     10.00 sec  T/O =  0  PRV =  0\nSBY  0:10:03 [job] engine_0: 22 : ... 38 45 80 87 96 130 155 181 193 232 224 389 516 378 964 ~613     65    36     10.15 sec  T/O =  0  PRV =  0\nSBY  0:10:03 [job] engine_0: 22 : ... 38 45 80 87 96 130 155 181 193 232 228 399 532 397 969 ~613     84    38     10.40 sec  T/O =  0  PRV =  0\nSBY  0:10:03 [job] engine_0: 22 : ... 38 45 80 87 96 130 155 181 193 234 229 402 540 418 995 ~613     84    39     10.70 sec  T/O =  0  PRV =  0\nSBY  0:10:04 [job] engine_0: 22 : ... 38 45 80 87 96 130 158 183 199 241 239 411 548 424 999 ~613    111    39     10.97 sec  T/O =  0  PRV =  0\nSBY  0:10:04 [job] engine_0: 22 : ... 45 80 87 96 130 158 183 203 248 244 417 557 427 1006 ~613      121    39     11.25 sec  T/O =  0  PRV =  0\nSBY  0:10:04 [job] engine_0: 22 : ... 45 80 87 96 130 158 183 203 249 248 422 561 440 1029 ~613       94    39     11.40 sec  T/O =  0  PRV =  0\nSBY  0:10:04 [job] engine_0: 22 : ... 45 80 87 96 130 158 183 203 249 253 435 583 455 1032 ~613       86    39     11.63 sec  T/O =  0  PRV =  0\nSBY  0:10:05 [job] engine_0: 22 : ... 45 80 87 96 131 160 187 209 255 254 440 595 469 1037 ~613      110    39     11.86 sec  T/O =  0  PRV =  0\nSBY  0:10:05 [job] engine_0: 22 : ... 45 80 90 101 136 164 194 214 262 254 442 596 471 1043 ~613     132    39     12.07 sec  T/O =  0  PRV =  0\nSBY  0:10:05 [job] engine_0: 22 : ... 45 80 90 101 136 164 194 214 264 255 445 602 489 1058 ~613     111    39     12.32 sec  T/O =  0  PRV =  0\nSBY  0:10:05 [job] Reached TIMEOUT (120 seconds). Terminating all subprocesses.\nSBY  0:10:05 [job] engine_0: terminating process\nSBY  0:10:05 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:02:01 (121)\nSBY  0:10:05 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  0:10:05 [job] summary: engine_0 (abc pdr) did not return a status\nSBY  0:10:05 [job] summary: engine_0 did not produce any traces\nSBY  0:10:05 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "pdr_second_opinion: inconclusive (rc=8) - NOT_INDUCTIVE retained; safe error direction is yield, not contamination"
+      ],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run2/grow/proofs/2027-01-01_23h48m59s_t006_d0_006_1de92a/recheck/without/vending_receipt64_pdr2nd_prove_408fef26/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "first_result": {
+   "verdict": "NOT_PROVEN",
+   "reason": "with-invariants grade is TIMEOUT, not PROVEN",
+   "grade_wall_s": 301.31,
+   "result": {
+    "verdict": "NecessityVerdict.NOT_PROVEN",
+    "reason": "with-invariants grade is TIMEOUT, not PROVEN",
+    "with_invariants": {
+     "tier": 1,
+     "reason": "prove run hit sby timeout (300s)",
+     "runs": [
+      {
+       "mode": "prove",
+       "rc": 8,
+       "depth": 20,
+       "engine": "smtbmc yices",
+       "duration_s": 301.31115728700024,
+       "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run2/grow/proofs/2027-01-01_23h48m59s_t006_d0_006_1de92a/with/vending_receipt64_prove_d0da5418/job",
+       "log_excerpt": "SBY 23:55:59 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 5..\nSBY 23:55:59 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 6..\nSBY 23:55:59 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 6..\nSBY 23:55:59 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY 23:55:59 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY 23:55:59 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY 23:55:59 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY 23:56:00 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 9..\nSBY 23:56:00 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 9..\nSBY 23:56:01 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 10..\nSBY 23:56:01 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 10..\nSBY 23:56:04 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 11..\nSBY 23:56:04 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 11..\nSBY 23:56:07 [job] engine_0.basecase: ##   0:00:08  Checking assumptions in step 12..\nSBY 23:56:07 [job] engine_0.basecase: ##   0:00:08  Checking assertions in step 12..\nSBY 23:56:16 [job] engine_0.basecase: ##   0:00:17  Checking assumptions in step 13..\nSBY 23:56:16 [job] engine_0.basecase: ##   0:00:17  Checking assertions in step 13..\nSBY 23:56:58 [job] engine_0.induction: ##   0:01:00  waiting for solver (1 minute)\nSBY 23:57:13 [job] engine_0.basecase: ##   0:01:14  Checking assumptions in step 14..\nSBY 23:57:13 [job] engine_0.basecase: ##   0:01:14  Checking assertions in step 14..\nSBY 23:57:42 [job] engine_0.basecase: ##   0:01:43  Checking assumptions in step 15..\nSBY 23:57:42 [job] engine_0.basecase: ##   0:01:43  Checking assertions in step 15..\nSBY 23:57:43 [job] engine_0.induction: ##   0:01:44  Temporal induction successful.\nSBY 23:57:43 [job] engine_0.induction: ##   0:01:44  Status: passed\nSBY 23:57:43 [job] engine_0.induction: finished (returncode=0)\nSBY 23:57:43 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY 23:58:15 [job] engine_0.basecase: ##   0:02:16  Checking assumptions in step 16..\nSBY 23:58:15 [job] engine_0.basecase: ##   0:02:16  Checking assertions in step 16..\nSBY 23:59:03 [job] engine_0.basecase: ##   0:03:05  Checking assumptions in step 17..\nSBY 23:59:04 [job] engine_0.basecase: ##   0:03:05  Checking assertions in step 17..\nSBY  0:00:04 [job] engine_0.basecase: ##   0:04:05  waiting for solver (1 minute)\nSBY  0:00:42 [job] engine_0.basecase: ##   0:04:43  Checking assumptions in step 18..\nSBY  0:00:42 [job] engine_0.basecase: ##   0:04:43  Checking assertions in step 18..\nSBY  0:00:59 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY  0:00:59 [job] engine_0.basecase: terminating process\nSBY  0:00:59 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY  0:00:59 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:01:21 (81)\nSBY  0:00:59 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY  0:00:59 [job] summary: engine_0 did not produce any traces\nSBY  0:00:59 [job] DONE (TIMEOUT, rc=8)",
+       "trace_paths": [],
+       "reached_covers": [],
+       "unreached_covers": [],
+       "timeout_source": "sby",
+       "notes": [],
+       "failed_assert_lines": [],
+       "trace_text": null,
+       "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run2/grow/proofs/2027-01-01_23h48m59s_t006_d0_006_1de92a/with/vending_receipt64_prove_d0da5418/job/logfile.txt"
+      }
+     ]
+    },
+    "without_invariants": null
+   }
+  },
+  "rechecked": true,
+  "recheck_timeout_s": 900,
+  "recheck_wall_s": 545.84,
+  "new_shapes": [
+   "( id + id ) == id",
+   "id <= N",
+   "id [ N ] <= N"
+  ],
+  "grew_by": 0.785,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2027-01-02_run2_d1_001",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 7162,
+   "output": 205
+  },
+  "stop": "ok",
+  "parent_key": "2027-01-02_run2_d0_006",
+  "parent_label": "weak",
+  "reason": "good",
+  "concern": "Checked that a full FIFO stalls deposits, simultaneous reads and writes preserve entries, and scanning drains independently of output readiness before vending or returning credit.",
+  "stored_data_facts": true,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "Vending machine controller: Accepts coin inputs, tracks deposited value in a credit register and the transaction step in a state register, and issues vend and change-return outputs when a selection is made."
+ ],
+ "parents": [
+  {
+   "id": "2027-01-02_run2_d0_006",
+   "invariants": [
+    "coin_value_sum == {3'b000, credit}",
+    "coin_count_sum == {2'b00, step_count}",
+    "step_count <= MAX_COINS",
+    "state <= ST_REPLY"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2027-01-02_run2_d0_006",
+  "verilog": "module vending_receipt64 #(\n    parameter integer WORD_W = 64,\n    parameter [WORD_W-1:0] MAX_COINS = 64'd8\n) (\n    input  wire                  clk,\n    input  wire                  in_valid,\n    output reg                   in_ready,\n    input  wire [2:0]            in_cmd,\n    input  wire [WORD_W-1:0]     in_data,\n    output wire                  out_valid,\n    input  wire                  out_ready,\n    output wire                  out_vend,\n    output wire [WORD_W-1:0]     out_change,\n    output wire [WORD_W-1:0]     out_receipt_value\n);\n    localparam [2:0] CMD_LOAD   = 3'd0;\n    localparam [2:0] CMD_ONE    = 3'd1;\n    localparam [2:0] CMD_TWO    = 3'd2;\n    localparam [2:0] CMD_FIVE   = 3'd3;\n    localparam [2:0] CMD_SELECT = 3'd4;\n    localparam [2:0] CMD_RETURN = 3'd5;\n\n    localparam [WORD_W-1:0] ST_COLLECT = 64'd0;\n    localparam [WORD_W-1:0] ST_REPLY   = 64'd1;\n    localparam [WORD_W-1:0] MAX_CREDIT =\n        (MAX_COINS << 3'd2) + MAX_COINS;\n\n    reg [WORD_W-1:0] state;\n    reg [WORD_W-1:0] step_count;\n    reg [WORD_W-1:0] credit;\n    reg [WORD_W-1:0] price;\n    reg [WORD_W-1:0] coin_one_count;\n    reg [WORD_W-1:0] coin_two_count;\n    reg [WORD_W-1:0] coin_five_count;\n    reg [WORD_W-1:0] change_reg;\n    reg [WORD_W-1:0] receipt_reg;\n    reg vend_tag;\n    reg pv;\n\n    // Exact widened audit totals: neither sum can wrap.\n    wire [WORD_W+1:0] coin_count_sum =\n        {2'b00, coin_one_count} +\n        {2'b00, coin_two_count} +\n        {2'b00, coin_five_count};\n\n    wire [WORD_W+2:0] coin_value_sum =\n        {3'b000, coin_one_count} +\n        ({3'b000, coin_two_count} << 2'd1) +\n        ({3'b000, coin_five_count} << 3'd2) +\n        {3'b000, coin_five_count};\n\n    wire [WORD_W-1:0] coin_amount =\n        (in_cmd == CMD_ONE)  ? 64'd1 :\n        (in_cmd == CMD_TWO)  ? 64'd2 :\n        (in_cmd == CMD_FIVE) ? 64'd5 : 64'd0;\n\n    assign out_valid = (state == ST_REPLY);\n    assign out_vend = vend_tag;\n    assign out_change = change_reg;\n    assign out_receipt_value = receipt_reg;\n\n    wire in_fire = in_valid && in_ready;\n    wire out_fire = out_valid && out_ready;\n\n    // Every accepted command receives one response, including coin receipts.\n    // A response occupies the controller until its valid/ready transfer.\n    always @(*) begin\n        in_ready = 1'b0;\n        if (state == ST_COLLECT) begin\n            case (in_cmd)\n                CMD_LOAD:\n                    in_ready = (step_count == 64'd0);\n                CMD_ONE, CMD_TWO, CMD_FIVE:\n                    in_ready = (step_count < MAX_COINS);\n                CMD_SELECT:\n                    in_ready = (credit >= price);\n                CMD_RETURN:\n                    in_ready = 1'b1;\n                default:\n                    in_ready = 1'b0;\n            endcase\n        end\n    end\n\n    initial begin\n        state = ST_COLLECT;\n        step_count = 64'd0;\n        credit = 64'd0;\n        price = 64'd1;\n        coin_one_count = 64'd0;\n        coin_two_count = 64'd0;\n        coin_five_count = 64'd0;\n        change_reg = 64'd0;\n        receipt_reg = 64'd0;\n        vend_tag = 1'b0;\n        pv = 1'b0;\n    end\n\n    always @(posedge clk) begin\n        // Sampling validity freezes during complete interface inactivity.\n        if (in_fire || out_fire)\n            pv <= 1'b1;\n\n        if (out_fire)\n            state <= ST_COLLECT;\n\n        if (in_fire) begin\n            state <= ST_REPLY;\n            vend_tag <= 1'b0;\n            change_reg <= 64'd0;\n\n            case (in_cmd)\n                CMD_LOAD: begin\n                    // Configuration is accepted only with empty escrow.\n                    price <= in_data;\n                    receipt_reg <= in_data;\n                end\n\n                CMD_ONE, CMD_TWO, CMD_FIVE: begin\n                    step_count <= step_count + 64'd1;\n                    credit <= credit + coin_amount;\n                    receipt_reg <= coin_value_sum[WORD_W-1:0] + coin_amount;\n                    if (in_cmd == CMD_ONE)\n                        coin_one_count <= coin_one_count + 64'd1;\n                    if (in_cmd == CMD_TWO)\n                        coin_two_count <= coin_two_count + 64'd1;\n                    if (in_cmd == CMD_FIVE)\n                        coin_five_count <= coin_five_count + 64'd1;\n                end\n\n                CMD_SELECT: begin\n                    vend_tag <= 1'b1;\n                    change_reg <= credit - price;\n                    receipt_reg <= coin_value_sum[WORD_W-1:0];\n                    credit <= 64'd0;\n                    step_count <= 64'd0;\n                    coin_one_count <= 64'd0;\n                    coin_two_count <= 64'd0;\n                    coin_five_count <= 64'd0;\n                end\n\n                CMD_RETURN: begin\n                    change_reg <= credit;\n                    receipt_reg <= coin_value_sum[WORD_W-1:0];\n                    credit <= 64'd0;\n                    step_count <= 64'd0;\n                    coin_one_count <= 64'd0;\n                    coin_two_count <= 64'd0;\n                    coin_five_count <= 64'd0;\n                end\n\n                default: begin\n                    receipt_reg <= 64'd0;\n                end\n            endcase\n        end\n    end\n\n    // Globally, every presented vend response checks the preceding escrow.\n    // The three monetary facts are all needed to establish this real bound.\n    always @(posedge clk)\n        if (pv && out_valid && out_vend)\n            assert ($past(credit) <= MAX_CREDIT);\nendmodule\n"
+ },
+ "closest_logic": [
+  {
+   "id": "2027-01-02_run2_d0_006",
+   "verilog": "module vending_receipt64 #(\n    parameter integer WORD_W = 64,\n    parameter [WORD_W-1:0] MAX_COINS = 64'd8\n) (\n    input  wire                  clk,\n    input  wire                  in_valid,\n    output reg                   in_ready,\n    input  wire [2:0]            in_cmd,\n    input  wire [WORD_W-1:0]     in_data,\n    output wire                  out_valid,\n    input  wire                  out_ready,\n    output wire                  out_vend,\n    output wire [WORD_W-1:0]     out_change,\n    output wire [WORD_W-1:0]     out_receipt_value\n);\n    localparam [2:0] CMD_LOAD   = 3'd0;\n    localparam [2:0] CMD_ONE    = 3'd1;\n    localparam [2:0] CMD_TWO    = 3'd2;\n    localparam [2:0] CMD_FIVE   = 3'd3;\n    localparam [2:0] CMD_SELECT = 3'd4;\n    localparam [2:0] CMD_RETURN = 3'd5;\n\n    localparam [WORD_W-1:0] ST_COLLECT = 64'd0;\n    localparam [WORD_W-1:0] ST_REPLY   = 64'd1;\n    localparam [WORD_W-1:0] MAX_CREDIT =\n        (MAX_COINS << 3'd2) + MAX_COINS;\n\n    reg [WORD_W-1:0] state;\n    reg [WORD_W-1:0] step_count;\n    reg [WORD_W-1:0] credit;\n    reg [WORD_W-1:0] price;\n    reg [WORD_W-1:0] coin_one_count;\n    reg [WORD_W-1:0] coin_two_count;\n    reg [WORD_W-1:0] coin_five_count;\n    reg [WORD_W-1:0] change_reg;\n    reg [WORD_W-1:0] receipt_reg;\n    reg vend_tag;\n    reg pv;\n\n    // Exact widened audit totals: neither sum can wrap.\n    wire [WORD_W+1:0] coin_count_sum =\n        {2'b00, coin_one_count} +\n        {2'b00, coin_two_count} +\n        {2'b00, coin_five_count};\n\n    wire [WORD_W+2:0] coin_value_sum =\n        {3'b000, coin_one_count} +\n        ({3'b000, coin_two_count} << 2'd1) +\n        ({3'b000, coin_five_count} << 3'd2) +\n        {3'b000, coin_five_count};\n\n    wire [WORD_W-1:0] coin_amount =\n        (in_cmd == CMD_ONE)  ? 64'd1 :\n        (in_cmd == CMD_TWO)  ? 64'd2 :\n        (in_cmd == CMD_FIVE) ? 64'd5 : 64'd0;\n\n    assign out_valid = (state == ST_REPLY);\n    assign out_vend = vend_tag;\n    assign out_change = change_reg;\n    assign out_receipt_value = receipt_reg;\n\n    wire in_fire = in_valid && in_ready;\n    wire out_fire = out_valid && out_ready;\n\n    // Every accepted command receives one response, including coin receipts.\n    // A response occupies the controller until its valid/ready transfer.\n    always @(*) begin\n        in_ready = 1'b0;\n        if (state == ST_COLLECT) begin\n            case (in_cmd)\n                CMD_LOAD:\n                    in_ready = (step_count == 64'd0);\n                CMD_ONE, CMD_TWO, CMD_FIVE:\n                    in_ready = (step_count < MAX_COINS);\n                CMD_SELECT:\n                    in_ready = (credit >= price);\n                CMD_RETURN:\n                    in_ready = 1'b1;\n                default:\n                    in_ready = 1'b0;\n            endcase\n        end\n    end\n\n    initial begin\n        state = ST_COLLECT;\n        step_count = 64'd0;\n        credit = 64'd0;\n        price = 64'd1;\n        coin_one_count = 64'd0;\n        coin_two_count = 64'd0;\n        coin_five_count = 64'd0;\n        change_reg = 64'd0;\n        receipt_reg = 64'd0;\n        vend_tag = 1'b0;\n        pv = 1'b0;\n    end\n\n    always @(posedge clk) begin\n        // Sampling validity freezes during complete interface inactivity.\n        if (in_fire || out_fire)\n            pv <= 1'b1;\n\n        if (out_fire)\n            state <= ST_COLLECT;\n\n        if (in_fire) begin\n            state <= ST_REPLY;\n            vend_tag <= 1'b0;\n            change_reg <= 64'd0;\n\n            case (in_cmd)\n                CMD_LOAD: begin\n                    // Configuration is accepted only with empty escrow.\n                    price <= in_data;\n                    receipt_reg <= in_data;\n                end\n\n                CMD_ONE, CMD_TWO, CMD_FIVE: begin\n                    step_count <= step_count + 64'd1;\n                    credit <= credit + coin_amount;\n                    receipt_reg <= coin_value_sum[WORD_W-1:0] + coin_amount;\n                    if (in_cmd == CMD_ONE)\n                        coin_one_count <= coin_one_count + 64'd1;\n                    if (in_cmd == CMD_TWO)\n                        coin_two_count <= coin_two_count + 64'd1;\n                    if (in_cmd == CMD_FIVE)\n                        coin_five_count <= coin_five_count + 64'd1;\n                end\n\n                CMD_SELECT: begin\n                    vend_tag <= 1'b1;\n                    change_reg <= credit - price;\n                    receipt_reg <= coin_value_sum[WORD_W-1:0];\n                    credit <= 64'd0;\n                    step_count <= 64'd0;\n                    coin_one_count <= 64'd0;\n                    coin_two_count <= 64'd0;\n                    coin_five_count <= 64'd0;\n                end\n\n                CMD_RETURN: begin\n                    change_reg <= credit;\n                    receipt_reg <= coin_value_sum[WORD_W-1:0];\n                    credit <= 64'd0;\n                    step_count <= 64'd0;\n                    coin_one_count <= 64'd0;\n                    coin_two_count <= 64'd0;\n                    coin_five_count <= 64'd0;\n                end\n\n                default: begin\n                    receipt_reg <= 64'd0;\n                end\n            endcase\n        end\n    end\n\n    // Globally, every presented vend response checks the preceding escrow.\n    // The three monetary facts are all needed to establish this real bound.\n    always @(posedge clk)\n        if (pv && out_valid && out_vend)\n            assert ($past(credit) <= MAX_CREDIT);\nendmodule\n",
+   "top_module": "vending_receipt64"
+  }
+ ]
+}
