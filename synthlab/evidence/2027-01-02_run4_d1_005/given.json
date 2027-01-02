@@ -1,0 +1,458 @@
+{
+ "row": {
+  "id": "2027-01-02_run4_d1_005",
+  "generation": 1,
+  "parent": "2027-01-02_run4_d0_019",
+  "parent2": null,
+  "source_extension_id": "2027-01-02_08h27m19s_t015",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "added": "Add an eight-bank accounting submodule containing bank totals, a transaction snapshot, a selected-bank register, and a three-phase controller. Each bank tracks the modular sum of RAM words mapped to it.",
+  "content_hash": "fad42d110e72c224159e33297b73f9429e7f5fda6d0d0884e856752768764d49",
+  "top_module": "feature_bit_alias_ram",
+  "clock": "clk",
+  "antecedents": [
+   "before_frame_end",
+   "state == OBSERVED"
+  ],
+  "sanity_covers": [
+   "before_frame_end && state == PENDING && cmd_write && cmd_alias && cmd_data[0]",
+   "before_frame_end && state == OBSERVED && words[active_word] == 32'h00000001"
+  ],
+  "verilog": "module feature_bank_accounting #(\n    parameter logic [31:0] BANKS = 32'd8,\n    parameter logic [31:0] WORD_BITS = 32'd32\n) (\n    input logic clk,\n    input logic start,\n    input logic [$clog2(BANKS)-1:0] start_bank,\n    input logic [$clog2(BANKS)-1:0] query_bank,\n    input logic [WORD_BITS-1:0] debit_word,\n    input logic [WORD_BITS-1:0] credit_word,\n    input logic finish,\n    output wire ready,\n    output wire prepared,\n    output wire [WORD_BITS-1:0] query_total,\n    output logic [WORD_BITS-1:0] snapshot,\n    output logic [1:0] phase,\n    output logic [$clog2(BANKS)-1:0] selected_bank\n);\n    localparam logic [1:0] EMPTY = 2'd0,\n                           DEBIT = 2'd1,\n                           RESERVED = 2'd2;\n    logic [WORD_BITS-1:0] totals [0:BANKS-1];\n\n    assign ready = (phase == EMPTY);\n    assign prepared = (phase == RESERVED);\n    assign query_total = totals[query_bank];\n\n    integer init_bank;\n    initial begin\n        phase = EMPTY;\n        selected_bank = 0;\n        snapshot = {WORD_BITS{1'b0}};\n        for (init_bank = 0; init_bank < BANKS;\n             init_bank = init_bank + 1)\n            totals[init_bank] = {WORD_BITS{1'b0}};\n    end\n\n    // Reserve the old contribution before publishing a completion.\n    // The replacement contribution is credited only on acceptance.\n    always @(posedge clk) begin\n        case (phase)\n            EMPTY: begin\n                if (start && ready) begin\n                    selected_bank <= start_bank;\n                    snapshot <= totals[start_bank];\n                    phase <= DEBIT;\n                end\n            end\n            DEBIT: begin\n                totals[selected_bank] <= totals[selected_bank] - debit_word;\n                phase <= RESERVED;\n            end\n            RESERVED: begin\n                if (finish) begin\n                    totals[selected_bank] <= totals[selected_bank] + credit_word;\n                    phase <= EMPTY;\n                end\n            end\n            default: begin\n            end\n        endcase\n    end\nendmodule\n\nmodule feature_bit_alias_ram #(\n    parameter logic [31:0] ENTRIES = 32'd48,\n    parameter logic [31:0] WORD_BITS = 32'd32,\n    parameter logic [31:0] ACCOUNT_BANKS = 32'd8\n) (\n    input  logic clk,\n    input  logic in_valid,\n    output wire  in_ready,\n    input  logic in_alias,\n    input  logic in_write,\n    input  logic [31:0] in_addr,\n    input  logic [WORD_BITS-1:0] in_wdata,\n    input  logic in_last,\n    output wire out_valid,\n    input  logic out_ready,\n    output wire [WORD_BITS-1:0] out_before,\n    output wire [WORD_BITS-1:0] out_after,\n    output wire [1:0] account_phase,\n    output wire [$clog2(ACCOUNT_BANKS)-1:0] account_index,\n    output wire [WORD_BITS-1:0] account_snapshot,\n    output wire [WORD_BITS-1:0] account_value\n);\n    typedef enum logic [1:0] {\n        IDLE     = 2'b00,\n        PENDING  = 2'b01,\n        OBSERVED = 2'b10\n    } state_t;\n\n    localparam logic [WORD_BITS-1:0] ZERO_WORD = {WORD_BITS{1'b0}};\n    localparam logic [WORD_BITS-1:0] ONE_WORD =\n        {{(WORD_BITS-32'd1){1'b0}}, 1'b1};\n\n    state_t state;\n    logic [WORD_BITS-1:0] words [0:ENTRIES-1];\n    logic [31:0] active_word;\n    logic [WORD_BITS-1:0] base_word;\n    logic [WORD_BITS-1:0] rmw_word;\n    logic [WORD_BITS-1:0] shadow_result;\n    logic cmd_write;\n    logic cmd_alias;\n    logic [WORD_BITS-1:0] cmd_mask;\n    logic [WORD_BITS-1:0] cmd_data;\n    logic before_frame_end;\n\n    // Word-region addresses select words directly. Alias-region addresses\n    // select a word and a bit within that word.\n    wire [31:0] request_word =\n        in_alias ? (in_addr / WORD_BITS) : in_addr;\n    wire [31:0] request_bit = in_addr % WORD_BITS;\n    wire [WORD_BITS-1:0] request_mask = ONE_WORD << request_bit;\n    wire request_address_ok = request_word < ENTRIES;\n    wire [WORD_BITS-1:0] request_old =\n        request_address_ok ? words[request_word] : ZERO_WORD;\n\n    localparam ACCOUNT_INDEX_BITS = $clog2(ACCOUNT_BANKS);\n    wire account_idle;\n    wire account_prepared;\n    wire account_start = in_valid && in_ready;\n    wire account_finish = out_valid && out_ready;\n    wire [ACCOUNT_INDEX_BITS-1:0] account_issue_bank =\n        request_word % ACCOUNT_BANKS;\n    wire [ACCOUNT_INDEX_BITS-1:0] account_query_bank =\n        active_word % ACCOUNT_BANKS;\n\n    feature_bank_accounting #(\n        .BANKS(ACCOUNT_BANKS),\n        .WORD_BITS(WORD_BITS)\n    ) accounting (\n        .clk(clk),\n        .start(account_start),\n        .start_bank(account_issue_bank),\n        .query_bank(account_query_bank),\n        .debit_word(base_word),\n        .credit_word(rmw_word),\n        .finish(account_finish),\n        .ready(account_idle),\n        .prepared(account_prepared),\n        .query_total(account_value),\n        .snapshot(account_snapshot),\n        .phase(account_phase),\n        .selected_bank(account_index)\n    );\n\n    function automatic [WORD_BITS-1:0] update_word(\n        input logic [WORD_BITS-1:0] old_word,\n        input logic write_enable,\n        input logic alias_access,\n        input logic [WORD_BITS-1:0] mask,\n        input logic [WORD_BITS-1:0] write_data\n    );\n        begin\n            if (!write_enable)\n                update_word = old_word;\n            else if (!alias_access)\n                update_word = write_data;\n            else\n                update_word = (old_word & ~mask)\n                            | (mask & {WORD_BITS{write_data[0]}});\n        end\n    endfunction\n\n    assign in_ready = ((state == IDLE) || (state == OBSERVED))\n                   && request_address_ok && account_idle;\n    assign out_valid = (state == PENDING) && account_prepared;\n    assign out_before = base_word;\n    assign out_after = rmw_word;\n\n    integer init_index;\n    initial begin\n        state = IDLE;\n        active_word = 32'd0;\n        base_word = ZERO_WORD;\n        rmw_word = ZERO_WORD;\n        shadow_result = ZERO_WORD;\n        cmd_write = 1'b0;\n        cmd_alias = 1'b0;\n        cmd_mask = ZERO_WORD;\n        cmd_data = ZERO_WORD;\n        before_frame_end = 1'b1;\n        for (init_index = 32'd0; init_index < ENTRIES;\n             init_index = init_index + 32'd1)\n            words[init_index] = ZERO_WORD;\n    end\n\n    // Command and RAM state change only on their own handshakes;\n    // bank accounting prepares the response independently of ready.\n    always @(posedge clk) begin\n        case (state)\n            IDLE, OBSERVED: begin\n                if (in_valid && in_ready) begin\n                    active_word <= request_word;\n                    base_word <= request_old;\n                    cmd_write <= in_write;\n                    cmd_alias <= in_alias;\n                    cmd_mask <= request_mask;\n                    cmd_data <= in_wdata;\n\n                    // RMW staging: word access replaces the word; alias\n                    // access overrides exactly the addressed bit.\n                    rmw_word <= request_old;\n                    if (in_write) begin\n                        if (in_alias)\n                            rmw_word[request_bit] <= in_wdata[0];\n                        else\n                            rmw_word <= in_wdata;\n                    end\n\n                    // Record the result prescribed by this earlier accepted\n                    // command for the later committed-word observation.\n                    shadow_result <= update_word(\n                        request_old, in_write, in_alias,\n                        request_mask, in_wdata\n                    );\n                    if (in_last)\n                        before_frame_end <= 1'b0;\n                    state <= PENDING;\n                end\n            end\n\n            PENDING: begin\n                // A prepared response is valid independently of ready.\n                // Serialization keeps the old RAM word intact until commit.\n                if (out_valid && out_ready) begin\n                    words[active_word] <= rmw_word;\n                    state <= OBSERVED;\n                end\n            end\n\n            default: begin\n            end\n        endcase\n    end\n\n    // Before the first accepted frame-end marker, an observed completion\n    // Completed bank accounting must include the prescribed replacement.\n    always @(*) begin\n        assert ((state != OBSERVED) ||\n                (account_value == account_snapshot - base_word + shadow_result));\n    end\n\n    // must contain the result prescribed by the earlier accepted command.\n    assert property ((!before_frame_end) || (state != OBSERVED)\n                     || (words[active_word] == shadow_result));\nendmodule\n",
+  "property": [
+   "(state != OBSERVED) ||\n                (account_value == account_snapshot - base_word + shadow_result)",
+   "(!before_frame_end) || (state != OBSERVED)\n                     || (words[active_word] == shadow_result)"
+  ],
+  "invariants": [
+   "state == IDLE || state == PENDING || state == OBSERVED",
+   "active_word < ENTRIES",
+   "state != PENDING || base_word == words[active_word]",
+   "state != PENDING || rmw_word == update_word(base_word, cmd_write, cmd_alias, cmd_mask, cmd_data)",
+   "state != PENDING || shadow_result == update_word(words[active_word], cmd_write, cmd_alias, cmd_mask, cmd_data)",
+   "account_phase <= 2'd2",
+   "(state == PENDING) == (account_phase != 2'd0)",
+   "account_index == (active_word % ACCOUNT_BANKS)",
+   "account_phase != 2'd1 || account_value == account_snapshot",
+   "account_phase != 2'd2 || account_value == account_snapshot - base_word"
+  ],
+  "metrics": {
+   "state_bits": 1960,
+   "coi_ratio": 0.145,
+   "pdr_wall_s": 121.19705264799995,
+   "engine_alone": "timed_out",
+   "without_main_s": 860.6473386799998,
+   "clause_count": 10,
+   "invariant_templates": [
+    "id == id || id == id || id == id",
+    "id < id",
+    "id != id || id == id [ id ]",
+    "id != id || id == id ( id , id , id , id , id )",
+    "id != id || id == id ( id [ id ] , id , id , id , id )",
+    "id <= N",
+    "( id == id ) == ( id != N )",
+    "id == ( id % id )",
+    "id != N || id == id",
+    "id != N || id == id - id"
+   ]
+  }
+ },
+ "record": {
+  "extension_id": "2027-01-02_08h27m19s_t015",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "k": 1,
+  "parent_id": "2027-01-02_run4_d0_019",
+  "parent2_id": null,
+  "batch_task": 15,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "6538f102a095",
+  "usage": {
+   "input": 7319,
+   "output": 9594
+  },
+  "new_state": "Add an eight-bank accounting submodule containing bank totals, a transaction snapshot, a selected-bank register, and a three-phase controller. Each bank tracks the modular sum of RAM words mapped to it. A command captures its bank's total, a debit phase removes base_word, and response acceptance adds rmw_word. The prepared signal gates out_valid and therefore the existing RAM commit. New outputs expose the selected bank, phase, snapshot, and queried total. The new top-level assertion checks that an observed completion's bank total equals its captured total minus base_word plus shadow_result.",
+  "coupling": "While a RAM command is pending, the accounting unit selects the same bank as active_word; before debit its total equals the captured snapshot, and after debit its total equals that snapshot minus base_word.",
+  "induction_gap": "At the default widths, take state=PENDING, active_word=0, words[0]=7, base_word=7, cmd_write=1, cmd_alias=0, cmd_data=9, rmw_word=9, shadow_result=9, and before_frame_end=1. Let account_phase=2, account_index=0, account_snapshot=20, and account_value=100. Every parent invariant holds. With in_valid=0 and out_ready=0 this state persists indefinitely, including twenty induction steps. Raising out_ready commits the response: words[0] becomes 9 and account_value becomes 109. In OBSERVED, the new assertion requires 20-7+9=22 instead, so it fails. The unreachable condition is the reserved bank total not equaling its snapshot minus base_word.",
+  "why_parent_insufficient": "All five parent invariants hold in the counterexample state: the controller and address are legal, base_word equals RAM, and both staged results match the accepted command. None constrains account_value, account_snapshot, account_phase, or account_index. They still prove the original assertion, but cannot prove the new completed-bank accounting assertion or its supporting coupling relations.",
+  "patch": "+ module feature_bank_accounting #(\n+     parameter logic [31:0] BANKS = 32'd8,\n+     parameter logic [31:0] WORD_BITS = 32'd32\n+ ) (\n+     input logic clk,\n+     input logic start,\n+     input logic [$clog2(BANKS)-1:0] start_bank,\n+     input logic [$clog2(BANKS)-1:0] query_bank,\n+     input logic [WORD_BITS-1:0] debit_word,\n+     input logic [WORD_BITS-1:0] credit_word,\n+     input logic finish,\n+     output wire ready,\n+     output wire prepared,\n+     output wire [WORD_BITS-1:0] query_total,\n+     output logic [WORD_BITS-1:0] snapshot,\n+     output logic [1:0] phase,\n+     output logic [$clog2(BANKS)-1:0] selected_bank\n+ );\n+     localparam logic [1:0] EMPTY = 2'd0,\n+                            DEBIT = 2'd1,\n+                            RESERVED = 2'd2;\n+     logic [WORD_BITS-1:0] totals [0:BANKS-1];\n+\n+     assign ready = (phase == EMPTY);\n+     assign prepared = (phase == RESERVED);\n+     assign query_total = totals[query_bank];\n+\n+     integer init_bank;\n+     initial begin\n+         phase = EMPTY;\n+         selected_bank = 0;\n+         snapshot = {WORD_BITS{1'b0}};\n+         for (init_bank = 0; init_bank < BANKS;\n+              init_bank = init_bank + 1)\n+             totals[init_bank] = {WORD_BITS{1'b0}};\n+     end\n+\n+     // Reserve the old contribution before publishing a completion.\n+     // The replacement contribution is credited only on acceptance.\n+     always @(posedge clk) begin\n+         case (phase)\n+             EMPTY: begin\n+                 if (start && ready) begin\n+                     selected_bank <= start_bank;\n+                     snapshot <= totals[start_bank];\n+                     phase <= DEBIT;\n+                 end\n+             end\n+             DEBIT: begin\n+                 totals[selected_bank] <= totals[selected_bank] - debit_word;\n+                 phase <= RESERVED;\n+             end\n+             RESERVED: begin\n+                 if (finish) begin\n+                     totals[selected_bank] <= totals[selected_bank] + credit_word;\n+                     phase <= EMPTY;\n+                 end\n+             end\n+             default: begin\n+             end\n+         endcase\n+     end\n+ endmodule\n+\n@@ module feature_bit_alias_ram #(\n@@     parameter logic [31:0] ENTRIES = 32'd48,\n-     parameter logic [31:0] WORD_BITS = 32'd32\n+     parameter logic [31:0] WORD_BITS = 32'd32,\n+     parameter logic [31:0] ACCOUNT_BANKS = 32'd8\n@@     output wire [WORD_BITS-1:0] out_before,\n-     output wire [WORD_BITS-1:0] out_after\n+     output wire [WORD_BITS-1:0] out_after,\n+     output wire [1:0] account_phase,\n+     output wire [$clog2(ACCOUNT_BANKS)-1:0] account_index,\n+     output wire [WORD_BITS-1:0] account_snapshot,\n+     output wire [WORD_BITS-1:0] account_value\n@@     wire [WORD_BITS-1:0] request_old =\n@@         request_address_ok ? words[request_word] : ZERO_WORD;\n+\n+     localparam ACCOUNT_INDEX_BITS = $clog2(ACCOUNT_BANKS);\n+     wire account_idle;\n+     wire account_prepared;\n+     wire account_start = in_valid && in_ready;\n+     wire account_finish = out_valid && out_ready;\n+     wire [ACCOUNT_INDEX_BITS-1:0] account_issue_bank =\n+         request_word % ACCOUNT_BANKS;\n+     wire [ACCOUNT_INDEX_BITS-1:0] account_query_bank =\n+         active_word % ACCOUNT_BANKS;\n+\n+     feature_bank_accounting #(\n+         .BANKS(ACCOUNT_BANKS),\n+         .WORD_BITS(WORD_BITS)\n+     ) accounting (\n+         .clk(clk),\n+         .start(account_start),\n+         .start_bank(account_issue_bank),\n+         .query_bank(account_query_bank),\n+         .debit_word(base_word),\n+         .credit_word(rmw_word),\n+         .finish(account_finish),\n+         .ready(account_idle),\n+         .prepared(account_prepared),\n+         .query_total(account_value),\n+         .snapshot(account_snapshot),\n+         .phase(account_phase),\n+         .selected_bank(account_index)\n+     );\n@@     assign in_ready = ((state == IDLE) || (state == OBSERVED))\n-                    && request_address_ok;\n-     assign out_valid = (state == PENDING);\n+                    && request_address_ok && account_idle;\n+     assign out_valid = (state == PENDING) && account_prepared;\n@@     end\n-     // There are no autonomous state changes: in_valid=0 and out_ready=0\n-     // leave every register and RAM location unchanged.\n+     // Command and RAM state change only on their own handshakes;\n+     // bank accounting prepares the response independently of ready.\n@@             PENDING: begin\n-                 // The response is already valid, independently of ready.\n+                 // A prepared response is valid independently of ready.\n@@     // Before the first accepted frame-end marker, an observed completion\n+     // Completed bank accounting must include the prescribed replacement.\n+     always @(*) begin\n+         assert ((state != OBSERVED) ||\n+                 (account_value == account_snapshot - base_word + shadow_result));\n+     end\n+\n",
+  "dispositions": [
+   {
+    "reason": "The RAM controller retains its existing states.",
+    "status": "kept",
+    "clause": "state == IDLE || state == PENDING || state == OBSERVED",
+    "replaced_by": []
+   },
+   {
+    "reason": "Accepted addresses are still checked before active_word changes.",
+    "status": "kept",
+    "clause": "active_word < ENTRIES",
+    "replaced_by": []
+   },
+   {
+    "reason": "The RAM remains unchanged until the response commits.",
+    "status": "kept",
+    "clause": "state != PENDING || base_word == words[active_word]",
+    "replaced_by": []
+   },
+   {
+    "reason": "The original RMW staging calculation is unchanged.",
+    "status": "kept",
+    "clause": "state != PENDING || rmw_word == update_word(base_word, cmd_write, cmd_alias, cmd_mask, cmd_data)",
+    "replaced_by": []
+   },
+   {
+    "reason": "The earlier accepted command still determines shadow_result.",
+    "status": "kept",
+    "clause": "state != PENDING || shadow_result == update_word(words[active_word], cmd_write, cmd_alias, cmd_mask, cmd_data)",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "out_valid && out_ready",
+    "held": "(state == PENDING)",
+    "inputs": [
+     {
+      "offer": "in_valid",
+      "ready": "in_ready"
+     }
+    ],
+    "flush": "",
+    "name": "RAM commands with bank accounting"
+   }
+  ],
+  "invariants": [
+   "state == IDLE || state == PENDING || state == OBSERVED",
+   "active_word < ENTRIES",
+   "state != PENDING || base_word == words[active_word]",
+   "state != PENDING || rmw_word == update_word(base_word, cmd_write, cmd_alias, cmd_mask, cmd_data)",
+   "state != PENDING || shadow_result == update_word(words[active_word], cmd_write, cmd_alias, cmd_mask, cmd_data)",
+   "account_phase <= 2'd2",
+   "(state == PENDING) == (account_phase != 2'd0)",
+   "account_index == (active_word % ACCOUNT_BANKS)",
+   "account_phase != 2'd1 || account_value == account_snapshot",
+   "account_phase != 2'd2 || account_value == account_snapshot - base_word"
+  ],
+  "child_verilog": "module feature_bank_accounting #(\n    parameter logic [31:0] BANKS = 32'd8,\n    parameter logic [31:0] WORD_BITS = 32'd32\n) (\n    input logic clk,\n    input logic start,\n    input logic [$clog2(BANKS)-1:0] start_bank,\n    input logic [$clog2(BANKS)-1:0] query_bank,\n    input logic [WORD_BITS-1:0] debit_word,\n    input logic [WORD_BITS-1:0] credit_word,\n    input logic finish,\n    output wire ready,\n    output wire prepared,\n    output wire [WORD_BITS-1:0] query_total,\n    output logic [WORD_BITS-1:0] snapshot,\n    output logic [1:0] phase,\n    output logic [$clog2(BANKS)-1:0] selected_bank\n);\n    localparam logic [1:0] EMPTY = 2'd0,\n                           DEBIT = 2'd1,\n                           RESERVED = 2'd2;\n    logic [WORD_BITS-1:0] totals [0:BANKS-1];\n\n    assign ready = (phase == EMPTY);\n    assign prepared = (phase == RESERVED);\n    assign query_total = totals[query_bank];\n\n    integer init_bank;\n    initial begin\n        phase = EMPTY;\n        selected_bank = 0;\n        snapshot = {WORD_BITS{1'b0}};\n        for (init_bank = 0; init_bank < BANKS;\n             init_bank = init_bank + 1)\n            totals[init_bank] = {WORD_BITS{1'b0}};\n    end\n\n    // Reserve the old contribution before publishing a completion.\n    // The replacement contribution is credited only on acceptance.\n    always @(posedge clk) begin\n        case (phase)\n            EMPTY: begin\n                if (start && ready) begin\n                    selected_bank <= start_bank;\n                    snapshot <= totals[start_bank];\n                    phase <= DEBIT;\n                end\n            end\n            DEBIT: begin\n                totals[selected_bank] <= totals[selected_bank] - debit_word;\n                phase <= RESERVED;\n            end\n            RESERVED: begin\n                if (finish) begin\n                    totals[selected_bank] <= totals[selected_bank] + credit_word;\n                    phase <= EMPTY;\n                end\n            end\n            default: begin\n            end\n        endcase\n    end\nendmodule\n\nmodule feature_bit_alias_ram #(\n    parameter logic [31:0] ENTRIES = 32'd48,\n    parameter logic [31:0] WORD_BITS = 32'd32,\n    parameter logic [31:0] ACCOUNT_BANKS = 32'd8\n) (\n    input  logic clk,\n    input  logic in_valid,\n    output wire  in_ready,\n    input  logic in_alias,\n    input  logic in_write,\n    input  logic [31:0] in_addr,\n    input  logic [WORD_BITS-1:0] in_wdata,\n    input  logic in_last,\n    output wire out_valid,\n    input  logic out_ready,\n    output wire [WORD_BITS-1:0] out_before,\n    output wire [WORD_BITS-1:0] out_after,\n    output wire [1:0] account_phase,\n    output wire [$clog2(ACCOUNT_BANKS)-1:0] account_index,\n    output wire [WORD_BITS-1:0] account_snapshot,\n    output wire [WORD_BITS-1:0] account_value\n);\n    typedef enum logic [1:0] {\n        IDLE     = 2'b00,\n        PENDING  = 2'b01,\n        OBSERVED = 2'b10\n    } state_t;\n\n    localparam logic [WORD_BITS-1:0] ZERO_WORD = {WORD_BITS{1'b0}};\n    localparam logic [WORD_BITS-1:0] ONE_WORD =\n        {{(WORD_BITS-32'd1){1'b0}}, 1'b1};\n\n    state_t state;\n    logic [WORD_BITS-1:0] words [0:ENTRIES-1];\n    logic [31:0] active_word;\n    logic [WORD_BITS-1:0] base_word;\n    logic [WORD_BITS-1:0] rmw_word;\n    logic [WORD_BITS-1:0] shadow_result;\n    logic cmd_write;\n    logic cmd_alias;\n    logic [WORD_BITS-1:0] cmd_mask;\n    logic [WORD_BITS-1:0] cmd_data;\n    logic before_frame_end;\n\n    // Word-region addresses select words directly. Alias-region addresses\n    // select a word and a bit within that word.\n    wire [31:0] request_word =\n        in_alias ? (in_addr / WORD_BITS) : in_addr;\n    wire [31:0] request_bit = in_addr % WORD_BITS;\n    wire [WORD_BITS-1:0] request_mask = ONE_WORD << request_bit;\n    wire request_address_ok = request_word < ENTRIES;\n    wire [WORD_BITS-1:0] request_old =\n        request_address_ok ? words[request_word] : ZERO_WORD;\n\n    localparam ACCOUNT_INDEX_BITS = $clog2(ACCOUNT_BANKS);\n    wire account_idle;\n    wire account_prepared;\n    wire account_start = in_valid && in_ready;\n    wire account_finish = out_valid && out_ready;\n    wire [ACCOUNT_INDEX_BITS-1:0] account_issue_bank =\n        request_word % ACCOUNT_BANKS;\n    wire [ACCOUNT_INDEX_BITS-1:0] account_query_bank =\n        active_word % ACCOUNT_BANKS;\n\n    feature_bank_accounting #(\n        .BANKS(ACCOUNT_BANKS),\n        .WORD_BITS(WORD_BITS)\n    ) accounting (\n        .clk(clk),\n        .start(account_start),\n        .start_bank(account_issue_bank),\n        .query_bank(account_query_bank),\n        .debit_word(base_word),\n        .credit_word(rmw_word),\n        .finish(account_finish),\n        .ready(account_idle),\n        .prepared(account_prepared),\n        .query_total(account_value),\n        .snapshot(account_snapshot),\n        .phase(account_phase),\n        .selected_bank(account_index)\n    );\n\n    function automatic [WORD_BITS-1:0] update_word(\n        input logic [WORD_BITS-1:0] old_word,\n        input logic write_enable,\n        input logic alias_access,\n        input logic [WORD_BITS-1:0] mask,\n        input logic [WORD_BITS-1:0] write_data\n    );\n        begin\n            if (!write_enable)\n                update_word = old_word;\n            else if (!alias_access)\n                update_word = write_data;\n            else\n                update_word = (old_word & ~mask)\n                            | (mask & {WORD_BITS{write_data[0]}});\n        end\n    endfunction\n\n    assign in_ready = ((state == IDLE) || (state == OBSERVED))\n                   && request_address_ok && account_idle;\n    assign out_valid = (state == PENDING) && account_prepared;\n    assign out_before = base_word;\n    assign out_after = rmw_word;\n\n    integer init_index;\n    initial begin\n        state = IDLE;\n        active_word = 32'd0;\n        base_word = ZERO_WORD;\n        rmw_word = ZERO_WORD;\n        shadow_result = ZERO_WORD;\n        cmd_write = 1'b0;\n        cmd_alias = 1'b0;\n        cmd_mask = ZERO_WORD;\n        cmd_data = ZERO_WORD;\n        before_frame_end = 1'b1;\n        for (init_index = 32'd0; init_index < ENTRIES;\n             init_index = init_index + 32'd1)\n            words[init_index] = ZERO_WORD;\n    end\n\n    // Command and RAM state change only on their own handshakes;\n    // bank accounting prepares the response independently of ready.\n    always @(posedge clk) begin\n        case (state)\n            IDLE, OBSERVED: begin\n                if (in_valid && in_ready) begin\n                    active_word <= request_word;\n                    base_word <= request_old;\n                    cmd_write <= in_write;\n                    cmd_alias <= in_alias;\n                    cmd_mask <= request_mask;\n                    cmd_data <= in_wdata;\n\n                    // RMW staging: word access replaces the word; alias\n                    // access overrides exactly the addressed bit.\n                    rmw_word <= request_old;\n                    if (in_write) begin\n                        if (in_alias)\n                            rmw_word[request_bit] <= in_wdata[0];\n                        else\n                            rmw_word <= in_wdata;\n                    end\n\n                    // Record the result prescribed by this earlier accepted\n                    // command for the later committed-word observation.\n                    shadow_result <= update_word(\n                        request_old, in_write, in_alias,\n                        request_mask, in_wdata\n                    );\n                    if (in_last)\n                        before_frame_end <= 1'b0;\n                    state <= PENDING;\n                end\n            end\n\n            PENDING: begin\n                // A prepared response is valid independently of ready.\n                // Serialization keeps the old RAM word intact until commit.\n                if (out_valid && out_ready) begin\n                    words[active_word] <= rmw_word;\n                    state <= OBSERVED;\n                end\n            end\n\n            default: begin\n            end\n        endcase\n    end\n\n    // Before the first accepted frame-end marker, an observed completion\n    // Completed bank accounting must include the prescribed replacement.\n    always @(*) begin\n        assert ((state != OBSERVED) ||\n                (account_value == account_snapshot - base_word + shadow_result));\n    end\n\n    // must contain the result prescribed by the earlier accepted command.\n    assert property ((!before_frame_end) || (state != OBSERVED)\n                     || (words[active_word] == shadow_result));\nendmodule\n",
+  "new_inputs": [],
+  "own_property": "(state != OBSERVED) ||\n                (account_value == account_snapshot - base_word + shadow_result)",
+  "p2_new_ids": [
+   "account_snapshot",
+   "account_value"
+  ],
+  "parent_state_bits": 1667,
+  "child_state_bits": 1960,
+  "state_grew": true,
+  "new_identifiers": [
+   "ACCOUNT_BANKS",
+   "ACCOUNT_INDEX_BITS",
+   "BANKS",
+   "DEBIT",
+   "EMPTY",
+   "RESERVED",
+   "account_finish",
+   "account_idle",
+   "account_index",
+   "account_issue_bank",
+   "account_phase",
+   "account_prepared",
+   "account_query_bank",
+   "account_snapshot",
+   "account_start",
+   "account_value",
+   "accounting",
+   "clog2",
+   "credit_word",
+   "debit_word",
+   "feature_bank_accounting",
+   "finish",
+   "init_bank",
+   "phase",
+   "prepared",
+   "query_bank",
+   "query_total",
+   "ready",
+   "selected_bank",
+   "snapshot",
+   "start",
+   "start_bank",
+   "totals"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2027-01-02_08h27m19s_t015_d0_019_89bc5e",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 0.8,
+   "reset": null,
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/grow/proofs/2027-01-02_08h27m19s_t015_d0_019_89bc5e/nothing_lost/nothing_lost_bmc_43f47315/job"
+  },
+  "freeze_check": {
+   "result": "moves",
+   "moved": 1227,
+   "still": 0,
+   "last_move": 1999,
+   "quiet": {
+    "bursts": [
+     1,
+     2,
+     4
+    ],
+    "stuck": false
+   },
+   "channels": [
+    {
+     "name": "in",
+     "valid": "in_valid",
+     "ready": "in_ready",
+     "side": "in"
+    },
+    {
+     "name": "out",
+     "valid": "out_valid",
+     "ready": "out_ready",
+     "side": "out"
+    }
+   ]
+  },
+  "p2_unaided_tier": "TIMEOUT",
+  "p2_unaided_result": {
+   "tier": 1,
+   "reason": "prove run hit sby timeout (300s)",
+   "runs": [
+    {
+     "mode": "prove",
+     "rc": 8,
+     "depth": 20,
+     "engine": "smtbmc yices",
+     "duration_s": 301.82089266300045,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/grow/proofs/2027-01-02_08h27m19s_t015_d0_019_89bc5e/p2_alone/feature_bit_alias_ram_prove_fa829b4b/job",
+     "log_excerpt": "SBY  8:30:54 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY  8:30:54 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY  8:30:54 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 5..\nSBY  8:30:54 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY  8:30:54 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY  8:30:54 [job] engine_0.induction: ##   0:00:00  Assert failed in feature_bit_alias_ram: feature_bit_alias_ram.sv:241.9-242.81 (_witness_.check_assert_feature_bit_alias_ram_sv_241_129)\nSBY  8:30:54 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  8:30:54 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 5..\nSBY  8:30:54 [job] engine_0.induction: ##   0:00:01  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  8:30:54 [job] engine_0.induction: ##   0:00:01  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  8:30:54 [job] engine_0.induction: ##   0:00:01  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  8:30:54 [job] engine_0.induction: ##   0:00:01  Status: failed\nSBY  8:30:54 [job] engine_0.induction: finished (returncode=1)\nSBY  8:30:54 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  8:30:56 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 6..\nSBY  8:30:56 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 6..\nSBY  8:30:57 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 7..\nSBY  8:30:58 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 7..\nSBY  8:31:06 [job] engine_0.basecase: ##   0:00:12  Checking assumptions in step 8..\nSBY  8:31:06 [job] engine_0.basecase: ##   0:00:13  Checking assertions in step 8..\nSBY  8:31:18 [job] engine_0.basecase: ##   0:00:24  Checking assumptions in step 9..\nSBY  8:31:18 [job] engine_0.basecase: ##   0:00:25  Checking assertions in step 9..\nSBY  8:31:34 [job] engine_0.basecase: ##   0:00:40  Checking assumptions in step 10..\nSBY  8:31:37 [job] engine_0.basecase: ##   0:00:43  Checking assertions in step 10..\nSBY  8:32:02 [job] engine_0.basecase: ##   0:01:08  Checking assumptions in step 11..\nSBY  8:32:04 [job] engine_0.basecase: ##   0:01:10  Checking assertions in step 11..\nSBY  8:33:04 [job] engine_0.basecase: ##   0:02:10  waiting for solver (1 minute)\nSBY  8:33:19 [job] engine_0.basecase: ##   0:02:26  Checking assumptions in step 12..\nSBY  8:33:29 [job] engine_0.basecase: ##   0:02:35  Checking assertions in step 12..\nSBY  8:34:29 [job] engine_0.basecase: ##   0:03:35  waiting for solver (1 minute)\nSBY  8:34:33 [job] engine_0.basecase: ##   0:03:39  Checking assumptions in step 13..\nSBY  8:34:56 [job] engine_0.basecase: ##   0:04:03  Checking assertions in step 13..\nSBY  8:35:54 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY  8:35:54 [job] engine_0.basecase: terminating process\nSBY  8:35:54 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY  8:35:54 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY  8:35:54 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  8:35:54 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  8:35:54 [job] summary:   failed assertion feature_bit_alias_ram._witness_.check_assert_feature_bit_alias_ram_sv_241_129 at feature_bit_alias_ram.sv:241.9-242.81\nSBY  8:35:54 [job] DONE (TIMEOUT, rc=8)",
+     "trace_paths": [
+      "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/grow/proofs/2027-01-02_08h27m19s_t015_d0_019_89bc5e/p2_alone/feature_bit_alias_ram_prove_fa829b4b/job/engine_0/trace_induct.vcd"
+     ],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": "sby",
+     "notes": [
+      "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)"
+     ],
+     "failed_assert_lines": [
+      241
+     ],
+     "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    account_finish = 0\n    account_idle = 0\n    account_index = 3'h1\n    account_issue_bank = 3'h0\n    account_phase = 2'h2\n    account_prepared = 1\n    account_query_bank = 3'h1\n    account_snapshot = 32'h00000000\n    account_start = 0\n    account_value = 32'hbfffffff\n    clk = 1\n    credit_word = 32'h40000000\n    debit_word = 32'h80000000\n    finish = 0\n    init_bank = 32'h00000008\n    phase = 2'h2\n    prepared = 1\n    query_bank = 3'h1\n    query_total = 32'hbfffffff\n    ready = 0\n    selected_bank = 3'h1\n    snapshot = 32'h00000000\n    start = 0\n    start_bank = 3'h0\n    totals<0> = 32'h80000000\n    totals<1> = 32'hbfffffff\n    totals<2> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    totals<3> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    totals<4> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    totals<5> = 32'hbfffffff\n    totals<7> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    active_word = 32'h00000001\n    base_word = 32'h80000000\n    clk = 1\n    in_addr = 32'h00000000\n    in_alias = 0\n    in_last = 0\n    in_ready = 0\n    in_valid = 1\n    in_wdata = 32'h00000000\n    in_write = 1\n    init_index = 32'h00000030\n    out_after = 32'h40000000\n    out_before = 32'h80000000\n    out_ready = 0\n    out_valid = 1\n    request_address_ok = 1\n    request_bit = 32'h00000000\n    request_mask = 32'h00000001\n    request_old = 32'h7fffffff\n    request_word = 32'h00000000\n    rmw_word = 32'h40000000\n    shadow_result = 32'h00000000\n    state = 2'h1\n    words<00> = 32'h7fffffff\n    words<01> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    words<05> = 32'h00000000\n    words<10> = 32'h80000000\n    words<20> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n  At failure (step 21):\n    account_finish = 0\n    account_idle = 1\n    account_index = 3'h1\n    account_issue_bank = 3'h0\n    account_phase = 2'h0\n    account_prepared = 0\n    account_query_bank = 3'h1\n    account_snapshot = 32'h00000000\n    account_start = 0\n    account_value = 32'hffffffff\n    clk = 1\n    credit_word = 32'h40000000\n    debit_word = 32'h80000000\n    finish = 0\n    init_bank = 32'h00000008\n    phase = 2'h0\n    prepared = 0\n    query_bank = 3'h1\n    query_total = 32'hffffffff\n    ready = 1\n    selected_bank = 3'h1\n    snapshot = 32'h00000000\n    start = 0\n    start_bank = 3'h0\n    totals<0> = 32'h80000000\n    totals<1> = 32'hffffffff\n    totals<2> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    totals<3> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    totals<4> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    totals<5> = 32'hbfffffff\n    totals<7> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    active_word = 32'h00000001\n    base_word = 32'h80000000\n    clk = 1\n    in_addr = 32'h00000000\n    in_alias = 0\n    in_last = 0\n    in_ready = 1\n    in_valid = 0\n    in_wdata = 32'h00000000\n    in_write = 0\n    init_index = 32'h00000030\n    out_after = 32'h40000000\n    out_before = 32'h80000000\n    out_ready = 0\n    out_valid = 0\n    request_address_ok = 1\n    request_bit = 32'h00000000\n    request_mask = 32'h00000001\n    request_old = 32'h7fffffff\n    request_word = 32'h00000000\n    rmw_word = 32'h40000000\n    shadow_result = 32'h00000000\n    state = 2'h2\n    words<00> = 32'h7fffffff\n    words<01> = 32'h40000000\n    words<05> = 32'h00000000\n    words<10> = 32'h80000000\n    words<20> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/grow/proofs/2027-01-02_08h27m19s_t015_d0_019_89bc5e/p2_alone/feature_bit_alias_ram_prove_fa829b4b/job/logfile.txt"
+    }
+   ]
+  },
+  "grade_wall_s": 1461.26,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 478.19576370399955,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/grow/proofs/2027-01-02_08h27m19s_t015_d0_019_89bc5e/recheck/with/feature_bit_alias_ram_prove_082035cf/job",
+      "log_excerpt": "SBY  8:40:59 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 5..\nSBY  8:40:59 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 5..\nSBY  8:41:02 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 6..\nSBY  8:41:02 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 6..\nSBY  8:41:05 [job] engine_0.basecase: ##   0:00:08  Checking assumptions in step 7..\nSBY  8:41:05 [job] engine_0.basecase: ##   0:00:08  Checking assertions in step 7..\nSBY  8:41:07 [job] engine_0.basecase: ##   0:00:10  Checking assumptions in step 8..\nSBY  8:41:08 [job] engine_0.basecase: ##   0:00:11  Checking assertions in step 8..\nSBY  8:41:11 [job] engine_0.basecase: ##   0:00:14  Checking assumptions in step 9..\nSBY  8:41:13 [job] engine_0.basecase: ##   0:00:16  Checking assertions in step 9..\nSBY  8:41:19 [job] engine_0.basecase: ##   0:00:22  Checking assumptions in step 10..\nSBY  8:41:24 [job] engine_0.basecase: ##   0:00:27  Checking assertions in step 10..\nSBY  8:41:29 [job] engine_0.basecase: ##   0:00:32  Checking assumptions in step 11..\nSBY  8:41:33 [job] engine_0.basecase: ##   0:00:36  Checking assertions in step 11..\nSBY  8:41:40 [job] engine_0.basecase: ##   0:00:43  Checking assumptions in step 12..\nSBY  8:41:45 [job] engine_0.basecase: ##   0:00:48  Checking assertions in step 12..\nSBY  8:42:04 [job] engine_0.basecase: ##   0:01:07  Checking assumptions in step 13..\nSBY  8:42:09 [job] engine_0.basecase: ##   0:01:12  Checking assertions in step 13..\nSBY  8:42:20 [job] engine_0.basecase: ##   0:01:23  Checking assumptions in step 14..\nSBY  8:42:44 [job] engine_0.basecase: ##   0:01:47  Checking assertions in step 14..\nSBY  8:42:58 [job] engine_0.basecase: ##   0:02:00  Checking assumptions in step 15..\nSBY  8:43:30 [job] engine_0.basecase: ##   0:02:33  Checking assertions in step 15..\nSBY  8:43:56 [job] engine_0.basecase: ##   0:02:59  Checking assumptions in step 16..\nSBY  8:44:13 [job] engine_0.basecase: ##   0:03:16  Checking assertions in step 16..\nSBY  8:45:04 [job] engine_0.basecase: ##   0:04:07  Checking assumptions in step 17..\nSBY  8:45:33 [job] engine_0.basecase: ##   0:04:36  Checking assertions in step 17..\nSBY  8:46:19 [job] engine_0.basecase: ##   0:05:22  Checking assumptions in step 18..\nSBY  8:46:37 [job] engine_0.basecase: ##   0:05:40  Checking assertions in step 18..\nSBY  8:47:25 [job] engine_0.basecase: ##   0:06:28  Checking assumptions in step 19..\nSBY  8:48:22 [job] engine_0.basecase: ##   0:07:25  Checking assertions in step 19..\nSBY  8:48:54 [job] engine_0.basecase: ##   0:07:57  Status: passed\nSBY  8:48:54 [job] engine_0.basecase: finished (returncode=0)\nSBY  8:48:54 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  8:48:54 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:07:58 (478)\nSBY  8:48:54 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:05:46 (346)\nSBY  8:48:54 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  8:48:54 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY  8:48:54 [job] summary: engine_0 did not produce any traces\nSBY  8:48:54 [job] summary: successful proof by k-induction.\nSBY  8:48:54 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/grow/proofs/2027-01-02_08h27m19s_t015_d0_019_89bc5e/recheck/with/feature_bit_alias_ram_prove_082035cf/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 1.04581195999981,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/grow/proofs/2027-01-02_08h27m19s_t015_d0_019_89bc5e/recheck/with/feature_bit_alias_ram_cover_c6482b6f/job",
+      "log_excerpt": "SBY  8:48:55 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace0.vcd\nSBY  8:48:55 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace0_tb.v\nSBY  8:48:55 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace0.smtc\nSBY  8:48:55 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace0.yw\nSBY  8:48:55 [job] engine_0: ##   0:00:00  Checking cover reachability in step 1..\nSBY  8:48:55 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY  8:48:55 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at feature_bit_alias_ram: feature_bit_alias_ram.sv:265.5-265.90 (_witness_.check_cover_feature_bit_alias_ram_sv_265_217)\nSBY  8:48:55 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY  8:48:55 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY  8:48:55 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY  8:48:55 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY  8:48:55 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY  8:48:55 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY  8:48:55 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY  8:48:55 [job] engine_0: ##   0:00:00  Reached cover statement in step 4 at feature_bit_alias_ram: feature_bit_alias_ram.sv:264.5-264.30 (_witness_.check_cover_feature_bit_alias_ram_sv_264_215)\nSBY  8:48:55 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY  8:48:55 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY  8:48:55 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY  8:48:55 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY  8:48:55 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY  8:48:55 [job] engine_0: ##   0:00:00  Reached cover statement in step 4 at feature_bit_alias_ram: feature_bit_alias_ram.sv:266.5-266.88 (_witness_.check_cover_feature_bit_alias_ram_sv_266_223)\nSBY  8:48:55 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace3.vcd\nSBY  8:48:55 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace3_tb.v\nSBY  8:48:55 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace3.smtc\nSBY  8:48:55 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace3.yw\nSBY  8:48:55 [job] engine_0: ##   0:00:00  Status: passed\nSBY  8:48:55 [job] engine_0: finished (returncode=0)\nSBY  8:48:55 [job] engine_0: Status returned by engine: pass\nSBY  8:48:55 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  8:48:55 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  8:48:55 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY  8:48:55 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY  8:48:55 [job] summary:   reached cover statement feature_bit_alias_ram._witness_.check_cover_feature_bit_alias_ram_sv_263_214 at feature_bit_alias_ram.sv:263.5-263.29 step 1\nSBY  8:48:55 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY  8:48:55 [job] summary:   reached cover statement feature_bit_alias_ram._witness_.check_cover_feature_bit_alias_ram_sv_265_217 at feature_bit_alias_ram.sv:265.5-265.90 step 2\nSBY  8:48:55 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY  8:48:55 [job] summary:   reached cover statement feature_bit_alias_ram._witness_.check_cover_feature_bit_alias_ram_sv_264_215 at feature_bit_alias_ram.sv:264.5-264.30 step 4\nSBY  8:48:55 [job] summary: cover trace: job/engine_0/trace3.vcd\nSBY  8:48:55 [job] summary:   reached cover statement feature_bit_alias_ram._witness_.check_cover_feature_bit_alias_ram_sv_266_223 at feature_bit_alias_ram.sv:266.5-266.88 step 4\nSBY  8:48:55 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/grow/proofs/2027-01-02_08h27m19s_t015_d0_019_89bc5e/recheck/with/feature_bit_alias_ram_cover_c6482b6f/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/grow/proofs/2027-01-02_08h27m19s_t015_d0_019_89bc5e/recheck/with/feature_bit_alias_ram_cover_c6482b6f/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/grow/proofs/2027-01-02_08h27m19s_t015_d0_019_89bc5e/recheck/with/feature_bit_alias_ram_cover_c6482b6f/job/engine_0/trace2.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/grow/proofs/2027-01-02_08h27m19s_t015_d0_019_89bc5e/recheck/with/feature_bit_alias_ram_cover_c6482b6f/job/engine_0/trace3.vcd"
+      ],
+      "reached_covers": [
+       "before_frame_end",
+       "state == OBSERVED",
+       "before_frame_end && state == PENDING && cmd_write && cmd_alias && cmd_data[0]",
+       "before_frame_end && state == OBSERVED && words[active_word] == 32'h00000001"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    account_finish = 0\n    account_idle = 1\n    account_index = 3'h0\n    account_issue_bank = 3'h0\n    account_phase = 2'h0\n    account_prepared = 0\n    account_query_bank = 3'h0\n    account_snapshot = 32'h00000000\n    account_start = 0\n    account_value = 32'h00000000\n    clk = 1\n    credit_word = 32'h00000000\n    debit_word = 32'h00000000\n    finish = 0\n    init_bank = 32'h00000008\n    phase = 2'h0\n    prepared = 0\n    query_bank = 3'h0\n    query_total = 32'h00000000\n    ready = 1\n    selected_bank = 3'h0\n    snapshot = 32'h00000000\n    start = 0\n    start_bank = 3'h0\n    totals<0> = 32'h00000000\n    active_word = 32'h00000000\n    base_word = 32'h00000000\n    before_frame_end = 1\n    clk = 1\n    cmd_alias = 0\n    cmd_data = 32'h00000000\n    cmd_write = 0\n    in_addr = 32'h00000000\n    in_alias = 0\n    in_last = 0\n    in_ready = 1\n    in_valid = 0\n    in_wdata = 32'h00000000\n    in_write = 0\n    init_index = 32'h00000030\n    out_after = 32'h00000000\n    out_before = 32'h00000000\n    out_ready = 0\n    out_valid = 0\n    request_address_ok = 1\n    request_bit = 32'h00000000\n    request_old = 32'h00000000\n    request_word = 32'h00000000\n    rmw_word = 32'h00000000\n    state = 2'h0\n    words<00> = 32'h00000000\n  At cover reached (step 2):\n    account_finish = 0\n    account_idle = 1\n    account_index = 3'h0\n    account_issue_bank = 3'h0\n    account_phase = 2'h0\n    account_prepared = 0\n    account_query_bank = 3'h0\n    account_snapshot = 32'h00000000\n    account_start = 0\n    account_value = 32'h00000000\n    clk = 1\n    credit_word = 32'h00000000\n    debit_word = 32'h00000000\n    finish = 0\n    init_bank = 32'h00000008\n    phase = 2'h0\n    prepared = 0\n    query_bank = 3'h0\n    query_total = 32'h00000000\n    ready = 1\n    selected_bank = 3'h0\n    snapshot = 32'h00000000\n    start = 0\n    start_bank = 3'h0\n    totals<0> = 32'h00000000\n    active_word = 32'h00000000\n    base_word = 32'h00000000\n    before_frame_end = 1\n    clk = 1\n    cmd_alias = 0\n    cmd_data = 32'h00000000\n    cmd_write = 0\n    in_addr = 32'h00000000\n    in_alias = 0\n    in_last = 0\n    in_ready = 1\n    in_valid = 0\n    in_wdata = 32'h00000000\n    in_write = 0\n    init_index = 32'h00000030\n    out_after = 32'h00000000\n    out_before = 32'h00000000\n    out_ready = 0\n    out_valid = 0\n    request_address_ok = 1\n    request_bit = 32'h00000000\n    request_old = 32'h00000000\n    request_word = 32'h00000000\n    rmw_word = 32'h00000000\n    state = 2'h0\n    words<00> = 32'h00000000",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/grow/proofs/2027-01-02_08h27m19s_t015_d0_019_89bc5e/recheck/with/feature_bit_alias_ram_cover_c6482b6f/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 4,
+    "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 4,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 860.6473386799998,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/grow/proofs/2027-01-02_08h27m19s_t015_d0_019_89bc5e/recheck/without/feature_bit_alias_ram_prove_dbcec2bd/job",
+      "log_excerpt": "SBY  8:49:08 [job] engine_0.basecase: ##   0:00:12  Checking assumptions in step 8..\nSBY  8:49:09 [job] engine_0.basecase: ##   0:00:12  Checking assertions in step 8..\nSBY  8:49:18 [job] engine_0.basecase: ##   0:00:21  Checking assumptions in step 9..\nSBY  8:49:19 [job] engine_0.basecase: ##   0:00:22  Checking assertions in step 9..\nSBY  8:49:32 [job] engine_0.basecase: ##   0:00:35  Checking assumptions in step 10..\nSBY  8:49:35 [job] engine_0.basecase: ##   0:00:38  Checking assertions in step 10..\nSBY  8:49:48 [job] engine_0.basecase: ##   0:00:52  Checking assumptions in step 11..\nSBY  8:50:00 [job] engine_0.basecase: ##   0:01:04  Checking assertions in step 11..\nSBY  8:50:19 [job] engine_0.basecase: ##   0:01:22  Checking assumptions in step 12..\nSBY  8:50:19 [job] engine_0.basecase: ##   0:01:22  Checking assertions in step 12..\nSBY  8:50:42 [job] engine_0.basecase: ##   0:01:46  Checking assumptions in step 13..\nSBY  8:51:05 [job] engine_0.basecase: ##   0:02:09  Checking assertions in step 13..\nSBY  8:51:36 [job] engine_0.basecase: ##   0:02:40  Checking assumptions in step 14..\nSBY  8:51:45 [job] engine_0.basecase: ##   0:02:49  Checking assertions in step 14..\nSBY  8:52:20 [job] engine_0.basecase: ##   0:03:24  Checking assumptions in step 15..\nSBY  8:52:31 [job] engine_0.basecase: ##   0:03:34  Checking assertions in step 15..\nSBY  8:53:31 [job] engine_0.basecase: ##   0:04:34  waiting for solver (1 minute)\nSBY  8:53:42 [job] engine_0.basecase: ##   0:04:46  Checking assumptions in step 16..\nSBY  8:53:43 [job] engine_0.basecase: ##   0:04:47  Checking assertions in step 16..\nSBY  8:54:31 [job] engine_0.basecase: ##   0:05:34  Checking assumptions in step 17..\nSBY  8:55:31 [job] engine_0.basecase: ##   0:06:34  waiting for solver (1 minute)\nSBY  8:55:33 [job] engine_0.basecase: ##   0:06:36  Checking assertions in step 17..\nSBY  8:56:33 [job] engine_0.basecase: ##   0:07:36  waiting for solver (1 minute)\nSBY  8:56:35 [job] engine_0.basecase: ##   0:07:38  Checking assumptions in step 18..\nSBY  8:57:35 [job] engine_0.basecase: ##   0:08:38  waiting for solver (1 minute)\nSBY  8:58:05 [job] engine_0.basecase: ##   0:09:08  Checking assertions in step 18..\nSBY  8:59:05 [job] engine_0.basecase: ##   0:10:08  waiting for solver (1 minute)\nSBY  9:00:28 [job] engine_0.basecase: ##   0:11:31  Checking assumptions in step 19..\nSBY  9:00:55 [job] engine_0.basecase: ##   0:11:58  Checking assertions in step 19..\nSBY  9:01:55 [job] engine_0.basecase: ##   0:12:59  waiting for solver (1 minute)\nSBY  9:03:16 [job] engine_0.basecase: ##   0:14:20  Status: passed\nSBY  9:03:16 [job] engine_0.basecase: finished (returncode=0)\nSBY  9:03:16 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  9:03:16 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:14:20 (860)\nSBY  9:03:16 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:10:25 (625)\nSBY  9:03:16 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  9:03:16 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  9:03:16 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  9:03:16 [job] summary:   failed assertion feature_bit_alias_ram._witness_.check_assert_feature_bit_alias_ram_sv_243_135 at feature_bit_alias_ram.sv:243.8-247.63\nSBY  9:03:16 [job] DONE (UNKNOWN, rc=4)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/grow/proofs/2027-01-02_08h27m19s_t015_d0_019_89bc5e/recheck/without/feature_bit_alias_ram_prove_dbcec2bd/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "vacuity_check: not_applicable (no antecedent)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       243
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    account_finish = 0\n    account_idle = 0\n    account_index = 3'h5\n    account_issue_bank = 3'h0\n    account_phase = 2'h2\n    account_prepared = 1\n    account_query_bank = 3'h1\n    account_snapshot = 32'h00000000\n    account_start = 0\n    account_value = 32'h80000001\n    clk = 1\n    credit_word = 32'h80000001\n    debit_word = 32'h7fffffff\n    finish = 0\n    init_bank = 32'h00000008\n    phase = 2'h2\n    prepared = 1\n    query_bank = 3'h1\n    query_total = 32'h80000001\n    ready = 0\n    selected_bank = 3'h5\n    snapshot = 32'h00000000\n    start = 0\n    start_bank = 3'h0\n    totals<0> = 32'hc0000001\n    totals<1> = 32'h80000001\n    totals<2> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    totals<3> = 32'h80000001\n    totals<4> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    totals<5> = 32'h80000001\n    totals<7> = 32'hc0000000\n    active_word = 32'h00000009\n    base_word = 32'h7fffffff\n    before_frame_end = 1\n    clk = 1\n    in_addr = 32'h00000000\n    in_alias = 0\n    in_last = 0\n    in_ready = 0\n    in_valid = 1\n    in_wdata = 32'h00000000\n    in_write = 1\n    init_index = 32'h00000030\n    out_after = 32'h80000001\n    out_before = 32'h7fffffff\n    out_ready = 0\n    out_valid = 1\n    request_address_ok = 1\n    request_bit = 32'h00000000\n    request_mask = 32'h00000001\n    request_old = 32'hc0000000\n    request_word = 32'h00000000\n    rmw_word = 32'h80000001\n    shadow_result = 32'h00000000\n    state = 2'h1\n    words<00> = 32'hc0000000\n    words<03> = 32'hc0000000\n    words<09> = 32'hc0000000\n    words<0f> = 32'h00000000\n    words<10> = 32'h80000001\n    words<18> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    words<19> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    words<20> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    words<29> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n  At failure (step 21):\n    account_finish = 0\n    account_idle = 1\n    account_index = 3'h5\n    account_issue_bank = 3'h0\n    account_phase = 2'h0\n    account_prepared = 0\n    account_query_bank = 3'h1\n    account_snapshot = 32'h00000000\n    account_start = 0\n    account_value = 32'h80000001\n    clk = 1\n    credit_word = 32'h80000001\n    debit_word = 32'h7fffffff\n    finish = 0\n    init_bank = 32'h00000008\n    phase = 2'h0\n    prepared = 0\n    query_bank = 3'h1\n    query_total = 32'h80000001\n    ready = 1\n    selected_bank = 3'h5\n    snapshot = 32'h00000000\n    start = 0\n    start_bank = 3'h0\n    totals<0> = 32'hc0000001\n    totals<1> = 32'h80000001\n    totals<2> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    totals<3> = 32'h80000001\n    totals<4> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    totals<5> = 32'h00000002\n    totals<7> = 32'hc0000000\n    active_word = 32'h00000009\n    base_word = 32'h7fffffff\n    before_frame_end = 1\n    clk = 1\n    in_addr = 32'h00000000\n    in_alias = 0\n    in_last = 0\n    in_ready = 1\n    in_valid = 0\n    in_wdata = 32'h00000000\n    in_write = 0\n    init_index = 32'h00000030\n    out_after = 32'h80000001\n    out_before = 32'h7fffffff\n    out_ready = 0\n    out_valid = 0\n    request_address_ok = 1\n    request_bit = 32'h00000000\n    request_mask = 32'h00000001\n    request_old = 32'hc0000000\n    request_word = 32'h00000000\n    rmw_word = 32'h80000001\n    shadow_result = 32'h00000000\n    state = 2'h2\n    words<00> = 32'hc0000000\n    words<03> = 32'hc0000000\n    words<09> = 32'h80000001\n    words<0f> = 32'h00000000\n    words<10> = 32'h80000001\n    words<18> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    words<19> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    words<20> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    words<29> = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/grow/proofs/2027-01-02_08h27m19s_t015_d0_019_89bc5e/recheck/without/feature_bit_alias_ram_prove_dbcec2bd/job/logfile.txt"
+     },
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "abc pdr",
+      "duration_s": 121.19705264799995,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/grow/proofs/2027-01-02_08h27m19s_t015_d0_019_89bc5e/recheck/without/feature_bit_alias_ram_pdr2nd_prove_cfb94ba7/job",
+      "log_excerpt": "SBY  9:03:49 [job] engine_0: 3 : 0 241 738 1691 ~1089                                                 1   713     13.66 sec  T/O =  1  PRV =  0\nSBY  9:03:49 [job] engine_0: Timing out on output 1 in frame 3 (retrying in next anytime pass).\nSBY  9:03:49 [job] engine_0: 3 : 0 241 738 1691 ~1089                                                 0   713     13.66 sec  T/O =  2  PRV =  0\nSBY  9:03:51 [job] engine_0: 4 : 0 238 726 497 108 ~2172                                              0   713     16.04 sec  T/O =  2  PRV =  0\nSBY  9:03:52 [job] engine_0: All outputs solved or timed out in frame 4.\nSBY  9:03:52 [job] engine_0: Starting new anytime pass, reusing clauses.\nSBY  9:03:52 [job] engine_0: Frame Clauses                                                     Max Queue Flops Time\nSBY  9:03:52 [job] engine_0: 1 : 0 1569 ~2164                                                         0     0      1.04 sec  T/O =  0  PRV =  0\nSBY  9:03:52 [job] engine_0: 2 : 0 238 1331 ~2164                                                     0     0      1.20 sec  T/O =  0  PRV =  0\nSBY  9:03:54 [job] engine_0: 3 : 0 247 768 647 ~2164                                                  7    84      2.26 sec  T/O =  0  PRV =  0\nSBY  9:03:55 [job] engine_0: 3 : 0 248 861 771 ~2164                                                  3   175      3.68 sec  T/O =  0  PRV =  0\nSBY  9:04:06 [job] engine_0: 3 : 0 252 1173 1458 ~2164                                                5   257     14.45 sec  T/O =  0  PRV =  0\nSBY  9:04:19 [job] engine_0: Timing out on output 0 in frame 3 (retrying in next anytime pass).\nSBY  9:04:19 [job] engine_0: 3 : 0 252 1173 3291 ~2164                                                1   994     27.25 sec  T/O =  1  PRV =  0\nSBY  9:04:19 [job] engine_0: Timing out on output 1 in frame 3 (retrying in next anytime pass).\nSBY  9:04:19 [job] engine_0: 3 : 0 252 1173 3291 ~2164                                                0   994     27.26 sec  T/O =  2  PRV =  0\nSBY  9:04:23 [job] engine_0: 4 : 0 244 1163 1238 191 ~4011                                            0   994     31.34 sec  T/O =  2  PRV =  0\nSBY  9:04:25 [job] engine_0: All outputs solved or timed out in frame 4.\nSBY  9:04:25 [job] engine_0: Starting new anytime pass, reusing clauses.\nSBY  9:04:25 [job] engine_0: Frame Clauses                                                     Max Queue Flops Time\nSBY  9:04:25 [job] engine_0: 1 : 0 2836 ~3929                                                         0     0      2.29 sec  T/O =  0  PRV =  0\nSBY  9:04:25 [job] engine_0: 2 : 0 244 2592 ~3929                                                     0     0      2.54 sec  T/O =  0  PRV =  0\nSBY  9:04:52 [job] engine_0: 3 : 0 244 1808 3178 ~3929                                                2   280     29.42 sec  T/O =  0  PRV =  0\nSBY  9:04:53 [job] engine_0: Timing out on output 0 in frame 3 (retrying in next anytime pass).\nSBY  9:04:53 [job] engine_0: 3 : 0 244 1808 3231 ~3929                                                1   313     29.83 sec  T/O =  1  PRV =  0\nSBY  9:05:02 [job] engine_0: Proved output 1 in frame 3.\nSBY  9:05:02 [job] engine_0: 4 : 0 244 1806 2850 308 ~3990                                            0   313     38.82 sec  T/O =  1  PRV =  1\nSBY  9:05:05 [job] engine_0: 5 : 0 244 1806 2850 308 0 ~3990                                          0   313     41.79 sec  T/O =  1  PRV =  1\nSBY  9:05:10 [job] engine_0: All outputs solved or timed out in frame 5.\nSBY  9:05:10 [job] engine_0: Starting new anytime pass, reusing clauses.\nSBY  9:05:10 [job] engine_0: Frame Clauses                                                     Max Queue Flops Time\nSBY  9:05:10 [job] engine_0: 1 : 0 5208 ~3973                                                         0     0      5.43 sec  T/O =  0  PRV =  1\nSBY  9:05:10 [job] engine_0: 2 : 0 244 4964 ~3973                                                     0     0      5.67 sec  T/O =  0  PRV =  1\nSBY  9:05:17 [job] Reached TIMEOUT (120 seconds). Terminating all subprocesses.\nSBY  9:05:17 [job] engine_0: terminating process\nSBY  9:05:17 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:02:01 (121)\nSBY  9:05:17 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY  9:05:17 [job] summary: engine_0 (abc pdr) did not return a status\nSBY  9:05:17 [job] summary: engine_0 did not produce any traces\nSBY  9:05:17 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "pdr_second_opinion: inconclusive (rc=8) - NOT_INDUCTIVE retained; safe error direction is yield, not contamination"
+      ],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/grow/proofs/2027-01-02_08h27m19s_t015_d0_019_89bc5e/recheck/without/feature_bit_alias_ram_pdr2nd_prove_cfb94ba7/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "first_result": {
+   "verdict": "NOT_PROVEN",
+   "reason": "with-invariants grade is TIMEOUT, not PROVEN",
+   "grade_wall_s": 301.82,
+   "result": {
+    "verdict": "NecessityVerdict.NOT_PROVEN",
+    "reason": "with-invariants grade is TIMEOUT, not PROVEN",
+    "with_invariants": {
+     "tier": 1,
+     "reason": "prove run hit sby timeout (300s)",
+     "runs": [
+      {
+       "mode": "prove",
+       "rc": 8,
+       "depth": 20,
+       "engine": "smtbmc yices",
+       "duration_s": 301.81436689400016,
+       "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/grow/proofs/2027-01-02_08h27m19s_t015_d0_019_89bc5e/with/feature_bit_alias_ram_prove_d4d92c05/job",
+       "log_excerpt": "SBY  8:35:55 [job] engine_0.induction: ##   0:00:00  Status: passed\nSBY  8:35:55 [job] engine_0.induction: finished (returncode=0)\nSBY  8:35:55 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY  8:35:56 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 4..\nSBY  8:35:56 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 4..\nSBY  8:35:57 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 5..\nSBY  8:35:58 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 5..\nSBY  8:36:00 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 6..\nSBY  8:36:00 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 6..\nSBY  8:36:03 [job] engine_0.basecase: ##   0:00:07  Checking assumptions in step 7..\nSBY  8:36:03 [job] engine_0.basecase: ##   0:00:08  Checking assertions in step 7..\nSBY  8:36:05 [job] engine_0.basecase: ##   0:00:09  Checking assumptions in step 8..\nSBY  8:36:05 [job] engine_0.basecase: ##   0:00:10  Checking assertions in step 8..\nSBY  8:36:09 [job] engine_0.basecase: ##   0:00:14  Checking assumptions in step 9..\nSBY  8:36:11 [job] engine_0.basecase: ##   0:00:15  Checking assertions in step 9..\nSBY  8:36:16 [job] engine_0.basecase: ##   0:00:21  Checking assumptions in step 10..\nSBY  8:36:21 [job] engine_0.basecase: ##   0:00:26  Checking assertions in step 10..\nSBY  8:36:27 [job] engine_0.basecase: ##   0:00:32  Checking assumptions in step 11..\nSBY  8:36:31 [job] engine_0.basecase: ##   0:00:36  Checking assertions in step 11..\nSBY  8:36:38 [job] engine_0.basecase: ##   0:00:43  Checking assumptions in step 12..\nSBY  8:36:44 [job] engine_0.basecase: ##   0:00:49  Checking assertions in step 12..\nSBY  8:37:03 [job] engine_0.basecase: ##   0:01:07  Checking assumptions in step 13..\nSBY  8:37:08 [job] engine_0.basecase: ##   0:01:12  Checking assertions in step 13..\nSBY  8:37:19 [job] engine_0.basecase: ##   0:01:24  Checking assumptions in step 14..\nSBY  8:37:39 [job] engine_0.basecase: ##   0:01:43  Checking assertions in step 14..\nSBY  8:37:51 [job] engine_0.basecase: ##   0:01:56  Checking assumptions in step 15..\nSBY  8:38:23 [job] engine_0.basecase: ##   0:02:27  Checking assertions in step 15..\nSBY  8:38:46 [job] engine_0.basecase: ##   0:02:50  Checking assumptions in step 16..\nSBY  8:38:57 [job] engine_0.basecase: ##   0:03:02  Checking assertions in step 16..\nSBY  8:39:31 [job] engine_0.basecase: ##   0:03:36  Checking assumptions in step 17..\nSBY  8:39:55 [job] engine_0.basecase: ##   0:04:00  Checking assertions in step 17..\nSBY  8:40:34 [job] engine_0.basecase: ##   0:04:39  Checking assumptions in step 18..\nSBY  8:40:49 [job] engine_0.basecase: ##   0:04:54  Checking assertions in step 18..\nSBY  8:40:56 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY  8:40:56 [job] engine_0.basecase: terminating process\nSBY  8:40:56 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY  8:40:56 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  8:40:56 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY  8:40:56 [job] summary: engine_0 did not produce any traces\nSBY  8:40:56 [job] DONE (TIMEOUT, rc=8)",
+       "trace_paths": [],
+       "reached_covers": [],
+       "unreached_covers": [],
+       "timeout_source": "sby",
+       "notes": [],
+       "failed_assert_lines": [],
+       "trace_text": null,
+       "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/grow/proofs/2027-01-02_08h27m19s_t015_d0_019_89bc5e/with/feature_bit_alias_ram_prove_d4d92c05/job/logfile.txt"
+      }
+     ]
+    },
+    "without_invariants": null
+   }
+  },
+  "rechecked": true,
+  "recheck_timeout_s": 900,
+  "recheck_wall_s": 1461.26,
+  "new_shapes": [
+   "( id == id ) == ( id != N )",
+   "id != N || id == id",
+   "id != N || id == id - id",
+   "id <= N",
+   "id == ( id % id )"
+  ],
+  "grew_by": 0.788,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2027-01-02_run4_d1_005",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 5985,
+   "output": 206
+  },
+  "stop": "ok",
+  "parent_key": "2027-01-02_run4_d0_019",
+  "parent_label": "good",
+  "reason": "good: The banked totals add useful running sums of RAM contents, with helper facts connecting stored words and accounting updates to each transaction.",
+  "concern": "Checked that accounting preparation advances without output readiness and that the replacement total and RAM word commit on the same handshake.",
+  "stored_data_facts": true,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "Bit-addressable RAM: A RAM that, besides word access, supports an alias region in which each address maps to a single bit of an underlying word for atomic bit set and clear; it keeps the word array and a read-modify-write staging register."
+ ],
+ "parents": [
+  {
+   "id": "2027-01-02_run4_d0_019",
+   "invariants": [
+    "state == IDLE || state == PENDING || state == OBSERVED",
+    "active_word < ENTRIES",
+    "state != PENDING || base_word == words[active_word]",
+    "state != PENDING || rmw_word == update_word(base_word, cmd_write, cmd_alias, cmd_mask, cmd_data)",
+    "state != PENDING || shadow_result == update_word(words[active_word], cmd_write, cmd_alias, cmd_mask, cmd_data)"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2027-01-02_run4_d0_019",
+  "verilog": "module feature_bit_alias_ram #(\n    parameter logic [31:0] ENTRIES = 32'd48,\n    parameter logic [31:0] WORD_BITS = 32'd32\n) (\n    input  logic clk,\n    input  logic in_valid,\n    output wire  in_ready,\n    input  logic in_alias,\n    input  logic in_write,\n    input  logic [31:0] in_addr,\n    input  logic [WORD_BITS-1:0] in_wdata,\n    input  logic in_last,\n    output wire out_valid,\n    input  logic out_ready,\n    output wire [WORD_BITS-1:0] out_before,\n    output wire [WORD_BITS-1:0] out_after\n);\n    typedef enum logic [1:0] {\n        IDLE     = 2'b00,\n        PENDING  = 2'b01,\n        OBSERVED = 2'b10\n    } state_t;\n\n    localparam logic [WORD_BITS-1:0] ZERO_WORD = {WORD_BITS{1'b0}};\n    localparam logic [WORD_BITS-1:0] ONE_WORD =\n        {{(WORD_BITS-32'd1){1'b0}}, 1'b1};\n\n    state_t state;\n    logic [WORD_BITS-1:0] words [0:ENTRIES-1];\n    logic [31:0] active_word;\n    logic [WORD_BITS-1:0] base_word;\n    logic [WORD_BITS-1:0] rmw_word;\n    logic [WORD_BITS-1:0] shadow_result;\n    logic cmd_write;\n    logic cmd_alias;\n    logic [WORD_BITS-1:0] cmd_mask;\n    logic [WORD_BITS-1:0] cmd_data;\n    logic before_frame_end;\n\n    // Word-region addresses select words directly. Alias-region addresses\n    // select a word and a bit within that word.\n    wire [31:0] request_word =\n        in_alias ? (in_addr / WORD_BITS) : in_addr;\n    wire [31:0] request_bit = in_addr % WORD_BITS;\n    wire [WORD_BITS-1:0] request_mask = ONE_WORD << request_bit;\n    wire request_address_ok = request_word < ENTRIES;\n    wire [WORD_BITS-1:0] request_old =\n        request_address_ok ? words[request_word] : ZERO_WORD;\n\n    function automatic [WORD_BITS-1:0] update_word(\n        input logic [WORD_BITS-1:0] old_word,\n        input logic write_enable,\n        input logic alias_access,\n        input logic [WORD_BITS-1:0] mask,\n        input logic [WORD_BITS-1:0] write_data\n    );\n        begin\n            if (!write_enable)\n                update_word = old_word;\n            else if (!alias_access)\n                update_word = write_data;\n            else\n                update_word = (old_word & ~mask)\n                            | (mask & {WORD_BITS{write_data[0]}});\n        end\n    endfunction\n\n    assign in_ready = ((state == IDLE) || (state == OBSERVED))\n                   && request_address_ok;\n    assign out_valid = (state == PENDING);\n    assign out_before = base_word;\n    assign out_after = rmw_word;\n\n    integer init_index;\n    initial begin\n        state = IDLE;\n        active_word = 32'd0;\n        base_word = ZERO_WORD;\n        rmw_word = ZERO_WORD;\n        shadow_result = ZERO_WORD;\n        cmd_write = 1'b0;\n        cmd_alias = 1'b0;\n        cmd_mask = ZERO_WORD;\n        cmd_data = ZERO_WORD;\n        before_frame_end = 1'b1;\n        for (init_index = 32'd0; init_index < ENTRIES;\n             init_index = init_index + 32'd1)\n            words[init_index] = ZERO_WORD;\n    end\n\n    // There are no autonomous state changes: in_valid=0 and out_ready=0\n    // leave every register and RAM location unchanged.\n    always @(posedge clk) begin\n        case (state)\n            IDLE, OBSERVED: begin\n                if (in_valid && in_ready) begin\n                    active_word <= request_word;\n                    base_word <= request_old;\n                    cmd_write <= in_write;\n                    cmd_alias <= in_alias;\n                    cmd_mask <= request_mask;\n                    cmd_data <= in_wdata;\n\n                    // RMW staging: word access replaces the word; alias\n                    // access overrides exactly the addressed bit.\n                    rmw_word <= request_old;\n                    if (in_write) begin\n                        if (in_alias)\n                            rmw_word[request_bit] <= in_wdata[0];\n                        else\n                            rmw_word <= in_wdata;\n                    end\n\n                    // Record the result prescribed by this earlier accepted\n                    // command for the later committed-word observation.\n                    shadow_result <= update_word(\n                        request_old, in_write, in_alias,\n                        request_mask, in_wdata\n                    );\n                    if (in_last)\n                        before_frame_end <= 1'b0;\n                    state <= PENDING;\n                end\n            end\n\n            PENDING: begin\n                // The response is already valid, independently of ready.\n                // Serialization keeps the old RAM word intact until commit.\n                if (out_valid && out_ready) begin\n                    words[active_word] <= rmw_word;\n                    state <= OBSERVED;\n                end\n            end\n\n            default: begin\n            end\n        endcase\n    end\n\n    // Before the first accepted frame-end marker, an observed completion\n    // must contain the result prescribed by the earlier accepted command.\n    assert property ((!before_frame_end) || (state != OBSERVED)\n                     || (words[active_word] == shadow_result));\nendmodule\n"
+ },
+ "closest_logic": [
+  {
+   "id": "2027-01-02_run4_d0_019",
+   "verilog": "module feature_bit_alias_ram #(\n    parameter logic [31:0] ENTRIES = 32'd48,\n    parameter logic [31:0] WORD_BITS = 32'd32\n) (\n    input  logic clk,\n    input  logic in_valid,\n    output wire  in_ready,\n    input  logic in_alias,\n    input  logic in_write,\n    input  logic [31:0] in_addr,\n    input  logic [WORD_BITS-1:0] in_wdata,\n    input  logic in_last,\n    output wire out_valid,\n    input  logic out_ready,\n    output wire [WORD_BITS-1:0] out_before,\n    output wire [WORD_BITS-1:0] out_after\n);\n    typedef enum logic [1:0] {\n        IDLE     = 2'b00,\n        PENDING  = 2'b01,\n        OBSERVED = 2'b10\n    } state_t;\n\n    localparam logic [WORD_BITS-1:0] ZERO_WORD = {WORD_BITS{1'b0}};\n    localparam logic [WORD_BITS-1:0] ONE_WORD =\n        {{(WORD_BITS-32'd1){1'b0}}, 1'b1};\n\n    state_t state;\n    logic [WORD_BITS-1:0] words [0:ENTRIES-1];\n    logic [31:0] active_word;\n    logic [WORD_BITS-1:0] base_word;\n    logic [WORD_BITS-1:0] rmw_word;\n    logic [WORD_BITS-1:0] shadow_result;\n    logic cmd_write;\n    logic cmd_alias;\n    logic [WORD_BITS-1:0] cmd_mask;\n    logic [WORD_BITS-1:0] cmd_data;\n    logic before_frame_end;\n\n    // Word-region addresses select words directly. Alias-region addresses\n    // select a word and a bit within that word.\n    wire [31:0] request_word =\n        in_alias ? (in_addr / WORD_BITS) : in_addr;\n    wire [31:0] request_bit = in_addr % WORD_BITS;\n    wire [WORD_BITS-1:0] request_mask = ONE_WORD << request_bit;\n    wire request_address_ok = request_word < ENTRIES;\n    wire [WORD_BITS-1:0] request_old =\n        request_address_ok ? words[request_word] : ZERO_WORD;\n\n    function automatic [WORD_BITS-1:0] update_word(\n        input logic [WORD_BITS-1:0] old_word,\n        input logic write_enable,\n        input logic alias_access,\n        input logic [WORD_BITS-1:0] mask,\n        input logic [WORD_BITS-1:0] write_data\n    );\n        begin\n            if (!write_enable)\n                update_word = old_word;\n            else if (!alias_access)\n                update_word = write_data;\n            else\n                update_word = (old_word & ~mask)\n                            | (mask & {WORD_BITS{write_data[0]}});\n        end\n    endfunction\n\n    assign in_ready = ((state == IDLE) || (state == OBSERVED))\n                   && request_address_ok;\n    assign out_valid = (state == PENDING);\n    assign out_before = base_word;\n    assign out_after = rmw_word;\n\n    integer init_index;\n    initial begin\n        state = IDLE;\n        active_word = 32'd0;\n        base_word = ZERO_WORD;\n        rmw_word = ZERO_WORD;\n        shadow_result = ZERO_WORD;\n        cmd_write = 1'b0;\n        cmd_alias = 1'b0;\n        cmd_mask = ZERO_WORD;\n        cmd_data = ZERO_WORD;\n        before_frame_end = 1'b1;\n        for (init_index = 32'd0; init_index < ENTRIES;\n             init_index = init_index + 32'd1)\n            words[init_index] = ZERO_WORD;\n    end\n\n    // There are no autonomous state changes: in_valid=0 and out_ready=0\n    // leave every register and RAM location unchanged.\n    always @(posedge clk) begin\n        case (state)\n            IDLE, OBSERVED: begin\n                if (in_valid && in_ready) begin\n                    active_word <= request_word;\n                    base_word <= request_old;\n                    cmd_write <= in_write;\n                    cmd_alias <= in_alias;\n                    cmd_mask <= request_mask;\n                    cmd_data <= in_wdata;\n\n                    // RMW staging: word access replaces the word; alias\n                    // access overrides exactly the addressed bit.\n                    rmw_word <= request_old;\n                    if (in_write) begin\n                        if (in_alias)\n                            rmw_word[request_bit] <= in_wdata[0];\n                        else\n                            rmw_word <= in_wdata;\n                    end\n\n                    // Record the result prescribed by this earlier accepted\n                    // command for the later committed-word observation.\n                    shadow_result <= update_word(\n                        request_old, in_write, in_alias,\n                        request_mask, in_wdata\n                    );\n                    if (in_last)\n                        before_frame_end <= 1'b0;\n                    state <= PENDING;\n                end\n            end\n\n            PENDING: begin\n                // The response is already valid, independently of ready.\n                // Serialization keeps the old RAM word intact until commit.\n                if (out_valid && out_ready) begin\n                    words[active_word] <= rmw_word;\n                    state <= OBSERVED;\n                end\n            end\n\n            default: begin\n            end\n        endcase\n    end\n\n    // Before the first accepted frame-end marker, an observed completion\n    // must contain the result prescribed by the earlier accepted command.\n    assert property ((!before_frame_end) || (state != OBSERVED)\n                     || (words[active_word] == shadow_result));\nendmodule\n",
+   "top_module": "feature_bit_alias_ram"
+  }
+ ]
+}

@@ -1,0 +1,415 @@
+{
+ "row": {
+  "id": "2027-01-02_run4_d1_004",
+  "generation": 1,
+  "parent": "2027-01-02_run4_d0_003",
+  "parent2": null,
+  "source_extension_id": "2027-01-02_07h48m51s_t003",
+  "ext_type": "structural",
+  "move": "STORAGE",
+  "added": "Add a four-entry posted-write FIFO containing queue_data and queue_addr, wrap-bit queue pointers, an eight-cycle write-port service counter, and a registered writeback stage. Accepted writes enter the FIFO instead of immediately updating regfile.",
+  "content_hash": "4a3b51eda1a040aa58f04c449f4898769327cef6b5f140d0ee0caefca36d8504",
+  "top_module": "rotating_writeback_file",
+  "clock": "clk",
+  "antecedents": [
+   "armed",
+   "phase == PH_RESP",
+   "request_logical == watch_logical"
+  ],
+  "sanity_covers": [
+   "armed && o_valid && (request_logical == watch_logical) && (rotate_base == 3'd1) && (response_data == 128'd165)"
+  ],
+  "verilog": "module rotating_writeback_file #(\n    parameter integer DATA_W = 128,\nparameter integer REG_COUNT = 8,\nparameter integer QUEUE_DEPTH = 4\n) (\n    input  wire clk,\n    input  wire i_ce,\n    input  wire i_valid,\n    output wire o_ready,\n    input  wire i_write,\n    input  wire i_rotate,\n    input  wire [$clog2(REG_COUNT)-1:0] i_index,\n    input  wire [DATA_W-1:0] i_wdata,\n    output wire o_valid,\noutput wire [DATA_W-1:0] o_data,\noutput wire [$clog2(QUEUE_DEPTH):0] o_pending_writes,\noutput wire o_writeback_valid,\noutput wire [$clog2(REG_COUNT)-1:0] o_writeback_index,\noutput wire [DATA_W-1:0] o_writeback_data\n);\n    // REG_COUNT is a power of two, at least two. Narrow additions wrap\n    // around the rotating region.\n    localparam integer INDEX_W = $clog2(REG_COUNT);\n    localparam integer QUEUE_ADDR_W = $clog2(QUEUE_DEPTH);\n    localparam integer WRITE_INTERVAL = 8;\n    localparam integer TICK_W = $clog2(WRITE_INTERVAL);\n    localparam [INDEX_W-1:0] INDEX_ZERO = {INDEX_W{1'b0}};\n    localparam [INDEX_W-1:0] INDEX_ONE =\n        {{(INDEX_W-1){1'b0}}, 1'b1};\n    localparam [1:0] PH_IDLE = 2'd0;\n    localparam [1:0] PH_MAP  = 2'd1;\n    localparam [1:0] PH_READ = 2'd2;\n    localparam [1:0] PH_RESP = 2'd3;\n\n    reg [DATA_W-1:0] regfile [0:REG_COUNT-1];\n    reg [INDEX_W-1:0] rotate_base;\n    reg [INDEX_W-1:0] request_logical;\n    reg [INDEX_W-1:0] read_slot;\n    reg [INDEX_W-1:0] watch_logical;\n    reg [INDEX_W-1:0] watch_phys;\n    reg [DATA_W-1:0] write_shadow;\n    reg [DATA_W-1:0] response_data;\n    reg [1:0] phase;\n    reg armed;\n\n    // QUEUE_DEPTH is a power of two, like REG_COUNT.\n    reg [DATA_W-1:0] queue_data [0:QUEUE_DEPTH-1];\n    reg [INDEX_W-1:0] queue_addr [0:QUEUE_DEPTH-1];\n    reg [QUEUE_ADDR_W:0] queue_rptr, queue_wptr;\n    reg [TICK_W-1:0] write_tick;\n    reg writeback_valid;\n    reg [INDEX_W-1:0] writeback_addr;\n    reg [DATA_W-1:0] writeback_data;\n    reg [DATA_W-1:0] forwarded_data;\n    reg [QUEUE_ADDR_W-1:0] forward_slot;\n    wire [QUEUE_ADDR_W:0] queue_used;\n    wire [QUEUE_ADDR_W-1:0] queue_last;\n    wire queue_empty, queue_full;\n    wire queue_push, queue_pop;\n\n    wire [INDEX_W-1:0] input_map;\n    wire [INDEX_W-1:0] request_map;\n    wire [INDEX_W-1:0] watch_map;\n    wire [INDEX_W-1:0] rotation_delta;\n    wire take_request;\n\n    assign input_map = rotate_base + i_index;\n    assign request_map = rotate_base + request_logical;\n    assign watch_map = rotate_base + watch_logical;\n    assign rotation_delta = i_rotate ? INDEX_ONE : INDEX_ZERO;\n\n    assign queue_empty = (queue_wptr == queue_rptr);\n    assign queue_full = (queue_wptr ==\n        {~queue_rptr[QUEUE_ADDR_W], queue_rptr[QUEUE_ADDR_W-1:0]});\n    assign queue_used = queue_wptr - queue_rptr;\n    assign queue_last = queue_wptr[QUEUE_ADDR_W-1:0] - 1'b1;\n    assign queue_push = take_request && i_write;\n    assign queue_pop = i_ce && !queue_empty &&\n        (write_tick == WRITE_INTERVAL-1);\n\n    assign o_ready = i_ce && (phase == PH_IDLE) &&\n        (!i_write || !queue_full);\n    assign take_request = i_valid && o_ready;\n\n    // The response port is unbackpressured: each o_valid cycle delivers\n    // one response. Disabling the unit postpones that delivery.\n    assign o_valid = i_ce && (phase == PH_RESP);\n    assign o_data = response_data;\n    assign o_pending_writes = queue_used + writeback_valid;\n    assign o_writeback_valid = i_ce && writeback_valid;\n    assign o_writeback_index = writeback_addr;\n    assign o_writeback_data = writeback_data;\n\n    // Search oldest to youngest so the latest matching store wins.\n    always @(*) begin\n        forwarded_data = regfile[read_slot];\n        if (writeback_valid && (writeback_addr == read_slot))\n            forwarded_data = writeback_data;\n        forward_slot = {QUEUE_ADDR_W{1'b0}};\n        for (integer f = 0; f < QUEUE_DEPTH; f = f + 1) begin\n            forward_slot = queue_rptr[QUEUE_ADDR_W-1:0] + f;\n            if ((f < queue_used) && (queue_addr[forward_slot] == read_slot))\n                forwarded_data = queue_data[forward_slot];\n        end\n    end\n\n    initial begin\n        queue_rptr = {(QUEUE_ADDR_W+1){1'b0}};\n        queue_wptr = {(QUEUE_ADDR_W+1){1'b0}};\n        write_tick = {TICK_W{1'b0}};\n        writeback_valid = 1'b0;\n        writeback_addr = INDEX_ZERO;\n        writeback_data = {DATA_W{1'b0}};\n        for (integer q = 0; q < QUEUE_DEPTH; q = q + 1) begin\n            queue_addr[q] = INDEX_ZERO;\n            queue_data[q] = {DATA_W{1'b0}};\n        end\n        rotate_base = INDEX_ZERO;\n        request_logical = INDEX_ZERO;\n        read_slot = INDEX_ZERO;\n        watch_logical = INDEX_ZERO;\n        watch_phys = INDEX_ZERO;\n        write_shadow = {DATA_W{1'b0}};\n        response_data = {DATA_W{1'b0}};\n        phase = PH_IDLE;\n        armed = 1'b0;\n        for (integer j = 0; j < REG_COUNT; j = j + 1)\n            regfile[j] = {DATA_W{1'b0}};\n    end\n\n    // A registered write port services one posted store per interval.\n    always @(posedge clk) begin\n        if (i_ce) begin\n            if (write_tick == WRITE_INTERVAL-1)\n                write_tick <= {TICK_W{1'b0}};\n            else\n                write_tick <= write_tick + 1'b1;\n            writeback_valid <= queue_pop;\n            if (queue_push) begin\n                queue_data[queue_wptr[QUEUE_ADDR_W-1:0]] <= i_wdata;\n                queue_addr[queue_wptr[QUEUE_ADDR_W-1:0]] <= input_map;\n                queue_wptr <= queue_wptr + 1'b1;\n            end\n            if (queue_pop) begin\n                writeback_data <= queue_data[queue_rptr[QUEUE_ADDR_W-1:0]];\n                writeback_addr <= queue_addr[queue_rptr[QUEUE_ADDR_W-1:0]];\n                queue_rptr <= queue_rptr + 1'b1;\n            end\n            if (writeback_valid)\n                regfile[writeback_addr] <= writeback_data;\n        end\n    end\n\n    // A request reads its logical register, optionally writing it first.\n    // i_rotate marks an iteration advance. Outstanding logical names are\n    // adjusted so they continue to identify the same physical registers.\n    // Every accepted request produces exactly one response without needing\n    // another request. i_ce low freezes all stored state.\n    always @(posedge clk) begin\n        if (i_ce) begin\n            case (phase)\n                PH_IDLE: begin\n                    if (take_request) begin\n                        rotate_base <= rotate_base + rotation_delta;\n                        request_logical <= i_index - rotation_delta;\n                        if (i_write) begin\n                            watch_phys <= input_map;\n                            watch_logical <= i_index - rotation_delta;\n                            write_shadow <= i_wdata;\n                            // Q: the first accepted writeback.\n                            armed <= 1'b1;\n                        end else begin\n                            watch_logical <= watch_logical - rotation_delta;\n                        end\n                        phase <= PH_MAP;\n                    end\n                end\n                PH_MAP: begin\n                    read_slot <= request_map;\n                    phase <= PH_READ;\n                end\n                PH_READ: begin\n                    response_data <= forwarded_data;\n                    phase <= PH_RESP;\n                end\n                PH_RESP: begin\n                    phase <= PH_IDLE;\n                end\n            endcase\n        end\n    end\n\n    // After Q, observing the most recently written physical register must\n    // reproduce the value recorded at that earlier accepted writeback.\n    always @(*) begin\n        if (armed && (phase == PH_RESP) &&\n            (request_logical == watch_logical))\n            assert (response_data == write_shadow);\n    end\n\n    always @(*) begin\n        if (armed && (phase == PH_READ) &&\n            (request_logical == watch_logical) &&\n            (!queue_empty || writeback_valid))\n            assert (forwarded_data == write_shadow);\n    end\nendmodule\n",
+  "property": [
+   "response_data == write_shadow",
+   "forwarded_data == write_shadow"
+  ],
+  "invariants": [
+   "!armed || !queue_empty || writeback_valid || (regfile[watch_phys] == write_shadow)",
+   "!armed || (watch_phys == watch_map)",
+   "(phase != PH_READ) || (read_slot == request_map)",
+   "queue_used <= QUEUE_DEPTH",
+   "queue_empty || (queue_addr[queue_last] == watch_phys)",
+   "queue_empty || (queue_data[queue_last] == write_shadow)",
+   "!queue_empty || !writeback_valid || (writeback_addr == watch_phys)",
+   "!queue_empty || !writeback_valid || (writeback_data == write_shadow)"
+  ],
+  "metrics": {
+   "state_bits": 1960,
+   "coi_ratio": 0.222,
+   "pdr_wall_s": null,
+   "engine_alone": "not_tried",
+   "without_main_s": 901.1689480260002,
+   "clause_count": 8,
+   "invariant_templates": [
+    "! id || ! id || id || ( id [ id ] == id )",
+    "! id || ( id == id )",
+    "( id != id ) || ( id == id )",
+    "id <= id",
+    "id || ( id [ id ] == id )",
+    "id || ( id [ id ] == id )",
+    "! id || ! id || ( id == id )",
+    "! id || ! id || ( id == id )"
+   ]
+  }
+ },
+ "record": {
+  "extension_id": "2027-01-02_07h48m51s_t003",
+  "ext_type": "structural",
+  "move": "STORAGE",
+  "k": 1,
+  "parent_id": "2027-01-02_run4_d0_003",
+  "parent2_id": null,
+  "batch_task": 3,
+  "batch_attempt": 2,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "6538f102a095",
+  "retry_lesson": "anchor sequence not found after line 69: 'wire [QUEUE_ADDR_W:0] queue_rptr_next;'.",
+  "usage": {
+   "input": 6961,
+   "output": 11761
+  },
+  "new_state": "Add a four-entry posted-write FIFO containing queue_data and queue_addr, wrap-bit queue pointers, an eight-cycle write-port service counter, and a registered writeback stage. Accepted writes enter the FIFO instead of immediately updating regfile. The writeback stage eventually writes regfile; FIFO fullness gates write-request acceptance through o_ready. Reads bypass the writeback stage and then pending FIFO entries, youngest match winning. Pending count and writeback outputs expose the new state. The new assertion checks that a read targeting the latest accepted write obtains write_shadow through the pending-write bypass path; it reads writeback_valid and the forwarding result derived from the new storage.",
+  "coupling": "The most recently accepted write must reside in the youngest queued entry, otherwise in the writeback stage, otherwise in regfile[watch_phys], and reads must bypass those locations in that priority order.",
+  "induction_gap": "At the default widths, take phase=PH_MAP, armed=1, rotate_base=request_logical=read_slot=watch_logical=watch_phys=0, write_shadow=1, and regfile[0]=1. Set queue_rptr=0, queue_wptr=1, queue_addr[0]=0, queue_data[0]=2, writeback_valid=0, and write_tick=0. This satisfies every parent fact but is unreachable because the youngest queued write must agree with write_shadow. With i_ce=0 it remains unchanged indefinitely, while both assertions are vacuous. One enabled edge with i_valid=0 enters PH_READ and the new bypass assertion fails because forwarded_data is 2. One further enabled edge also fails the unchanged original assertion.",
+  "why_parent_insufficient": "All three parent clauses permit the gap state: regfile[watch_phys] equals write_shadow, watch_phys equals watch_map, and the PH_READ mapping clause is vacuous in PH_MAP. None constrains the queued data that now overrides that register-file value.",
+  "patch": "@@ parameter integer DATA_W = 128, @@\n- parameter integer REG_COUNT = 8\n+ parameter integer REG_COUNT = 8,\n+ parameter integer QUEUE_DEPTH = 4\n@@ output wire o_valid, @@\n- output wire [DATA_W-1:0] o_data\n+ output wire [DATA_W-1:0] o_data,\n+ output wire [$clog2(QUEUE_DEPTH):0] o_pending_writes,\n+ output wire o_writeback_valid,\n+ output wire [$clog2(REG_COUNT)-1:0] o_writeback_index,\n+ output wire [DATA_W-1:0] o_writeback_data\n@@ localparam integer INDEX_W = $clog2(REG_COUNT); @@\n+     localparam integer QUEUE_ADDR_W = $clog2(QUEUE_DEPTH);\n+     localparam integer WRITE_INTERVAL = 8;\n+     localparam integer TICK_W = $clog2(WRITE_INTERVAL);\n@@ reg armed; @@\n+\n+     // QUEUE_DEPTH is a power of two, like REG_COUNT.\n+     reg [DATA_W-1:0] queue_data [0:QUEUE_DEPTH-1];\n+     reg [INDEX_W-1:0] queue_addr [0:QUEUE_DEPTH-1];\n+     reg [QUEUE_ADDR_W:0] queue_rptr, queue_wptr;\n+     reg [TICK_W-1:0] write_tick;\n+     reg writeback_valid;\n+     reg [INDEX_W-1:0] writeback_addr;\n+     reg [DATA_W-1:0] writeback_data;\n+     reg [DATA_W-1:0] forwarded_data;\n+     reg [QUEUE_ADDR_W-1:0] forward_slot;\n+     wire [QUEUE_ADDR_W:0] queue_used;\n+     wire [QUEUE_ADDR_W-1:0] queue_last;\n+     wire queue_empty, queue_full;\n+     wire queue_push, queue_pop;\n@@ assign rotation_delta = i_rotate ? INDEX_ONE : INDEX_ZERO; @@\n+\n+     assign queue_empty = (queue_wptr == queue_rptr);\n+     assign queue_full = (queue_wptr ==\n+         {~queue_rptr[QUEUE_ADDR_W], queue_rptr[QUEUE_ADDR_W-1:0]});\n+     assign queue_used = queue_wptr - queue_rptr;\n+     assign queue_last = queue_wptr[QUEUE_ADDR_W-1:0] - 1'b1;\n+     assign queue_push = take_request && i_write;\n+     assign queue_pop = i_ce && !queue_empty &&\n+         (write_tick == WRITE_INTERVAL-1);\n-     assign o_ready = i_ce && (phase == PH_IDLE);\n+     assign o_ready = i_ce && (phase == PH_IDLE) &&\n+         (!i_write || !queue_full);\n@@ assign o_data = response_data; @@\n+     assign o_pending_writes = queue_used + writeback_valid;\n+     assign o_writeback_valid = i_ce && writeback_valid;\n+     assign o_writeback_index = writeback_addr;\n+     assign o_writeback_data = writeback_data;\n+\n+     // Search oldest to youngest so the latest matching store wins.\n+     always @(*) begin\n+         forwarded_data = regfile[read_slot];\n+         if (writeback_valid && (writeback_addr == read_slot))\n+             forwarded_data = writeback_data;\n+         forward_slot = {QUEUE_ADDR_W{1'b0}};\n+         for (integer f = 0; f < QUEUE_DEPTH; f = f + 1) begin\n+             forward_slot = queue_rptr[QUEUE_ADDR_W-1:0] + f;\n+             if ((f < queue_used) && (queue_addr[forward_slot] == read_slot))\n+                 forwarded_data = queue_data[forward_slot];\n+         end\n+     end\n@@ initial begin @@\n+         queue_rptr = {(QUEUE_ADDR_W+1){1'b0}};\n+         queue_wptr = {(QUEUE_ADDR_W+1){1'b0}};\n+         write_tick = {TICK_W{1'b0}};\n+         writeback_valid = 1'b0;\n+         writeback_addr = INDEX_ZERO;\n+         writeback_data = {DATA_W{1'b0}};\n+         for (integer q = 0; q < QUEUE_DEPTH; q = q + 1) begin\n+             queue_addr[q] = INDEX_ZERO;\n+             queue_data[q] = {DATA_W{1'b0}};\n+         end\n@@ regfile[j] = {DATA_W{1'b0}}; @@\n=     end\n+\n+     // A registered write port services one posted store per interval.\n+     always @(posedge clk) begin\n+         if (i_ce) begin\n+             if (write_tick == WRITE_INTERVAL-1)\n+                 write_tick <= {TICK_W{1'b0}};\n+             else\n+                 write_tick <= write_tick + 1'b1;\n+             writeback_valid <= queue_pop;\n+             if (queue_push) begin\n+                 queue_data[queue_wptr[QUEUE_ADDR_W-1:0]] <= i_wdata;\n+                 queue_addr[queue_wptr[QUEUE_ADDR_W-1:0]] <= input_map;\n+                 queue_wptr <= queue_wptr + 1'b1;\n+             end\n+             if (queue_pop) begin\n+                 writeback_data <= queue_data[queue_rptr[QUEUE_ADDR_W-1:0]];\n+                 writeback_addr <= queue_addr[queue_rptr[QUEUE_ADDR_W-1:0]];\n+                 queue_rptr <= queue_rptr + 1'b1;\n+             end\n+             if (writeback_valid)\n+                 regfile[writeback_addr] <= writeback_data;\n+         end\n+     end\n@@ if (i_write) begin @@\n-                             regfile[input_map] <= i_wdata;\n@@ PH_READ: begin @@\n-                     response_data <= regfile[read_slot];\n+                     response_data <= forwarded_data;\n@@ assert (response_data == write_shadow); @@\n=     end\n+\n+     always @(*) begin\n+         if (armed && (phase == PH_READ) &&\n+             (request_logical == watch_logical) &&\n+             (!queue_empty || writeback_valid))\n+             assert (forwarded_data == write_shadow);\n+     end",
+  "dispositions": [
+   {
+    "reason": "Accepted writes now remain in posted storage before reaching the register file; the replacement clauses locate and identify the latest write throughout that path.",
+    "status": "superseded",
+    "clause": "!armed || (regfile[watch_phys] == write_shadow)",
+    "replaced_by": [
+     "!armed || !queue_empty || writeback_valid || (regfile[watch_phys] == write_shadow)",
+     "queue_empty || (queue_addr[queue_last] == watch_phys)",
+     "queue_empty || (queue_data[queue_last] == write_shadow)",
+     "!queue_empty || !writeback_valid || (writeback_addr == watch_phys)",
+     "!queue_empty || !writeback_valid || (writeback_data == write_shadow)"
+    ]
+   },
+   {
+    "reason": "Logical-to-physical tracking still changes at request acceptance.",
+    "status": "kept",
+    "clause": "!armed || (watch_phys == watch_map)",
+    "replaced_by": []
+   },
+   {
+    "reason": "The mapping stage still selects the physical register used by the read stage.",
+    "status": "kept",
+    "clause": "(phase != PH_READ) || (read_slot == request_map)",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "o_writeback_valid",
+    "held": "o_pending_writes",
+    "inputs": [
+     {
+      "offer": "i_ce && i_valid && i_write",
+      "ready": "o_ready"
+     }
+    ],
+    "flush": "",
+    "name": "posted register writes"
+   },
+   {
+    "delivered": "o_valid",
+    "held": "(phase != PH_IDLE)",
+    "inputs": [
+     {
+      "offer": "i_ce && i_valid",
+      "ready": "o_ready"
+     }
+    ],
+    "flush": "",
+    "name": "accepted request responses"
+   }
+  ],
+  "invariants": [
+   "!armed || !queue_empty || writeback_valid || (regfile[watch_phys] == write_shadow)",
+   "!armed || (watch_phys == watch_map)",
+   "(phase != PH_READ) || (read_slot == request_map)",
+   "queue_used <= QUEUE_DEPTH",
+   "queue_empty || (queue_addr[queue_last] == watch_phys)",
+   "queue_empty || (queue_data[queue_last] == write_shadow)",
+   "!queue_empty || !writeback_valid || (writeback_addr == watch_phys)",
+   "!queue_empty || !writeback_valid || (writeback_data == write_shadow)"
+  ],
+  "child_verilog": "module rotating_writeback_file #(\n    parameter integer DATA_W = 128,\nparameter integer REG_COUNT = 8,\nparameter integer QUEUE_DEPTH = 4\n) (\n    input  wire clk,\n    input  wire i_ce,\n    input  wire i_valid,\n    output wire o_ready,\n    input  wire i_write,\n    input  wire i_rotate,\n    input  wire [$clog2(REG_COUNT)-1:0] i_index,\n    input  wire [DATA_W-1:0] i_wdata,\n    output wire o_valid,\noutput wire [DATA_W-1:0] o_data,\noutput wire [$clog2(QUEUE_DEPTH):0] o_pending_writes,\noutput wire o_writeback_valid,\noutput wire [$clog2(REG_COUNT)-1:0] o_writeback_index,\noutput wire [DATA_W-1:0] o_writeback_data\n);\n    // REG_COUNT is a power of two, at least two. Narrow additions wrap\n    // around the rotating region.\n    localparam integer INDEX_W = $clog2(REG_COUNT);\n    localparam integer QUEUE_ADDR_W = $clog2(QUEUE_DEPTH);\n    localparam integer WRITE_INTERVAL = 8;\n    localparam integer TICK_W = $clog2(WRITE_INTERVAL);\n    localparam [INDEX_W-1:0] INDEX_ZERO = {INDEX_W{1'b0}};\n    localparam [INDEX_W-1:0] INDEX_ONE =\n        {{(INDEX_W-1){1'b0}}, 1'b1};\n    localparam [1:0] PH_IDLE = 2'd0;\n    localparam [1:0] PH_MAP  = 2'd1;\n    localparam [1:0] PH_READ = 2'd2;\n    localparam [1:0] PH_RESP = 2'd3;\n\n    reg [DATA_W-1:0] regfile [0:REG_COUNT-1];\n    reg [INDEX_W-1:0] rotate_base;\n    reg [INDEX_W-1:0] request_logical;\n    reg [INDEX_W-1:0] read_slot;\n    reg [INDEX_W-1:0] watch_logical;\n    reg [INDEX_W-1:0] watch_phys;\n    reg [DATA_W-1:0] write_shadow;\n    reg [DATA_W-1:0] response_data;\n    reg [1:0] phase;\n    reg armed;\n\n    // QUEUE_DEPTH is a power of two, like REG_COUNT.\n    reg [DATA_W-1:0] queue_data [0:QUEUE_DEPTH-1];\n    reg [INDEX_W-1:0] queue_addr [0:QUEUE_DEPTH-1];\n    reg [QUEUE_ADDR_W:0] queue_rptr, queue_wptr;\n    reg [TICK_W-1:0] write_tick;\n    reg writeback_valid;\n    reg [INDEX_W-1:0] writeback_addr;\n    reg [DATA_W-1:0] writeback_data;\n    reg [DATA_W-1:0] forwarded_data;\n    reg [QUEUE_ADDR_W-1:0] forward_slot;\n    wire [QUEUE_ADDR_W:0] queue_used;\n    wire [QUEUE_ADDR_W-1:0] queue_last;\n    wire queue_empty, queue_full;\n    wire queue_push, queue_pop;\n\n    wire [INDEX_W-1:0] input_map;\n    wire [INDEX_W-1:0] request_map;\n    wire [INDEX_W-1:0] watch_map;\n    wire [INDEX_W-1:0] rotation_delta;\n    wire take_request;\n\n    assign input_map = rotate_base + i_index;\n    assign request_map = rotate_base + request_logical;\n    assign watch_map = rotate_base + watch_logical;\n    assign rotation_delta = i_rotate ? INDEX_ONE : INDEX_ZERO;\n\n    assign queue_empty = (queue_wptr == queue_rptr);\n    assign queue_full = (queue_wptr ==\n        {~queue_rptr[QUEUE_ADDR_W], queue_rptr[QUEUE_ADDR_W-1:0]});\n    assign queue_used = queue_wptr - queue_rptr;\n    assign queue_last = queue_wptr[QUEUE_ADDR_W-1:0] - 1'b1;\n    assign queue_push = take_request && i_write;\n    assign queue_pop = i_ce && !queue_empty &&\n        (write_tick == WRITE_INTERVAL-1);\n\n    assign o_ready = i_ce && (phase == PH_IDLE) &&\n        (!i_write || !queue_full);\n    assign take_request = i_valid && o_ready;\n\n    // The response port is unbackpressured: each o_valid cycle delivers\n    // one response. Disabling the unit postpones that delivery.\n    assign o_valid = i_ce && (phase == PH_RESP);\n    assign o_data = response_data;\n    assign o_pending_writes = queue_used + writeback_valid;\n    assign o_writeback_valid = i_ce && writeback_valid;\n    assign o_writeback_index = writeback_addr;\n    assign o_writeback_data = writeback_data;\n\n    // Search oldest to youngest so the latest matching store wins.\n    always @(*) begin\n        forwarded_data = regfile[read_slot];\n        if (writeback_valid && (writeback_addr == read_slot))\n            forwarded_data = writeback_data;\n        forward_slot = {QUEUE_ADDR_W{1'b0}};\n        for (integer f = 0; f < QUEUE_DEPTH; f = f + 1) begin\n            forward_slot = queue_rptr[QUEUE_ADDR_W-1:0] + f;\n            if ((f < queue_used) && (queue_addr[forward_slot] == read_slot))\n                forwarded_data = queue_data[forward_slot];\n        end\n    end\n\n    initial begin\n        queue_rptr = {(QUEUE_ADDR_W+1){1'b0}};\n        queue_wptr = {(QUEUE_ADDR_W+1){1'b0}};\n        write_tick = {TICK_W{1'b0}};\n        writeback_valid = 1'b0;\n        writeback_addr = INDEX_ZERO;\n        writeback_data = {DATA_W{1'b0}};\n        for (integer q = 0; q < QUEUE_DEPTH; q = q + 1) begin\n            queue_addr[q] = INDEX_ZERO;\n            queue_data[q] = {DATA_W{1'b0}};\n        end\n        rotate_base = INDEX_ZERO;\n        request_logical = INDEX_ZERO;\n        read_slot = INDEX_ZERO;\n        watch_logical = INDEX_ZERO;\n        watch_phys = INDEX_ZERO;\n        write_shadow = {DATA_W{1'b0}};\n        response_data = {DATA_W{1'b0}};\n        phase = PH_IDLE;\n        armed = 1'b0;\n        for (integer j = 0; j < REG_COUNT; j = j + 1)\n            regfile[j] = {DATA_W{1'b0}};\n    end\n\n    // A registered write port services one posted store per interval.\n    always @(posedge clk) begin\n        if (i_ce) begin\n            if (write_tick == WRITE_INTERVAL-1)\n                write_tick <= {TICK_W{1'b0}};\n            else\n                write_tick <= write_tick + 1'b1;\n            writeback_valid <= queue_pop;\n            if (queue_push) begin\n                queue_data[queue_wptr[QUEUE_ADDR_W-1:0]] <= i_wdata;\n                queue_addr[queue_wptr[QUEUE_ADDR_W-1:0]] <= input_map;\n                queue_wptr <= queue_wptr + 1'b1;\n            end\n            if (queue_pop) begin\n                writeback_data <= queue_data[queue_rptr[QUEUE_ADDR_W-1:0]];\n                writeback_addr <= queue_addr[queue_rptr[QUEUE_ADDR_W-1:0]];\n                queue_rptr <= queue_rptr + 1'b1;\n            end\n            if (writeback_valid)\n                regfile[writeback_addr] <= writeback_data;\n        end\n    end\n\n    // A request reads its logical register, optionally writing it first.\n    // i_rotate marks an iteration advance. Outstanding logical names are\n    // adjusted so they continue to identify the same physical registers.\n    // Every accepted request produces exactly one response without needing\n    // another request. i_ce low freezes all stored state.\n    always @(posedge clk) begin\n        if (i_ce) begin\n            case (phase)\n                PH_IDLE: begin\n                    if (take_request) begin\n                        rotate_base <= rotate_base + rotation_delta;\n                        request_logical <= i_index - rotation_delta;\n                        if (i_write) begin\n                            watch_phys <= input_map;\n                            watch_logical <= i_index - rotation_delta;\n                            write_shadow <= i_wdata;\n                            // Q: the first accepted writeback.\n                            armed <= 1'b1;\n                        end else begin\n                            watch_logical <= watch_logical - rotation_delta;\n                        end\n                        phase <= PH_MAP;\n                    end\n                end\n                PH_MAP: begin\n                    read_slot <= request_map;\n                    phase <= PH_READ;\n                end\n                PH_READ: begin\n                    response_data <= forwarded_data;\n                    phase <= PH_RESP;\n                end\n                PH_RESP: begin\n                    phase <= PH_IDLE;\n                end\n            endcase\n        end\n    end\n\n    // After Q, observing the most recently written physical register must\n    // reproduce the value recorded at that earlier accepted writeback.\n    always @(*) begin\n        if (armed && (phase == PH_RESP) &&\n            (request_logical == watch_logical))\n            assert (response_data == write_shadow);\n    end\n\n    always @(*) begin\n        if (armed && (phase == PH_READ) &&\n            (request_logical == watch_logical) &&\n            (!queue_empty || writeback_valid))\n            assert (forwarded_data == write_shadow);\n    end\nendmodule\n",
+  "new_inputs": [],
+  "own_property": "forwarded_data == write_shadow",
+  "p2_new_ids": [
+   "forwarded_data"
+  ],
+  "parent_state_bits": 1295,
+  "child_state_bits": 1960,
+  "state_grew": true,
+  "new_identifiers": [
+   "QUEUE_ADDR_W",
+   "QUEUE_DEPTH",
+   "TICK_W",
+   "WRITE_INTERVAL",
+   "f",
+   "forward_slot",
+   "forwarded_data",
+   "o_pending_writes",
+   "o_writeback_data",
+   "o_writeback_index",
+   "o_writeback_valid",
+   "q",
+   "queue_addr",
+   "queue_data",
+   "queue_empty",
+   "queue_full",
+   "queue_last",
+   "queue_pop",
+   "queue_push",
+   "queue_rptr",
+   "queue_used",
+   "queue_wptr",
+   "write_tick",
+   "writeback_addr",
+   "writeback_data",
+   "writeback_valid"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2027-01-02_07h48m51s_t003_d0_003_0597df",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 6.2,
+   "reset": null,
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/grow/proofs/2027-01-02_07h48m51s_t003_d0_003_0597df/nothing_lost/nothing_lost_bmc_afac5def/job"
+  },
+  "freeze_check": {
+   "result": "moves",
+   "moved": 239,
+   "still": 1,
+   "last_move": 1998,
+   "channels": [
+    {
+     "name": "i",
+     "valid": "i_valid",
+     "ready": "o_ready",
+     "side": "in"
+    }
+   ]
+  },
+  "p2_unaided_tier": "TIMEOUT",
+  "p2_unaided_result": {
+   "tier": 1,
+   "reason": "prove run hit sby timeout (300s)",
+   "runs": [
+    {
+     "mode": "prove",
+     "rc": 8,
+     "depth": 20,
+     "engine": "smtbmc yices",
+     "duration_s": 302.00229083400063,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/grow/proofs/2027-01-02_07h48m51s_t003_d0_003_0597df/p2_alone/rotating_writeback_file_prove_88ddc783/job",
+     "log_excerpt": "SBY  8:09:23 [job] engine_0.induction: ##   0:00:00  Trying induction in step 8..\nSBY  8:09:23 [job] engine_0.induction: ##   0:00:00  Trying induction in step 7..\nSBY  8:09:23 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY  8:09:23 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY  8:09:23 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY  8:09:23 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY  8:09:23 [job] engine_0.induction: ##   0:00:01  Trying induction in step 2..\nSBY  8:09:23 [job] engine_0.induction: ##   0:00:01  Trying induction in step 1..\nSBY  8:09:23 [job] engine_0.induction: ##   0:00:01  Trying induction in step 0..\nSBY  8:09:23 [job] engine_0.induction: ##   0:00:01  Temporal induction failed!\nSBY  8:09:23 [job] engine_0.induction: ##   0:00:01  Assert failed in rotating_writeback_file: rotating_writeback_file.sv:205.13-205.52 (_witness_.check_assert_rotating_writeback_file_sv_205_132)\nSBY  8:09:23 [job] engine_0.induction: ##   0:00:01  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  8:09:23 [job] engine_0.induction: ##   0:00:01  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  8:09:23 [job] engine_0.induction: ##   0:00:01  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  8:09:24 [job] engine_0.induction: ##   0:00:01  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  8:09:24 [job] engine_0.induction: ##   0:00:01  Status: failed\nSBY  8:09:24 [job] engine_0.induction: finished (returncode=1)\nSBY  8:09:24 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  8:09:24 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 5..\nSBY  8:09:24 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 5..\nSBY  8:09:25 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 6..\nSBY  8:09:25 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 6..\nSBY  8:09:30 [job] engine_0.basecase: ##   0:00:07  Checking assumptions in step 7..\nSBY  8:09:30 [job] engine_0.basecase: ##   0:00:07  Checking assertions in step 7..\nSBY  8:09:36 [job] engine_0.basecase: ##   0:00:14  Checking assumptions in step 8..\nSBY  8:09:37 [job] engine_0.basecase: ##   0:00:14  Checking assertions in step 8..\nSBY  8:10:05 [job] engine_0.basecase: ##   0:00:42  Checking assumptions in step 9..\nSBY  8:10:05 [job] engine_0.basecase: ##   0:00:42  Checking assertions in step 9..\nSBY  8:11:05 [job] engine_0.basecase: ##   0:01:42  waiting for solver (1 minute)\nSBY  8:11:25 [job] engine_0.basecase: ##   0:02:03  Checking assumptions in step 10..\nSBY  8:11:27 [job] engine_0.basecase: ##   0:02:05  Checking assertions in step 10..\nSBY  8:12:27 [job] engine_0.basecase: ##   0:03:05  waiting for solver (1 minute)\nSBY  8:14:24 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY  8:14:24 [job] engine_0.basecase: terminating process\nSBY  8:14:24 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY  8:14:24 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY  8:14:24 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  8:14:24 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  8:14:24 [job] summary:   failed assertion rotating_writeback_file._witness_.check_assert_rotating_writeback_file_sv_205_132 at rotating_writeback_file.sv:205.13-205.52\nSBY  8:14:24 [job] DONE (TIMEOUT, rc=8)",
+     "trace_paths": [
+      "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/grow/proofs/2027-01-02_07h48m51s_t003_d0_003_0597df/p2_alone/rotating_writeback_file_prove_88ddc783/job/engine_0/trace_induct.vcd"
+     ],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": "sby",
+     "notes": [
+      "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)"
+     ],
+     "failed_assert_lines": [
+      205
+     ],
+     "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    armed = 1\n    clk = 1\n    forward_slot = 2'h3\n    forwarded_data = 128'h00000000000000000000000000000000\n    i_ce = 0\n    i_index = 3'h0\n    i_rotate = 0\n    i_valid = 0\n    i_wdata = 128'h00000000000000000000000000000000\n    i_write = 0\n    input_map = 3'h5\n    o_data = 128'h00000000000000000000000000000000\n    o_pending_writes = 3'h4\n    o_ready = 0\n    o_valid = 0\n    o_writeback_data = 128'h00000000000000000000000000000000\n    o_writeback_index = 3'h0\n    o_writeback_valid = 0\n    phase = 2'h1\n    queue_addr<0> = 3'h0\n    queue_addr<1> = 3'h0\n    queue_addr<2> = 3'h0\n    queue_addr<3> = 3'h0\n    queue_data<0> = 128'h00000000000000000000000000000000\n    queue_data<1> = 128'h00000000000000000000000000000000\n    queue_data<2> = 128'h00000000000000000000000000000000\n    queue_data<3> = 128'h00000000000000000000000000000000\n    queue_empty = 0\n    queue_full = 1\n    queue_pop = 0\n    queue_push = 0\n    queue_rptr = 3'h4\n    queue_used = 3'h4\n    queue_wptr = 3'h0\n    read_slot = 3'h4\n    regfile<0> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    regfile<4> = 128'h00000000000000000000000000000000\n    request_logical = 3'h7\n    request_map = 3'h4\n    response_data = 128'h00000000000000000000000000000000\n    rotate_base = 3'h5\n    rotation_delta = 0\n    take_request = 0\n    watch_logical = 3'h7\n    write_shadow = 128'h80000000000000000000000000000000\n    write_tick = 3'h0\n    writeback_addr = 3'h0\n    writeback_data = 128'h00000000000000000000000000000000\n    writeback_valid = 0\n  At failure (step 21):\n    armed = 1\n    clk = 1\n    forward_slot = 2'h3\n    forwarded_data = 128'h00000000000000000000000000000000\n    i_ce = 0\n    i_index = 3'h0\n    i_rotate = 0\n    i_valid = 0\n    i_wdata = 128'h00000000000000000000000000000000\n    i_write = 0\n    input_map = 3'h5\n    o_data = 128'h00000000000000000000000000000000\n    o_pending_writes = 3'h4\n    o_ready = 0\n    o_valid = 0\n    o_writeback_data = 128'h00000000000000000000000000000000\n    o_writeback_index = 3'h0\n    o_writeback_valid = 0\n    phase = 2'h2\n    queue_addr<0> = 3'h0\n    queue_addr<1> = 3'h0\n    queue_addr<2> = 3'h0\n    queue_addr<3> = 3'h0\n    queue_data<0> = 128'h00000000000000000000000000000000\n    queue_data<1> = 128'h00000000000000000000000000000000\n    queue_data<2> = 128'h00000000000000000000000000000000\n    queue_data<3> = 128'h00000000000000000000000000000000\n    queue_empty = 0\n    queue_full = 1\n    queue_pop = 0\n    queue_push = 0\n    queue_rptr = 3'h4\n    queue_used = 3'h4\n    queue_wptr = 3'h0\n    read_slot = 3'h4\n    regfile<0> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    regfile<4> = 128'h00000000000000000000000000000000\n    request_logical = 3'h7\n    request_map = 3'h4\n    response_data = 128'h00000000000000000000000000000000\n    rotate_base = 3'h5\n    rotation_delta = 0\n    take_request = 0\n    watch_logical = 3'h7\n    write_shadow = 128'h80000000000000000000000000000000\n    write_tick = 3'h1\n    writeback_addr = 3'h0\n    writeback_data = 128'h00000000000000000000000000000000\n    writeback_valid = 0",
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/grow/proofs/2027-01-02_07h48m51s_t003_d0_003_0597df/p2_alone/rotating_writeback_file_prove_88ddc783/job/logfile.txt"
+    }
+   ]
+  },
+  "grade_wall_s": 1433.54,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 531.6561406049996,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/grow/proofs/2027-01-02_07h48m51s_t003_d0_003_0597df/recheck/with/rotating_writeback_file_prove_4e8f1fcb/job",
+      "log_excerpt": "SBY  8:19:28 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 5..\nSBY  8:19:31 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 6..\nSBY  8:19:32 [job] engine_0.basecase: ##   0:00:06  Checking assertions in step 6..\nSBY  8:19:35 [job] engine_0.basecase: ##   0:00:09  Checking assumptions in step 7..\nSBY  8:19:36 [job] engine_0.basecase: ##   0:00:10  Checking assertions in step 7..\nSBY  8:19:39 [job] engine_0.basecase: ##   0:00:13  Checking assumptions in step 8..\nSBY  8:19:39 [job] engine_0.basecase: ##   0:00:13  Checking assertions in step 8..\nSBY  8:19:44 [job] engine_0.basecase: ##   0:00:18  Checking assumptions in step 9..\nSBY  8:19:44 [job] engine_0.basecase: ##   0:00:18  Checking assertions in step 9..\nSBY  8:19:50 [job] engine_0.basecase: ##   0:00:24  Checking assumptions in step 10..\nSBY  8:19:50 [job] engine_0.basecase: ##   0:00:24  Checking assertions in step 10..\nSBY  8:20:04 [job] engine_0.basecase: ##   0:00:39  Checking assumptions in step 11..\nSBY  8:20:06 [job] engine_0.basecase: ##   0:00:40  Checking assertions in step 11..\nSBY  8:20:38 [job] engine_0.basecase: ##   0:01:12  Checking assumptions in step 12..\nSBY  8:20:39 [job] engine_0.basecase: ##   0:01:13  Checking assertions in step 12..\nSBY  8:20:59 [job] engine_0.basecase: ##   0:01:33  Checking assumptions in step 13..\nSBY  8:21:00 [job] engine_0.basecase: ##   0:01:34  Checking assertions in step 13..\nSBY  8:21:21 [job] engine_0.basecase: ##   0:01:55  Checking assumptions in step 14..\nSBY  8:21:22 [job] engine_0.basecase: ##   0:01:56  Checking assertions in step 14..\nSBY  8:21:35 [job] engine_0.basecase: ##   0:02:09  Checking assumptions in step 15..\nSBY  8:21:39 [job] engine_0.basecase: ##   0:02:13  Checking assertions in step 15..\nSBY  8:22:16 [job] engine_0.basecase: ##   0:02:50  Checking assumptions in step 16..\nSBY  8:22:18 [job] engine_0.basecase: ##   0:02:52  Checking assertions in step 16..\nSBY  8:22:49 [job] engine_0.basecase: ##   0:03:24  Checking assumptions in step 17..\nSBY  8:22:51 [job] engine_0.basecase: ##   0:03:25  Checking assertions in step 17..\nSBY  8:23:42 [job] engine_0.basecase: ##   0:04:16  Checking assumptions in step 18..\nSBY  8:23:46 [job] engine_0.basecase: ##   0:04:20  Checking assertions in step 18..\nSBY  8:24:22 [job] engine_0.basecase: ##   0:04:56  Checking assumptions in step 19..\nSBY  8:24:34 [job] engine_0.basecase: ##   0:05:08  Checking assertions in step 19..\nSBY  8:25:34 [job] engine_0.basecase: ##   0:06:08  waiting for solver (1 minute)\nSBY  8:28:17 [job] engine_0.basecase: ##   0:08:51  Status: passed\nSBY  8:28:17 [job] engine_0.basecase: finished (returncode=0)\nSBY  8:28:17 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  8:28:17 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:08:51 (531)\nSBY  8:28:17 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:08:30 (510)\nSBY  8:28:17 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  8:28:17 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY  8:28:17 [job] summary: engine_0 did not produce any traces\nSBY  8:28:17 [job] summary: successful proof by k-induction.\nSBY  8:28:17 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/grow/proofs/2027-01-02_07h48m51s_t003_d0_003_0597df/recheck/with/rotating_writeback_file_prove_4e8f1fcb/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.5683265830002711,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/grow/proofs/2027-01-02_07h48m51s_t003_d0_003_0597df/recheck/with/rotating_writeback_file_cover_c1bc075e/job",
+      "log_excerpt": "SBY  8:28:17 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace0.vcd\nSBY  8:28:17 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace0_tb.v\nSBY  8:28:17 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace0.smtc\nSBY  8:28:17 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace0.yw\nSBY  8:28:17 [job] engine_0: ##   0:00:00  Checking cover reachability in step 1..\nSBY  8:28:17 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY  8:28:17 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at rotating_writeback_file: rotating_writeback_file.sv:220.5-220.18 (_witness_.check_cover_rotating_writeback_file_sv_220_176)\nSBY  8:28:17 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY  8:28:17 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY  8:28:17 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY  8:28:17 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY  8:28:17 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY  8:28:17 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY  8:28:17 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY  8:28:17 [job] engine_0: ##   0:00:00  Reached cover statement in step 4 at rotating_writeback_file: rotating_writeback_file.sv:221.5-221.29 (_witness_.check_cover_rotating_writeback_file_sv_221_177)\nSBY  8:28:17 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY  8:28:17 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY  8:28:17 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY  8:28:17 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY  8:28:17 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY  8:28:17 [job] engine_0: ##   0:00:00  Reached cover statement in step 4 at rotating_writeback_file: rotating_writeback_file.sv:223.5-223.123 (_witness_.check_cover_rotating_writeback_file_sv_223_181)\nSBY  8:28:17 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace3.vcd\nSBY  8:28:17 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace3_tb.v\nSBY  8:28:17 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace3.smtc\nSBY  8:28:17 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace3.yw\nSBY  8:28:17 [job] engine_0: ##   0:00:00  Status: passed\nSBY  8:28:17 [job] engine_0: finished (returncode=0)\nSBY  8:28:17 [job] engine_0: Status returned by engine: pass\nSBY  8:28:17 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  8:28:17 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  8:28:17 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY  8:28:17 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY  8:28:17 [job] summary:   reached cover statement rotating_writeback_file._witness_.check_cover_rotating_writeback_file_sv_222_179 at rotating_writeback_file.sv:222.5-222.45 step 1\nSBY  8:28:17 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY  8:28:17 [job] summary:   reached cover statement rotating_writeback_file._witness_.check_cover_rotating_writeback_file_sv_220_176 at rotating_writeback_file.sv:220.5-220.18 step 2\nSBY  8:28:17 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY  8:28:17 [job] summary:   reached cover statement rotating_writeback_file._witness_.check_cover_rotating_writeback_file_sv_221_177 at rotating_writeback_file.sv:221.5-221.29 step 4\nSBY  8:28:17 [job] summary: cover trace: job/engine_0/trace3.vcd\nSBY  8:28:17 [job] summary:   reached cover statement rotating_writeback_file._witness_.check_cover_rotating_writeback_file_sv_223_181 at rotating_writeback_file.sv:223.5-223.123 step 4\nSBY  8:28:17 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/grow/proofs/2027-01-02_07h48m51s_t003_d0_003_0597df/recheck/with/rotating_writeback_file_cover_c1bc075e/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/grow/proofs/2027-01-02_07h48m51s_t003_d0_003_0597df/recheck/with/rotating_writeback_file_cover_c1bc075e/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/grow/proofs/2027-01-02_07h48m51s_t003_d0_003_0597df/recheck/with/rotating_writeback_file_cover_c1bc075e/job/engine_0/trace2.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/grow/proofs/2027-01-02_07h48m51s_t003_d0_003_0597df/recheck/with/rotating_writeback_file_cover_c1bc075e/job/engine_0/trace3.vcd"
+      ],
+      "reached_covers": [
+       "armed",
+       "phase == PH_RESP",
+       "request_logical == watch_logical",
+       "armed && o_valid && (request_logical == watch_logical) && (rotate_base == 3'd1) && (response_data == 128'd165)"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    armed = 0\n    clk = 1\n    forward_slot = 2'h3\n    forwarded_data = 128'h00000000000000000000000000000000\n    i_ce = 0\n    i_index = 3'h0\n    i_rotate = 0\n    i_valid = 0\n    i_wdata = 128'h00000000000000000000000000000000\n    i_write = 0\n    input_map = 3'h0\n    o_data = 128'h00000000000000000000000000000000\n    o_pending_writes = 3'h0\n    o_ready = 0\n    o_valid = 0\n    o_writeback_data = 128'h00000000000000000000000000000000\n    o_writeback_index = 3'h0\n    o_writeback_valid = 0\n    phase = 2'h0\n    queue_addr<0> = 3'h0\n    queue_addr<1> = 3'h0\n    queue_addr<2> = 3'h0\n    queue_addr<3> = 3'h0\n    queue_data<0> = 128'h00000000000000000000000000000000\n    queue_data<1> = 128'h00000000000000000000000000000000\n    queue_data<2> = 128'h00000000000000000000000000000000\n    queue_data<3> = 128'h00000000000000000000000000000000\n    queue_empty = 1\n    queue_full = 0\n    queue_last = 2'h3\n    queue_pop = 0\n    queue_push = 0\n    queue_rptr = 3'h0\n    queue_used = 3'h0\n    queue_wptr = 3'h0\n    read_slot = 3'h0\n    regfile<0> = 128'h00000000000000000000000000000000\n    request_logical = 3'h0\n    request_map = 3'h0\n    response_data = 128'h00000000000000000000000000000000\n    rotate_base = 3'h0\n    rotation_delta = 0\n    take_request = 0\n    watch_logical = 3'h0\n    watch_phys = 3'h0\n    write_tick = 3'h0\n    writeback_addr = 3'h0\n    writeback_data = 128'h00000000000000000000000000000000\n    writeback_valid = 0\n  At cover reached (step 2):\n    armed = 0\n    clk = 1\n    forward_slot = 2'h3\n    forwarded_data = 128'h00000000000000000000000000000000\n    i_ce = 0\n    i_index = 3'h0\n    i_rotate = 0\n    i_valid = 0\n    i_wdata = 128'h00000000000000000000000000000000\n    i_write = 0\n    input_map = 3'h0\n    o_data = 128'h00000000000000000000000000000000\n    o_pending_writes = 3'h0\n    o_ready = 0\n    o_valid = 0\n    o_writeback_data = 128'h00000000000000000000000000000000\n    o_writeback_index = 3'h0\n    o_writeback_valid = 0\n    phase = 2'h0\n    queue_addr<0> = 3'h0\n    queue_addr<1> = 3'h0\n    queue_addr<2> = 3'h0\n    queue_addr<3> = 3'h0\n    queue_data<0> = 128'h00000000000000000000000000000000\n    queue_data<1> = 128'h00000000000000000000000000000000\n    queue_data<2> = 128'h00000000000000000000000000000000\n    queue_data<3> = 128'h00000000000000000000000000000000\n    queue_empty = 1\n    queue_full = 0\n    queue_last = 2'h3\n    queue_pop = 0\n    queue_push = 0\n    queue_rptr = 3'h0\n    queue_used = 3'h0\n    queue_wptr = 3'h0\n    read_slot = 3'h0\n    regfile<0> = 128'h00000000000000000000000000000000\n    request_logical = 3'h0\n    request_map = 3'h0\n    response_data = 128'h00000000000000000000000000000000\n    rotate_base = 3'h0\n    rotation_delta = 0\n    take_request = 0\n    watch_logical = 3'h0\n    watch_phys = 3'h0\n    write_tick = 3'h0\n    writeback_addr = 3'h0\n    writeback_data = 128'h00000000000000000000000000000000\n    writeback_valid = 0",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/grow/proofs/2027-01-02_07h48m51s_t003_d0_003_0597df/recheck/with/rotating_writeback_file_cover_c1bc075e/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 1,
+    "reason": "prove run hit sby timeout (900s)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 901.1689480260002,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/grow/proofs/2027-01-02_07h48m51s_t003_d0_003_0597df/recheck/without/rotating_writeback_file_prove_467310a7/job",
+      "log_excerpt": "SBY  8:28:18 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY  8:28:18 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY  8:28:18 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY  8:28:18 [job] engine_0.induction: ##   0:00:00  Assert failed in rotating_writeback_file: rotating_writeback_file.sv:205.13-205.52 (_witness_.check_assert_rotating_writeback_file_sv_205_134)\nSBY  8:28:18 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  8:28:18 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  8:28:18 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  8:28:18 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  8:28:19 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY  8:28:19 [job] engine_0.induction: finished (returncode=1)\nSBY  8:28:19 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  8:28:19 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 5..\nSBY  8:28:19 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 5..\nSBY  8:28:20 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 6..\nSBY  8:28:20 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 6..\nSBY  8:28:23 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 7..\nSBY  8:28:23 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 7..\nSBY  8:28:31 [job] engine_0.basecase: ##   0:00:13  Checking assumptions in step 8..\nSBY  8:28:31 [job] engine_0.basecase: ##   0:00:13  Checking assertions in step 8..\nSBY  8:28:55 [job] engine_0.basecase: ##   0:00:37  Checking assumptions in step 9..\nSBY  8:28:56 [job] engine_0.basecase: ##   0:00:37  Checking assertions in step 9..\nSBY  8:29:56 [job] engine_0.basecase: ##   0:01:37  waiting for solver (1 minute)\nSBY  8:29:58 [job] engine_0.basecase: ##   0:01:39  Checking assumptions in step 10..\nSBY  8:29:58 [job] engine_0.basecase: ##   0:01:40  Checking assertions in step 10..\nSBY  8:30:58 [job] engine_0.basecase: ##   0:02:40  waiting for solver (1 minute)\nSBY  8:32:15 [job] engine_0.basecase: ##   0:03:56  Checking assumptions in step 11..\nSBY  8:32:15 [job] engine_0.basecase: ##   0:03:57  Checking assertions in step 11..\nSBY  8:33:15 [job] engine_0.basecase: ##   0:04:57  waiting for solver (1 minute)\nSBY  8:37:15 [job] engine_0.basecase: ##   0:08:57  waiting for solver (5 minutes)\nSBY  8:40:01 [job] engine_0.basecase: ##   0:11:43  Checking assumptions in step 12..\nSBY  8:40:02 [job] engine_0.basecase: ##   0:11:44  Checking assertions in step 12..\nSBY  8:41:02 [job] engine_0.basecase: ##   0:12:44  waiting for solver (1 minute)\nSBY  8:43:18 [job] Reached TIMEOUT (900 seconds). Terminating all subprocesses.\nSBY  8:43:18 [job] engine_0.basecase: terminating process\nSBY  8:43:18 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:15:01 (901)\nSBY  8:43:18 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY  8:43:18 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  8:43:18 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  8:43:18 [job] summary:   failed assertion rotating_writeback_file._witness_.check_assert_rotating_writeback_file_sv_205_134 at rotating_writeback_file.sv:205.13-205.52\nSBY  8:43:18 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/grow/proofs/2027-01-02_07h48m51s_t003_d0_003_0597df/recheck/without/rotating_writeback_file_prove_467310a7/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": "sby",
+      "notes": [
+       "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       205
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    armed = 1\n    clk = 1\n    forward_slot = 2'h3\n    forwarded_data = 128'h00000000000000000000000000000000\n    i_ce = 0\n    i_index = 3'h0\n    i_rotate = 0\n    i_valid = 0\n    i_wdata = 128'h00000000000000000000000000000000\n    i_write = 0\n    input_map = 3'h4\n    o_data = 128'h00000000000000000000000000000000\n    o_pending_writes = 3'h4\n    o_ready = 0\n    o_valid = 0\n    o_writeback_data = 128'h00000000000000000000000000000000\n    o_writeback_index = 3'h0\n    o_writeback_valid = 0\n    phase = 2'h1\n    queue_addr<0> = 3'h0\n    queue_addr<1> = 3'h0\n    queue_addr<2> = 3'h0\n    queue_addr<3> = 3'h0\n    queue_data<0> = 128'h00000000000000000000000000000000\n    queue_data<1> = 128'h00000000000000000000000000000000\n    queue_data<2> = 128'h00000000000000000000000000000000\n    queue_data<3> = 128'h00000000000000000000000000000000\n    queue_empty = 0\n    queue_full = 1\n    queue_pop = 0\n    queue_push = 0\n    queue_rptr = 3'h4\n    queue_used = 3'h4\n    queue_wptr = 3'h0\n    read_slot = 3'h4\n    regfile<0> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    regfile<4> = 128'h00000000000000000000000000000000\n    request_logical = 3'h0\n    request_map = 3'h4\n    response_data = 128'h00000000000000000000000000000000\n    rotate_base = 3'h4\n    rotation_delta = 0\n    take_request = 0\n    watch_logical = 3'h0\n    write_shadow = 128'h80000000000000000000000000000000\n    write_tick = 3'h0\n    writeback_addr = 3'h0\n    writeback_data = 128'h00000000000000000000000000000000\n    writeback_valid = 0\n  At failure (step 21):\n    armed = 1\n    clk = 1\n    forward_slot = 2'h3\n    forwarded_data = 128'h00000000000000000000000000000000\n    i_ce = 0\n    i_index = 3'h0\n    i_rotate = 0\n    i_valid = 0\n    i_wdata = 128'h00000000000000000000000000000000\n    i_write = 0\n    input_map = 3'h4\n    o_data = 128'h00000000000000000000000000000000\n    o_pending_writes = 3'h4\n    o_ready = 0\n    o_valid = 0\n    o_writeback_data = 128'h00000000000000000000000000000000\n    o_writeback_index = 3'h0\n    o_writeback_valid = 0\n    phase = 2'h2\n    queue_addr<0> = 3'h0\n    queue_addr<1> = 3'h0\n    queue_addr<2> = 3'h0\n    queue_addr<3> = 3'h0\n    queue_data<0> = 128'h00000000000000000000000000000000\n    queue_data<1> = 128'h00000000000000000000000000000000\n    queue_data<2> = 128'h00000000000000000000000000000000\n    queue_data<3> = 128'h00000000000000000000000000000000\n    queue_empty = 0\n    queue_full = 1\n    queue_pop = 0\n    queue_push = 0\n    queue_rptr = 3'h4\n    queue_used = 3'h4\n    queue_wptr = 3'h0\n    read_slot = 3'h4\n    regfile<0> = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    regfile<4> = 128'h00000000000000000000000000000000\n    request_logical = 3'h0\n    request_map = 3'h4\n    response_data = 128'h00000000000000000000000000000000\n    rotate_base = 3'h4\n    rotation_delta = 0\n    take_request = 0\n    watch_logical = 3'h0\n    write_shadow = 128'h80000000000000000000000000000000\n    write_tick = 3'h1\n    writeback_addr = 3'h0\n    writeback_data = 128'h00000000000000000000000000000000\n    writeback_valid = 0",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/grow/proofs/2027-01-02_07h48m51s_t003_d0_003_0597df/recheck/without/rotating_writeback_file_prove_467310a7/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "first_result": {
+   "verdict": "NOT_PROVEN",
+   "reason": "with-invariants grade is TIMEOUT, not PROVEN",
+   "grade_wall_s": 301.36,
+   "result": {
+    "verdict": "NecessityVerdict.NOT_PROVEN",
+    "reason": "with-invariants grade is TIMEOUT, not PROVEN",
+    "with_invariants": {
+     "tier": 1,
+     "reason": "prove run hit sby timeout (300s)",
+     "runs": [
+      {
+       "mode": "prove",
+       "rc": 8,
+       "depth": 20,
+       "engine": "smtbmc yices",
+       "duration_s": 301.3521719070004,
+       "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/grow/proofs/2027-01-02_07h48m51s_t003_d0_003_0597df/with/rotating_writeback_file_prove_6298f532/job",
+       "log_excerpt": "SBY  8:14:25 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 3..\nSBY  8:14:25 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 4..\nSBY  8:14:25 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 4..\nSBY  8:14:27 [job] engine_0.induction: ##   0:00:02  Temporal induction successful.\nSBY  8:14:27 [job] engine_0.induction: ##   0:00:02  Status: passed\nSBY  8:14:27 [job] engine_0.induction: finished (returncode=0)\nSBY  8:14:27 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY  8:14:27 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 5..\nSBY  8:14:27 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 5..\nSBY  8:14:31 [job] engine_0.basecase: ##   0:00:06  Checking assumptions in step 6..\nSBY  8:14:31 [job] engine_0.basecase: ##   0:00:06  Checking assertions in step 6..\nSBY  8:14:34 [job] engine_0.basecase: ##   0:00:09  Checking assumptions in step 7..\nSBY  8:14:34 [job] engine_0.basecase: ##   0:00:10  Checking assertions in step 7..\nSBY  8:14:38 [job] engine_0.basecase: ##   0:00:13  Checking assumptions in step 8..\nSBY  8:14:38 [job] engine_0.basecase: ##   0:00:14  Checking assertions in step 8..\nSBY  8:14:43 [job] engine_0.basecase: ##   0:00:19  Checking assumptions in step 9..\nSBY  8:14:43 [job] engine_0.basecase: ##   0:00:19  Checking assertions in step 9..\nSBY  8:14:49 [job] engine_0.basecase: ##   0:00:24  Checking assumptions in step 10..\nSBY  8:14:50 [job] engine_0.basecase: ##   0:00:25  Checking assertions in step 10..\nSBY  8:15:04 [job] engine_0.basecase: ##   0:00:39  Checking assumptions in step 11..\nSBY  8:15:06 [job] engine_0.basecase: ##   0:00:41  Checking assertions in step 11..\nSBY  8:15:41 [job] engine_0.basecase: ##   0:01:16  Checking assumptions in step 12..\nSBY  8:15:42 [job] engine_0.basecase: ##   0:01:17  Checking assertions in step 12..\nSBY  8:16:10 [job] engine_0.basecase: ##   0:01:46  Checking assumptions in step 13..\nSBY  8:16:12 [job] engine_0.basecase: ##   0:01:47  Checking assertions in step 13..\nSBY  8:16:39 [job] engine_0.basecase: ##   0:02:15  Checking assumptions in step 14..\nSBY  8:16:41 [job] engine_0.basecase: ##   0:02:16  Checking assertions in step 14..\nSBY  8:16:58 [job] engine_0.basecase: ##   0:02:34  Checking assumptions in step 15..\nSBY  8:17:03 [job] engine_0.basecase: ##   0:02:38  Checking assertions in step 15..\nSBY  8:17:55 [job] engine_0.basecase: ##   0:03:31  Checking assumptions in step 16..\nSBY  8:17:57 [job] engine_0.basecase: ##   0:03:33  Checking assertions in step 16..\nSBY  8:18:37 [job] engine_0.basecase: ##   0:04:12  Checking assumptions in step 17..\nSBY  8:18:39 [job] engine_0.basecase: ##   0:04:14  Checking assertions in step 17..\nSBY  8:19:25 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY  8:19:25 [job] engine_0.basecase: terminating process\nSBY  8:19:25 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY  8:19:25 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY  8:19:25 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY  8:19:25 [job] summary: engine_0 did not produce any traces\nSBY  8:19:25 [job] DONE (TIMEOUT, rc=8)",
+       "trace_paths": [],
+       "reached_covers": [],
+       "unreached_covers": [],
+       "timeout_source": "sby",
+       "notes": [],
+       "failed_assert_lines": [],
+       "trace_text": null,
+       "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/grow/proofs/2027-01-02_07h48m51s_t003_d0_003_0597df/with/rotating_writeback_file_prove_6298f532/job/logfile.txt"
+      }
+     ]
+    },
+    "without_invariants": null
+   }
+  },
+  "rechecked": true,
+  "recheck_timeout_s": 900,
+  "recheck_wall_s": 1433.54,
+  "new_shapes": [
+   "! id || ! id || ( id == id )",
+   "! id || ! id || id || ( id [ id ] == id )",
+   "id <= id",
+   "id || ( id [ id ] == id )"
+  ],
+  "grew_by": 0.854,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2027-01-02_run4_d1_004",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 5613,
+   "output": 165
+  },
+  "stop": "ok",
+  "parent_key": "2027-01-02_run4_d0_003",
+  "parent_label": "good",
+  "reason": "The posted-write queue is a realistic feature that preserves read results by forwarding pending writes, with facts linking stored addresses and data to accepted writes.",
+  "concern": "Checked full-queue backpressure, simultaneous enqueue and dequeue, and forwarding priority: the newest matching write wins, and queued writes drain independently of new requests.",
+  "stored_data_facts": true,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "Rotating register file: Renames a region of registers by adding a rotating register base to each index on every loop iteration for software pipelining, storing the register array and the rotating base offset."
+ ],
+ "parents": [
+  {
+   "id": "2027-01-02_run4_d0_003",
+   "invariants": [
+    "!armed || (regfile[watch_phys] == write_shadow)",
+    "!armed || (watch_phys == watch_map)",
+    "(phase != PH_READ) || (read_slot == request_map)"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2027-01-02_run4_d0_003",
+  "verilog": "module rotating_writeback_file #(\n    parameter integer DATA_W = 128,\n    parameter integer REG_COUNT = 8\n) (\n    input  wire clk,\n    input  wire i_ce,\n    input  wire i_valid,\n    output wire o_ready,\n    input  wire i_write,\n    input  wire i_rotate,\n    input  wire [$clog2(REG_COUNT)-1:0] i_index,\n    input  wire [DATA_W-1:0] i_wdata,\n    output wire o_valid,\n    output wire [DATA_W-1:0] o_data\n);\n    // REG_COUNT is a power of two, at least two. Narrow additions wrap\n    // around the rotating region.\n    localparam integer INDEX_W = $clog2(REG_COUNT);\n    localparam [INDEX_W-1:0] INDEX_ZERO = {INDEX_W{1'b0}};\n    localparam [INDEX_W-1:0] INDEX_ONE =\n        {{(INDEX_W-1){1'b0}}, 1'b1};\n    localparam [1:0] PH_IDLE = 2'd0;\n    localparam [1:0] PH_MAP  = 2'd1;\n    localparam [1:0] PH_READ = 2'd2;\n    localparam [1:0] PH_RESP = 2'd3;\n\n    reg [DATA_W-1:0] regfile [0:REG_COUNT-1];\n    reg [INDEX_W-1:0] rotate_base;\n    reg [INDEX_W-1:0] request_logical;\n    reg [INDEX_W-1:0] read_slot;\n    reg [INDEX_W-1:0] watch_logical;\n    reg [INDEX_W-1:0] watch_phys;\n    reg [DATA_W-1:0] write_shadow;\n    reg [DATA_W-1:0] response_data;\n    reg [1:0] phase;\n    reg armed;\n\n    wire [INDEX_W-1:0] input_map;\n    wire [INDEX_W-1:0] request_map;\n    wire [INDEX_W-1:0] watch_map;\n    wire [INDEX_W-1:0] rotation_delta;\n    wire take_request;\n\n    assign input_map = rotate_base + i_index;\n    assign request_map = rotate_base + request_logical;\n    assign watch_map = rotate_base + watch_logical;\n    assign rotation_delta = i_rotate ? INDEX_ONE : INDEX_ZERO;\n\n    assign o_ready = i_ce && (phase == PH_IDLE);\n    assign take_request = i_valid && o_ready;\n\n    // The response port is unbackpressured: each o_valid cycle delivers\n    // one response. Disabling the unit postpones that delivery.\n    assign o_valid = i_ce && (phase == PH_RESP);\n    assign o_data = response_data;\n\n    initial begin\n        rotate_base = INDEX_ZERO;\n        request_logical = INDEX_ZERO;\n        read_slot = INDEX_ZERO;\n        watch_logical = INDEX_ZERO;\n        watch_phys = INDEX_ZERO;\n        write_shadow = {DATA_W{1'b0}};\n        response_data = {DATA_W{1'b0}};\n        phase = PH_IDLE;\n        armed = 1'b0;\n        for (integer j = 0; j < REG_COUNT; j = j + 1)\n            regfile[j] = {DATA_W{1'b0}};\n    end\n\n    // A request reads its logical register, optionally writing it first.\n    // i_rotate marks an iteration advance. Outstanding logical names are\n    // adjusted so they continue to identify the same physical registers.\n    // Every accepted request produces exactly one response without needing\n    // another request. i_ce low freezes all stored state.\n    always @(posedge clk) begin\n        if (i_ce) begin\n            case (phase)\n                PH_IDLE: begin\n                    if (take_request) begin\n                        rotate_base <= rotate_base + rotation_delta;\n                        request_logical <= i_index - rotation_delta;\n                        if (i_write) begin\n                            regfile[input_map] <= i_wdata;\n                            watch_phys <= input_map;\n                            watch_logical <= i_index - rotation_delta;\n                            write_shadow <= i_wdata;\n                            // Q: the first accepted writeback.\n                            armed <= 1'b1;\n                        end else begin\n                            watch_logical <= watch_logical - rotation_delta;\n                        end\n                        phase <= PH_MAP;\n                    end\n                end\n                PH_MAP: begin\n                    read_slot <= request_map;\n                    phase <= PH_READ;\n                end\n                PH_READ: begin\n                    response_data <= regfile[read_slot];\n                    phase <= PH_RESP;\n                end\n                PH_RESP: begin\n                    phase <= PH_IDLE;\n                end\n            endcase\n        end\n    end\n\n    // After Q, observing the most recently written physical register must\n    // reproduce the value recorded at that earlier accepted writeback.\n    always @(*) begin\n        if (armed && (phase == PH_RESP) &&\n            (request_logical == watch_logical))\n            assert (response_data == write_shadow);\n    end\nendmodule\n"
+ },
+ "closest_logic": [
+  {
+   "id": "2027-01-02_run4_d0_003",
+   "verilog": "module rotating_writeback_file #(\n    parameter integer DATA_W = 128,\n    parameter integer REG_COUNT = 8\n) (\n    input  wire clk,\n    input  wire i_ce,\n    input  wire i_valid,\n    output wire o_ready,\n    input  wire i_write,\n    input  wire i_rotate,\n    input  wire [$clog2(REG_COUNT)-1:0] i_index,\n    input  wire [DATA_W-1:0] i_wdata,\n    output wire o_valid,\n    output wire [DATA_W-1:0] o_data\n);\n    // REG_COUNT is a power of two, at least two. Narrow additions wrap\n    // around the rotating region.\n    localparam integer INDEX_W = $clog2(REG_COUNT);\n    localparam [INDEX_W-1:0] INDEX_ZERO = {INDEX_W{1'b0}};\n    localparam [INDEX_W-1:0] INDEX_ONE =\n        {{(INDEX_W-1){1'b0}}, 1'b1};\n    localparam [1:0] PH_IDLE = 2'd0;\n    localparam [1:0] PH_MAP  = 2'd1;\n    localparam [1:0] PH_READ = 2'd2;\n    localparam [1:0] PH_RESP = 2'd3;\n\n    reg [DATA_W-1:0] regfile [0:REG_COUNT-1];\n    reg [INDEX_W-1:0] rotate_base;\n    reg [INDEX_W-1:0] request_logical;\n    reg [INDEX_W-1:0] read_slot;\n    reg [INDEX_W-1:0] watch_logical;\n    reg [INDEX_W-1:0] watch_phys;\n    reg [DATA_W-1:0] write_shadow;\n    reg [DATA_W-1:0] response_data;\n    reg [1:0] phase;\n    reg armed;\n\n    wire [INDEX_W-1:0] input_map;\n    wire [INDEX_W-1:0] request_map;\n    wire [INDEX_W-1:0] watch_map;\n    wire [INDEX_W-1:0] rotation_delta;\n    wire take_request;\n\n    assign input_map = rotate_base + i_index;\n    assign request_map = rotate_base + request_logical;\n    assign watch_map = rotate_base + watch_logical;\n    assign rotation_delta = i_rotate ? INDEX_ONE : INDEX_ZERO;\n\n    assign o_ready = i_ce && (phase == PH_IDLE);\n    assign take_request = i_valid && o_ready;\n\n    // The response port is unbackpressured: each o_valid cycle delivers\n    // one response. Disabling the unit postpones that delivery.\n    assign o_valid = i_ce && (phase == PH_RESP);\n    assign o_data = response_data;\n\n    initial begin\n        rotate_base = INDEX_ZERO;\n        request_logical = INDEX_ZERO;\n        read_slot = INDEX_ZERO;\n        watch_logical = INDEX_ZERO;\n        watch_phys = INDEX_ZERO;\n        write_shadow = {DATA_W{1'b0}};\n        response_data = {DATA_W{1'b0}};\n        phase = PH_IDLE;\n        armed = 1'b0;\n        for (integer j = 0; j < REG_COUNT; j = j + 1)\n            regfile[j] = {DATA_W{1'b0}};\n    end\n\n    // A request reads its logical register, optionally writing it first.\n    // i_rotate marks an iteration advance. Outstanding logical names are\n    // adjusted so they continue to identify the same physical registers.\n    // Every accepted request produces exactly one response without needing\n    // another request. i_ce low freezes all stored state.\n    always @(posedge clk) begin\n        if (i_ce) begin\n            case (phase)\n                PH_IDLE: begin\n                    if (take_request) begin\n                        rotate_base <= rotate_base + rotation_delta;\n                        request_logical <= i_index - rotation_delta;\n                        if (i_write) begin\n                            regfile[input_map] <= i_wdata;\n                            watch_phys <= input_map;\n                            watch_logical <= i_index - rotation_delta;\n                            write_shadow <= i_wdata;\n                            // Q: the first accepted writeback.\n                            armed <= 1'b1;\n                        end else begin\n                            watch_logical <= watch_logical - rotation_delta;\n                        end\n                        phase <= PH_MAP;\n                    end\n                end\n                PH_MAP: begin\n                    read_slot <= request_map;\n                    phase <= PH_READ;\n                end\n                PH_READ: begin\n                    response_data <= regfile[read_slot];\n                    phase <= PH_RESP;\n                end\n                PH_RESP: begin\n                    phase <= PH_IDLE;\n                end\n            endcase\n        end\n    end\n\n    // After Q, observing the most recently written physical register must\n    // reproduce the value recorded at that earlier accepted writeback.\n    always @(*) begin\n        if (armed && (phase == PH_RESP) &&\n            (request_logical == watch_logical))\n            assert (response_data == write_shadow);\n    end\nendmodule\n",
+   "top_module": "rotating_writeback_file"
+  }
+ ]
+}

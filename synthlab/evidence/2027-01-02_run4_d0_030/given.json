@@ -1,0 +1,467 @@
+{
+ "row": {
+  "id": "2027-01-02_run4_d0_030",
+  "generation": 0,
+  "parent": null,
+  "source_run_id": "2027-01-02_06h40m59s",
+  "source_attempt": 31,
+  "prompt_version": "nocap+size-params+plain-facts+no-async-reset-reads+explanation-after-design+senders-told-to-wait+items-delivered-unaided",
+  "readme_id": "skordal/potato",
+  "construct": "2D strided transfer engine: Moves a rectangular region by transferring rows of fixed length and skipping a programmable stride between them, keeping row-length, row-count, source/destination stride and current row/column counters.",
+  "style": "state the property as a plain right-now fact in a combinational block: always @(*) assert (expr);",
+  "pattern": "Precedence: if something is observed now, something else must have happened earlier - keep a shadow register recording the earlier event or value, and assert the relation between the shadow and the present state",
+  "scope": "globally: the property applies in every reachable state, with no arming register",
+  "top_module": "strided_word_mover",
+  "clock": "clk",
+  "antecedents": [
+   "state == READ_WAIT || state == WRITE_REQ"
+  ],
+  "sanity_covers": [
+   "state == READ_WAIT && col == 32'd2",
+   "state == WRITE_REQ && row == 32'd1 && col == 32'd0"
+  ],
+  "verilog": "module strided_word_mover #(\n    parameter integer WORD_WIDTH = 32\n) (\n    input  wire                  clk,\n    input  wire                  i_ce,\n\n    input  wire                  i_cmd_valid,\n    output wire                  o_cmd_ready,\n    input  wire [WORD_WIDTH-1:0] i_src_base,\n    input  wire [WORD_WIDTH-1:0] i_dst_base,\n    input  wire [WORD_WIDTH-1:0] i_row_len,\n    input  wire [WORD_WIDTH-1:0] i_row_count,\n    input  wire [WORD_WIDTH-1:0] i_src_stride,\n    input  wire [WORD_WIDTH-1:0] i_dst_stride,\n\n    output wire                  o_rd_req_valid,\n    input  wire                  i_rd_req_ready,\n    output wire [WORD_WIDTH-1:0] o_rd_addr,\n\n    input  wire                  i_rd_rsp_valid,\n    output wire                  o_rd_rsp_ready,\n    input  wire [WORD_WIDTH-1:0] i_rd_data,\n\n    output wire                  o_wr_valid,\n    input  wire                  i_wr_ready,\n    output wire [WORD_WIDTH-1:0] o_wr_addr,\n    output wire [WORD_WIDTH-1:0] o_wr_data,\n    output wire                  o_busy\n);\n    localparam logic [WORD_WIDTH-1:0] ZERO = {WORD_WIDTH{1'b0}};\n    localparam logic [WORD_WIDTH-1:0] ONE = {{(WORD_WIDTH-1){1'b0}}, 1'b1};\n\n    typedef enum logic [1:0] {\n        IDLE      = 2'd0,\n        READ_REQ  = 2'd1,\n        READ_WAIT = 2'd2,\n        WRITE_REQ = 2'd3\n    } state_t;\n    state_t state;\n\n    logic [WORD_WIDTH-1:0] row_len, row_count;\n    logic [WORD_WIDTH-1:0] src_stride, dst_stride;\n    logic [WORD_WIDTH-1:0] row, col;\n    logic [WORD_WIDTH-1:0] src_origin, dst_origin;\n    logic [WORD_WIDTH-1:0] src_row_base, dst_row_base;\n    logic [WORD_WIDTH-1:0] src_row_disp, dst_row_disp;\n    logic [WORD_WIDTH-1:0] src_ptr, dst_ptr;\n    logic [WORD_WIDTH-1:0] src_progress, dst_progress;\n    logic [WORD_WIDTH-1:0] issued_src, issued_dst;\n    logic [WORD_WIDTH-1:0] issued_src_offset, issued_dst_offset;\n    logic [WORD_WIDTH-1:0] write_data;\n\n    // Addresses and strides are measured in words. Strides specify the\n    // number of words skipped after each complete row. Address arithmetic\n    // wraps at WORD_WIDTH bits. There is at most one outstanding read.\n    // Empty rectangles are refused through command ready.\n    assign o_cmd_ready = i_ce && (state == IDLE) &&\n                         (i_row_len != ZERO) && (i_row_count != ZERO);\n    assign o_busy = (state != IDLE);\n    assign o_rd_req_valid = i_ce && (state == READ_REQ);\n    assign o_rd_addr = src_ptr;\n    assign o_rd_rsp_ready = i_ce && (state == READ_WAIT);\n    assign o_wr_valid = i_ce && (state == WRITE_REQ);\n    assign o_wr_addr = issued_dst;\n    assign o_wr_data = write_data;\n\n    initial begin\n        state = IDLE;\n        row_len = ONE;\n        row_count = ONE;\n        src_stride = ZERO;\n        dst_stride = ZERO;\n        row = ZERO;\n        col = ZERO;\n        src_origin = ZERO;\n        dst_origin = ZERO;\n        src_row_base = ZERO;\n        dst_row_base = ZERO;\n        src_row_disp = ZERO;\n        dst_row_disp = ZERO;\n        src_ptr = ZERO;\n        dst_ptr = ZERO;\n        src_progress = ZERO;\n        dst_progress = ZERO;\n        issued_src = ZERO;\n        issued_dst = ZERO;\n        issued_src_offset = ZERO;\n        issued_dst_offset = ZERO;\n        write_data = ZERO;\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            case (state)\n                IDLE: begin\n                    if (i_cmd_valid && o_cmd_ready) begin\n                        row_len <= i_row_len;\n                        row_count <= i_row_count;\n                        src_stride <= i_src_stride;\n                        dst_stride <= i_dst_stride;\n                        row <= ZERO;\n                        col <= ZERO;\n                        // Shadows of the previously accepted descriptor.\n                        src_origin <= i_src_base;\n                        dst_origin <= i_dst_base;\n                        src_row_base <= i_src_base;\n                        dst_row_base <= i_dst_base;\n                        src_row_disp <= ZERO;\n                        dst_row_disp <= ZERO;\n                        src_ptr <= i_src_base;\n                        dst_ptr <= i_dst_base;\n                        src_progress <= ZERO;\n                        dst_progress <= ZERO;\n                        state <= READ_REQ;\n                    end\n                end\n\n                READ_REQ: begin\n                    if (i_rd_req_ready) begin\n                        // Record the accepted read and its descriptor-relative\n                        // offsets before waiting for its data or issuing a write.\n                        issued_src <= src_ptr;\n                        issued_dst <= dst_ptr;\n                        issued_src_offset <= src_progress;\n                        issued_dst_offset <= dst_progress;\n                        state <= READ_WAIT;\n                    end\n                end\n\n                READ_WAIT: begin\n                    if (i_rd_rsp_valid) begin\n                        write_data <= i_rd_data;\n                        state <= WRITE_REQ;\n                    end\n                end\n\n                WRITE_REQ: begin\n                    if (i_wr_ready) begin\n                        if ((col == row_len - ONE) &&\n                            (row == row_count - ONE)) begin\n                            state <= IDLE;\n                        end else begin\n                            state <= READ_REQ;\n                            if (col == row_len - ONE) begin\n                                row <= row + ONE;\n                                col <= ZERO;\n                                src_row_base <= src_row_base + row_len + src_stride;\n                                dst_row_base <= dst_row_base + row_len + dst_stride;\n                                src_ptr <= src_row_base + row_len + src_stride;\n                                dst_ptr <= dst_row_base + row_len + dst_stride;\n                                src_row_disp <= src_row_disp + row_len + src_stride;\n                                dst_row_disp <= dst_row_disp + row_len + dst_stride;\n                                src_progress <= src_row_disp + row_len + src_stride;\n                                dst_progress <= dst_row_disp + row_len + dst_stride;\n                            end else begin\n                                col <= col + ONE;\n                                src_ptr <= src_ptr + ONE;\n                                dst_ptr <= dst_ptr + ONE;\n                                src_progress <= src_progress + ONE;\n                                dst_progress <= dst_progress + ONE;\n                            end\n                        end\n                    end\n                end\n            endcase\n        end\n    end\n\n    // Every outstanding word must refer back to the descriptor accepted\n    // earlier, using offsets saved when its read request was accepted.\n    always @(*) begin\n        if ((state == READ_WAIT) || (state == WRITE_REQ))\n            assert ((issued_src == src_origin + issued_src_offset) &&\n                    (issued_dst == dst_origin + issued_dst_offset));\n    end\nendmodule\n",
+  "property": [
+   "(issued_src == src_origin + issued_src_offset) &&\n                    (issued_dst == dst_origin + issued_dst_offset)"
+  ],
+  "invariants": [
+   "src_ptr == src_row_base + col",
+   "src_row_base == src_origin + src_row_disp",
+   "src_progress == src_row_disp + col",
+   "dst_ptr == dst_row_base + col",
+   "dst_row_base == dst_origin + dst_row_disp",
+   "dst_progress == dst_row_disp + col",
+   "col < row_len",
+   "row < row_count"
+  ],
+  "metrics": {
+   "state_bits": 674,
+   "coi_ratio": 0.182,
+   "pdr_wall_s": null,
+   "engine_alone": "not_tried",
+   "clause_count": 8,
+   "invariant_templates": [
+    "id == id + id",
+    "id == id + id",
+    "id == id + id",
+    "id == id + id",
+    "id == id + id",
+    "id == id + id",
+    "id < id",
+    "id < id"
+   ]
+  },
+  "constructs_file": "kinds_after_0.txt",
+  "scale": "Make the design's counters and data words 32-bit (wider only where a count needs more); if it stores several items, give that storage 4 entries.",
+  "seed_weights": "even",
+  "model": "openai:gpt-6.1-sol",
+  "trait": "named states: name the states of the design's controller with typedef enum, declared inside the module with an explicit width, such as typedef enum logic [1:0] {IDLE, BUSY, DONE} state_t; give the state register an initial value, write the state names, not numbers, in the logic, the property and the invariants, and if the width allows codes no state uses, include an invariant ruling them out, as for any unreachable value.",
+  "parent2": null
+ },
+ "record": {
+  "run_id": "2027-01-02_06h40m59s",
+  "cmd": "pilot",
+  "attempt": 31,
+  "graded": true,
+  "timestamp": "2027-01-02T06:40:59.769698+00:00",
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "served_model": null,
+  "temperature": "n/a: removed from the API on this model; effort + seed rotation are the diversity knobs",
+  "prompt_version": "nocap+size-params+plain-facts+no-async-reset-reads+explanation-after-design+senders-told-to-wait+items-delivered-unaided",
+  "readme_id": "skordal/potato",
+  "construct": "2D strided transfer engine: Moves a rectangular region by transferring rows of fixed length and skipping a programmable stride between them, keeping row-length, row-count, source/destination stride and current row/column counters.",
+  "style": "state the property as a plain right-now fact in a combinational block: always @(*) assert (expr);",
+  "pattern": "Precedence: if something is observed now, something else must have happened earlier - keep a shadow register recording the earlier event or value, and assert the relation between the shadow and the present state",
+  "scope": "globally: the property applies in every reachable state, with no arming register",
+  "trait": "named states: name the states of the design's controller with typedef enum, declared inside the module with an explicit width, such as typedef enum logic [1:0] {IDLE, BUSY, DONE} state_t; give the state register an initial value, write the state names, not numbers, in the logic, the property and the invariants, and if the width allows codes no state uses, include an invariant ruling them out, as for any unreachable value.",
+  "exemplar_id": "D_timer64",
+  "seed": 1288640788,
+  "patterns_file": "patterns.txt",
+  "exemplars_file": "exemplars.json",
+  "traits_file": "design_traits.txt",
+  "scales_file": "scales_real_hardware.txt",
+  "question_sha": "46055fdd0546",
+  "asking": "6538f102a095",
+  "constructs_file": "kinds_after_0.txt",
+  "scale": "Make the design's counters and data words 32-bit (wider only where a count needs more); if it stores several items, give that storage 4 entries.",
+  "seed_weights": "even",
+  "repairs_allowed": 2,
+  "mode": "initiate",
+  "usage": {
+   "input": 4235,
+   "output": 10614
+  },
+  "proof_dir": "initiator_proofs/2027-01-02_06h40m59s_a031",
+  "history": [
+   {
+    "verdict": "NECESSARY",
+    "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+    "result": {
+     "verdict": "NecessityVerdict.NECESSARY",
+     "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+     "with_invariants": {
+      "tier": 6,
+      "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+      "runs": [
+       {
+        "mode": "prove",
+        "rc": 0,
+        "depth": 20,
+        "engine": "smtbmc yices",
+        "duration_s": 618.2612940850004,
+        "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/initiator_proofs/2027-01-02_06h40m59s_a031/r0/recheck/with/strided_word_mover_prove_a5978ea1/job",
+        "log_excerpt": "SBY  7:16:12 [job] engine_0.induction: finished (returncode=0)\nSBY  7:16:12 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY  7:16:16 [job] engine_0.basecase: ##   0:00:08  Checking assumptions in step 8..\nSBY  7:16:16 [job] engine_0.basecase: ##   0:00:08  Checking assertions in step 8..\nSBY  7:16:33 [job] engine_0.basecase: ##   0:00:25  Checking assumptions in step 9..\nSBY  7:16:33 [job] engine_0.basecase: ##   0:00:25  Checking assertions in step 9..\nSBY  7:17:03 [job] engine_0.basecase: ##   0:00:55  Checking assumptions in step 10..\nSBY  7:17:03 [job] engine_0.basecase: ##   0:00:55  Checking assertions in step 10..\nSBY  7:17:34 [job] engine_0.basecase: ##   0:01:26  Checking assumptions in step 11..\nSBY  7:17:34 [job] engine_0.basecase: ##   0:01:26  Checking assertions in step 11..\nSBY  7:18:25 [job] engine_0.basecase: ##   0:02:17  Checking assumptions in step 12..\nSBY  7:18:25 [job] engine_0.basecase: ##   0:02:17  Checking assertions in step 12..\nSBY  7:19:20 [job] engine_0.basecase: ##   0:03:12  Checking assumptions in step 13..\nSBY  7:19:20 [job] engine_0.basecase: ##   0:03:12  Checking assertions in step 13..\nSBY  7:19:59 [job] engine_0.basecase: ##   0:03:51  Checking assumptions in step 14..\nSBY  7:19:59 [job] engine_0.basecase: ##   0:03:51  Checking assertions in step 14..\nSBY  7:20:59 [job] engine_0.basecase: ##   0:04:51  waiting for solver (1 minute)\nSBY  7:21:02 [job] engine_0.basecase: ##   0:04:54  Checking assumptions in step 15..\nSBY  7:21:02 [job] engine_0.basecase: ##   0:04:54  Checking assertions in step 15..\nSBY  7:21:50 [job] engine_0.basecase: ##   0:05:42  Checking assumptions in step 16..\nSBY  7:21:50 [job] engine_0.basecase: ##   0:05:42  Checking assertions in step 16..\nSBY  7:22:50 [job] engine_0.basecase: ##   0:06:42  waiting for solver (1 minute)\nSBY  7:22:59 [job] engine_0.basecase: ##   0:06:51  Checking assumptions in step 17..\nSBY  7:22:59 [job] engine_0.basecase: ##   0:06:51  Checking assertions in step 17..\nSBY  7:23:49 [job] engine_0.basecase: ##   0:07:41  Checking assumptions in step 18..\nSBY  7:23:49 [job] engine_0.basecase: ##   0:07:41  Checking assertions in step 18..\nSBY  7:24:49 [job] engine_0.basecase: ##   0:08:41  waiting for solver (1 minute)\nSBY  7:25:17 [job] engine_0.basecase: ##   0:09:09  Checking assumptions in step 19..\nSBY  7:25:17 [job] engine_0.basecase: ##   0:09:09  Checking assertions in step 19..\nSBY  7:26:17 [job] engine_0.basecase: ##   0:10:09  waiting for solver (1 minute)\nSBY  7:26:26 [job] engine_0.basecase: ##   0:10:17  Status: passed\nSBY  7:26:26 [job] engine_0.basecase: finished (returncode=0)\nSBY  7:26:26 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  7:26:26 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:10:18 (618)\nSBY  7:26:26 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:10:22 (622)\nSBY  7:26:26 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  7:26:26 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY  7:26:26 [job] summary: engine_0 did not produce any traces\nSBY  7:26:26 [job] summary: successful proof by k-induction.\nSBY  7:26:26 [job] DONE (PASS, rc=0)",
+        "trace_paths": [],
+        "reached_covers": [],
+        "unreached_covers": [],
+        "timeout_source": null,
+        "notes": [],
+        "failed_assert_lines": [],
+        "trace_text": null,
+        "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/initiator_proofs/2027-01-02_06h40m59s_a031/r0/recheck/with/strided_word_mover_prove_a5978ea1/job/logfile.txt"
+       },
+       {
+        "mode": "cover",
+        "rc": 0,
+        "depth": 20,
+        "engine": "smtbmc yices",
+        "duration_s": 0.5023771599999236,
+        "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/initiator_proofs/2027-01-02_06h40m59s_a031/r0/recheck/with/strided_word_mover_cover_fd93c601/job",
+        "log_excerpt": "SBY  7:26:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 0..\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 1..\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Reached cover statement in step 3 at strided_word_mover: strided_word_mover.sv:189.5-189.53 (_witness_.check_cover_strided_word_mover_sv_189_79)\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace0.vcd\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace0_tb.v\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace0.smtc\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace0.yw\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 7..\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Reached cover statement in step 7 at strided_word_mover: strided_word_mover.sv:191.5-191.63 (_witness_.check_cover_strided_word_mover_sv_191_87)\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 7..\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 8..\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 9..\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Reached cover statement in step 9 at strided_word_mover: strided_word_mover.sv:190.5-190.47 (_witness_.check_cover_strided_word_mover_sv_190_83)\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Status: passed\nSBY  7:26:26 [job] engine_0: finished (returncode=0)\nSBY  7:26:26 [job] engine_0: Status returned by engine: pass\nSBY  7:26:26 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  7:26:26 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  7:26:26 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY  7:26:26 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY  7:26:26 [job] summary:   reached cover statement strided_word_mover._witness_.check_cover_strided_word_mover_sv_189_79 at strided_word_mover.sv:189.5-189.53 step 3\nSBY  7:26:26 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY  7:26:26 [job] summary:   reached cover statement strided_word_mover._witness_.check_cover_strided_word_mover_sv_191_87 at strided_word_mover.sv:191.5-191.63 step 7\nSBY  7:26:26 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY  7:26:26 [job] summary:   reached cover statement strided_word_mover._witness_.check_cover_strided_word_mover_sv_190_83 at strided_word_mover.sv:190.5-190.47 step 9\nSBY  7:26:26 [job] DONE (PASS, rc=0)",
+        "trace_paths": [
+         "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/initiator_proofs/2027-01-02_06h40m59s_a031/r0/recheck/with/strided_word_mover_cover_fd93c601/job/engine_0/trace0.vcd",
+         "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/initiator_proofs/2027-01-02_06h40m59s_a031/r0/recheck/with/strided_word_mover_cover_fd93c601/job/engine_0/trace1.vcd",
+         "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/initiator_proofs/2027-01-02_06h40m59s_a031/r0/recheck/with/strided_word_mover_cover_fd93c601/job/engine_0/trace2.vcd"
+        ],
+        "reached_covers": [
+         "state == READ_WAIT || state == WRITE_REQ",
+         "state == READ_WAIT && col == 32'd2",
+         "state == WRITE_REQ && row == 32'd1 && col == 32'd0"
+        ],
+        "unreached_covers": [],
+        "timeout_source": null,
+        "notes": [],
+        "failed_assert_lines": [],
+        "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    clk = 1\n    col = 32'h00000000\n    dst_ptr = 32'h00000000\n    dst_row_base = 32'h00000000\n    dst_stride = 32'h00000000\n    i_ce = 1\n    i_cmd_valid = 1\n    i_dst_base = 32'h00000000\n    i_dst_stride = 32'h00000000\n    i_rd_data = 32'h00000000\n    i_rd_req_ready = 0\n    i_rd_rsp_valid = 0\n    i_row_count = 32'h80000000\n    i_row_len = 32'h80000000\n    i_src_base = 32'h00000000\n    i_src_stride = 32'h00000000\n    i_wr_ready = 0\n    issued_dst = 32'h00000000\n    o_busy = 0\n    o_cmd_ready = 1\n    o_rd_addr = 32'h00000000\n    o_rd_req_valid = 0\n    o_rd_rsp_ready = 0\n    o_wr_addr = 32'h00000000\n    o_wr_data = 32'h00000000\n    o_wr_valid = 0\n    row = 32'h00000000\n    row_count = 32'h00000001\n    row_len = 32'h00000001\n    src_ptr = 32'h00000000\n    src_row_base = 32'h00000000\n    src_stride = 32'h00000000\n    state = 2'h0\n    write_data = 32'h00000000\n  At cover reached (step 4):\n    clk = 1\n    col = 32'h00000000\n    dst_ptr = 32'h00000000\n    dst_row_base = 32'h00000000\n    dst_stride = 32'h00000000\n    i_ce = 0\n    i_cmd_valid = 0\n    i_dst_base = 32'h00000000\n    i_dst_stride = 32'h00000000\n    i_rd_data = 32'h00000000\n    i_rd_req_ready = 0\n    i_rd_rsp_valid = 0\n    i_row_count = 32'h00000000\n    i_row_len = 32'h00000000\n    i_src_base = 32'h00000000\n    i_src_stride = 32'h00000000\n    i_wr_ready = 0\n    issued_dst = 32'h00000000\n    o_busy = 1\n    o_cmd_ready = 0\n    o_rd_addr = 32'h00000000\n    o_rd_req_valid = 0\n    o_rd_rsp_ready = 0\n    o_wr_addr = 32'h00000000\n    o_wr_data = 32'h00000000\n    o_wr_valid = 0\n    row = 32'h00000000\n    row_count = 32'h80000000\n    row_len = 32'h80000000\n    src_ptr = 32'h00000000\n    src_row_base = 32'h00000000\n    src_stride = 32'h00000000\n    state = 2'h2\n    write_data = 32'h00000000",
+        "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/initiator_proofs/2027-01-02_06h40m59s_a031/r0/recheck/with/strided_word_mover_cover_fd93c601/job/logfile.txt"
+       }
+      ]
+     },
+     "without_invariants": {
+      "tier": 1,
+      "reason": "prove run hit sby timeout (900s)",
+      "runs": [
+       {
+        "mode": "prove",
+        "rc": 8,
+        "depth": 20,
+        "engine": "smtbmc yices",
+        "duration_s": 901.7678953019999,
+        "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/initiator_proofs/2027-01-02_06h40m59s_a031/r0/recheck/without/strided_word_mover_prove_1d7107e7/job",
+        "log_excerpt": "SBY  7:26:27 [job] engine_0.induction: ##   0:00:00  Trying induction in step 10..\nSBY  7:26:27 [job] engine_0.induction: ##   0:00:00  Trying induction in step 9..\nSBY  7:26:27 [job] engine_0.induction: ##   0:00:00  Trying induction in step 8..\nSBY  7:26:27 [job] engine_0.induction: ##   0:00:00  Trying induction in step 7..\nSBY  7:26:27 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY  7:26:27 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY  7:26:27 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY  7:26:27 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY  7:26:27 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 6..\nSBY  7:26:27 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 6..\nSBY  7:26:27 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY  7:26:27 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY  7:26:27 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY  7:26:27 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY  7:26:27 [job] engine_0.induction: ##   0:00:00  Assert failed in strided_word_mover: strided_word_mover.sv:173.13-174.68 (_witness_.check_assert_strided_word_mover_sv_173_49)\nSBY  7:26:27 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  7:26:27 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  7:26:27 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  7:26:27 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  7:26:27 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY  7:26:27 [job] engine_0.induction: finished (returncode=1)\nSBY  7:26:27 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  7:26:28 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 7..\nSBY  7:26:28 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 7..\nSBY  7:26:38 [job] engine_0.basecase: ##   0:00:11  Checking assumptions in step 8..\nSBY  7:26:38 [job] engine_0.basecase: ##   0:00:11  Checking assertions in step 8..\nSBY  7:27:38 [job] engine_0.basecase: ##   0:01:11  waiting for solver (1 minute)\nSBY  7:28:06 [job] engine_0.basecase: ##   0:01:39  Checking assumptions in step 9..\nSBY  7:28:06 [job] engine_0.basecase: ##   0:01:39  Checking assertions in step 9..\nSBY  7:29:06 [job] engine_0.basecase: ##   0:02:39  waiting for solver (1 minute)\nSBY  7:33:06 [job] engine_0.basecase: ##   0:06:39  waiting for solver (5 minutes)\nSBY  7:38:06 [job] engine_0.basecase: ##   0:11:39  waiting for solver (10 minutes)\nSBY  7:41:28 [job] Reached TIMEOUT (900 seconds). Terminating all subprocesses.\nSBY  7:41:28 [job] engine_0.basecase: terminating process\nSBY  7:41:28 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:15:01 (901)\nSBY  7:41:28 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  7:41:28 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  7:41:28 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  7:41:28 [job] summary:   failed assertion strided_word_mover._witness_.check_assert_strided_word_mover_sv_173_49 at strided_word_mover.sv:173.13-174.68\nSBY  7:41:28 [job] DONE (TIMEOUT, rc=8)",
+        "trace_paths": [
+         "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/initiator_proofs/2027-01-02_06h40m59s_a031/r0/recheck/without/strided_word_mover_prove_1d7107e7/job/engine_0/trace_induct.vcd"
+        ],
+        "reached_covers": [],
+        "unreached_covers": [],
+        "timeout_source": "sby",
+        "notes": [
+         "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)",
+         "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+        ],
+        "failed_assert_lines": [
+         173
+        ],
+        "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    clk = 1\n    col = 32'h00000000\n    dst_origin = 32'h56591cfd\n    dst_progress = 32'h84a949a1\n    dst_ptr = 32'hdb02669e\n    dst_row_base = 32'h00000000\n    dst_row_disp = 32'h00000000\n    dst_stride = 32'h00000000\n    i_ce = 0\n    i_cmd_valid = 0\n    i_dst_base = 32'h00000000\n    i_dst_stride = 32'h00000000\n    i_rd_data = 32'h00000000\n    i_rd_req_ready = 0\n    i_rd_rsp_valid = 0\n    i_row_count = 32'h80000000\n    i_row_len = 32'h80000000\n    i_src_base = 32'h00000000\n    i_src_stride = 32'h00000000\n    i_wr_ready = 0\n    issued_dst = 32'h93026672\n    issued_dst_offset = 32'h44a949a9\n    issued_src = 32'h3aa816f5\n    issued_src_offset = 32'h85618f6a\n    o_busy = 1\n    o_cmd_ready = 0\n    o_rd_addr = 32'h3aa8c645\n    o_rd_req_valid = 0\n    o_rd_rsp_ready = 0\n    o_wr_addr = 32'h93026672\n    o_wr_data = 32'h00000000\n    o_wr_valid = 0\n    row = 32'h00000000\n    row_count = 32'h00000000\n    row_len = 32'h00000000\n    src_origin = 32'hb55d4b0b\n    src_progress = 32'h854d7b3a\n    src_ptr = 32'h3aa8c645\n    src_row_base = 32'h00000000\n    src_row_disp = 32'h00000000\n    src_stride = 32'h00000000\n    state = 2'h1\n    write_data = 32'h00000000\n  At failure (step 21):\n    clk = 1\n    col = 32'h00000000\n    dst_origin = 32'h56591cfd\n    dst_progress = 32'h84a949a1\n    dst_ptr = 32'hdb02669e\n    dst_row_base = 32'h00000000\n    dst_row_disp = 32'h00000000\n    dst_stride = 32'h00000000\n    i_ce = 0\n    i_cmd_valid = 0\n    i_dst_base = 32'h00000000\n    i_dst_stride = 32'h00000000\n    i_rd_data = 32'h00000000\n    i_rd_req_ready = 0\n    i_rd_rsp_valid = 0\n    i_row_count = 32'h00000000\n    i_row_len = 32'h00000000\n    i_src_base = 32'h00000000\n    i_src_stride = 32'h00000000\n    i_wr_ready = 0\n    issued_dst = 32'hdb02669e\n    issued_dst_offset = 32'h84a949a1\n    issued_src = 32'h3aa8c645\n    issued_src_offset = 32'h854d7b3a\n    o_busy = 1\n    o_cmd_ready = 0\n    o_rd_addr = 32'h3aa8c645\n    o_rd_req_valid = 0\n    o_rd_rsp_ready = 0\n    o_wr_addr = 32'hdb02669e\n    o_wr_data = 32'h00000000\n    o_wr_valid = 0\n    row = 32'h00000000\n    row_count = 32'h00000000\n    row_len = 32'h00000000\n    src_origin = 32'hb55d4b0b\n    src_progress = 32'h854d7b3a\n    src_ptr = 32'h3aa8c645\n    src_row_base = 32'h00000000\n    src_row_disp = 32'h00000000\n    src_stride = 32'h00000000\n    state = 2'h2\n    write_data = 32'h00000000",
+        "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/initiator_proofs/2027-01-02_06h40m59s_a031/r0/recheck/without/strided_word_mover_prove_1d7107e7/job/logfile.txt"
+       }
+      ]
+     }
+    },
+    "grade_wall_s": 1520.66,
+    "freeze_check": {
+     "result": "moves",
+     "moved": 594,
+     "still": 2,
+     "last_move": 1997,
+     "quiet": {
+      "bursts": [
+       1,
+       2,
+       4
+      ],
+      "stuck": false
+     },
+     "channels": [
+      {
+       "name": "i_cmd",
+       "valid": "i_cmd_valid",
+       "ready": "o_cmd_ready",
+       "side": "in"
+      },
+      {
+       "name": "i_rd_rsp",
+       "valid": "i_rd_rsp_valid",
+       "ready": "o_rd_rsp_ready",
+       "side": "in"
+      },
+      {
+       "name": "o_rd_req",
+       "valid": "o_rd_req_valid",
+       "ready": "i_rd_req_ready",
+       "side": "out"
+      },
+      {
+       "name": "o_wr",
+       "valid": "o_wr_valid",
+       "ready": "i_wr_ready",
+       "side": "out"
+      }
+     ]
+    },
+    "first_result": {
+     "verdict": "NOT_PROVEN",
+     "reason": "with-invariants grade is TIMEOUT, not PROVEN",
+     "grade_wall_s": 302.08,
+     "result": {
+      "verdict": "NecessityVerdict.NOT_PROVEN",
+      "reason": "with-invariants grade is TIMEOUT, not PROVEN",
+      "with_invariants": {
+       "tier": 1,
+       "reason": "prove run hit sby timeout (300s)",
+       "runs": [
+        {
+         "mode": "prove",
+         "rc": 8,
+         "depth": 20,
+         "engine": "smtbmc yices",
+         "duration_s": 302.07324961300014,
+         "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/initiator_proofs/2027-01-02_06h40m59s_a031/r0/with/strided_word_mover_prove_f4ee0084/job",
+         "log_excerpt": "SBY  7:11:06 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 2..\nSBY  7:11:06 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 2..\nSBY  7:11:06 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 3..\nSBY  7:11:06 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 3..\nSBY  7:11:06 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 4..\nSBY  7:11:06 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 4..\nSBY  7:11:06 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 5..\nSBY  7:11:06 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 5..\nSBY  7:11:07 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 6..\nSBY  7:11:07 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 6..\nSBY  7:11:09 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 7..\nSBY  7:11:09 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 7..\nSBY  7:11:10 [job] engine_0.induction: ##   0:00:04  Temporal induction successful.\nSBY  7:11:10 [job] engine_0.induction: ##   0:00:04  Status: passed\nSBY  7:11:10 [job] engine_0.induction: finished (returncode=0)\nSBY  7:11:10 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY  7:11:14 [job] engine_0.basecase: ##   0:00:08  Checking assumptions in step 8..\nSBY  7:11:14 [job] engine_0.basecase: ##   0:00:08  Checking assertions in step 8..\nSBY  7:11:31 [job] engine_0.basecase: ##   0:00:25  Checking assumptions in step 9..\nSBY  7:11:31 [job] engine_0.basecase: ##   0:00:25  Checking assertions in step 9..\nSBY  7:12:03 [job] engine_0.basecase: ##   0:00:57  Checking assumptions in step 10..\nSBY  7:12:03 [job] engine_0.basecase: ##   0:00:57  Checking assertions in step 10..\nSBY  7:12:35 [job] engine_0.basecase: ##   0:01:29  Checking assumptions in step 11..\nSBY  7:12:35 [job] engine_0.basecase: ##   0:01:29  Checking assertions in step 11..\nSBY  7:13:25 [job] engine_0.basecase: ##   0:02:19  Checking assumptions in step 12..\nSBY  7:13:25 [job] engine_0.basecase: ##   0:02:19  Checking assertions in step 12..\nSBY  7:14:23 [job] engine_0.basecase: ##   0:03:17  Checking assumptions in step 13..\nSBY  7:14:23 [job] engine_0.basecase: ##   0:03:17  Checking assertions in step 13..\nSBY  7:15:00 [job] engine_0.basecase: ##   0:03:54  Checking assumptions in step 14..\nSBY  7:15:00 [job] engine_0.basecase: ##   0:03:54  Checking assertions in step 14..\nSBY  7:16:00 [job] engine_0.basecase: ##   0:04:54  waiting for solver (1 minute)\nSBY  7:16:02 [job] engine_0.basecase: ##   0:04:56  Checking assumptions in step 15..\nSBY  7:16:02 [job] engine_0.basecase: ##   0:04:56  Checking assertions in step 15..\nSBY  7:16:07 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY  7:16:07 [job] engine_0.basecase: terminating process\nSBY  7:16:07 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY  7:16:07 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:04 (4)\nSBY  7:16:07 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY  7:16:07 [job] summary: engine_0 did not produce any traces\nSBY  7:16:07 [job] DONE (TIMEOUT, rc=8)",
+         "trace_paths": [],
+         "reached_covers": [],
+         "unreached_covers": [],
+         "timeout_source": "sby",
+         "notes": [],
+         "failed_assert_lines": [],
+         "trace_text": null,
+         "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/initiator_proofs/2027-01-02_06h40m59s_a031/r0/with/strided_word_mover_prove_f4ee0084/job/logfile.txt"
+        }
+       ]
+      },
+      "without_invariants": null
+     }
+    },
+    "rechecked": true,
+    "recheck_timeout_s": 900,
+    "recheck_wall_s": 1520.66,
+    "design": "{\"sanity_covers\": [\"state == READ_WAIT && col == 32'd2\", \"state == WRITE_REQ && row == 32'd1 && col == 32'd0\"], \"cti_explanation\": \"In READ_REQ the property is vacuous, but src_ptr is 1 while src_row_base + col is 0, violating R. Holding i_ce low preserves this state indefinitely; enabling one cycle with i_rd_req_ready high enters READ_WAIT with issued_src equal to 1 and src_origin + issued_src_offset equal to 0, violating P.\", \"cti_state\": [{\"signal\": \"state\", \"value\": \"READ_REQ\"}, {\"signal\": \"row_len\", \"value\": \"32'd4\"}, {\"signal\": \"row_count\", \"value\": \"32'd2\"}, {\"signal\": \"src_stride\", \"value\": \"32'd2\"}, {\"signal\": \"dst_stride\", \"value\": \"32'd3\"}, {\"signal\": \"row\", \"value\": \"32'd0\"}, {\"signal\": \"col\", \"value\": \"32'd0\"}, {\"signal\": \"src_origin\", \"value\": \"32'd0\"}, {\"signal\": \"dst_origin\", \"value\": \"32'd100\"}, {\"signal\": \"src_row_base\", \"value\": \"32'd0\"}, {\"signal\": \"dst_row_base\", \"value\": \"32'd100\"}, {\"signal\": \"src_row_disp\", \"value\": \"32'd0\"}, {\"signal\": \"dst_row_disp\", \"value\": \"32'd0\"}, {\"signal\": \"src_ptr\", \"value\": \"32'd1\"}, {\"signal\": \"dst_ptr\", \"value\": \"32'd100\"}, {\"signal\": \"src_progress\", \"value\": \"32'd0\"}, {\"signal\": \"dst_progress\", \"value\": \"32'd0\"}, {\"signal\": \"issued_src\", \"value\": \"32'd0\"}, {\"signal\": \"issued_dst\", \"value\": \"32'd0\"}, {\"signal\": \"issued_src_offset\", \"value\": \"32'd0\"}, {\"signal\": \"issued_dst_offset\", \"value\": \"32'd0\"}, {\"signal\": \"write_data\", \"value\": \"32'd0\"}, {\"signal\": \"i_ce\", \"value\": \"1'b0\"}, {\"signal\": \"i_rd_req_ready\", \"value\": \"1'b1\"}], \"antecedents\": [\"state == READ_WAIT || state == WRITE_REQ\"], \"invariants\": [\"src_ptr == src_row_base + col\", \"src_row_base == src_origin + src_row_disp\", \"src_progress == src_row_disp + col\", \"dst_ptr == dst_row_base + col\", \"dst_row_base == dst_origin + dst_row_disp\", \"dst_progress == dst_row_disp + col\", \"col < row_len\", \"row < row_count\"], \"top_module\": \"strided_word_mover\", \"clock\": \"clk\", \"verilog\": \"module strided_word_mover #(\\n    parameter integer WORD_WIDTH = 32\\n) (\\n    input  wire                  clk,\\n    input  wire                  i_ce,\\n\\n    input  wire                  i_cmd_valid,\\n    output wire                  o_cmd_ready,\\n    input  wire [WORD_WIDTH-1:0] i_src_base,\\n    input  wire [WORD_WIDTH-1:0] i_dst_base,\\n    input  wire [WORD_WIDTH-1:0] i_row_len,\\n    input  wire [WORD_WIDTH-1:0] i_row_count,\\n    input  wire [WORD_WIDTH-1:0] i_src_stride,\\n    input  wire [WORD_WIDTH-1:0] i_dst_stride,\\n\\n    output wire                  o_rd_req_valid,\\n    input  wire                  i_rd_req_ready,\\n    output wire [WORD_WIDTH-1:0] o_rd_addr,\\n\\n    input  wire                  i_rd_rsp_valid,\\n    output wire                  o_rd_rsp_ready,\\n    input  wire [WORD_WIDTH-1:0] i_rd_data,\\n\\n    output wire                  o_wr_valid,\\n    input  wire                  i_wr_ready,\\n    output wire [WORD_WIDTH-1:0] o_wr_addr,\\n    output wire [WORD_WIDTH-1:0] o_wr_data,\\n    output wire                  o_busy\\n);\\n    localparam logic [WORD_WIDTH-1:0] ZERO = {WORD_WIDTH{1'b0}};\\n    localparam logic [WORD_WIDTH-1:0] ONE = {{(WORD_WIDTH-1){1'b0}}, 1'b1};\\n\\n    typedef enum logic [1:0] {\\n        IDLE      = 2'd0,\\n        READ_REQ  = 2'd1,\\n        READ_WAIT = 2'd2,\\n        WRITE_REQ = 2'd3\\n    } state_t;\\n    state_t state;\\n\\n    logic [WORD_WIDTH-1:0] row_len, row_count;\\n    logic [WORD_WIDTH-1:0] src_stride, dst_stride;\\n    logic [WORD_WIDTH-1:0] row, col;\\n    logic [WORD_WIDTH-1:0] src_origin, dst_origin;\\n    logic [WORD_WIDTH-1:0] src_row_base, dst_row_base;\\n    logic [WORD_WIDTH-1:0] src_row_disp, dst_row_disp;\\n    logic [WORD_WIDTH-1:0] src_ptr, dst_ptr;\\n    logic [WORD_WIDTH-1:0] src_progress, dst_progress;\\n    logic [WORD_WIDTH-1:0] issued_src, issued_dst;\\n    logic [WORD_WIDTH-1:0] issued_src_offset, issued_dst_offset;\\n    logic [WORD_WIDTH-1:0] write_data;\\n\\n    // Addresses and strides are measured in words. Strides specify the\\n    // number of words skipped after each complete row. Address arithmetic\\n    // wraps at WORD_WIDTH bits. There is at most one outstanding read.\\n    // Empty rectangles are refused through command ready.\\n    assign o_cmd_ready = i_ce && (state == IDLE) &&\\n                         (i_row_len != ZERO) && (i_row_count != ZERO);\\n    assign o_busy = (state != IDLE);\\n    assign o_rd_req_valid = i_ce && (state == READ_REQ);\\n    assign o_rd_addr = src_ptr;\\n    assign o_rd_rsp_ready = i_ce && (state == READ_WAIT);\\n    assign o_wr_valid = i_ce && (state == WRITE_REQ);\\n    assign o_wr_addr = issued_dst;\\n    assign o_wr_data = write_data;\\n\\n    initial begin\\n        state = IDLE;\\n        row_len = ONE;\\n        row_count = ONE;\\n        src_stride = ZERO;\\n        dst_stride = ZERO;\\n        row = ZERO;\\n        col = ZERO;\\n        src_origin = ZERO;\\n        dst_origin = ZERO;\\n        src_row_base = ZERO;\\n        dst_row_base = ZERO;\\n        src_row_disp = ZERO;\\n        dst_row_disp = ZERO;\\n        src_ptr = ZERO;\\n        dst_ptr = ZERO;\\n        src_progress = ZERO;\\n        dst_progress = ZERO;\\n        issued_src = ZERO;\\n        issued_dst = ZERO;\\n        issued_src_offset = ZERO;\\n        issued_dst_offset = ZERO;\\n        write_data = ZERO;\\n    end\\n\\n    always @(posedge clk) begin\\n        if (i_ce) begin\\n            case (state)\\n                IDLE: begin\\n                    if (i_cmd_valid && o_cmd_ready) begin\\n                        row_len <= i_row_len;\\n                        row_count <= i_row_count;\\n                        src_stride <= i_src_stride;\\n                        dst_stride <= i_dst_stride;\\n                        row <= ZERO;\\n                        col <= ZERO;\\n                        // Shadows of the previously accepted descriptor.\\n                        src_origin <= i_src_base;\\n                        dst_origin <= i_dst_base;\\n                        src_row_base <= i_src_base;\\n                        dst_row_base <= i_dst_base;\\n                        src_row_disp <= ZERO;\\n                        dst_row_disp <= ZERO;\\n                        src_ptr <= i_src_base;\\n                        dst_ptr <= i_dst_base;\\n                        src_progress <= ZERO;\\n                        dst_progress <= ZERO;\\n                        state <= READ_REQ;\\n                    end\\n                end\\n\\n                READ_REQ: begin\\n                    if (i_rd_req_ready) begin\\n                        // Record the accepted read and its descriptor-relative\\n                        // offsets before waiting for its data or issuing a write.\\n                        issued_src <= src_ptr;\\n                        issued_dst <= dst_ptr;\\n                        issued_src_offset <= src_progress;\\n                        issued_dst_offset <= dst_progress;\\n                        state <= READ_WAIT;\\n                    end\\n                end\\n\\n                READ_WAIT: begin\\n                    if (i_rd_rsp_valid) begin\\n                        write_data <= i_rd_data;\\n                        state <= WRITE_REQ;\\n                    end\\n                end\\n\\n                WRITE_REQ: begin\\n                    if (i_wr_ready) begin\\n                        if ((col == row_len - ONE) &&\\n                            (row == row_count - ONE)) begin\\n                            state <= IDLE;\\n                        end else begin\\n                            state <= READ_REQ;\\n                            if (col == row_len - ONE) begin\\n                                row <= row + ONE;\\n                                col <= ZERO;\\n                                src_row_base <= src_row_base + row_len + src_stride;\\n                                dst_row_base <= dst_row_base + row_len + dst_stride;\\n                                src_ptr <= src_row_base + row_len + src_stride;\\n                                dst_ptr <= dst_row_base + row_len + dst_stride;\\n                                src_row_disp <= src_row_disp + row_len + src_stride;\\n                                dst_row_disp <= dst_row_disp + row_len + dst_stride;\\n                                src_progress <= src_row_disp + row_len + src_stride;\\n                                dst_progress <= dst_row_disp + row_len + dst_stride;\\n                            end else begin\\n                                col <= col + ONE;\\n                                src_ptr <= src_ptr + ONE;\\n                                dst_ptr <= dst_ptr + ONE;\\n                                src_progress <= src_progress + ONE;\\n                                dst_progress <= dst_progress + ONE;\\n                            end\\n                        end\\n                    end\\n                end\\n            endcase\\n        end\\n    end\\n\\n    // Every outstanding word must refer back to the descriptor accepted\\n    // earlier, using offsets saved when its read request was accepted.\\n    always @(*) begin\\n        if ((state == READ_WAIT) || (state == WRITE_REQ))\\n            assert ((issued_src == src_origin + issued_src_offset) &&\\n                    (issued_dst == dst_origin + issued_dst_offset));\\n    end\\nendmodule\\n\"}",
+    "call": {
+     "usage": {
+      "input": 4235,
+      "output": 10614
+     },
+     "stop": "ok",
+     "seconds": 248.18,
+     "batch_id": null,
+     "custom_id": null
+    },
+    "proof_dir": "initiator_proofs/2027-01-02_06h40m59s_a031/r0"
+   }
+  ],
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 618.2612940850004,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/initiator_proofs/2027-01-02_06h40m59s_a031/r0/recheck/with/strided_word_mover_prove_a5978ea1/job",
+      "log_excerpt": "SBY  7:16:12 [job] engine_0.induction: finished (returncode=0)\nSBY  7:16:12 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY  7:16:16 [job] engine_0.basecase: ##   0:00:08  Checking assumptions in step 8..\nSBY  7:16:16 [job] engine_0.basecase: ##   0:00:08  Checking assertions in step 8..\nSBY  7:16:33 [job] engine_0.basecase: ##   0:00:25  Checking assumptions in step 9..\nSBY  7:16:33 [job] engine_0.basecase: ##   0:00:25  Checking assertions in step 9..\nSBY  7:17:03 [job] engine_0.basecase: ##   0:00:55  Checking assumptions in step 10..\nSBY  7:17:03 [job] engine_0.basecase: ##   0:00:55  Checking assertions in step 10..\nSBY  7:17:34 [job] engine_0.basecase: ##   0:01:26  Checking assumptions in step 11..\nSBY  7:17:34 [job] engine_0.basecase: ##   0:01:26  Checking assertions in step 11..\nSBY  7:18:25 [job] engine_0.basecase: ##   0:02:17  Checking assumptions in step 12..\nSBY  7:18:25 [job] engine_0.basecase: ##   0:02:17  Checking assertions in step 12..\nSBY  7:19:20 [job] engine_0.basecase: ##   0:03:12  Checking assumptions in step 13..\nSBY  7:19:20 [job] engine_0.basecase: ##   0:03:12  Checking assertions in step 13..\nSBY  7:19:59 [job] engine_0.basecase: ##   0:03:51  Checking assumptions in step 14..\nSBY  7:19:59 [job] engine_0.basecase: ##   0:03:51  Checking assertions in step 14..\nSBY  7:20:59 [job] engine_0.basecase: ##   0:04:51  waiting for solver (1 minute)\nSBY  7:21:02 [job] engine_0.basecase: ##   0:04:54  Checking assumptions in step 15..\nSBY  7:21:02 [job] engine_0.basecase: ##   0:04:54  Checking assertions in step 15..\nSBY  7:21:50 [job] engine_0.basecase: ##   0:05:42  Checking assumptions in step 16..\nSBY  7:21:50 [job] engine_0.basecase: ##   0:05:42  Checking assertions in step 16..\nSBY  7:22:50 [job] engine_0.basecase: ##   0:06:42  waiting for solver (1 minute)\nSBY  7:22:59 [job] engine_0.basecase: ##   0:06:51  Checking assumptions in step 17..\nSBY  7:22:59 [job] engine_0.basecase: ##   0:06:51  Checking assertions in step 17..\nSBY  7:23:49 [job] engine_0.basecase: ##   0:07:41  Checking assumptions in step 18..\nSBY  7:23:49 [job] engine_0.basecase: ##   0:07:41  Checking assertions in step 18..\nSBY  7:24:49 [job] engine_0.basecase: ##   0:08:41  waiting for solver (1 minute)\nSBY  7:25:17 [job] engine_0.basecase: ##   0:09:09  Checking assumptions in step 19..\nSBY  7:25:17 [job] engine_0.basecase: ##   0:09:09  Checking assertions in step 19..\nSBY  7:26:17 [job] engine_0.basecase: ##   0:10:09  waiting for solver (1 minute)\nSBY  7:26:26 [job] engine_0.basecase: ##   0:10:17  Status: passed\nSBY  7:26:26 [job] engine_0.basecase: finished (returncode=0)\nSBY  7:26:26 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  7:26:26 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:10:18 (618)\nSBY  7:26:26 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:10:22 (622)\nSBY  7:26:26 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  7:26:26 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY  7:26:26 [job] summary: engine_0 did not produce any traces\nSBY  7:26:26 [job] summary: successful proof by k-induction.\nSBY  7:26:26 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/initiator_proofs/2027-01-02_06h40m59s_a031/r0/recheck/with/strided_word_mover_prove_a5978ea1/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.5023771599999236,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/initiator_proofs/2027-01-02_06h40m59s_a031/r0/recheck/with/strided_word_mover_cover_fd93c601/job",
+      "log_excerpt": "SBY  7:26:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 0..\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 1..\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Reached cover statement in step 3 at strided_word_mover: strided_word_mover.sv:189.5-189.53 (_witness_.check_cover_strided_word_mover_sv_189_79)\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace0.vcd\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace0_tb.v\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace0.smtc\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace0.yw\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 7..\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Reached cover statement in step 7 at strided_word_mover: strided_word_mover.sv:191.5-191.63 (_witness_.check_cover_strided_word_mover_sv_191_87)\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 7..\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 8..\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Checking cover reachability in step 9..\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Reached cover statement in step 9 at strided_word_mover: strided_word_mover.sv:190.5-190.47 (_witness_.check_cover_strided_word_mover_sv_190_83)\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY  7:26:26 [job] engine_0: ##   0:00:00  Status: passed\nSBY  7:26:26 [job] engine_0: finished (returncode=0)\nSBY  7:26:26 [job] engine_0: Status returned by engine: pass\nSBY  7:26:26 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  7:26:26 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  7:26:26 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY  7:26:26 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY  7:26:26 [job] summary:   reached cover statement strided_word_mover._witness_.check_cover_strided_word_mover_sv_189_79 at strided_word_mover.sv:189.5-189.53 step 3\nSBY  7:26:26 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY  7:26:26 [job] summary:   reached cover statement strided_word_mover._witness_.check_cover_strided_word_mover_sv_191_87 at strided_word_mover.sv:191.5-191.63 step 7\nSBY  7:26:26 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY  7:26:26 [job] summary:   reached cover statement strided_word_mover._witness_.check_cover_strided_word_mover_sv_190_83 at strided_word_mover.sv:190.5-190.47 step 9\nSBY  7:26:26 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/initiator_proofs/2027-01-02_06h40m59s_a031/r0/recheck/with/strided_word_mover_cover_fd93c601/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/initiator_proofs/2027-01-02_06h40m59s_a031/r0/recheck/with/strided_word_mover_cover_fd93c601/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/initiator_proofs/2027-01-02_06h40m59s_a031/r0/recheck/with/strided_word_mover_cover_fd93c601/job/engine_0/trace2.vcd"
+      ],
+      "reached_covers": [
+       "state == READ_WAIT || state == WRITE_REQ",
+       "state == READ_WAIT && col == 32'd2",
+       "state == WRITE_REQ && row == 32'd1 && col == 32'd0"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    clk = 1\n    col = 32'h00000000\n    dst_ptr = 32'h00000000\n    dst_row_base = 32'h00000000\n    dst_stride = 32'h00000000\n    i_ce = 1\n    i_cmd_valid = 1\n    i_dst_base = 32'h00000000\n    i_dst_stride = 32'h00000000\n    i_rd_data = 32'h00000000\n    i_rd_req_ready = 0\n    i_rd_rsp_valid = 0\n    i_row_count = 32'h80000000\n    i_row_len = 32'h80000000\n    i_src_base = 32'h00000000\n    i_src_stride = 32'h00000000\n    i_wr_ready = 0\n    issued_dst = 32'h00000000\n    o_busy = 0\n    o_cmd_ready = 1\n    o_rd_addr = 32'h00000000\n    o_rd_req_valid = 0\n    o_rd_rsp_ready = 0\n    o_wr_addr = 32'h00000000\n    o_wr_data = 32'h00000000\n    o_wr_valid = 0\n    row = 32'h00000000\n    row_count = 32'h00000001\n    row_len = 32'h00000001\n    src_ptr = 32'h00000000\n    src_row_base = 32'h00000000\n    src_stride = 32'h00000000\n    state = 2'h0\n    write_data = 32'h00000000\n  At cover reached (step 4):\n    clk = 1\n    col = 32'h00000000\n    dst_ptr = 32'h00000000\n    dst_row_base = 32'h00000000\n    dst_stride = 32'h00000000\n    i_ce = 0\n    i_cmd_valid = 0\n    i_dst_base = 32'h00000000\n    i_dst_stride = 32'h00000000\n    i_rd_data = 32'h00000000\n    i_rd_req_ready = 0\n    i_rd_rsp_valid = 0\n    i_row_count = 32'h00000000\n    i_row_len = 32'h00000000\n    i_src_base = 32'h00000000\n    i_src_stride = 32'h00000000\n    i_wr_ready = 0\n    issued_dst = 32'h00000000\n    o_busy = 1\n    o_cmd_ready = 0\n    o_rd_addr = 32'h00000000\n    o_rd_req_valid = 0\n    o_rd_rsp_ready = 0\n    o_wr_addr = 32'h00000000\n    o_wr_data = 32'h00000000\n    o_wr_valid = 0\n    row = 32'h00000000\n    row_count = 32'h80000000\n    row_len = 32'h80000000\n    src_ptr = 32'h00000000\n    src_row_base = 32'h00000000\n    src_stride = 32'h00000000\n    state = 2'h2\n    write_data = 32'h00000000",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/initiator_proofs/2027-01-02_06h40m59s_a031/r0/recheck/with/strided_word_mover_cover_fd93c601/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 1,
+    "reason": "prove run hit sby timeout (900s)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 901.7678953019999,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/initiator_proofs/2027-01-02_06h40m59s_a031/r0/recheck/without/strided_word_mover_prove_1d7107e7/job",
+      "log_excerpt": "SBY  7:26:27 [job] engine_0.induction: ##   0:00:00  Trying induction in step 10..\nSBY  7:26:27 [job] engine_0.induction: ##   0:00:00  Trying induction in step 9..\nSBY  7:26:27 [job] engine_0.induction: ##   0:00:00  Trying induction in step 8..\nSBY  7:26:27 [job] engine_0.induction: ##   0:00:00  Trying induction in step 7..\nSBY  7:26:27 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY  7:26:27 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY  7:26:27 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY  7:26:27 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY  7:26:27 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 6..\nSBY  7:26:27 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 6..\nSBY  7:26:27 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY  7:26:27 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY  7:26:27 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY  7:26:27 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY  7:26:27 [job] engine_0.induction: ##   0:00:00  Assert failed in strided_word_mover: strided_word_mover.sv:173.13-174.68 (_witness_.check_assert_strided_word_mover_sv_173_49)\nSBY  7:26:27 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  7:26:27 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  7:26:27 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  7:26:27 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  7:26:27 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY  7:26:27 [job] engine_0.induction: finished (returncode=1)\nSBY  7:26:27 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  7:26:28 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 7..\nSBY  7:26:28 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 7..\nSBY  7:26:38 [job] engine_0.basecase: ##   0:00:11  Checking assumptions in step 8..\nSBY  7:26:38 [job] engine_0.basecase: ##   0:00:11  Checking assertions in step 8..\nSBY  7:27:38 [job] engine_0.basecase: ##   0:01:11  waiting for solver (1 minute)\nSBY  7:28:06 [job] engine_0.basecase: ##   0:01:39  Checking assumptions in step 9..\nSBY  7:28:06 [job] engine_0.basecase: ##   0:01:39  Checking assertions in step 9..\nSBY  7:29:06 [job] engine_0.basecase: ##   0:02:39  waiting for solver (1 minute)\nSBY  7:33:06 [job] engine_0.basecase: ##   0:06:39  waiting for solver (5 minutes)\nSBY  7:38:06 [job] engine_0.basecase: ##   0:11:39  waiting for solver (10 minutes)\nSBY  7:41:28 [job] Reached TIMEOUT (900 seconds). Terminating all subprocesses.\nSBY  7:41:28 [job] engine_0.basecase: terminating process\nSBY  7:41:28 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:15:01 (901)\nSBY  7:41:28 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  7:41:28 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  7:41:28 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  7:41:28 [job] summary:   failed assertion strided_word_mover._witness_.check_assert_strided_word_mover_sv_173_49 at strided_word_mover.sv:173.13-174.68\nSBY  7:41:28 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/initiator_proofs/2027-01-02_06h40m59s_a031/r0/recheck/without/strided_word_mover_prove_1d7107e7/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": "sby",
+      "notes": [
+       "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       173
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    clk = 1\n    col = 32'h00000000\n    dst_origin = 32'h56591cfd\n    dst_progress = 32'h84a949a1\n    dst_ptr = 32'hdb02669e\n    dst_row_base = 32'h00000000\n    dst_row_disp = 32'h00000000\n    dst_stride = 32'h00000000\n    i_ce = 0\n    i_cmd_valid = 0\n    i_dst_base = 32'h00000000\n    i_dst_stride = 32'h00000000\n    i_rd_data = 32'h00000000\n    i_rd_req_ready = 0\n    i_rd_rsp_valid = 0\n    i_row_count = 32'h80000000\n    i_row_len = 32'h80000000\n    i_src_base = 32'h00000000\n    i_src_stride = 32'h00000000\n    i_wr_ready = 0\n    issued_dst = 32'h93026672\n    issued_dst_offset = 32'h44a949a9\n    issued_src = 32'h3aa816f5\n    issued_src_offset = 32'h85618f6a\n    o_busy = 1\n    o_cmd_ready = 0\n    o_rd_addr = 32'h3aa8c645\n    o_rd_req_valid = 0\n    o_rd_rsp_ready = 0\n    o_wr_addr = 32'h93026672\n    o_wr_data = 32'h00000000\n    o_wr_valid = 0\n    row = 32'h00000000\n    row_count = 32'h00000000\n    row_len = 32'h00000000\n    src_origin = 32'hb55d4b0b\n    src_progress = 32'h854d7b3a\n    src_ptr = 32'h3aa8c645\n    src_row_base = 32'h00000000\n    src_row_disp = 32'h00000000\n    src_stride = 32'h00000000\n    state = 2'h1\n    write_data = 32'h00000000\n  At failure (step 21):\n    clk = 1\n    col = 32'h00000000\n    dst_origin = 32'h56591cfd\n    dst_progress = 32'h84a949a1\n    dst_ptr = 32'hdb02669e\n    dst_row_base = 32'h00000000\n    dst_row_disp = 32'h00000000\n    dst_stride = 32'h00000000\n    i_ce = 0\n    i_cmd_valid = 0\n    i_dst_base = 32'h00000000\n    i_dst_stride = 32'h00000000\n    i_rd_data = 32'h00000000\n    i_rd_req_ready = 0\n    i_rd_rsp_valid = 0\n    i_row_count = 32'h00000000\n    i_row_len = 32'h00000000\n    i_src_base = 32'h00000000\n    i_src_stride = 32'h00000000\n    i_wr_ready = 0\n    issued_dst = 32'hdb02669e\n    issued_dst_offset = 32'h84a949a1\n    issued_src = 32'h3aa8c645\n    issued_src_offset = 32'h854d7b3a\n    o_busy = 1\n    o_cmd_ready = 0\n    o_rd_addr = 32'h3aa8c645\n    o_rd_req_valid = 0\n    o_rd_rsp_ready = 0\n    o_wr_addr = 32'hdb02669e\n    o_wr_data = 32'h00000000\n    o_wr_valid = 0\n    row = 32'h00000000\n    row_count = 32'h00000000\n    row_len = 32'h00000000\n    src_origin = 32'hb55d4b0b\n    src_progress = 32'h854d7b3a\n    src_ptr = 32'h3aa8c645\n    src_row_base = 32'h00000000\n    src_row_disp = 32'h00000000\n    src_stride = 32'h00000000\n    state = 2'h2\n    write_data = 32'h00000000",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/initiator_proofs/2027-01-02_06h40m59s_a031/r0/recheck/without/strided_word_mover_prove_1d7107e7/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "grade_wall_s": 1520.66,
+  "repair_attempts": 0,
+  "freeze_check": {
+   "result": "moves",
+   "moved": 594,
+   "still": 2,
+   "last_move": 1997,
+   "quiet": {
+    "bursts": [
+     1,
+     2,
+     4
+    ],
+    "stuck": false
+   },
+   "channels": [
+    {
+     "name": "i_cmd",
+     "valid": "i_cmd_valid",
+     "ready": "o_cmd_ready",
+     "side": "in"
+    },
+    {
+     "name": "i_rd_rsp",
+     "valid": "i_rd_rsp_valid",
+     "ready": "o_rd_rsp_ready",
+     "side": "in"
+    },
+    {
+     "name": "o_rd_req",
+     "valid": "o_rd_req_valid",
+     "ready": "i_rd_req_ready",
+     "side": "out"
+    },
+    {
+     "name": "o_wr",
+     "valid": "o_wr_valid",
+     "ready": "i_wr_ready",
+     "side": "out"
+    }
+   ]
+  },
+  "first_result": {
+   "verdict": "NOT_PROVEN",
+   "reason": "with-invariants grade is TIMEOUT, not PROVEN",
+   "grade_wall_s": 302.08,
+   "result": {
+    "verdict": "NecessityVerdict.NOT_PROVEN",
+    "reason": "with-invariants grade is TIMEOUT, not PROVEN",
+    "with_invariants": {
+     "tier": 1,
+     "reason": "prove run hit sby timeout (300s)",
+     "runs": [
+      {
+       "mode": "prove",
+       "rc": 8,
+       "depth": 20,
+       "engine": "smtbmc yices",
+       "duration_s": 302.07324961300014,
+       "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/initiator_proofs/2027-01-02_06h40m59s_a031/r0/with/strided_word_mover_prove_f4ee0084/job",
+       "log_excerpt": "SBY  7:11:06 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 2..\nSBY  7:11:06 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 2..\nSBY  7:11:06 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 3..\nSBY  7:11:06 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 3..\nSBY  7:11:06 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 4..\nSBY  7:11:06 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 4..\nSBY  7:11:06 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 5..\nSBY  7:11:06 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 5..\nSBY  7:11:07 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 6..\nSBY  7:11:07 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 6..\nSBY  7:11:09 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 7..\nSBY  7:11:09 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 7..\nSBY  7:11:10 [job] engine_0.induction: ##   0:00:04  Temporal induction successful.\nSBY  7:11:10 [job] engine_0.induction: ##   0:00:04  Status: passed\nSBY  7:11:10 [job] engine_0.induction: finished (returncode=0)\nSBY  7:11:10 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY  7:11:14 [job] engine_0.basecase: ##   0:00:08  Checking assumptions in step 8..\nSBY  7:11:14 [job] engine_0.basecase: ##   0:00:08  Checking assertions in step 8..\nSBY  7:11:31 [job] engine_0.basecase: ##   0:00:25  Checking assumptions in step 9..\nSBY  7:11:31 [job] engine_0.basecase: ##   0:00:25  Checking assertions in step 9..\nSBY  7:12:03 [job] engine_0.basecase: ##   0:00:57  Checking assumptions in step 10..\nSBY  7:12:03 [job] engine_0.basecase: ##   0:00:57  Checking assertions in step 10..\nSBY  7:12:35 [job] engine_0.basecase: ##   0:01:29  Checking assumptions in step 11..\nSBY  7:12:35 [job] engine_0.basecase: ##   0:01:29  Checking assertions in step 11..\nSBY  7:13:25 [job] engine_0.basecase: ##   0:02:19  Checking assumptions in step 12..\nSBY  7:13:25 [job] engine_0.basecase: ##   0:02:19  Checking assertions in step 12..\nSBY  7:14:23 [job] engine_0.basecase: ##   0:03:17  Checking assumptions in step 13..\nSBY  7:14:23 [job] engine_0.basecase: ##   0:03:17  Checking assertions in step 13..\nSBY  7:15:00 [job] engine_0.basecase: ##   0:03:54  Checking assumptions in step 14..\nSBY  7:15:00 [job] engine_0.basecase: ##   0:03:54  Checking assertions in step 14..\nSBY  7:16:00 [job] engine_0.basecase: ##   0:04:54  waiting for solver (1 minute)\nSBY  7:16:02 [job] engine_0.basecase: ##   0:04:56  Checking assumptions in step 15..\nSBY  7:16:02 [job] engine_0.basecase: ##   0:04:56  Checking assertions in step 15..\nSBY  7:16:07 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY  7:16:07 [job] engine_0.basecase: terminating process\nSBY  7:16:07 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY  7:16:07 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:04 (4)\nSBY  7:16:07 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY  7:16:07 [job] summary: engine_0 did not produce any traces\nSBY  7:16:07 [job] DONE (TIMEOUT, rc=8)",
+       "trace_paths": [],
+       "reached_covers": [],
+       "unreached_covers": [],
+       "timeout_source": "sby",
+       "notes": [],
+       "failed_assert_lines": [],
+       "trace_text": null,
+       "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run4/initiator_proofs/2027-01-02_06h40m59s_a031/r0/with/strided_word_mover_prove_f4ee0084/job/logfile.txt"
+      }
+     ]
+    },
+    "without_invariants": null
+   }
+  },
+  "rechecked": true,
+  "recheck_timeout_s": 900,
+  "recheck_wall_s": 1520.66,
+  "raw_json": "{\"sanity_covers\": [\"state == READ_WAIT && col == 32'd2\", \"state == WRITE_REQ && row == 32'd1 && col == 32'd0\"], \"cti_explanation\": \"In READ_REQ the property is vacuous, but src_ptr is 1 while src_row_base + col is 0, violating R. Holding i_ce low preserves this state indefinitely; enabling one cycle with i_rd_req_ready high enters READ_WAIT with issued_src equal to 1 and src_origin + issued_src_offset equal to 0, violating P.\", \"cti_state\": [{\"signal\": \"state\", \"value\": \"READ_REQ\"}, {\"signal\": \"row_len\", \"value\": \"32'd4\"}, {\"signal\": \"row_count\", \"value\": \"32'd2\"}, {\"signal\": \"src_stride\", \"value\": \"32'd2\"}, {\"signal\": \"dst_stride\", \"value\": \"32'd3\"}, {\"signal\": \"row\", \"value\": \"32'd0\"}, {\"signal\": \"col\", \"value\": \"32'd0\"}, {\"signal\": \"src_origin\", \"value\": \"32'd0\"}, {\"signal\": \"dst_origin\", \"value\": \"32'd100\"}, {\"signal\": \"src_row_base\", \"value\": \"32'd0\"}, {\"signal\": \"dst_row_base\", \"value\": \"32'd100\"}, {\"signal\": \"src_row_disp\", \"value\": \"32'd0\"}, {\"signal\": \"dst_row_disp\", \"value\": \"32'd0\"}, {\"signal\": \"src_ptr\", \"value\": \"32'd1\"}, {\"signal\": \"dst_ptr\", \"value\": \"32'd100\"}, {\"signal\": \"src_progress\", \"value\": \"32'd0\"}, {\"signal\": \"dst_progress\", \"value\": \"32'd0\"}, {\"signal\": \"issued_src\", \"value\": \"32'd0\"}, {\"signal\": \"issued_dst\", \"value\": \"32'd0\"}, {\"signal\": \"issued_src_offset\", \"value\": \"32'd0\"}, {\"signal\": \"issued_dst_offset\", \"value\": \"32'd0\"}, {\"signal\": \"write_data\", \"value\": \"32'd0\"}, {\"signal\": \"i_ce\", \"value\": \"1'b0\"}, {\"signal\": \"i_rd_req_ready\", \"value\": \"1'b1\"}], \"antecedents\": [\"state == READ_WAIT || state == WRITE_REQ\"], \"invariants\": [\"src_ptr == src_row_base + col\", \"src_row_base == src_origin + src_row_disp\", \"src_progress == src_row_disp + col\", \"dst_ptr == dst_row_base + col\", \"dst_row_base == dst_origin + dst_row_disp\", \"dst_progress == dst_row_disp + col\", \"col < row_len\", \"row < row_count\"], \"top_module\": \"strided_word_mover\", \"clock\": \"clk\", \"verilog\": \"module strided_word_mover #(\\n    parameter integer WORD_WIDTH = 32\\n) (\\n    input  wire                  clk,\\n    input  wire                  i_ce,\\n\\n    input  wire                  i_cmd_valid,\\n    output wire                  o_cmd_ready,\\n    input  wire [WORD_WIDTH-1:0] i_src_base,\\n    input  wire [WORD_WIDTH-1:0] i_dst_base,\\n    input  wire [WORD_WIDTH-1:0] i_row_len,\\n    input  wire [WORD_WIDTH-1:0] i_row_count,\\n    input  wire [WORD_WIDTH-1:0] i_src_stride,\\n    input  wire [WORD_WIDTH-1:0] i_dst_stride,\\n\\n    output wire                  o_rd_req_valid,\\n    input  wire                  i_rd_req_ready,\\n    output wire [WORD_WIDTH-1:0] o_rd_addr,\\n\\n    input  wire                  i_rd_rsp_valid,\\n    output wire                  o_rd_rsp_ready,\\n    input  wire [WORD_WIDTH-1:0] i_rd_data,\\n\\n    output wire                  o_wr_valid,\\n    input  wire                  i_wr_ready,\\n    output wire [WORD_WIDTH-1:0] o_wr_addr,\\n    output wire [WORD_WIDTH-1:0] o_wr_data,\\n    output wire                  o_busy\\n);\\n    localparam logic [WORD_WIDTH-1:0] ZERO = {WORD_WIDTH{1'b0}};\\n    localparam logic [WORD_WIDTH-1:0] ONE = {{(WORD_WIDTH-1){1'b0}}, 1'b1};\\n\\n    typedef enum logic [1:0] {\\n        IDLE      = 2'd0,\\n        READ_REQ  = 2'd1,\\n        READ_WAIT = 2'd2,\\n        WRITE_REQ = 2'd3\\n    } state_t;\\n    state_t state;\\n\\n    logic [WORD_WIDTH-1:0] row_len, row_count;\\n    logic [WORD_WIDTH-1:0] src_stride, dst_stride;\\n    logic [WORD_WIDTH-1:0] row, col;\\n    logic [WORD_WIDTH-1:0] src_origin, dst_origin;\\n    logic [WORD_WIDTH-1:0] src_row_base, dst_row_base;\\n    logic [WORD_WIDTH-1:0] src_row_disp, dst_row_disp;\\n    logic [WORD_WIDTH-1:0] src_ptr, dst_ptr;\\n    logic [WORD_WIDTH-1:0] src_progress, dst_progress;\\n    logic [WORD_WIDTH-1:0] issued_src, issued_dst;\\n    logic [WORD_WIDTH-1:0] issued_src_offset, issued_dst_offset;\\n    logic [WORD_WIDTH-1:0] write_data;\\n\\n    // Addresses and strides are measured in words. Strides specify the\\n    // number of words skipped after each complete row. Address arithmetic\\n    // wraps at WORD_WIDTH bits. There is at most one outstanding read.\\n    // Empty rectangles are refused through command ready.\\n    assign o_cmd_ready = i_ce && (state == IDLE) &&\\n                         (i_row_len != ZERO) && (i_row_count != ZERO);\\n    assign o_busy = (state != IDLE);\\n    assign o_rd_req_valid = i_ce && (state == READ_REQ);\\n    assign o_rd_addr = src_ptr;\\n    assign o_rd_rsp_ready = i_ce && (state == READ_WAIT);\\n    assign o_wr_valid = i_ce && (state == WRITE_REQ);\\n    assign o_wr_addr = issued_dst;\\n    assign o_wr_data = write_data;\\n\\n    initial begin\\n        state = IDLE;\\n        row_len = ONE;\\n        row_count = ONE;\\n        src_stride = ZERO;\\n        dst_stride = ZERO;\\n        row = ZERO;\\n        col = ZERO;\\n        src_origin = ZERO;\\n        dst_origin = ZERO;\\n        src_row_base = ZERO;\\n        dst_row_base = ZERO;\\n        src_row_disp = ZERO;\\n        dst_row_disp = ZERO;\\n        src_ptr = ZERO;\\n        dst_ptr = ZERO;\\n        src_progress = ZERO;\\n        dst_progress = ZERO;\\n        issued_src = ZERO;\\n        issued_dst = ZERO;\\n        issued_src_offset = ZERO;\\n        issued_dst_offset = ZERO;\\n        write_data = ZERO;\\n    end\\n\\n    always @(posedge clk) begin\\n        if (i_ce) begin\\n            case (state)\\n                IDLE: begin\\n                    if (i_cmd_valid && o_cmd_ready) begin\\n                        row_len <= i_row_len;\\n                        row_count <= i_row_count;\\n                        src_stride <= i_src_stride;\\n                        dst_stride <= i_dst_stride;\\n                        row <= ZERO;\\n                        col <= ZERO;\\n                        // Shadows of the previously accepted descriptor.\\n                        src_origin <= i_src_base;\\n                        dst_origin <= i_dst_base;\\n                        src_row_base <= i_src_base;\\n                        dst_row_base <= i_dst_base;\\n                        src_row_disp <= ZERO;\\n                        dst_row_disp <= ZERO;\\n                        src_ptr <= i_src_base;\\n                        dst_ptr <= i_dst_base;\\n                        src_progress <= ZERO;\\n                        dst_progress <= ZERO;\\n                        state <= READ_REQ;\\n                    end\\n                end\\n\\n                READ_REQ: begin\\n                    if (i_rd_req_ready) begin\\n                        // Record the accepted read and its descriptor-relative\\n                        // offsets before waiting for its data or issuing a write.\\n                        issued_src <= src_ptr;\\n                        issued_dst <= dst_ptr;\\n                        issued_src_offset <= src_progress;\\n                        issued_dst_offset <= dst_progress;\\n                        state <= READ_WAIT;\\n                    end\\n                end\\n\\n                READ_WAIT: begin\\n                    if (i_rd_rsp_valid) begin\\n                        write_data <= i_rd_data;\\n                        state <= WRITE_REQ;\\n                    end\\n                end\\n\\n                WRITE_REQ: begin\\n                    if (i_wr_ready) begin\\n                        if ((col == row_len - ONE) &&\\n                            (row == row_count - ONE)) begin\\n                            state <= IDLE;\\n                        end else begin\\n                            state <= READ_REQ;\\n                            if (col == row_len - ONE) begin\\n                                row <= row + ONE;\\n                                col <= ZERO;\\n                                src_row_base <= src_row_base + row_len + src_stride;\\n                                dst_row_base <= dst_row_base + row_len + dst_stride;\\n                                src_ptr <= src_row_base + row_len + src_stride;\\n                                dst_ptr <= dst_row_base + row_len + dst_stride;\\n                                src_row_disp <= src_row_disp + row_len + src_stride;\\n                                dst_row_disp <= dst_row_disp + row_len + dst_stride;\\n                                src_progress <= src_row_disp + row_len + src_stride;\\n                                dst_progress <= dst_row_disp + row_len + dst_stride;\\n                            end else begin\\n                                col <= col + ONE;\\n                                src_ptr <= src_ptr + ONE;\\n                                dst_ptr <= dst_ptr + ONE;\\n                                src_progress <= src_progress + ONE;\\n                                dst_progress <= dst_progress + ONE;\\n                            end\\n                        end\\n                    end\\n                end\\n            endcase\\n        end\\n    end\\n\\n    // Every outstanding word must refer back to the descriptor accepted\\n    // earlier, using offsets saved when its read request was accepted.\\n    always @(*) begin\\n        if ((state == READ_WAIT) || (state == WRITE_REQ))\\n            assert ((issued_src == src_origin + issued_src_offset) &&\\n                    (issued_dst == dst_origin + issued_dst_offset));\\n    end\\nendmodule\\n\"}"
+ },
+ "label": {
+  "key": "2027-01-02_run4_d0_030",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 2998,
+   "output": 245
+  },
+  "stop": "ok",
+  "reason": "This is a functional strided transfer engine with sensible flow control and helper facts connecting its addresses to row and column progress.",
+  "concern": "Checked that each read response is buffered until its write is accepted, with request and write validity independent of receiver readiness.",
+  "stored_data_facts": false,
+  "parent_key": null
+ },
+ "kinds": [
+  "2D strided transfer engine: Moves a rectangular region by transferring rows of fixed length and skipping a programmable stride between them, keeping row-length, row-count, source/destination stride and current row/column counters."
+ ],
+ "parents": [],
+ "closest": {
+  "id": "2027-01-02_run2_d0_003",
+  "verilog": "module result_word_crc_chain #(\n    parameter integer WORD_W = 64,\n    parameter integer CRC_W = 64,\n    parameter integer COUNT_W = 64,\n    parameter logic [CRC_W-1:0] POLY = 64'h42F0_E1EB_A9EA_3693\n) (\n    input  wire                  clk,\n    input  wire                  i_ce,\n    input  wire                  i_valid,\n    output wire                  o_ready,\n    input  wire [WORD_W-1:0]     i_word,\n    input  wire                  i_end,\n    output wire                  o_valid,\n    input  wire                  i_ready,\n    output wire [CRC_W-1:0]      o_crc\n);\n    // Single-word CRC audit engine for arithmetic result words.\n    // A transfer requires valid && ready; interfaces pause when i_ce is low.\n    // i_end tags an accepted word as the event ending the checking scope.\n    localparam logic [COUNT_W-1:0] ZERO = {COUNT_W{1'b0}};\n    localparam logic [COUNT_W-1:0] ONE = {{(COUNT_W-1){1'b0}}, 1'b1};\n    localparam logic [COUNT_W-1:0] MAX_COUNT = {COUNT_W{1'b1}};\n    localparam logic [COUNT_W-1:0] LAST_BIT = COUNT_W'(WORD_W - 32'd1);\n\n    typedef enum logic [1:0] {\n        IDLE  = 2'b00,\n        ARMED = 2'b01,\n        RUN   = 2'b10,\n        DONE  = 2'b11\n    } state_t;\n\n    state_t state;\n    logic before_end;\n    logic [WORD_W-1:0] word_shift;\n    logic [CRC_W-1:0] remainder;\n    logic [COUNT_W-1:0] bit_index;\n    logic [COUNT_W-1:0] arm_count;\n    logic [COUNT_W-1:0] start_count;\n    logic [COUNT_W-1:0] finish_count;\n    logic [COUNT_W-1:0] arm_pending;\n    logic [COUNT_W-1:0] crc_pending;\n\n    wire feedback;\n    wire [CRC_W-1:0] crc_next;\n\n    // MSB-first polynomial division: one input bit per enabled RUN cycle.\n    assign feedback = remainder[CRC_W-1] ^ word_shift[WORD_W-1];\n    assign crc_next = {remainder[CRC_W-2:0], 1'b0}\n                    ^ (feedback ? POLY : {CRC_W{1'b0}});\n\n    // Refuse another word before the cumulative event counters could wrap.\n    assign o_ready = i_ce && (state == IDLE) && (arm_count != MAX_COUNT);\n    assign o_valid = i_ce && (state == DONE);\n    assign o_crc = remainder;\n\n    initial begin\n        state = IDLE;\n        before_end = 1'b1;\n        word_shift = {WORD_W{1'b0}};\n        remainder = {CRC_W{1'b0}};\n        bit_index = ZERO;\n        arm_count = ZERO;\n        start_count = ZERO;\n        finish_count = ZERO;\n        arm_pending = ZERO;\n        crc_pending = ZERO;\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            case (state)\n                IDLE: begin\n                    if (i_valid && o_ready) begin\n                        word_shift <= i_word;\n                        remainder <= {CRC_W{1'b0}};\n                        bit_index <= ZERO;\n                        arm_count <= arm_count + ONE;\n                        arm_pending <= arm_pending + ONE;\n                        if (i_end)\n                            before_end <= 1'b0;\n                        state <= ARMED;\n                    end\n                end\n\n                ARMED: begin\n                    // Starting needs neither another input nor receiver readiness.\n                    start_count <= start_count + ONE;\n                    arm_pending <= arm_pending - ONE;\n                    crc_pending <= crc_pending + ONE;\n                    state <= RUN;\n                end\n\n                RUN: begin\n                    remainder <= crc_next;\n                    word_shift <= {word_shift[WORD_W-2:0], 1'b0};\n                    if (bit_index == LAST_BIT) begin\n                        bit_index <= ZERO;\n                        finish_count <= finish_count + ONE;\n                        crc_pending <= crc_pending - ONE;\n                        state <= DONE;\n                    end else begin\n                        bit_index <= bit_index + ONE;\n                    end\n                end\n\n                DONE: begin\n                    // Hold the completed remainder until its output handshake.\n                    if (i_ready)\n                        state <= IDLE;\n                end\n            endcase\n        end\n    end\n\n    // Chain precedence before the first accepted end-marker word:\n    // every finish has a preceding start, and every start a preceding arm.\n    always @(*) begin\n        if (before_end)\n            assert ((finish_count <= start_count) &&\n                    (start_count <= arm_count));\n    end\nendmodule\n"
+ },
+ "closest_logic": [
+  {
+   "id": "2027-01-02_run1_d0_007",
+   "verilog": "module rom_fill_checksum #(\n    parameter integer WORD_WIDTH = 64,\n    parameter [WORD_WIDTH-1:0] BLOCK_WORDS = 64'd64\n) (\n    input  wire                  clk,\n    input  wire                  i_ce,\n    input  wire                  in_valid,\n    input  wire [WORD_WIDTH-1:0] in_word,\n    output wire                  in_ready,\n    output wire                  out_valid,\n    output wire [WORD_WIDTH-1:0] out_checksum,\n    output wire [WORD_WIDTH-1:0] out_corrections\n);\n    // Each accepted command checksums BLOCK_WORDS repetitions of in_word.\n    // The result interface is an unbackpressured completion strobe:\n    // the receiver samples both result words whenever out_valid is high.\n    // i_ce qualifies both interfaces and freezes all registers when low.\n    localparam [WORD_WIDTH-1:0] ZERO = {WORD_WIDTH{1'b0}};\n    localparam [WORD_WIDTH-1:0] ONE = {{(WORD_WIDTH-1){1'b0}}, 1'b1};\n    localparam [WORD_WIDTH-1:0] NEG_ZERO = {WORD_WIDTH{1'b1}};\n\n    typedef enum logic [1:0] {\n        IDLE = 2'b00,\n        RUN  = 2'b01,\n        DONE = 2'b10\n    } state_t;\n\n    state_t state;\n    reg [WORD_WIDTH-1:0] fill_word;\n    reg [WORD_WIDTH-1:0] checksum;\n    reg [WORD_WIDTH-1:0] correction_count;\n    reg [WORD_WIDTH-1:0] processed;\n    reg [WORD_WIDTH-1:0] remaining;\n\n    // Stateless one's-complement end-around-carry adder.\n    wire [WORD_WIDTH:0] raw_sum;\n    wire [WORD_WIDTH:0] folded_sum;\n    wire [WORD_WIDTH-1:0] carry_events;\n\n    assign raw_sum = {1'b0, checksum} + {1'b0, fill_word};\n    assign folded_sum = {1'b0, raw_sum[WORD_WIDTH-1:0]}\n                      + {{WORD_WIDTH{1'b0}}, raw_sum[WORD_WIDTH]};\n\n    // A carry at either addition boundary is counted. For two operands,\n    // the first carry and the folding carry cannot both occur.\n    assign carry_events = {{(WORD_WIDTH-1){1'b0}}, raw_sum[WORD_WIDTH]}\n                        + {{(WORD_WIDTH-1){1'b0}}, folded_sum[WORD_WIDTH]};\n\n    assign in_ready = i_ce && (state == IDLE);\n    assign out_valid = i_ce && (state == DONE);\n    assign out_checksum = checksum;\n    assign out_corrections = correction_count;\n\n    initial begin\n        state = IDLE;\n        fill_word = ZERO;\n        checksum = NEG_ZERO;\n        correction_count = ZERO;\n        processed = ZERO;\n        remaining = BLOCK_WORDS;\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            case (state)\n                IDLE: begin\n                    if (in_valid && in_ready) begin\n                        fill_word <= in_word;\n                        // All ones is the negative-zero representation.\n                        checksum <= NEG_ZERO;\n                        correction_count <= ZERO;\n                        processed <= ZERO;\n                        remaining <= BLOCK_WORDS;\n                        state <= RUN;\n                    end\n                end\n                RUN: begin\n                    // Progress needs neither another command nor a reader.\n                    if (remaining != ZERO) begin\n                        checksum <= folded_sum[WORD_WIDTH-1:0];\n                        correction_count <= correction_count + carry_events;\n                        processed <= processed + ONE;\n                        remaining <= remaining - ONE;\n                        if (remaining == ONE)\n                            state <= DONE;\n                    end else begin\n                        state <= DONE;\n                    end\n                end\n                DONE: begin\n                    state <= IDLE;\n                end\n                default: begin\n                    state <= IDLE;\n                end\n            endcase\n        end\n    end\n\n    always @(posedge clk)\n        if (state == RUN || state == DONE)\n            assert (correction_count <= BLOCK_WORDS);\nendmodule\n",
+   "top_module": "rom_fill_checksum"
+  }
+ ]
+}
