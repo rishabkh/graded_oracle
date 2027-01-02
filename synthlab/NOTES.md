@@ -863,3 +863,77 @@ entries are in the branch `synthlab-first-three-runs`.
 - For the time: making the batch took 3 hours 2 minutes and scoring 32 minutes. The run looked
   at the progress of the batch about once a minute, more often than the 9 minutes the script
   waits by itself. It only read a few small files for that.
+
+## 2027-01-02_run2
+- Changed: second try of `quick-proofs-for-the-starts-only`: the words about common reasons and
+  quick proofs go to the initiator only, and the extender is asked as in the starting setup.
+- Before: the best version (`common-reasons-and-quick-proofs`), its three batches together (208
+  tries): 37.0% hard, 69.2% kept, variety 100%.
+- After: 68 tries (34 starts, 34 steps): 38.2% hard (26), 67.6% kept (46), variety 100%. Of the
+  starts 16 of 34 came out HARD (before: 44 of 104) and 30 were kept (before: 95 of 104). Of the
+  extender's steps 10 of 34 came out HARD (before: 33 of 104) and 16 were kept (before: 49 of
+  104).
+- Kept: no. It had to keep more designs than the best version, and this batch kept 1.6 points
+  fewer. Both batches of the change together: 132 tries, 37.1% hard, 72.0% kept, which is 2.8
+  points more kept, under the 5 that are asked for. Its first batch kept 21 of 32 steps, this one
+  16 of 34, the same share as with the words (47%). So most of what the first batch gained looks
+  like luck, as the entry of run1 feared. Whether the extender gets the words or not makes little
+  difference that these batches can show.
+- Memory designs: 3 of the 26 HARD ones (12%) and 5 of the 46 kept ones (11%), far under 30 to
+  40%. The HARD ones began as 21 kinds, the biggest family is storage blocks (46%), and at most 2
+  grew from one start; the kept ones began as 30 kinds, 37% of them storage blocks, at most 2 from
+  one start. Asked to be about a memory: 30 tried, 19 kept, 14 hard. The 3 are the starts d0_008
+  and d0_028 and the step d1_015, which grew from d0_028.
+- Why designs failed: 22 of the 68 tries were not kept, and of the 46 kept ones 20 are not HARD.
+  - 11 kept designs were solved by pdr: 10 starts and 1 step. That is the biggest reason. The run
+    read the property and facts of all 11, and three in full. In those three one thing is under
+    way at a time: d0_005 (646 bits) sends one block of 16 words and says it never offers input
+    and output together, d0_026 (165 bits) is one multiplication with a countdown of 32 steps, and
+    d0_009 (1157 bits) has a table of 32 masks, but its property follows from two masks that are
+    cut apart when they are loaded, whatever the table holds. Of the others d0_006 only limits a
+    credit, d0_024 a count of rounds, and d0_021 says that two flags are set. The step d1_000 kept
+    the property of its parent d0_000, which pdr had solved too, word for word behind a queue.
+  - The number of facts does not tell the solved starts from the HARD ones: 3 to 8 in both.
+  - A start that pdr solves is again not lost for growing: of the 11 steps on them 5 came out HARD
+    (on d0_005, d0_006, d0_020, d0_021 and d0_024). Of the 23 steps on a HARD start or step 5 did.
+    These are small counts, not a test.
+  - 10 tries ran out of time in their own proof, 15% of them: 4 starts and 6 steps. That is the
+    second reason. The run read the facts of the 4 starts and the last five facts of each of the 6
+    steps. In 5 of the 6 steps (on d0_008, d0_009, d0_015, d0_019 and d0_025) those have a fact
+    for each place of a queue or table, and on d0_011 and d0_015 one fact adds up all stored
+    places. On d0_019 each of them also works out a product from its parts. Of the starts, the
+    register file has a fact for each of 8 places. The divider, the memory with two ports and the
+    window generator have 5 to 7 short facts, so there it is not the length of the list. Two of
+    the three tie a stored word or a sum to its copy, and the divider multiplies.
+  - Steps by the length of their list of facts: with 10 or fewer 12 tried, 1 out of time, 4 HARD.
+    With 11 to 15: 7 tried, 2 out of time, 3 HARD. With 16 or more: 15 tried, 3 out of time, 3
+    HARD. That points the same way as in run5 of 2027-01-01 and run1, more weakly. It is a count
+    of what the extender chose, not a test.
+  - The other 12 not kept are all steps. 4 had a new property that reads no register the old one
+    did not, all 4 on d0_002, a start whose own property limits a count to one. 4 described a
+    stream in a way the tool does not take (3 of them because the offer reads an enable or another
+    input). 2 could not be put into the parent's text, one keeps a second copy of a register, and
+    one gets stuck.
+  - All the steps on d0_002 failed for that one reason, and earlier batches show the same: in 7 of
+    the 14 scored batches a start was tried 3 or 4 times and failed this way every time, 22 steps
+    in all.
+  - 6 kept designs were labeled "wrong", and the run read the reason for each. d0_018 drops a
+    finished result while the clock enable is low, the fault earlier runs saw. d0_003 stops for
+    good when a counter is full. d0_023 repeats its pulses when traffic stops. The steps d1_006
+    and d1_011 change what their parent did, and in d1_009 a paused sender's request is taken
+    more than once.
+  - 3 failed the rule about busy designs: d1_014 has no 30-cycle run that changes enough
+    registers, and d0_017 and d1_003 got no answer in a search.
+  - By kind of step: a memory 4 hard of 11 tried, a sub-unit 4 of 15, a second lane 2 of 7, and
+    the one that combines two designs was labeled "wrong".
+- Spent: $10.00, $0.15 per try, of the $10.87 it could spend. All 163 calls to GPT were answered.
+- Next: `memories-whose-property-is-about-the-memory`, aimed at the mix, which was at 25% or less
+  in every batch. 4 changes were waiting, so the run wrote none. The idea to write after them: let
+  a start wait once a step on it failed because the new property reads nothing new, or set
+  `most_from_one_start` to 2. It is aimed at the 22 steps above.
+- For Rishab: two HARD designs, d0_011 and d0_027, have fewer than 3 different facts once names
+  and numbers are hidden: each says the same thing for each of its 4 sources or 2 banks. They pass
+  the definition as it is written.
+- For the time: making the batch took 3 hours 10 minutes and scoring 35 minutes. The run looked at
+  the progress of the batch several times a minute, more often than the 9 minutes the script waits
+  by itself. Those looks only read a few small files.
