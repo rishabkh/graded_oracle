@@ -1,0 +1,421 @@
+{
+ "row": {
+  "id": "2027-01-02_run3_d1_005",
+  "generation": 1,
+  "parent": "2027-01-02_run3_d0_013",
+  "parent2": null,
+  "source_extension_id": "2027-01-02_03h46m41s_t012",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "added": "Add a four-entry input FIFO as its own module. data_mem stores accepted feature words; check_mem stores independently prepared half-word XOR folds.",
+  "content_hash": "a4ff0de0f8b39bc0c5cbdca6dcc774b460b45e4cd96b4734c9d72f960499eaf5",
+  "top_module": "feature_parity_deadline",
+  "clock": "clk",
+  "antecedents": [
+   "past_valid",
+   "window",
+   "pending",
+   "$stable(pending)"
+  ],
+  "sanity_covers": [
+   "past_valid && window && pending && phase == 64'd2",
+   "window && pending && phase == 64'd3 && ticks_left == 64'd1",
+   "window && out_valid && deadline_events == 64'd1"
+  ],
+  "verilog": "module feature_fold_queue #(\n    parameter integer DATA_W = 64,\n    parameter integer DEPTH = 4\n) (\n    input  wire                         clk,\n    input  wire                         s_valid,\n    output wire                         s_ready,\n    input  wire [DATA_W-1:0]            s_data,\n    output wire                         m_valid,\n    input  wire                         m_ready,\n    output wire [DATA_W-1:0]            m_data,\n    output reg  [DATA_W-1:0]            active_check,\n    output wire [$clog2(DEPTH):0]       level,\n    output reg  [DEPTH*DATA_W-1:0]      words_flat,\n    output reg  [DEPTH*DATA_W-1:0]      checks_flat\n);\n    // DEPTH is a power of two; pointers include one wrap bit.\n    localparam integer PTR_W = $clog2(DEPTH);\n    reg [DATA_W-1:0] data_mem [0:DEPTH-1];\n    reg [DATA_W-1:0] check_mem [0:DEPTH-1];\n    reg [PTR_W:0] rd_ptr;\n    reg [PTR_W:0] wr_ptr;\n    integer i;\n    integer j;\n    wire push = s_valid && s_ready;\n    wire pop = m_valid && m_ready;\n    assign level = wr_ptr - rd_ptr;\n    assign s_ready = (level != DEPTH);\n    assign m_valid = (wr_ptr != rd_ptr);\n    assign m_data = data_mem[rd_ptr[PTR_W-1:0]];\n    initial begin\n        rd_ptr = {(PTR_W+1){1'b0}};\n        wr_ptr = {(PTR_W+1){1'b0}};\n        active_check = {DATA_W{1'b0}};\n        for (i = 0; i < DEPTH; i = i + 1) begin\n            data_mem[i] = {DATA_W{1'b0}};\n            check_mem[i] = {DATA_W{1'b0}};\n        end\n    end\n    always @(*) begin\n        for (j = 0; j < DEPTH; j = j + 1) begin\n            words_flat[j*DATA_W +: DATA_W] = data_mem[j];\n            checks_flat[j*DATA_W +: DATA_W] = check_mem[j];\n        end\n    end\n    always @(posedge clk) begin\n        if (push) begin\n            data_mem[wr_ptr[PTR_W-1:0]] <= s_data;\n            check_mem[wr_ptr[PTR_W-1:0]] <= {\n                {(DATA_W/2){1'b0}},\n                (s_data[DATA_W-1:DATA_W/2] ^ s_data[DATA_W/2-1:0])\n            };\n            wr_ptr <= wr_ptr + 1'b1;\n        end\n        if (pop) begin\n            active_check <= check_mem[rd_ptr[PTR_W-1:0]];\n            rd_ptr <= rd_ptr + 1'b1;\n        end\n    end\nendmodule\n\nmodule feature_parity_deadline #(\n    parameter integer DATA_W = 64,\n    parameter integer COUNT_W = 64,\n    parameter [COUNT_W-1:0] RESPONSE_CYCLES = 64'd4,\n    parameter integer QUEUE_DEPTH = 4\n) (\n    input  wire                   clk,\n    input  wire                   scope_open,\n    input  wire                   scope_close,\n    input  wire                   in_valid,\n    output wire                   in_ready,\n    input  wire [DATA_W-1:0]      in_data,\n    output reg                    out_valid,\n    input  wire                   out_ready,\n    output wire [DATA_W-1:0]      out_data,\n    output wire                   out_parity,\n    output wire [COUNT_W-1:0]     out_deadline_stamp,\n    output wire [$clog2(QUEUE_DEPTH):0] out_queue_level,\n    output wire [DATA_W-1:0]      out_reference_fold\n);\n    // Supported parameters: DATA_W is divisible by four, COUNT_W >= 3,\n    // and RESPONSE_CYCLES >= 4. QUEUE_DEPTH is a power of two.\n    // A single engine services the queued words in arrival order.\n    localparam [COUNT_W-1:0] C0 = {COUNT_W{1'b0}};\n    localparam [COUNT_W-1:0] C1 = {{(COUNT_W-1){1'b0}}, 1'b1};\n    localparam [COUNT_W-1:0] C2 = C1 + C1;\n    localparam [COUNT_W-1:0] C3 = C2 + C1;\n\n    reg [DATA_W-1:0] word_q;\n    reg [DATA_W-1:0] pair_q;\n    reg [DATA_W-1:0] quad_q;\n    reg              parity_q;\n    reg [COUNT_W-1:0] phase;\n    reg [COUNT_W-1:0] ticks_left;\n    reg [COUNT_W-1:0] deadline_events;\n    reg pending;\n    reg window;\n    reg past_valid;\n\n    // Registered XOR tree: 64 -> 32 -> 16 -> 1 at default width.\n    // Partial words retain the data-word width, with unused bits zeroed.\n    wire [DATA_W-1:0] pair_from_word;\n    wire [DATA_W-1:0] quad_from_pairs;\n    assign pair_from_word = {\n        {(DATA_W/2){1'b0}},\n        (word_q[DATA_W-1:DATA_W/2] ^ word_q[DATA_W/2-1:0])\n    };\n    assign quad_from_pairs = {\n        {(DATA_W-DATA_W/4){1'b0}},\n        (pair_q[DATA_W/2-1:DATA_W/4] ^ pair_q[DATA_W/4-1:0])\n    };\n\n    wire queue_valid;\n    wire [DATA_W-1:0] queue_data;\n    wire [DATA_W-1:0] queue_check;\n    wire [QUEUE_DEPTH*DATA_W-1:0] queue_words;\n    wire [QUEUE_DEPTH*DATA_W-1:0] queue_checks;\n    wire dispatch_ready = !pending && !out_valid;\n    feature_fold_queue #(\n        .DATA_W(DATA_W),\n        .DEPTH(QUEUE_DEPTH)\n    ) input_queue (\n        .clk(clk),\n        .s_valid(in_valid),\n        .s_ready(in_ready),\n        .s_data(in_data),\n        .m_valid(queue_valid),\n        .m_ready(dispatch_ready),\n        .m_data(queue_data),\n        .active_check(queue_check),\n        .level(out_queue_level),\n        .words_flat(queue_words),\n        .checks_flat(queue_checks)\n    );\n    assign out_reference_fold = queue_check;\n    assign out_data = word_q;\n    assign out_parity = parity_q;\n    assign out_deadline_stamp = deadline_events;\n\n    wire accept = queue_valid && dispatch_ready;\n    wire retire = out_valid && out_ready;\n    wire service = pending && (!out_valid || out_ready);\n\n    initial begin\n        word_q = {DATA_W{1'b0}};\n        pair_q = {DATA_W{1'b0}};\n        quad_q = {DATA_W{1'b0}};\n        parity_q = 1'b0;\n        phase = C0;\n        ticks_left = C0;\n        deadline_events = C0;\n        pending = 1'b0;\n        out_valid = 1'b0;\n        window = 1'b0;\n        past_valid = 1'b0;\n    end\n\n    always @(posedge clk) begin\n        // Latched between-scope window; closing has priority.\n        if (scope_close)\n            window <= 1'b0;\n        else if (scope_open)\n            window <= 1'b1;\n\n        if (accept || retire || service || scope_open || scope_close)\n            past_valid <= 1'b1;\n\n        if (retire)\n            out_valid <= 1'b0;\n\n        if (accept) begin\n            word_q <= queue_data;\n            pending <= 1'b1;\n            phase <= C0;\n            ticks_left <= RESPONSE_CYCLES;\n        end else if (service) begin\n            if (ticks_left != C0)\n                ticks_left <= ticks_left - C1;\n\n            // A deadline rollover is recorded even if validation fails.\n            if (ticks_left == C1)\n                deadline_events <= deadline_events + C1;\n\n            if (phase == C0) begin\n                pair_q <= pair_from_word;\n                phase <= C1;\n            end else if (phase == C1) begin\n                quad_q <= quad_from_pairs;\n                phase <= C2;\n            end else if (phase == C2) begin\n                parity_q <= ^quad_q;\n                phase <= C3;\n            end else if (phase == RESPONSE_CYCLES - C1) begin\n                // End-to-end parity validation qualifies publication.\n                if (parity_q == (^queue_check)) begin\n                    pending <= 1'b0;\n                    out_valid <= 1'b1;\n                    ticks_left <= C0;\n                    phase <= C0;\n                end\n            end else begin\n                phase <= phase + C1;\n            end\n        end\n    end\n\n    // An outstanding request must not survive a deadline rollover.\n    // Successful completion changes pending, exempting that transition.\n    always @(posedge clk)\n        if (past_valid && window && pending && $stable(pending))\n            assert ($stable(deadline_events));\nendmodule\n",
+  "property": [
+   "$stable(deadline_events)"
+  ],
+  "invariants": [
+   "phase < RESPONSE_CYCLES",
+   "ticks_left <= RESPONSE_CYCLES",
+   "!pending || (ticks_left == RESPONSE_CYCLES - phase)",
+   "!(pending && (phase >= C1)) || (pair_q == pair_from_word)",
+   "!(pending && (phase >= C2)) || (quad_q == quad_from_pairs)",
+   "!(pending && (phase >= C3)) || (parity_q == (^quad_q))",
+   "queue_check == pair_from_word",
+   "queue_checks[0*DATA_W +: DATA_W] == {{(DATA_W/2){1'b0}}, (queue_words[0*DATA_W + DATA_W/2 +: DATA_W/2] ^ queue_words[0*DATA_W +: DATA_W/2])}",
+   "queue_checks[1*DATA_W +: DATA_W] == {{(DATA_W/2){1'b0}}, (queue_words[1*DATA_W + DATA_W/2 +: DATA_W/2] ^ queue_words[1*DATA_W +: DATA_W/2])}",
+   "queue_checks[2*DATA_W +: DATA_W] == {{(DATA_W/2){1'b0}}, (queue_words[2*DATA_W + DATA_W/2 +: DATA_W/2] ^ queue_words[2*DATA_W +: DATA_W/2])}",
+   "queue_checks[3*DATA_W +: DATA_W] == {{(DATA_W/2){1'b0}}, (queue_words[3*DATA_W + DATA_W/2 +: DATA_W/2] ^ queue_words[3*DATA_W +: DATA_W/2])}"
+  ],
+  "metrics": {
+   "state_bits": 801,
+   "coi_ratio": 0.183,
+   "pdr_wall_s": 121.36063228100011,
+   "engine_alone": "timed_out",
+   "without_main_s": 109.25333990800027,
+   "clause_count": 11,
+   "invariant_templates": [
+    "id < id",
+    "id <= id",
+    "! id || ( id == id - id )",
+    "! ( id && ( id >= id ) ) || ( id == id )",
+    "! ( id && ( id >= id ) ) || ( id == id )",
+    "! ( id && ( id >= id ) ) || ( id == ( ^ id ) )",
+    "id == id",
+    "id [ N * id + : id ] == { { ( id / N ) { N } } , ( id [ N * id + id / N + : id / N ] ^ id [ N * id + : id / N ] ) }",
+    "id [ N * id + : id ] == { { ( id / N ) { N } } , ( id [ N * id + id / N + : id / N ] ^ id [ N * id + : id / N ] ) }",
+    "id [ N * id + : id ] == { { ( id / N ) { N } } , ( id [ N * id + id / N + : id / N ] ^ id [ N * id + : id / N ] ) }",
+    "id [ N * id + : id ] == { { ( id / N ) { N } } , ( id [ N * id + id / N + : id / N ] ^ id [ N * id + : id / N ] ) }"
+   ]
+  },
+  "invariants_compact": [
+   "phase < RESPONSE_CYCLES",
+   "ticks_left <= RESPONSE_CYCLES",
+   "!pending || (ticks_left == RESPONSE_CYCLES - phase)",
+   "!(pending && (phase >= C1)) || (pair_q == pair_from_word)",
+   "!(pending && (phase >= C2)) || (quad_q == quad_from_pairs)",
+   "!(pending && (phase >= C3)) || (parity_q == (^quad_q))",
+   "queue_check == pair_from_word",
+   "forall k in 0..3: queue_checks[k*DATA_W +: DATA_W] == {{(DATA_W/2){1'b0}}, (queue_words[k*DATA_W + DATA_W/2 +: DATA_W/2] ^ queue_words[k*DATA_W +: DATA_W/2])}"
+  ]
+ },
+ "record": {
+  "extension_id": "2027-01-02_03h46m41s_t012",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "k": 1,
+  "parent_id": "2027-01-02_run3_d0_013",
+  "parent2_id": null,
+  "batch_task": 12,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "4a36c64f0a22",
+  "usage": {
+   "input": 6806,
+   "output": 9624
+  },
+  "new_state": "Add a four-entry input FIFO as its own module. data_mem stores accepted feature words; check_mem stores independently prepared half-word XOR folds. Extended read and write pointers provide FIFO ordering, occupancy, and backpressure through in_ready. Dispatch transfers the FIFO head into existing word_q and captures its reference fold in active_check, exposed as queue_check. The latter gates successful completion of pending, out_valid, phase, and ticks_left through the final parity validation. Queue occupancy and the active reference fold are also exposed on new top-level outputs. Every state register uses an initial block and the same positive-edge clocking as the existing design; there is no reset input.",
+  "coupling": "The queue's active reference fold must equal the half-word XOR fold of word_q, so validation against the queued reference agrees with the engine's registered XOR tree.",
+  "induction_gap": "At the default RESPONSE_CYCLES=4, take word_q=pair_q=quad_q=0, parity_q=0, phase=C3, ticks_left=C1, deadline_events=0, pending=1, out_valid=1, window=1, and past_valid=1. Let queue_check contain only bit zero set, while the queue is empty and its stored words and folds are all zero. This state satisfies every parent invariant but is unreachable. With in_valid=0, out_ready=0, scope_open=0, and scope_close=0, neither dispatch nor service runs, so it can persist indefinitely, including twenty induction steps. Raising out_ready for one edge enables service: deadline_events increments, but the mismatched reference prevents pending from clearing. At the next assertion sampling edge, pending is stable and deadline_events is not, violating the unchanged assertion.",
+  "why_parent_insufficient": "All six parent clauses hold in the stated counterexample: the phase and countdown are consistent, and every engine XOR stage correctly represents the zero word. None constrains queue_check or relates the queue's stored reference folds to its stored words. Consequently, the parent facts cannot establish that the new completion comparison succeeds at the deadline. The entry relations establish reference integrity at dispatch; the coupling clause carries that integrity into the active engine.",
+  "patch": "+ module feature_fold_queue #(\n+     parameter integer DATA_W = 64,\n+     parameter integer DEPTH = 4\n+ ) (\n+     input  wire                         clk,\n+     input  wire                         s_valid,\n+     output wire                         s_ready,\n+     input  wire [DATA_W-1:0]            s_data,\n+     output wire                         m_valid,\n+     input  wire                         m_ready,\n+     output wire [DATA_W-1:0]            m_data,\n+     output reg  [DATA_W-1:0]            active_check,\n+     output wire [$clog2(DEPTH):0]       level,\n+     output reg  [DEPTH*DATA_W-1:0]      words_flat,\n+     output reg  [DEPTH*DATA_W-1:0]      checks_flat\n+ );\n+     // DEPTH is a power of two; pointers include one wrap bit.\n+     localparam integer PTR_W = $clog2(DEPTH);\n+     reg [DATA_W-1:0] data_mem [0:DEPTH-1];\n+     reg [DATA_W-1:0] check_mem [0:DEPTH-1];\n+     reg [PTR_W:0] rd_ptr;\n+     reg [PTR_W:0] wr_ptr;\n+     integer i;\n+     integer j;\n+     wire push = s_valid && s_ready;\n+     wire pop = m_valid && m_ready;\n+     assign level = wr_ptr - rd_ptr;\n+     assign s_ready = (level != DEPTH);\n+     assign m_valid = (wr_ptr != rd_ptr);\n+     assign m_data = data_mem[rd_ptr[PTR_W-1:0]];\n+     initial begin\n+         rd_ptr = {(PTR_W+1){1'b0}};\n+         wr_ptr = {(PTR_W+1){1'b0}};\n+         active_check = {DATA_W{1'b0}};\n+         for (i = 0; i < DEPTH; i = i + 1) begin\n+             data_mem[i] = {DATA_W{1'b0}};\n+             check_mem[i] = {DATA_W{1'b0}};\n+         end\n+     end\n+     always @(*) begin\n+         for (j = 0; j < DEPTH; j = j + 1) begin\n+             words_flat[j*DATA_W +: DATA_W] = data_mem[j];\n+             checks_flat[j*DATA_W +: DATA_W] = check_mem[j];\n+         end\n+     end\n+     always @(posedge clk) begin\n+         if (push) begin\n+             data_mem[wr_ptr[PTR_W-1:0]] <= s_data;\n+             check_mem[wr_ptr[PTR_W-1:0]] <= {\n+                 {(DATA_W/2){1'b0}},\n+                 (s_data[DATA_W-1:DATA_W/2] ^ s_data[DATA_W/2-1:0])\n+             };\n+             wr_ptr <= wr_ptr + 1'b1;\n+         end\n+         if (pop) begin\n+             active_check <= check_mem[rd_ptr[PTR_W-1:0]];\n+             rd_ptr <= rd_ptr + 1'b1;\n+         end\n+     end\n+ endmodule\n+\n@@ module feature_parity_deadline #( @@\n=     parameter integer DATA_W = 64,\n=     parameter integer COUNT_W = 64,\n-     parameter [COUNT_W-1:0] RESPONSE_CYCLES = 64'd4\n+     parameter [COUNT_W-1:0] RESPONSE_CYCLES = 64'd4,\n+     parameter integer QUEUE_DEPTH = 4\n-     output wire [COUNT_W-1:0]     out_deadline_stamp\n+     output wire [COUNT_W-1:0]     out_deadline_stamp,\n+     output wire [$clog2(QUEUE_DEPTH):0] out_queue_level,\n+     output wire [DATA_W-1:0]      out_reference_fold\n-     // and RESPONSE_CYCLES >= 4. Only one feature word is accepted at a time.\n+     // and RESPONSE_CYCLES >= 4. QUEUE_DEPTH is a power of two.\n+     // A single engine services the queued words in arrival order.\n-     assign in_ready = !pending && !out_valid;\n+     wire queue_valid;\n+     wire [DATA_W-1:0] queue_data;\n+     wire [DATA_W-1:0] queue_check;\n+     wire [QUEUE_DEPTH*DATA_W-1:0] queue_words;\n+     wire [QUEUE_DEPTH*DATA_W-1:0] queue_checks;\n+     wire dispatch_ready = !pending && !out_valid;\n+     feature_fold_queue #(\n+         .DATA_W(DATA_W),\n+         .DEPTH(QUEUE_DEPTH)\n+     ) input_queue (\n+         .clk(clk),\n+         .s_valid(in_valid),\n+         .s_ready(in_ready),\n+         .s_data(in_data),\n+         .m_valid(queue_valid),\n+         .m_ready(dispatch_ready),\n+         .m_data(queue_data),\n+         .active_check(queue_check),\n+         .level(out_queue_level),\n+         .words_flat(queue_words),\n+         .checks_flat(queue_checks)\n+     );\n+     assign out_reference_fold = queue_check;\n-     wire accept = in_valid && in_ready;\n+     wire accept = queue_valid && dispatch_ready;\n-             word_q <= in_data;\n+             word_q <= queue_data;\n-                 if (parity_q == (^word_q)) begin\n+                 if (parity_q == (^queue_check)) begin",
+  "dispositions": [
+   {
+    "reason": "The engine's phase progression is unchanged.",
+    "status": "kept",
+    "clause": "phase < RESPONSE_CYCLES",
+    "replaced_by": []
+   },
+   {
+    "reason": "The deadline countdown is unchanged.",
+    "status": "kept",
+    "clause": "ticks_left <= RESPONSE_CYCLES",
+    "replaced_by": []
+   },
+   {
+    "reason": "Dispatch starts the same countdown and service advances it as before.",
+    "status": "kept",
+    "clause": "!pending || (ticks_left == RESPONSE_CYCLES - phase)",
+    "replaced_by": []
+   },
+   {
+    "reason": "The engine still computes pair_q from word_q.",
+    "status": "kept",
+    "clause": "!(pending && (phase >= C1)) || (pair_q == pair_from_word)",
+    "replaced_by": []
+   },
+   {
+    "reason": "The second XOR stage is unchanged.",
+    "status": "kept",
+    "clause": "!(pending && (phase >= C2)) || (quad_q == quad_from_pairs)",
+    "replaced_by": []
+   },
+   {
+    "reason": "The registered parity stage is unchanged.",
+    "status": "kept",
+    "clause": "!(pending && (phase >= C3)) || (parity_q == (^quad_q))",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "out_valid && out_ready",
+    "held": "out_queue_level + pending + out_valid",
+    "inputs": [
+     {
+      "offer": "in_valid",
+      "ready": "in_ready"
+     }
+    ],
+    "flush": "",
+    "name": "queued feature words through parity retirement"
+   }
+  ],
+  "invariants": [
+   "phase < RESPONSE_CYCLES",
+   "ticks_left <= RESPONSE_CYCLES",
+   "!pending || (ticks_left == RESPONSE_CYCLES - phase)",
+   "!(pending && (phase >= C1)) || (pair_q == pair_from_word)",
+   "!(pending && (phase >= C2)) || (quad_q == quad_from_pairs)",
+   "!(pending && (phase >= C3)) || (parity_q == (^quad_q))",
+   "queue_check == pair_from_word",
+   "queue_checks[0*DATA_W +: DATA_W] == {{(DATA_W/2){1'b0}}, (queue_words[0*DATA_W + DATA_W/2 +: DATA_W/2] ^ queue_words[0*DATA_W +: DATA_W/2])}",
+   "queue_checks[1*DATA_W +: DATA_W] == {{(DATA_W/2){1'b0}}, (queue_words[1*DATA_W + DATA_W/2 +: DATA_W/2] ^ queue_words[1*DATA_W +: DATA_W/2])}",
+   "queue_checks[2*DATA_W +: DATA_W] == {{(DATA_W/2){1'b0}}, (queue_words[2*DATA_W + DATA_W/2 +: DATA_W/2] ^ queue_words[2*DATA_W +: DATA_W/2])}",
+   "queue_checks[3*DATA_W +: DATA_W] == {{(DATA_W/2){1'b0}}, (queue_words[3*DATA_W + DATA_W/2 +: DATA_W/2] ^ queue_words[3*DATA_W +: DATA_W/2])}"
+  ],
+  "invariants_compact": [
+   "phase < RESPONSE_CYCLES",
+   "ticks_left <= RESPONSE_CYCLES",
+   "!pending || (ticks_left == RESPONSE_CYCLES - phase)",
+   "!(pending && (phase >= C1)) || (pair_q == pair_from_word)",
+   "!(pending && (phase >= C2)) || (quad_q == quad_from_pairs)",
+   "!(pending && (phase >= C3)) || (parity_q == (^quad_q))",
+   "queue_check == pair_from_word",
+   "forall k in 0..3: queue_checks[k*DATA_W +: DATA_W] == {{(DATA_W/2){1'b0}}, (queue_words[k*DATA_W + DATA_W/2 +: DATA_W/2] ^ queue_words[k*DATA_W +: DATA_W/2])}"
+  ],
+  "child_verilog": "module feature_fold_queue #(\n    parameter integer DATA_W = 64,\n    parameter integer DEPTH = 4\n) (\n    input  wire                         clk,\n    input  wire                         s_valid,\n    output wire                         s_ready,\n    input  wire [DATA_W-1:0]            s_data,\n    output wire                         m_valid,\n    input  wire                         m_ready,\n    output wire [DATA_W-1:0]            m_data,\n    output reg  [DATA_W-1:0]            active_check,\n    output wire [$clog2(DEPTH):0]       level,\n    output reg  [DEPTH*DATA_W-1:0]      words_flat,\n    output reg  [DEPTH*DATA_W-1:0]      checks_flat\n);\n    // DEPTH is a power of two; pointers include one wrap bit.\n    localparam integer PTR_W = $clog2(DEPTH);\n    reg [DATA_W-1:0] data_mem [0:DEPTH-1];\n    reg [DATA_W-1:0] check_mem [0:DEPTH-1];\n    reg [PTR_W:0] rd_ptr;\n    reg [PTR_W:0] wr_ptr;\n    integer i;\n    integer j;\n    wire push = s_valid && s_ready;\n    wire pop = m_valid && m_ready;\n    assign level = wr_ptr - rd_ptr;\n    assign s_ready = (level != DEPTH);\n    assign m_valid = (wr_ptr != rd_ptr);\n    assign m_data = data_mem[rd_ptr[PTR_W-1:0]];\n    initial begin\n        rd_ptr = {(PTR_W+1){1'b0}};\n        wr_ptr = {(PTR_W+1){1'b0}};\n        active_check = {DATA_W{1'b0}};\n        for (i = 0; i < DEPTH; i = i + 1) begin\n            data_mem[i] = {DATA_W{1'b0}};\n            check_mem[i] = {DATA_W{1'b0}};\n        end\n    end\n    always @(*) begin\n        for (j = 0; j < DEPTH; j = j + 1) begin\n            words_flat[j*DATA_W +: DATA_W] = data_mem[j];\n            checks_flat[j*DATA_W +: DATA_W] = check_mem[j];\n        end\n    end\n    always @(posedge clk) begin\n        if (push) begin\n            data_mem[wr_ptr[PTR_W-1:0]] <= s_data;\n            check_mem[wr_ptr[PTR_W-1:0]] <= {\n                {(DATA_W/2){1'b0}},\n                (s_data[DATA_W-1:DATA_W/2] ^ s_data[DATA_W/2-1:0])\n            };\n            wr_ptr <= wr_ptr + 1'b1;\n        end\n        if (pop) begin\n            active_check <= check_mem[rd_ptr[PTR_W-1:0]];\n            rd_ptr <= rd_ptr + 1'b1;\n        end\n    end\nendmodule\n\nmodule feature_parity_deadline #(\n    parameter integer DATA_W = 64,\n    parameter integer COUNT_W = 64,\n    parameter [COUNT_W-1:0] RESPONSE_CYCLES = 64'd4,\n    parameter integer QUEUE_DEPTH = 4\n) (\n    input  wire                   clk,\n    input  wire                   scope_open,\n    input  wire                   scope_close,\n    input  wire                   in_valid,\n    output wire                   in_ready,\n    input  wire [DATA_W-1:0]      in_data,\n    output reg                    out_valid,\n    input  wire                   out_ready,\n    output wire [DATA_W-1:0]      out_data,\n    output wire                   out_parity,\n    output wire [COUNT_W-1:0]     out_deadline_stamp,\n    output wire [$clog2(QUEUE_DEPTH):0] out_queue_level,\n    output wire [DATA_W-1:0]      out_reference_fold\n);\n    // Supported parameters: DATA_W is divisible by four, COUNT_W >= 3,\n    // and RESPONSE_CYCLES >= 4. QUEUE_DEPTH is a power of two.\n    // A single engine services the queued words in arrival order.\n    localparam [COUNT_W-1:0] C0 = {COUNT_W{1'b0}};\n    localparam [COUNT_W-1:0] C1 = {{(COUNT_W-1){1'b0}}, 1'b1};\n    localparam [COUNT_W-1:0] C2 = C1 + C1;\n    localparam [COUNT_W-1:0] C3 = C2 + C1;\n\n    reg [DATA_W-1:0] word_q;\n    reg [DATA_W-1:0] pair_q;\n    reg [DATA_W-1:0] quad_q;\n    reg              parity_q;\n    reg [COUNT_W-1:0] phase;\n    reg [COUNT_W-1:0] ticks_left;\n    reg [COUNT_W-1:0] deadline_events;\n    reg pending;\n    reg window;\n    reg past_valid;\n\n    // Registered XOR tree: 64 -> 32 -> 16 -> 1 at default width.\n    // Partial words retain the data-word width, with unused bits zeroed.\n    wire [DATA_W-1:0] pair_from_word;\n    wire [DATA_W-1:0] quad_from_pairs;\n    assign pair_from_word = {\n        {(DATA_W/2){1'b0}},\n        (word_q[DATA_W-1:DATA_W/2] ^ word_q[DATA_W/2-1:0])\n    };\n    assign quad_from_pairs = {\n        {(DATA_W-DATA_W/4){1'b0}},\n        (pair_q[DATA_W/2-1:DATA_W/4] ^ pair_q[DATA_W/4-1:0])\n    };\n\n    wire queue_valid;\n    wire [DATA_W-1:0] queue_data;\n    wire [DATA_W-1:0] queue_check;\n    wire [QUEUE_DEPTH*DATA_W-1:0] queue_words;\n    wire [QUEUE_DEPTH*DATA_W-1:0] queue_checks;\n    wire dispatch_ready = !pending && !out_valid;\n    feature_fold_queue #(\n        .DATA_W(DATA_W),\n        .DEPTH(QUEUE_DEPTH)\n    ) input_queue (\n        .clk(clk),\n        .s_valid(in_valid),\n        .s_ready(in_ready),\n        .s_data(in_data),\n        .m_valid(queue_valid),\n        .m_ready(dispatch_ready),\n        .m_data(queue_data),\n        .active_check(queue_check),\n        .level(out_queue_level),\n        .words_flat(queue_words),\n        .checks_flat(queue_checks)\n    );\n    assign out_reference_fold = queue_check;\n    assign out_data = word_q;\n    assign out_parity = parity_q;\n    assign out_deadline_stamp = deadline_events;\n\n    wire accept = queue_valid && dispatch_ready;\n    wire retire = out_valid && out_ready;\n    wire service = pending && (!out_valid || out_ready);\n\n    initial begin\n        word_q = {DATA_W{1'b0}};\n        pair_q = {DATA_W{1'b0}};\n        quad_q = {DATA_W{1'b0}};\n        parity_q = 1'b0;\n        phase = C0;\n        ticks_left = C0;\n        deadline_events = C0;\n        pending = 1'b0;\n        out_valid = 1'b0;\n        window = 1'b0;\n        past_valid = 1'b0;\n    end\n\n    always @(posedge clk) begin\n        // Latched between-scope window; closing has priority.\n        if (scope_close)\n            window <= 1'b0;\n        else if (scope_open)\n            window <= 1'b1;\n\n        if (accept || retire || service || scope_open || scope_close)\n            past_valid <= 1'b1;\n\n        if (retire)\n            out_valid <= 1'b0;\n\n        if (accept) begin\n            word_q <= queue_data;\n            pending <= 1'b1;\n            phase <= C0;\n            ticks_left <= RESPONSE_CYCLES;\n        end else if (service) begin\n            if (ticks_left != C0)\n                ticks_left <= ticks_left - C1;\n\n            // A deadline rollover is recorded even if validation fails.\n            if (ticks_left == C1)\n                deadline_events <= deadline_events + C1;\n\n            if (phase == C0) begin\n                pair_q <= pair_from_word;\n                phase <= C1;\n            end else if (phase == C1) begin\n                quad_q <= quad_from_pairs;\n                phase <= C2;\n            end else if (phase == C2) begin\n                parity_q <= ^quad_q;\n                phase <= C3;\n            end else if (phase == RESPONSE_CYCLES - C1) begin\n                // End-to-end parity validation qualifies publication.\n                if (parity_q == (^queue_check)) begin\n                    pending <= 1'b0;\n                    out_valid <= 1'b1;\n                    ticks_left <= C0;\n                    phase <= C0;\n                end\n            end else begin\n                phase <= phase + C1;\n            end\n        end\n    end\n\n    // An outstanding request must not survive a deadline rollover.\n    // Successful completion changes pending, exempting that transition.\n    always @(posedge clk)\n        if (past_valid && window && pending && $stable(pending))\n            assert ($stable(deadline_events));\nendmodule\n",
+  "new_inputs": [],
+  "parent_state_bits": 374,
+  "child_state_bits": 801,
+  "state_grew": true,
+  "new_identifiers": [
+   "DEPTH",
+   "PTR_W",
+   "QUEUE_DEPTH",
+   "active_check",
+   "check_mem",
+   "checks_flat",
+   "clog2",
+   "data_mem",
+   "dispatch_ready",
+   "feature_fold_queue",
+   "for",
+   "i",
+   "input_queue",
+   "j",
+   "level",
+   "m_data",
+   "m_ready",
+   "m_valid",
+   "out_queue_level",
+   "out_reference_fold",
+   "pop",
+   "push",
+   "queue_check",
+   "queue_checks",
+   "queue_data",
+   "queue_valid",
+   "queue_words",
+   "rd_ptr",
+   "s_data",
+   "s_ready",
+   "s_valid",
+   "words_flat",
+   "wr_ptr"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2027-01-02_03h46m41s_t012_d0_013_5d4390",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 3.5,
+   "reset": null,
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_03h46m41s_t012_d0_013_5d4390/nothing_lost/nothing_lost_bmc_d9894bd1/job"
+  },
+  "freeze_check": {
+   "result": "moves",
+   "moved": 668,
+   "still": 1,
+   "last_move": 1998,
+   "quiet": {
+    "bursts": [
+     1,
+     2,
+     4
+    ],
+    "stuck": false
+   },
+   "channels": [
+    {
+     "name": "in",
+     "valid": "in_valid",
+     "ready": "in_ready",
+     "side": "in"
+    },
+    {
+     "name": "out",
+     "valid": "out_valid",
+     "ready": "out_ready",
+     "side": "out"
+    }
+   ]
+  },
+  "grade_wall_s": 388.67,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 156.84674305499993,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_03h46m41s_t012_d0_013_5d4390/with/feature_parity_deadline_prove_6c067abe/job",
+      "log_excerpt": "SBY  3:51:49 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 5..\nSBY  3:51:49 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 5..\nSBY  3:51:49 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 6..\nSBY  3:51:49 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 6..\nSBY  3:51:51 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 7..\nSBY  3:51:51 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 7..\nSBY  3:51:52 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 8..\nSBY  3:51:52 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 8..\nSBY  3:51:54 [job] engine_0.basecase: ##   0:00:06  Checking assumptions in step 9..\nSBY  3:51:54 [job] engine_0.basecase: ##   0:00:06  Checking assertions in step 9..\nSBY  3:51:58 [job] engine_0.basecase: ##   0:00:09  Checking assumptions in step 10..\nSBY  3:51:58 [job] engine_0.basecase: ##   0:00:10  Checking assertions in step 10..\nSBY  3:52:03 [job] engine_0.basecase: ##   0:00:14  Checking assumptions in step 11..\nSBY  3:52:03 [job] engine_0.basecase: ##   0:00:14  Checking assertions in step 11..\nSBY  3:52:05 [job] engine_0.basecase: ##   0:00:16  Checking assumptions in step 12..\nSBY  3:52:05 [job] engine_0.basecase: ##   0:00:16  Checking assertions in step 12..\nSBY  3:52:16 [job] engine_0.basecase: ##   0:00:27  Checking assumptions in step 13..\nSBY  3:52:16 [job] engine_0.basecase: ##   0:00:28  Checking assertions in step 13..\nSBY  3:52:24 [job] engine_0.basecase: ##   0:00:35  Checking assumptions in step 14..\nSBY  3:52:24 [job] engine_0.basecase: ##   0:00:35  Checking assertions in step 14..\nSBY  3:52:37 [job] engine_0.basecase: ##   0:00:48  Checking assumptions in step 15..\nSBY  3:52:38 [job] engine_0.basecase: ##   0:00:49  Checking assertions in step 15..\nSBY  3:52:49 [job] engine_0.basecase: ##   0:01:00  Checking assumptions in step 16..\nSBY  3:52:49 [job] engine_0.basecase: ##   0:01:00  Checking assertions in step 16..\nSBY  3:53:11 [job] engine_0.basecase: ##   0:01:23  Checking assumptions in step 17..\nSBY  3:53:12 [job] engine_0.basecase: ##   0:01:23  Checking assertions in step 17..\nSBY  3:53:27 [job] engine_0.basecase: ##   0:01:39  Checking assumptions in step 18..\nSBY  3:53:28 [job] engine_0.basecase: ##   0:01:39  Checking assertions in step 18..\nSBY  3:54:01 [job] engine_0.basecase: ##   0:02:12  Checking assumptions in step 19..\nSBY  3:54:02 [job] engine_0.basecase: ##   0:02:13  Checking assertions in step 19..\nSBY  3:54:24 [job] engine_0.basecase: ##   0:02:36  Status: passed\nSBY  3:54:24 [job] engine_0.basecase: finished (returncode=0)\nSBY  3:54:24 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  3:54:24 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:02:36 (156)\nSBY  3:54:24 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:01:46 (106)\nSBY  3:54:24 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  3:54:24 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY  3:54:24 [job] summary: engine_0 did not produce any traces\nSBY  3:54:24 [job] summary: successful proof by k-induction.\nSBY  3:54:24 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_03h46m41s_t012_d0_013_5d4390/with/feature_parity_deadline_prove_6c067abe/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 1.020629361999454,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_03h46m41s_t012_d0_013_5d4390/with/feature_parity_deadline_cover_8bb192c1/job",
+      "log_excerpt": "SBY  3:54:25 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY  3:54:25 [job] engine_0: ##   0:00:00  Reached cover statement in step 5 at feature_parity_deadline: feature_parity_deadline.sv:233.5-233.62 (_witness_.check_cover_feature_parity_deadline_sv_233_92)\nSBY  3:54:25 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace3.vcd\nSBY  3:54:25 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace3_tb.v\nSBY  3:54:25 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace3.smtc\nSBY  3:54:25 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace3.yw\nSBY  3:54:25 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY  3:54:25 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY  3:54:25 [job] engine_0: ##   0:00:00  Reached cover statement in step 6 at feature_parity_deadline: feature_parity_deadline.sv:234.5-234.71 (_witness_.check_cover_feature_parity_deadline_sv_234_97)\nSBY  3:54:25 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace4.vcd\nSBY  3:54:25 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace4_tb.v\nSBY  3:54:25 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace4.smtc\nSBY  3:54:25 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace4.yw\nSBY  3:54:25 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY  3:54:25 [job] engine_0: ##   0:00:00  Checking cover reachability in step 7..\nSBY  3:54:25 [job] engine_0: ##   0:00:00  Reached cover statement in step 7 at feature_parity_deadline: feature_parity_deadline.sv:235.5-235.60 (_witness_.check_cover_feature_parity_deadline_sv_235_103)\nSBY  3:54:25 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace5.vcd\nSBY  3:54:25 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace5_tb.v\nSBY  3:54:25 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace5.smtc\nSBY  3:54:26 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace5.yw\nSBY  3:54:26 [job] engine_0: ##   0:00:00  Status: passed\nSBY  3:54:26 [job] engine_0: finished (returncode=0)\nSBY  3:54:26 [job] engine_0: Status returned by engine: pass\nSBY  3:54:26 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  3:54:26 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  3:54:26 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY  3:54:26 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY  3:54:26 [job] summary:   reached cover statement feature_parity_deadline._witness_.check_cover_feature_parity_deadline_sv_232_90 at feature_parity_deadline.sv:232.5-232.29 step 1\nSBY  3:54:26 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY  3:54:26 [job] summary:   reached cover statement feature_parity_deadline._witness_.check_cover_feature_parity_deadline_sv_229_87 at feature_parity_deadline.sv:229.5-229.23 step 2\nSBY  3:54:26 [job] summary:   reached cover statement feature_parity_deadline._witness_.check_cover_feature_parity_deadline_sv_230_88 at feature_parity_deadline.sv:230.5-230.19 step 2\nSBY  3:54:26 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY  3:54:26 [job] summary:   reached cover statement feature_parity_deadline._witness_.check_cover_feature_parity_deadline_sv_231_89 at feature_parity_deadline.sv:231.5-231.20 step 3\nSBY  3:54:26 [job] summary: cover trace: job/engine_0/trace3.vcd\nSBY  3:54:26 [job] summary:   reached cover statement feature_parity_deadline._witness_.check_cover_feature_parity_deadline_sv_233_92 at feature_parity_deadline.sv:233.5-233.62 step 5\nSBY  3:54:26 [job] summary: cover trace: job/engine_0/trace4.vcd\nSBY  3:54:26 [job] summary:   reached cover statement feature_parity_deadline._witness_.check_cover_feature_parity_deadline_sv_234_97 at feature_parity_deadline.sv:234.5-234.71 step 6\nSBY  3:54:26 [job] summary: and 1 further trace\nSBY  3:54:26 [job] summary: see job/PASS for a complete summary\nSBY  3:54:26 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_03h46m41s_t012_d0_013_5d4390/with/feature_parity_deadline_cover_8bb192c1/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_03h46m41s_t012_d0_013_5d4390/with/feature_parity_deadline_cover_8bb192c1/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_03h46m41s_t012_d0_013_5d4390/with/feature_parity_deadline_cover_8bb192c1/job/engine_0/trace2.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_03h46m41s_t012_d0_013_5d4390/with/feature_parity_deadline_cover_8bb192c1/job/engine_0/trace3.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_03h46m41s_t012_d0_013_5d4390/with/feature_parity_deadline_cover_8bb192c1/job/engine_0/trace4.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_03h46m41s_t012_d0_013_5d4390/with/feature_parity_deadline_cover_8bb192c1/job/engine_0/trace5.vcd"
+      ],
+      "reached_covers": [
+       "past_valid",
+       "window",
+       "pending",
+       "$stable(pending)",
+       "past_valid && window && pending && phase == 64'd2",
+       "window && pending && phase == 64'd3 && ticks_left == 64'd1",
+       "window && out_valid && deadline_events == 64'd1"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    anyinit_procdff_333 = 0\n    accept = 0\n    clk = 1\n    deadline_events = 64'h0000000000000000\n    dispatch_ready = 1\n    in_data = 64'h0000000000000000\n    in_ready = 1\n    in_valid = 0\n    active_check = 64'h0000000000000000\n    check_mem<0> = 64'h0000000000000000\n    check_mem<1> = 64'h0000000000000000\n    check_mem<2> = 64'h0000000000000000\n    check_mem<3> = 64'h0000000000000000\n    checks_flat = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    clk = 1\n    data_mem<0> = 64'h0000000000000000\n    data_mem<1> = 64'h0000000000000000\n    data_mem<2> = 64'h0000000000000000\n    data_mem<3> = 64'h0000000000000000\n    i = 32'h00000004\n    j = 32'h00000004\n    level = 3'h0\n    m_data = 64'h0000000000000000\n    m_ready = 1\n    m_valid = 0\n    pop = 0\n    push = 0\n    rd_ptr = 3'h0\n    s_data = 64'h0000000000000000\n    s_ready = 1\n    s_valid = 0\n    words_flat = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    wr_ptr = 3'h0\n    out_data = 64'h0000000000000000\n    out_deadline_stamp = 64'h0000000000000000\n    out_parity = 0\n    out_queue_level = 3'h0\n    out_ready = 0\n    out_reference_fold = 64'h0000000000000000\n    out_valid = 0\n    pair_from_word = 32'h00000000\n    pair_q = 64'h0000000000000000\n    parity_q = 0\n    past_valid = 0\n    pending = 0\n    phase = 64'h0000000000000000\n    quad_from_pairs = 16'h0000\n    quad_q = 64'h0000000000000000\n    queue_check = 64'h0000000000000000\n    queue_checks = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    queue_data = 64'h0000000000000000\n    queue_valid = 0\n    queue_words = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    retire = 0\n    scope_close = 0\n    scope_open = 0\n    service = 0\n    ticks_left = 64'h0000000000000000\n    window = 0\n    word_q = 64'h0000000000000000\n  At cover reached (step 2):\n    anyinit_procdff_333 = 0\n    accept = 0\n    clk = 1\n    deadline_events = 64'h0000000000000000\n    dispatch_ready = 1\n    in_data = 64'h0000000000000000\n    in_ready = 1\n    in_valid = 0\n    active_check = 64'h0000000000000000\n    check_mem<0> = 64'h0000000000000000\n    check_mem<1> = 64'h0000000000000000\n    check_mem<2> = 64'h0000000000000000\n    check_mem<3> = 64'h0000000000000000\n    checks_flat = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    clk = 1\n    data_mem<0> = 64'h0000000000000000\n    data_mem<1> = 64'h0000000000000000\n    data_mem<2> = 64'h0000000000000000\n    data_mem<3> = 64'h0000000000000000\n    i = 32'h00000004\n    j = 32'h00000004\n    level = 3'h0\n    m_data = 64'h0000000000000000\n    m_ready = 1\n    m_valid = 0\n    pop = 0\n    push = 0\n    rd_ptr = 3'h0\n    s_data = 64'h0000000000000000\n    s_ready = 1\n    s_valid = 0\n    words_flat = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    wr_ptr = 3'h0\n    out_data = 64'h0000000000000000\n    out_deadline_stamp = 64'h0000000000000000\n    out_parity = 0\n    out_queue_level = 3'h0\n    out_ready = 0\n    out_reference_fold = 64'h0000000000000000\n    out_valid = 0\n    pair_from_word = 32'h00000000\n    pair_q = 64'h0000000000000000\n    parity_q = 0\n    past_valid = 0\n    pending = 0\n    phase = 64'h0000000000000000\n    quad_from_pairs = 16'h0000\n    quad_q = 64'h0000000000000000\n    queue_check = 64'h0000000000000000\n    queue_checks = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    queue_data = 64'h0000000000000000\n    queue_valid = 0\n    queue_words = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    retire = 0\n    scope_close = 0\n    scope_open = 0\n    service = 0\n    ticks_left = 64'h0000000000000000\n    window = 0\n    word_q = 64'h0000000000000000",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_03h46m41s_t012_d0_013_5d4390/with/feature_parity_deadline_cover_8bb192c1/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 4,
+    "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 4,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 109.25333990800027,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_03h46m41s_t012_d0_013_5d4390/without/feature_parity_deadline_prove_97218ec2/job",
+      "log_excerpt": "SBY  3:54:27 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  3:54:27 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  3:54:27 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  3:54:27 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  3:54:27 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY  3:54:27 [job] engine_0.induction: finished (returncode=1)\nSBY  3:54:27 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  3:54:28 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 9..\nSBY  3:54:28 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 9..\nSBY  3:54:28 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 10..\nSBY  3:54:28 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 10..\nSBY  3:54:28 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 11..\nSBY  3:54:28 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 11..\nSBY  3:54:28 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 12..\nSBY  3:54:28 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 12..\nSBY  3:54:28 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 13..\nSBY  3:54:28 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 13..\nSBY  3:54:29 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 14..\nSBY  3:54:29 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 14..\nSBY  3:54:34 [job] engine_0.basecase: ##   0:00:08  Checking assumptions in step 15..\nSBY  3:54:34 [job] engine_0.basecase: ##   0:00:08  Checking assertions in step 15..\nSBY  3:54:41 [job] engine_0.basecase: ##   0:00:15  Checking assumptions in step 16..\nSBY  3:54:41 [job] engine_0.basecase: ##   0:00:15  Checking assertions in step 16..\nSBY  3:54:51 [job] engine_0.basecase: ##   0:00:25  Checking assumptions in step 17..\nSBY  3:54:52 [job] engine_0.basecase: ##   0:00:25  Checking assertions in step 17..\nSBY  3:55:00 [job] engine_0.basecase: ##   0:00:33  Checking assumptions in step 18..\nSBY  3:55:00 [job] engine_0.basecase: ##   0:00:33  Checking assertions in step 18..\nSBY  3:55:13 [job] engine_0.basecase: ##   0:00:46  Checking assumptions in step 19..\nSBY  3:55:13 [job] engine_0.basecase: ##   0:00:46  Checking assertions in step 19..\nSBY  3:56:13 [job] engine_0.basecase: ##   0:01:46  waiting for solver (1 minute)\nSBY  3:56:15 [job] engine_0.basecase: ##   0:01:48  Status: passed\nSBY  3:56:15 [job] engine_0.basecase: finished (returncode=0)\nSBY  3:56:15 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  3:56:15 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:01:49 (109)\nSBY  3:56:15 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:01:43 (103)\nSBY  3:56:15 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  3:56:15 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  3:56:15 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  3:56:15 [job] summary:   failed assertion feature_parity_deadline._witness_.check_assert_feature_parity_deadline_sv_212_39 at feature_parity_deadline.sv:212.13-212.46\nSBY  3:56:15 [job] DONE (UNKNOWN, rc=4)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_03h46m41s_t012_d0_013_5d4390/without/feature_parity_deadline_prove_97218ec2/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "vacuity_check: not_applicable (no antecedent)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       212
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    anyinit_procdff_267 = 0\n    anyinit_procdff_268 = 64'h0000000000000000\n    accept = 0\n    clk = 1\n    deadline_events = 64'hffffffffffffffff\n    dispatch_ready = 0\n    in_data = 64'h0000000000000000\n    in_ready = 1\n    in_valid = 0\n    active_check = 64'h0000000000000000\n    check_mem<0> = 64'h0000000000000000\n    check_mem<1> = 64'h0000000000000001\n    check_mem<2> = 64'h0000000000000001\n    check_mem<3> = 64'h0000000000000001\n    checks_flat = 256'h0000000000000001000000000000000100000000000000010000000000000000\n    clk = 1\n    data_mem<0> = 64'h0000000000000000\n    data_mem<1> = 64'h0000000000000000\n    data_mem<2> = 64'h0000000000000000\n    data_mem<3> = 64'h0000000000000000\n    i = 32'h00000004\n    j = 32'h00000004\n    level = 3'h3\n    m_data = 64'h0000000000000000\n    m_ready = 0\n    m_valid = 1\n    pop = 0\n    push = 0\n    rd_ptr = 3'h4\n    s_data = 64'h0000000000000000\n    s_ready = 1\n    s_valid = 0\n    words_flat = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    wr_ptr = 3'h7\n    out_data = 64'h0000000000000000\n    out_deadline_stamp = 64'hffffffffffffffff\n    out_parity = 0\n    out_queue_level = 3'h3\n    out_ready = 0\n    out_reference_fold = 64'h0000000000000000\n    out_valid = 1\n    pair_from_word = 32'h00000000\n    pair_q = 64'h0000000000000000\n    parity_q = 0\n    past_valid = 1\n    pending = 1\n    phase = 64'h8000000000000000\n    quad_from_pairs = 16'h0000\n    quad_q = 64'h0000000000000000\n    queue_check = 64'h0000000000000000\n    queue_checks = 256'h0000000000000001000000000000000100000000000000010000000000000000\n    queue_data = 64'h0000000000000000\n    queue_valid = 1\n    queue_words = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    retire = 0\n    scope_close = 0\n    scope_open = 0\n    service = 0\n    ticks_left = 64'h0000000000000001\n    window = 0\n    word_q = 64'h0000000000000000\n  At failure (step 21):\n    anyinit_procdff_267 = 1\n    anyinit_procdff_268 = 64'h0000000000000000\n    accept = 0\n    clk = 1\n    deadline_events = 64'h0000000000000000\n    dispatch_ready = 0\n    in_data = 64'h0000000000000000\n    in_ready = 0\n    in_valid = 0\n    active_check = 64'h0000000000000000\n    check_mem<0> = 64'h0000000000000000\n    check_mem<1> = 64'h0000000000000001\n    check_mem<2> = 64'h0000000000000001\n    check_mem<3> = 64'h0000000000000000\n    checks_flat = 256'h0000000000000000000000000000000100000000000000010000000000000000\n    clk = 1\n    data_mem<0> = 64'h0000000000000000\n    data_mem<1> = 64'h0000000000000000\n    data_mem<2> = 64'h0000000000000000\n    data_mem<3> = 64'h0000000000000000\n    i = 32'h00000004\n    j = 32'h00000004\n    level = 3'h4\n    m_data = 64'h0000000000000000\n    m_ready = 0\n    m_valid = 1\n    pop = 0\n    push = 0\n    rd_ptr = 3'h4\n    s_data = 64'h0000000000000000\n    s_ready = 0\n    s_valid = 0\n    words_flat = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    wr_ptr = 3'h0\n    out_data = 64'h0000000000000000\n    out_deadline_stamp = 64'h0000000000000000\n    out_parity = 0\n    out_queue_level = 3'h4\n    out_ready = 0\n    out_reference_fold = 64'h0000000000000000\n    out_valid = 0\n    pair_from_word = 32'h00000000\n    pair_q = 64'h0000000000000000\n    parity_q = 0\n    past_valid = 1\n    pending = 1\n    phase = 64'h8000000000000002\n    quad_from_pairs = 16'h0000\n    quad_q = 64'h0000000000000000\n    queue_check = 64'h0000000000000000\n    queue_checks = 256'h0000000000000000000000000000000100000000000000010000000000000000\n    queue_data = 64'h0000000000000000\n    queue_valid = 1\n    queue_words = 256'h0000000000000000000000000000000000000000000000000000000000000000\n    retire = 0\n    scope_close = 0\n    scope_open = 0\n    service = 1\n    ticks_left = 64'h0000000000000000\n    window = 1\n    word_q = 64'h0000000000000000",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_03h46m41s_t012_d0_013_5d4390/without/feature_parity_deadline_prove_97218ec2/job/logfile.txt"
+     },
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "abc pdr",
+      "duration_s": 121.36063228100011,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_03h46m41s_t012_d0_013_5d4390/without/feature_parity_deadline_pdr2nd_prove_a9e58e6e/job",
+      "log_excerpt": "SBY  3:58:03 [job] engine_0: 7 : 0 3 3 2 36 5 406 18348 ~301                                          3    35     42.32 sec  T/O =  0  PRV =  0\nSBY  3:58:03 [job] engine_0: 7 : 0 3 3 2 36 5 406 18398 ~301                                          3    35     42.73 sec  T/O =  0  PRV =  0\nSBY  3:58:03 [job] engine_0: 7 : 0 3 3 2 36 5 406 18448 ~301                                          3    35     43.17 sec  T/O =  0  PRV =  0\nSBY  3:58:04 [job] engine_0: 7 : 0 3 3 2 36 5 406 18498 ~301                                          3    35     43.58 sec  T/O =  0  PRV =  0\nSBY  3:58:04 [job] engine_0: 7 : 0 3 3 2 36 5 406 18548 ~301                                          3    35     44.00 sec  T/O =  0  PRV =  0\nSBY  3:58:05 [job] engine_0: 7 : 0 3 3 2 36 5 406 18598 ~301                                          3    35     44.41 sec  T/O =  0  PRV =  0\nSBY  3:58:05 [job] engine_0: 7 : 0 3 3 2 36 5 406 18648 ~301                                          3    35     44.82 sec  T/O =  0  PRV =  0\nSBY  3:58:05 [job] engine_0: 7 : 0 3 3 2 36 5 406 18698 ~301                                          3    35     45.24 sec  T/O =  0  PRV =  0\nSBY  3:58:06 [job] engine_0: 7 : 0 3 3 2 36 5 406 18748 ~301                                          3    35     45.65 sec  T/O =  0  PRV =  0\nSBY  3:58:06 [job] engine_0: 7 : 0 3 3 2 36 5 406 18798 ~301                                          3    35     46.06 sec  T/O =  0  PRV =  0\nSBY  3:58:07 [job] engine_0: 7 : 0 3 3 2 36 5 406 18848 ~301                                          3    35     46.49 sec  T/O =  0  PRV =  0\nSBY  3:58:07 [job] engine_0: 7 : 0 3 3 2 36 5 406 18898 ~301                                          3    35     46.91 sec  T/O =  0  PRV =  0\nSBY  3:58:08 [job] engine_0: 7 : 0 3 3 2 36 5 406 18948 ~301                                          3    35     47.33 sec  T/O =  0  PRV =  0\nSBY  3:58:08 [job] engine_0: 7 : 0 3 3 2 36 5 406 18998 ~301                                          3    35     47.76 sec  T/O =  0  PRV =  0\nSBY  3:58:08 [job] engine_0: 7 : 0 3 3 2 36 5 406 19048 ~301                                          3    35     48.17 sec  T/O =  0  PRV =  0\nSBY  3:58:09 [job] engine_0: 7 : 0 3 3 2 36 5 406 19098 ~301                                          3    35     48.58 sec  T/O =  0  PRV =  0\nSBY  3:58:09 [job] engine_0: 7 : 0 3 3 2 36 5 406 19148 ~301                                          3    35     49.01 sec  T/O =  0  PRV =  0\nSBY  3:58:10 [job] engine_0: 7 : 0 3 3 2 36 5 406 19198 ~301                                          3    35     49.44 sec  T/O =  0  PRV =  0\nSBY  3:58:10 [job] engine_0: 7 : 0 3 3 2 36 5 406 19248 ~301                                          3    35     49.87 sec  T/O =  0  PRV =  0\nSBY  3:58:10 [job] engine_0: 7 : 0 3 3 2 36 5 406 19298 ~301                                          3    35     50.30 sec  T/O =  0  PRV =  0\nSBY  3:58:11 [job] engine_0: 7 : 0 3 3 2 36 5 406 19348 ~301                                          3    35     50.73 sec  T/O =  0  PRV =  0\nSBY  3:58:11 [job] engine_0: 7 : 0 3 3 2 36 5 406 19398 ~301                                          3    35     51.16 sec  T/O =  0  PRV =  0\nSBY  3:58:12 [job] engine_0: 7 : 0 3 3 2 36 5 406 19448 ~301                                          3    35     51.60 sec  T/O =  0  PRV =  0\nSBY  3:58:12 [job] engine_0: 7 : 0 3 3 2 36 5 406 19498 ~301                                          3    35     52.04 sec  T/O =  0  PRV =  0\nSBY  3:58:13 [job] engine_0: 7 : 0 3 3 2 36 5 406 19548 ~301                                          3    35     52.48 sec  T/O =  0  PRV =  0\nSBY  3:58:13 [job] engine_0: 7 : 0 3 3 2 36 5 406 19598 ~301                                          3    35     52.92 sec  T/O =  0  PRV =  0\nSBY  3:58:14 [job] engine_0: 7 : 0 3 3 2 36 5 406 19648 ~301                                          3    35     53.33 sec  T/O =  0  PRV =  0\nSBY  3:58:14 [job] engine_0: 7 : 0 3 3 2 36 5 406 19698 ~301                                          3    35     53.75 sec  T/O =  0  PRV =  0\nSBY  3:58:14 [job] engine_0: 7 : 0 3 3 2 36 5 406 19748 ~301                                          3    35     54.22 sec  T/O =  0  PRV =  0\nSBY  3:58:15 [job] engine_0: 7 : 0 3 3 2 36 5 406 19798 ~301                                          3    35     54.66 sec  T/O =  0  PRV =  0\nSBY  3:58:15 [job] engine_0: 7 : 0 3 3 2 36 5 406 19848 ~301                                          3    35     55.09 sec  T/O =  0  PRV =  0\nSBY  3:58:16 [job] engine_0: 7 : 0 3 3 2 36 5 406 19898 ~301                                          3    35     55.53 sec  T/O =  0  PRV =  0\nSBY  3:58:16 [job] engine_0: 7 : 0 3 3 2 36 5 406 19948 ~301                                          3    35     55.95 sec  T/O =  0  PRV =  0\nSBY  3:58:16 [job] Reached TIMEOUT (120 seconds). Terminating all subprocesses.\nSBY  3:58:16 [job] engine_0: terminating process\nSBY  3:58:16 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:02:01 (121)\nSBY  3:58:16 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  3:58:16 [job] summary: engine_0 (abc pdr) did not return a status\nSBY  3:58:16 [job] summary: engine_0 did not produce any traces\nSBY  3:58:16 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "pdr_second_opinion: inconclusive (rc=8) - NOT_INDUCTIVE retained; safe error direction is yield, not contamination"
+      ],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_03h46m41s_t012_d0_013_5d4390/without/feature_parity_deadline_pdr2nd_prove_a9e58e6e/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "new_shapes": [
+   "id == id",
+   "id [ N * id + : id ] == { { ( id / N ) { N } } , ( id [ N * id + id / N + : id / N ] ^ id [ N * id + : id / N ] ) }"
+  ],
+  "grew_by": 1.142,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2027-01-02_run3_d1_005",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 5880,
+   "output": 162
+  },
+  "stop": "ok",
+  "parent_key": "2027-01-02_run3_d0_013",
+  "parent_label": "good",
+  "reason": "The input FIFO sensibly absorbs bursts, preserves word order, and carries meaningful facts linking stored check values to stored data.",
+  "concern": "Checked full-queue backpressure and simultaneous push/pop; the active check stays paired with the word being processed, including during output stalls.",
+  "stored_data_facts": true,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "Parity tree: Reduces a data word to a single parity bit through an XOR tree, with an optional output register."
+ ],
+ "parents": [
+  {
+   "id": "2027-01-02_run3_d0_013",
+   "invariants": [
+    "phase < RESPONSE_CYCLES",
+    "ticks_left <= RESPONSE_CYCLES",
+    "!pending || (ticks_left == RESPONSE_CYCLES - phase)",
+    "!(pending && (phase >= C1)) || (pair_q == pair_from_word)",
+    "!(pending && (phase >= C2)) || (quad_q == quad_from_pairs)",
+    "!(pending && (phase >= C3)) || (parity_q == (^quad_q))"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2027-01-02_run3_d0_013",
+  "verilog": "module feature_parity_deadline #(\n    parameter integer DATA_W = 64,\n    parameter integer COUNT_W = 64,\n    parameter [COUNT_W-1:0] RESPONSE_CYCLES = 64'd4\n) (\n    input  wire                   clk,\n    input  wire                   scope_open,\n    input  wire                   scope_close,\n    input  wire                   in_valid,\n    output wire                   in_ready,\n    input  wire [DATA_W-1:0]      in_data,\n    output reg                    out_valid,\n    input  wire                   out_ready,\n    output wire [DATA_W-1:0]      out_data,\n    output wire                   out_parity,\n    output wire [COUNT_W-1:0]     out_deadline_stamp\n);\n    // Supported parameters: DATA_W is divisible by four, COUNT_W >= 3,\n    // and RESPONSE_CYCLES >= 4. Only one feature word is accepted at a time.\n    localparam [COUNT_W-1:0] C0 = {COUNT_W{1'b0}};\n    localparam [COUNT_W-1:0] C1 = {{(COUNT_W-1){1'b0}}, 1'b1};\n    localparam [COUNT_W-1:0] C2 = C1 + C1;\n    localparam [COUNT_W-1:0] C3 = C2 + C1;\n\n    reg [DATA_W-1:0] word_q;\n    reg [DATA_W-1:0] pair_q;\n    reg [DATA_W-1:0] quad_q;\n    reg              parity_q;\n    reg [COUNT_W-1:0] phase;\n    reg [COUNT_W-1:0] ticks_left;\n    reg [COUNT_W-1:0] deadline_events;\n    reg pending;\n    reg window;\n    reg past_valid;\n\n    // Registered XOR tree: 64 -> 32 -> 16 -> 1 at default width.\n    // Partial words retain the data-word width, with unused bits zeroed.\n    wire [DATA_W-1:0] pair_from_word;\n    wire [DATA_W-1:0] quad_from_pairs;\n    assign pair_from_word = {\n        {(DATA_W/2){1'b0}},\n        (word_q[DATA_W-1:DATA_W/2] ^ word_q[DATA_W/2-1:0])\n    };\n    assign quad_from_pairs = {\n        {(DATA_W-DATA_W/4){1'b0}},\n        (pair_q[DATA_W/2-1:DATA_W/4] ^ pair_q[DATA_W/4-1:0])\n    };\n\n    assign in_ready = !pending && !out_valid;\n    assign out_data = word_q;\n    assign out_parity = parity_q;\n    assign out_deadline_stamp = deadline_events;\n\n    wire accept = in_valid && in_ready;\n    wire retire = out_valid && out_ready;\n    wire service = pending && (!out_valid || out_ready);\n\n    initial begin\n        word_q = {DATA_W{1'b0}};\n        pair_q = {DATA_W{1'b0}};\n        quad_q = {DATA_W{1'b0}};\n        parity_q = 1'b0;\n        phase = C0;\n        ticks_left = C0;\n        deadline_events = C0;\n        pending = 1'b0;\n        out_valid = 1'b0;\n        window = 1'b0;\n        past_valid = 1'b0;\n    end\n\n    always @(posedge clk) begin\n        // Latched between-scope window; closing has priority.\n        if (scope_close)\n            window <= 1'b0;\n        else if (scope_open)\n            window <= 1'b1;\n\n        if (accept || retire || service || scope_open || scope_close)\n            past_valid <= 1'b1;\n\n        if (retire)\n            out_valid <= 1'b0;\n\n        if (accept) begin\n            word_q <= in_data;\n            pending <= 1'b1;\n            phase <= C0;\n            ticks_left <= RESPONSE_CYCLES;\n        end else if (service) begin\n            if (ticks_left != C0)\n                ticks_left <= ticks_left - C1;\n\n            // A deadline rollover is recorded even if validation fails.\n            if (ticks_left == C1)\n                deadline_events <= deadline_events + C1;\n\n            if (phase == C0) begin\n                pair_q <= pair_from_word;\n                phase <= C1;\n            end else if (phase == C1) begin\n                quad_q <= quad_from_pairs;\n                phase <= C2;\n            end else if (phase == C2) begin\n                parity_q <= ^quad_q;\n                phase <= C3;\n            end else if (phase == RESPONSE_CYCLES - C1) begin\n                // End-to-end parity validation qualifies publication.\n                if (parity_q == (^word_q)) begin\n                    pending <= 1'b0;\n                    out_valid <= 1'b1;\n                    ticks_left <= C0;\n                    phase <= C0;\n                end\n            end else begin\n                phase <= phase + C1;\n            end\n        end\n    end\n\n    // An outstanding request must not survive a deadline rollover.\n    // Successful completion changes pending, exempting that transition.\n    always @(posedge clk)\n        if (past_valid && window && pending && $stable(pending))\n            assert ($stable(deadline_events));\nendmodule\n"
+ },
+ "closest_logic": [
+  {
+   "id": "2027-01-02_run3_d0_013",
+   "verilog": "module feature_parity_deadline #(\n    parameter integer DATA_W = 64,\n    parameter integer COUNT_W = 64,\n    parameter [COUNT_W-1:0] RESPONSE_CYCLES = 64'd4\n) (\n    input  wire                   clk,\n    input  wire                   scope_open,\n    input  wire                   scope_close,\n    input  wire                   in_valid,\n    output wire                   in_ready,\n    input  wire [DATA_W-1:0]      in_data,\n    output reg                    out_valid,\n    input  wire                   out_ready,\n    output wire [DATA_W-1:0]      out_data,\n    output wire                   out_parity,\n    output wire [COUNT_W-1:0]     out_deadline_stamp\n);\n    // Supported parameters: DATA_W is divisible by four, COUNT_W >= 3,\n    // and RESPONSE_CYCLES >= 4. Only one feature word is accepted at a time.\n    localparam [COUNT_W-1:0] C0 = {COUNT_W{1'b0}};\n    localparam [COUNT_W-1:0] C1 = {{(COUNT_W-1){1'b0}}, 1'b1};\n    localparam [COUNT_W-1:0] C2 = C1 + C1;\n    localparam [COUNT_W-1:0] C3 = C2 + C1;\n\n    reg [DATA_W-1:0] word_q;\n    reg [DATA_W-1:0] pair_q;\n    reg [DATA_W-1:0] quad_q;\n    reg              parity_q;\n    reg [COUNT_W-1:0] phase;\n    reg [COUNT_W-1:0] ticks_left;\n    reg [COUNT_W-1:0] deadline_events;\n    reg pending;\n    reg window;\n    reg past_valid;\n\n    // Registered XOR tree: 64 -> 32 -> 16 -> 1 at default width.\n    // Partial words retain the data-word width, with unused bits zeroed.\n    wire [DATA_W-1:0] pair_from_word;\n    wire [DATA_W-1:0] quad_from_pairs;\n    assign pair_from_word = {\n        {(DATA_W/2){1'b0}},\n        (word_q[DATA_W-1:DATA_W/2] ^ word_q[DATA_W/2-1:0])\n    };\n    assign quad_from_pairs = {\n        {(DATA_W-DATA_W/4){1'b0}},\n        (pair_q[DATA_W/2-1:DATA_W/4] ^ pair_q[DATA_W/4-1:0])\n    };\n\n    assign in_ready = !pending && !out_valid;\n    assign out_data = word_q;\n    assign out_parity = parity_q;\n    assign out_deadline_stamp = deadline_events;\n\n    wire accept = in_valid && in_ready;\n    wire retire = out_valid && out_ready;\n    wire service = pending && (!out_valid || out_ready);\n\n    initial begin\n        word_q = {DATA_W{1'b0}};\n        pair_q = {DATA_W{1'b0}};\n        quad_q = {DATA_W{1'b0}};\n        parity_q = 1'b0;\n        phase = C0;\n        ticks_left = C0;\n        deadline_events = C0;\n        pending = 1'b0;\n        out_valid = 1'b0;\n        window = 1'b0;\n        past_valid = 1'b0;\n    end\n\n    always @(posedge clk) begin\n        // Latched between-scope window; closing has priority.\n        if (scope_close)\n            window <= 1'b0;\n        else if (scope_open)\n            window <= 1'b1;\n\n        if (accept || retire || service || scope_open || scope_close)\n            past_valid <= 1'b1;\n\n        if (retire)\n            out_valid <= 1'b0;\n\n        if (accept) begin\n            word_q <= in_data;\n            pending <= 1'b1;\n            phase <= C0;\n            ticks_left <= RESPONSE_CYCLES;\n        end else if (service) begin\n            if (ticks_left != C0)\n                ticks_left <= ticks_left - C1;\n\n            // A deadline rollover is recorded even if validation fails.\n            if (ticks_left == C1)\n                deadline_events <= deadline_events + C1;\n\n            if (phase == C0) begin\n                pair_q <= pair_from_word;\n                phase <= C1;\n            end else if (phase == C1) begin\n                quad_q <= quad_from_pairs;\n                phase <= C2;\n            end else if (phase == C2) begin\n                parity_q <= ^quad_q;\n                phase <= C3;\n            end else if (phase == RESPONSE_CYCLES - C1) begin\n                // End-to-end parity validation qualifies publication.\n                if (parity_q == (^word_q)) begin\n                    pending <= 1'b0;\n                    out_valid <= 1'b1;\n                    ticks_left <= C0;\n                    phase <= C0;\n                end\n            end else begin\n                phase <= phase + C1;\n            end\n        end\n    end\n\n    // An outstanding request must not survive a deadline rollover.\n    // Successful completion changes pending, exempting that transition.\n    always @(posedge clk)\n        if (past_valid && window && pending && $stable(pending))\n            assert ($stable(deadline_events));\nendmodule\n",
+   "top_module": "feature_parity_deadline"
+  }
+ ]
+}

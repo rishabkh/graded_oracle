@@ -1,0 +1,450 @@
+{
+ "row": {
+  "id": "2027-01-02_run3_d1_007",
+  "generation": 1,
+  "parent": "2027-01-02_run3_d0_014",
+  "parent2": null,
+  "source_extension_id": "2027-01-02_03h51m43s_t013",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "added": "Adds one packet_ingress_queue instance with eight data/last entries, read and write pointers, queued occupancy, reservation credits, and a span_closed flag. Its ready output gates the existing push, byte_count, wr_addr, and completion updates.",
+  "content_hash": "2f5e0660714f4c92ea05267656e719a350ada40dd62bc5d49ec71ea7c130ca15",
+  "top_module": "packet_buffer_writer",
+  "clock": "clk",
+  "antecedents": [
+   "scope_armed"
+  ],
+  "sanity_covers": [
+   "scope_armed && phase == PH_WRITE && used == 8'd2",
+   "scope_armed && phase == PH_DONE && length_capture == 8'd3 && eop_capture"
+  ],
+  "verilog": "module packet_ingress_queue #(\n    parameter integer ENTRIES = 8,\n    parameter integer DATA_W = 8,\n    parameter integer COUNT_W = 8,\n    parameter integer SPAN_BYTES = 64\n) (\n    input  wire clk,\n    input  wire new_span,\n    input  wire enabled,\n    input  wire [COUNT_W-1:0] base_addr,\n    input  wire in_valid,\n    output wire in_ready,\n    input  wire [DATA_W-1:0] in_data,\n    input  wire in_last,\n    output wire out_valid,\n    input  wire out_ready,\n    output wire [DATA_W-1:0] out_data,\n    output wire out_last,\n    output wire [COUNT_W-1:0] tail_addr,\n    output reg [$clog2(ENTRIES):0] queued,\n    output reg [$clog2(SPAN_BYTES+1)-1:0] credit\n);\n    // ENTRIES is a power of two; pointers wrap at the array boundary.\n    localparam integer PTR_W = $clog2(ENTRIES);\n    localparam integer CREDIT_W = $clog2(SPAN_BYTES+1);\n    localparam [PTR_W:0] FULL_COUNT = (PTR_W+1)'(ENTRIES);\n    reg [DATA_W-1:0] data_q [0:ENTRIES-1];\n    reg last_q [0:ENTRIES-1];\n    reg [PTR_W-1:0] read_ptr;\n    reg [PTR_W-1:0] write_ptr;\n    reg span_closed;\n\n    assign in_ready = enabled && !span_closed &&\n                      (queued < FULL_COUNT) &&\n                      (credit != {CREDIT_W{1'b0}});\n    assign out_valid = (queued != {(PTR_W+1){1'b0}});\n    assign out_data = data_q[read_ptr];\n    assign out_last = last_q[read_ptr];\n    // The committed prefix followed by these entries forms one span.\n    assign tail_addr = base_addr + COUNT_W'(queued);\n    wire take = in_valid && in_ready;\n    wire send = out_valid && out_ready;\n\n    integer j;\n    initial begin\n        read_ptr = {PTR_W{1'b0}};\n        write_ptr = {PTR_W{1'b0}};\n        queued = {(PTR_W+1){1'b0}};\n        credit = CREDIT_W'(SPAN_BYTES);\n        span_closed = 1'b0;\n        for (j = 0; j < ENTRIES; j = j + 1) begin\n            data_q[j] = {DATA_W{1'b0}};\n            last_q[j] = 1'b0;\n        end\n    end\n\n    always @(posedge clk) begin\n        case ({take, send})\n            2'b10: queued <= queued + 1'b1;\n            2'b01: queued <= queued - 1'b1;\n            default: queued <= queued;\n        endcase\n        if (take) begin\n            data_q[write_ptr] <= in_data;\n            last_q[write_ptr] <= in_last;\n            write_ptr <= write_ptr + 1'b1;\n        end\n        if (send) begin\n            read_ptr <= read_ptr + 1'b1;\n        end\n        // Reserving a span replenishes admission credits, not storage.\n        // Entries already accepted are never cleared by this operation.\n        if (new_span) begin\n            credit <= CREDIT_W'(SPAN_BYTES);\n            span_closed <= 1'b0;\n        end else if (take) begin\n            credit <= credit - 1'b1;\n            if (in_last) begin\n                span_closed <= 1'b1;\n            end\n        end\n    end\nendmodule\n\nmodule packet_buffer_writer #(\n    parameter integer INGRESS_DEPTH = 8,\n    parameter integer DEPTH = 64,\n    parameter integer DATA_W = 8,\n    parameter integer COUNT_W = 8\n) (\n    input  wire                   clk,\n\n    input  wire                   arm_valid,\n    output wire                   arm_ready,\n    input  wire                   start_valid,\n    output wire                   start_ready,\n\n    input  wire                   in_valid,\n    output wire                   in_ready,\n    input  wire [DATA_W-1:0]      in_data,\n    input  wire                   in_last,\n\n    output wire                   out_valid,\n    input  wire                   out_ready,\n    output wire [DATA_W-1:0]      out_data,\n    output wire                   out_last,\n    output wire [COUNT_W-1:0]     out_addr,\n    output wire [$clog2(INGRESS_DEPTH):0] ingress_queued,\n    output wire [$clog2(DEPTH+1)-1:0] ingress_credit,\n    output reg [COUNT_W-1:0]      store_addr,\n    output reg [$clog2(DEPTH+1)-1:0] stored_count,\n\n    output wire                   done_valid,\n    input  wire                   done_ready,\n    output wire [COUNT_W-1:0]     done_length,\n    output wire [COUNT_W-1:0]     done_end,\n    output wire                   done_eop\n);\n    // Supported DEPTH values are powers of two, at least two,\n    // and small enough to be represented by COUNT_W bits.\n    localparam integer INDEX_W = $clog2(DEPTH);\n    localparam [COUNT_W-1:0] ZERO = {COUNT_W{1'b0}};\n    localparam [COUNT_W-1:0] ONE = {{(COUNT_W-1){1'b0}}, 1'b1};\n    localparam [COUNT_W-1:0] CAPACITY = COUNT_W'(DEPTH);\n    localparam [COUNT_W-1:0] LAST_COUNT = CAPACITY - ONE;\n\n    localparam [7:0] PH_IDLE  = 8'd0;\n    localparam [7:0] PH_ARMED = 8'd1;\n    localparam [7:0] PH_WRITE = 8'd2;\n    localparam [7:0] PH_DONE  = 8'd3;\n\n    reg [DATA_W-1:0] data_mem [0:DEPTH-1];\n    reg              last_mem [0:DEPTH-1];\n\n    // Extended byte addresses wrap naturally; their low bits select\n    // the circular buffer entries.\n    reg [COUNT_W-1:0] wr_addr;\n    reg [COUNT_W-1:0] rd_addr;\n    reg [COUNT_W-1:0] used;\n    reg [COUNT_W-1:0] arm_base;\n    reg [COUNT_W-1:0] byte_count;\n    reg [COUNT_W-1:0] emitted_count;\n    reg [COUNT_W-1:0] length_capture;\n    reg [COUNT_W-1:0] end_capture;\n    reg               eop_capture;\n\n    reg [7:0] phase;\n    reg       arm_seen;\n    reg       start_seen;\n    reg       scope_armed;\n\n    // ARM reserves an empty buffer span. START enables stream writes.\n    // EOP or exhaustion of the reservation finishes that span.\n    // Long packets can span reservations; done_eop distinguishes their\n    // final reservation from a full intermediate fragment.\n    assign arm_ready = (phase == PH_IDLE) && (used == ZERO);\n    assign start_ready = (phase == PH_ARMED);\n\n    // Cut-through draining never waits for EOP or another input beat.\n    assign out_valid = (stored_count != ZERO);\n    assign out_data = data_mem[rd_addr[INDEX_W-1:0]];\n    assign out_last = last_mem[rd_addr[INDEX_W-1:0]];\n    assign out_addr = rd_addr;\n\n    assign done_valid = (phase == PH_DONE);\n    assign done_length = length_capture;\n    assign done_end = end_capture;\n    assign done_eop = eop_capture;\n\n    wire arm_fire = arm_valid && arm_ready;\n    wire start_fire = start_valid && start_ready;\n    wire push = in_valid && in_ready;\n    wire pop = out_valid && out_ready;\n    wire done_fire = done_valid && done_ready;\n    wire staging_valid;\n    wire [DATA_W-1:0] staging_data;\n    wire staging_last;\n    wire [COUNT_W-1:0] staging_tail;\n    wire staging_ready = (stored_count < CAPACITY);\n    wire store_fire = staging_valid && staging_ready;\n\n    packet_ingress_queue #(\n        .ENTRIES(INGRESS_DEPTH),\n        .DATA_W(DATA_W),\n        .COUNT_W(COUNT_W),\n        .SPAN_BYTES(DEPTH)\n    ) ingress (\n        .clk(clk),\n        .new_span(arm_fire),\n        .enabled(phase == PH_WRITE),\n        .base_addr(store_addr),\n        .in_valid(in_valid),\n        .in_ready(in_ready),\n        .in_data(in_data),\n        .in_last(in_last),\n        .out_valid(staging_valid),\n        .out_ready(staging_ready),\n        .out_data(staging_data),\n        .out_last(staging_last),\n        .tail_addr(staging_tail),\n        .queued(ingress_queued),\n        .credit(ingress_credit)\n    );\n\n    integer k;\n    initial begin\n        wr_addr = ZERO;\n        rd_addr = ZERO;\n        used = ZERO;\n        store_addr = ZERO;\n        stored_count = 0;\n        arm_base = ZERO;\n        byte_count = ZERO;\n        emitted_count = ZERO;\n        length_capture = ZERO;\n        end_capture = ZERO;\n        eop_capture = 1'b0;\n        phase = PH_IDLE;\n        arm_seen = 1'b0;\n        start_seen = 1'b0;\n        scope_armed = 1'b0;\n        for (k = 0; k < DEPTH; k = k + 1) begin\n            data_mem[k] = {DATA_W{1'b0}};\n            last_mem[k] = 1'b0;\n        end\n    end\n\n    // Idle condition: arm_valid, start_valid, in_valid, out_ready,\n    // and done_ready are all low. Every register and array then holds.\n    always @(posedge clk) begin\n        case ({store_fire, pop})\n            2'b10: stored_count <= stored_count + 1'b1;\n            2'b01: stored_count <= stored_count - 1'b1;\n            default: stored_count <= stored_count;\n        endcase\n        if (store_fire) begin\n            data_mem[store_addr[INDEX_W-1:0]] <= staging_data;\n            last_mem[store_addr[INDEX_W-1:0]] <= staging_last;\n            store_addr <= store_addr + ONE;\n        end\n        case ({push, pop})\n            2'b10: used <= used + ONE;\n            2'b01: used <= used - ONE;\n            default: used <= used;\n        endcase\n\n        if (pop) begin\n            rd_addr <= rd_addr + ONE;\n            emitted_count <= emitted_count + ONE;\n        end\n\n        if (arm_fire) begin\n            phase <= PH_ARMED;\n            arm_seen <= 1'b1;\n            start_seen <= 1'b0;\n            arm_base <= rd_addr;\n            byte_count <= ZERO;\n            emitted_count <= ZERO;\n            // Q is the first accepted ARM operation; this never clears.\n            scope_armed <= 1'b1;\n        end\n\n        if (start_fire) begin\n            phase <= PH_WRITE;\n            start_seen <= 1'b1;\n        end\n\n        if (push) begin\n            wr_addr <= wr_addr + ONE;\n            byte_count <= byte_count + ONE;\n            if (in_last || (byte_count == LAST_COUNT)) begin\n                phase <= PH_DONE;\n                length_capture <= byte_count + ONE;\n                end_capture <= staging_tail + ONE;\n                eop_capture <= in_last;\n            end\n        end\n\n        if (done_fire) begin\n            phase <= PH_IDLE;\n            arm_seen <= 1'b0;\n            start_seen <= 1'b0;\n        end\n    end\n\n    // After the first ARM, START requires an arm record, and FINISH\n    // requires both earlier records and the corresponding buffer span.\n    assert property (\n        !scope_armed ||\n        (((phase != PH_WRITE) || arm_seen) &&\n         ((phase != PH_DONE) ||\n          (arm_seen && start_seen &&\n           (end_capture == (arm_base + length_capture)))))\n    );\nendmodule\n",
+  "property": [
+   "!scope_armed ||\n        (((phase != PH_WRITE) || arm_seen) &&\n         ((phase != PH_DONE) ||\n          (arm_seen && start_seen &&\n           (end_capture == (arm_base + length_capture)))))"
+  ],
+  "invariants": [
+   "used <= CAPACITY",
+   "byte_count <= CAPACITY",
+   "emitted_count <= byte_count",
+   "length_capture <= CAPACITY",
+   "wr_addr == (rd_addr + used)",
+   "rd_addr == (arm_base + emitted_count)",
+   "byte_count == (emitted_count + used)",
+   "(phase == PH_IDLE) || arm_seen",
+   "((phase != PH_WRITE) && (phase != PH_DONE)) || start_seen",
+   "phase <= PH_DONE",
+   "ingress_queued <= INGRESS_DEPTH",
+   "ingress_credit <= CAPACITY",
+   "({1'b0, ingress_credit} + {1'b0, byte_count}) == {1'b0, CAPACITY}",
+   "stored_count <= CAPACITY",
+   "{1'b0, used} == ({1'b0, stored_count} + {1'b0, ingress_queued})",
+   "store_addr == (rd_addr + COUNT_W'(stored_count))"
+  ],
+  "metrics": {
+   "state_bits": 741,
+   "coi_ratio": 0.176,
+   "pdr_wall_s": 121.34638054300012,
+   "engine_alone": "timed_out",
+   "without_main_s": 20.342391356000007,
+   "clause_count": 16,
+   "invariant_templates": [
+    "id <= id",
+    "id <= id",
+    "id <= id",
+    "id <= id",
+    "id == ( id + id )",
+    "id == ( id + id )",
+    "id == ( id + id )",
+    "( id == id ) || id",
+    "( ( id != id ) && ( id != id ) ) || id",
+    "id <= id",
+    "id <= id",
+    "id <= id",
+    "( id + id ) == id",
+    "id <= id",
+    "id == ( id + id )",
+    "id == ( id + id ' ( id ) )"
+   ]
+  }
+ },
+ "record": {
+  "extension_id": "2027-01-02_03h51m43s_t013",
+  "ext_type": "structural",
+  "move": "SUBUNIT",
+  "k": 1,
+  "parent_id": "2027-01-02_run3_d0_014",
+  "parent2_id": null,
+  "batch_task": 13,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "4a36c64f0a22",
+  "usage": {
+   "input": 7274,
+   "output": 15058
+  },
+  "new_state": "Adds one packet_ingress_queue instance with eight data/last entries, read and write pointers, queued occupancy, reservation credits, and a span_closed flag. Its ready output gates the existing push, byte_count, wr_addr, and completion updates. The top gains store_addr and stored_count for the committed prefix in data_mem; queue transfers, rather than input acceptance, now write data_mem and last_mem. stored_count drives out_valid. The queue reports the projected tail address from store_addr and its occupancy, and that address supplies end_capture. Queue contents remain observable through the existing data output; occupancy, credits, store_addr, and stored_count have status outputs.",
+  "coupling": "The accepted-but-not-emitted bytes equal ingress_queued plus stored_count, store_addr equals rd_addr plus stored_count, and ingress_credit plus byte_count equals CAPACITY.",
+  "induction_gap": "Use the default parameters. Set phase=PH_WRITE, scope_armed=arm_seen=start_seen=1, and wr_addr=rd_addr=used=arm_base=byte_count=emitted_count=length_capture=end_capture=0. Set eop_capture=0, ingress_queued=0, stored_count=0, ingress_credit=64, store_addr=9, both queue pointers to zero, and span_closed=0. With all input valids and receiver readies low, this state holds indefinitely: neither storage location contains a transferable item. It therefore survives an arbitrarily long idle induction prefix. Then present in_valid=1 and in_last=1 for one cycle. Acceptance sets phase=PH_DONE, length_capture=1, and end_capture=10, violating the unchanged assertion because arm_base + length_capture is 1. This state is unreachable because store_addr must equal rd_addr + stored_count.",
+  "why_parent_insufficient": "All ten parent clauses hold in the stated counterexample: their counters and addresses are zero and their phase records are consistent. None constrains store_addr, stored_count, ingress_queued, or ingress_credit. In particular, wr_addr == rd_addr + used and byte_count == emitted_count + used do not connect the newly used staging_tail to the reservation base. The two storage-coupling facts supply that missing connection.",
+  "patch": "+ module packet_ingress_queue #(\n+     parameter integer ENTRIES = 8,\n+     parameter integer DATA_W = 8,\n+     parameter integer COUNT_W = 8,\n+     parameter integer SPAN_BYTES = 64\n+ ) (\n+     input  wire clk,\n+     input  wire new_span,\n+     input  wire enabled,\n+     input  wire [COUNT_W-1:0] base_addr,\n+     input  wire in_valid,\n+     output wire in_ready,\n+     input  wire [DATA_W-1:0] in_data,\n+     input  wire in_last,\n+     output wire out_valid,\n+     input  wire out_ready,\n+     output wire [DATA_W-1:0] out_data,\n+     output wire out_last,\n+     output wire [COUNT_W-1:0] tail_addr,\n+     output reg [$clog2(ENTRIES):0] queued,\n+     output reg [$clog2(SPAN_BYTES+1)-1:0] credit\n+ );\n+     // ENTRIES is a power of two; pointers wrap at the array boundary.\n+     localparam integer PTR_W = $clog2(ENTRIES);\n+     localparam integer CREDIT_W = $clog2(SPAN_BYTES+1);\n+     localparam [PTR_W:0] FULL_COUNT = (PTR_W+1)'(ENTRIES);\n+     reg [DATA_W-1:0] data_q [0:ENTRIES-1];\n+     reg last_q [0:ENTRIES-1];\n+     reg [PTR_W-1:0] read_ptr;\n+     reg [PTR_W-1:0] write_ptr;\n+     reg span_closed;\n+\n+     assign in_ready = enabled && !span_closed &&\n+                       (queued < FULL_COUNT) &&\n+                       (credit != {CREDIT_W{1'b0}});\n+     assign out_valid = (queued != {(PTR_W+1){1'b0}});\n+     assign out_data = data_q[read_ptr];\n+     assign out_last = last_q[read_ptr];\n+     // The committed prefix followed by these entries forms one span.\n+     assign tail_addr = base_addr + COUNT_W'(queued);\n+     wire take = in_valid && in_ready;\n+     wire send = out_valid && out_ready;\n+\n+     integer j;\n+     initial begin\n+         read_ptr = {PTR_W{1'b0}};\n+         write_ptr = {PTR_W{1'b0}};\n+         queued = {(PTR_W+1){1'b0}};\n+         credit = CREDIT_W'(SPAN_BYTES);\n+         span_closed = 1'b0;\n+         for (j = 0; j < ENTRIES; j = j + 1) begin\n+             data_q[j] = {DATA_W{1'b0}};\n+             last_q[j] = 1'b0;\n+         end\n+     end\n+\n+     always @(posedge clk) begin\n+         case ({take, send})\n+             2'b10: queued <= queued + 1'b1;\n+             2'b01: queued <= queued - 1'b1;\n+             default: queued <= queued;\n+         endcase\n+         if (take) begin\n+             data_q[write_ptr] <= in_data;\n+             last_q[write_ptr] <= in_last;\n+             write_ptr <= write_ptr + 1'b1;\n+         end\n+         if (send) begin\n+             read_ptr <= read_ptr + 1'b1;\n+         end\n+         // Reserving a span replenishes admission credits, not storage.\n+         // Entries already accepted are never cleared by this operation.\n+         if (new_span) begin\n+             credit <= CREDIT_W'(SPAN_BYTES);\n+             span_closed <= 1'b0;\n+         end else if (take) begin\n+             credit <= credit - 1'b1;\n+             if (in_last) begin\n+                 span_closed <= 1'b1;\n+             end\n+         end\n+     end\n+ endmodule\n+\n@@ module packet_buffer_writer #( @@\n+     parameter integer INGRESS_DEPTH = 8,\n@@ output wire [COUNT_W-1:0]     out_addr, @@\n+     output wire [$clog2(INGRESS_DEPTH):0] ingress_queued,\n+     output wire [$clog2(DEPTH+1)-1:0] ingress_credit,\n+     output reg [COUNT_W-1:0]      store_addr,\n+     output reg [$clog2(DEPTH+1)-1:0] stored_count,\n@@ assign start_ready = (phase == PH_ARMED); @@\n-     assign in_ready = (phase == PH_WRITE) &&\n-                       (used < CAPACITY) && (byte_count < CAPACITY);\n@@ // Cut-through draining never waits for EOP or another input beat. @@\n-     assign out_valid = (used != ZERO);\n+     assign out_valid = (stored_count != ZERO);\n@@ wire done_fire = done_valid && done_ready; @@\n+     wire staging_valid;\n+     wire [DATA_W-1:0] staging_data;\n+     wire staging_last;\n+     wire [COUNT_W-1:0] staging_tail;\n+     wire staging_ready = (stored_count < CAPACITY);\n+     wire store_fire = staging_valid && staging_ready;\n+\n+     packet_ingress_queue #(\n+         .ENTRIES(INGRESS_DEPTH),\n+         .DATA_W(DATA_W),\n+         .COUNT_W(COUNT_W),\n+         .SPAN_BYTES(DEPTH)\n+     ) ingress (\n+         .clk(clk),\n+         .new_span(arm_fire),\n+         .enabled(phase == PH_WRITE),\n+         .base_addr(store_addr),\n+         .in_valid(in_valid),\n+         .in_ready(in_ready),\n+         .in_data(in_data),\n+         .in_last(in_last),\n+         .out_valid(staging_valid),\n+         .out_ready(staging_ready),\n+         .out_data(staging_data),\n+         .out_last(staging_last),\n+         .tail_addr(staging_tail),\n+         .queued(ingress_queued),\n+         .credit(ingress_credit)\n+     );\n@@ used = ZERO; @@\n+         store_addr = ZERO;\n+         stored_count = 0;\n@@ always @(posedge clk) begin @@\n+         case ({store_fire, pop})\n+             2'b10: stored_count <= stored_count + 1'b1;\n+             2'b01: stored_count <= stored_count - 1'b1;\n+             default: stored_count <= stored_count;\n+         endcase\n+         if (store_fire) begin\n+             data_mem[store_addr[INDEX_W-1:0]] <= staging_data;\n+             last_mem[store_addr[INDEX_W-1:0]] <= staging_last;\n+             store_addr <= store_addr + ONE;\n+         end\n@@ if (push) begin @@\n-             data_mem[wr_addr[INDEX_W-1:0]] <= in_data;\n-             last_mem[wr_addr[INDEX_W-1:0]] <= in_last;\n@@ length_capture <= byte_count + ONE; @@\n-                 end_capture <= wr_addr + ONE;\n+                 end_capture <= staging_tail + ONE;",
+  "dispositions": [
+   {
+    "reason": "The reservation credit budget still bounds all accepted, unconsumed bytes.",
+    "status": "kept",
+    "clause": "used <= CAPACITY",
+    "replaced_by": []
+   },
+   {
+    "reason": "Ingress credits prevent accepting more than one reservation.",
+    "status": "kept",
+    "clause": "byte_count <= CAPACITY",
+    "replaced_by": []
+   },
+   {
+    "reason": "Only previously accepted bytes can reach the output.",
+    "status": "kept",
+    "clause": "emitted_count <= byte_count",
+    "replaced_by": []
+   },
+   {
+    "reason": "Completion still captures the accepted reservation length.",
+    "status": "kept",
+    "clause": "length_capture <= CAPACITY",
+    "replaced_by": []
+   },
+   {
+    "reason": "wr_addr advances on acceptance and rd_addr advances on delivery; used includes both storage locations.",
+    "status": "kept",
+    "clause": "wr_addr == (rd_addr + used)",
+    "replaced_by": []
+   },
+   {
+    "reason": "The output address and emitted count retain their original update rules.",
+    "status": "kept",
+    "clause": "rd_addr == (arm_base + emitted_count)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Staging moves bytes internally without changing acceptance or delivery accounting.",
+    "status": "kept",
+    "clause": "byte_count == (emitted_count + used)",
+    "replaced_by": []
+   },
+   {
+    "reason": "ARM and phase bookkeeping are unchanged.",
+    "status": "kept",
+    "clause": "(phase == PH_IDLE) || arm_seen",
+    "replaced_by": []
+   },
+   {
+    "reason": "START and phase bookkeeping are unchanged.",
+    "status": "kept",
+    "clause": "((phase != PH_WRITE) && (phase != PH_DONE)) || start_seen",
+    "replaced_by": []
+   },
+   {
+    "reason": "The extension adds no phases.",
+    "status": "kept",
+    "clause": "phase <= PH_DONE",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "out_valid && out_ready",
+    "held": "ingress_queued + stored_count",
+    "inputs": [
+     {
+      "offer": "in_valid",
+      "ready": "in_ready"
+     }
+    ],
+    "flush": "",
+    "name": "packet bytes through ingress staging and packet storage"
+   }
+  ],
+  "invariants": [
+   "used <= CAPACITY",
+   "byte_count <= CAPACITY",
+   "emitted_count <= byte_count",
+   "length_capture <= CAPACITY",
+   "wr_addr == (rd_addr + used)",
+   "rd_addr == (arm_base + emitted_count)",
+   "byte_count == (emitted_count + used)",
+   "(phase == PH_IDLE) || arm_seen",
+   "((phase != PH_WRITE) && (phase != PH_DONE)) || start_seen",
+   "phase <= PH_DONE",
+   "ingress_queued <= INGRESS_DEPTH",
+   "ingress_credit <= CAPACITY",
+   "({1'b0, ingress_credit} + {1'b0, byte_count}) == {1'b0, CAPACITY}",
+   "stored_count <= CAPACITY",
+   "{1'b0, used} == ({1'b0, stored_count} + {1'b0, ingress_queued})",
+   "store_addr == (rd_addr + COUNT_W'(stored_count))"
+  ],
+  "child_verilog": "module packet_ingress_queue #(\n    parameter integer ENTRIES = 8,\n    parameter integer DATA_W = 8,\n    parameter integer COUNT_W = 8,\n    parameter integer SPAN_BYTES = 64\n) (\n    input  wire clk,\n    input  wire new_span,\n    input  wire enabled,\n    input  wire [COUNT_W-1:0] base_addr,\n    input  wire in_valid,\n    output wire in_ready,\n    input  wire [DATA_W-1:0] in_data,\n    input  wire in_last,\n    output wire out_valid,\n    input  wire out_ready,\n    output wire [DATA_W-1:0] out_data,\n    output wire out_last,\n    output wire [COUNT_W-1:0] tail_addr,\n    output reg [$clog2(ENTRIES):0] queued,\n    output reg [$clog2(SPAN_BYTES+1)-1:0] credit\n);\n    // ENTRIES is a power of two; pointers wrap at the array boundary.\n    localparam integer PTR_W = $clog2(ENTRIES);\n    localparam integer CREDIT_W = $clog2(SPAN_BYTES+1);\n    localparam [PTR_W:0] FULL_COUNT = (PTR_W+1)'(ENTRIES);\n    reg [DATA_W-1:0] data_q [0:ENTRIES-1];\n    reg last_q [0:ENTRIES-1];\n    reg [PTR_W-1:0] read_ptr;\n    reg [PTR_W-1:0] write_ptr;\n    reg span_closed;\n\n    assign in_ready = enabled && !span_closed &&\n                      (queued < FULL_COUNT) &&\n                      (credit != {CREDIT_W{1'b0}});\n    assign out_valid = (queued != {(PTR_W+1){1'b0}});\n    assign out_data = data_q[read_ptr];\n    assign out_last = last_q[read_ptr];\n    // The committed prefix followed by these entries forms one span.\n    assign tail_addr = base_addr + COUNT_W'(queued);\n    wire take = in_valid && in_ready;\n    wire send = out_valid && out_ready;\n\n    integer j;\n    initial begin\n        read_ptr = {PTR_W{1'b0}};\n        write_ptr = {PTR_W{1'b0}};\n        queued = {(PTR_W+1){1'b0}};\n        credit = CREDIT_W'(SPAN_BYTES);\n        span_closed = 1'b0;\n        for (j = 0; j < ENTRIES; j = j + 1) begin\n            data_q[j] = {DATA_W{1'b0}};\n            last_q[j] = 1'b0;\n        end\n    end\n\n    always @(posedge clk) begin\n        case ({take, send})\n            2'b10: queued <= queued + 1'b1;\n            2'b01: queued <= queued - 1'b1;\n            default: queued <= queued;\n        endcase\n        if (take) begin\n            data_q[write_ptr] <= in_data;\n            last_q[write_ptr] <= in_last;\n            write_ptr <= write_ptr + 1'b1;\n        end\n        if (send) begin\n            read_ptr <= read_ptr + 1'b1;\n        end\n        // Reserving a span replenishes admission credits, not storage.\n        // Entries already accepted are never cleared by this operation.\n        if (new_span) begin\n            credit <= CREDIT_W'(SPAN_BYTES);\n            span_closed <= 1'b0;\n        end else if (take) begin\n            credit <= credit - 1'b1;\n            if (in_last) begin\n                span_closed <= 1'b1;\n            end\n        end\n    end\nendmodule\n\nmodule packet_buffer_writer #(\n    parameter integer INGRESS_DEPTH = 8,\n    parameter integer DEPTH = 64,\n    parameter integer DATA_W = 8,\n    parameter integer COUNT_W = 8\n) (\n    input  wire                   clk,\n\n    input  wire                   arm_valid,\n    output wire                   arm_ready,\n    input  wire                   start_valid,\n    output wire                   start_ready,\n\n    input  wire                   in_valid,\n    output wire                   in_ready,\n    input  wire [DATA_W-1:0]      in_data,\n    input  wire                   in_last,\n\n    output wire                   out_valid,\n    input  wire                   out_ready,\n    output wire [DATA_W-1:0]      out_data,\n    output wire                   out_last,\n    output wire [COUNT_W-1:0]     out_addr,\n    output wire [$clog2(INGRESS_DEPTH):0] ingress_queued,\n    output wire [$clog2(DEPTH+1)-1:0] ingress_credit,\n    output reg [COUNT_W-1:0]      store_addr,\n    output reg [$clog2(DEPTH+1)-1:0] stored_count,\n\n    output wire                   done_valid,\n    input  wire                   done_ready,\n    output wire [COUNT_W-1:0]     done_length,\n    output wire [COUNT_W-1:0]     done_end,\n    output wire                   done_eop\n);\n    // Supported DEPTH values are powers of two, at least two,\n    // and small enough to be represented by COUNT_W bits.\n    localparam integer INDEX_W = $clog2(DEPTH);\n    localparam [COUNT_W-1:0] ZERO = {COUNT_W{1'b0}};\n    localparam [COUNT_W-1:0] ONE = {{(COUNT_W-1){1'b0}}, 1'b1};\n    localparam [COUNT_W-1:0] CAPACITY = COUNT_W'(DEPTH);\n    localparam [COUNT_W-1:0] LAST_COUNT = CAPACITY - ONE;\n\n    localparam [7:0] PH_IDLE  = 8'd0;\n    localparam [7:0] PH_ARMED = 8'd1;\n    localparam [7:0] PH_WRITE = 8'd2;\n    localparam [7:0] PH_DONE  = 8'd3;\n\n    reg [DATA_W-1:0] data_mem [0:DEPTH-1];\n    reg              last_mem [0:DEPTH-1];\n\n    // Extended byte addresses wrap naturally; their low bits select\n    // the circular buffer entries.\n    reg [COUNT_W-1:0] wr_addr;\n    reg [COUNT_W-1:0] rd_addr;\n    reg [COUNT_W-1:0] used;\n    reg [COUNT_W-1:0] arm_base;\n    reg [COUNT_W-1:0] byte_count;\n    reg [COUNT_W-1:0] emitted_count;\n    reg [COUNT_W-1:0] length_capture;\n    reg [COUNT_W-1:0] end_capture;\n    reg               eop_capture;\n\n    reg [7:0] phase;\n    reg       arm_seen;\n    reg       start_seen;\n    reg       scope_armed;\n\n    // ARM reserves an empty buffer span. START enables stream writes.\n    // EOP or exhaustion of the reservation finishes that span.\n    // Long packets can span reservations; done_eop distinguishes their\n    // final reservation from a full intermediate fragment.\n    assign arm_ready = (phase == PH_IDLE) && (used == ZERO);\n    assign start_ready = (phase == PH_ARMED);\n\n    // Cut-through draining never waits for EOP or another input beat.\n    assign out_valid = (stored_count != ZERO);\n    assign out_data = data_mem[rd_addr[INDEX_W-1:0]];\n    assign out_last = last_mem[rd_addr[INDEX_W-1:0]];\n    assign out_addr = rd_addr;\n\n    assign done_valid = (phase == PH_DONE);\n    assign done_length = length_capture;\n    assign done_end = end_capture;\n    assign done_eop = eop_capture;\n\n    wire arm_fire = arm_valid && arm_ready;\n    wire start_fire = start_valid && start_ready;\n    wire push = in_valid && in_ready;\n    wire pop = out_valid && out_ready;\n    wire done_fire = done_valid && done_ready;\n    wire staging_valid;\n    wire [DATA_W-1:0] staging_data;\n    wire staging_last;\n    wire [COUNT_W-1:0] staging_tail;\n    wire staging_ready = (stored_count < CAPACITY);\n    wire store_fire = staging_valid && staging_ready;\n\n    packet_ingress_queue #(\n        .ENTRIES(INGRESS_DEPTH),\n        .DATA_W(DATA_W),\n        .COUNT_W(COUNT_W),\n        .SPAN_BYTES(DEPTH)\n    ) ingress (\n        .clk(clk),\n        .new_span(arm_fire),\n        .enabled(phase == PH_WRITE),\n        .base_addr(store_addr),\n        .in_valid(in_valid),\n        .in_ready(in_ready),\n        .in_data(in_data),\n        .in_last(in_last),\n        .out_valid(staging_valid),\n        .out_ready(staging_ready),\n        .out_data(staging_data),\n        .out_last(staging_last),\n        .tail_addr(staging_tail),\n        .queued(ingress_queued),\n        .credit(ingress_credit)\n    );\n\n    integer k;\n    initial begin\n        wr_addr = ZERO;\n        rd_addr = ZERO;\n        used = ZERO;\n        store_addr = ZERO;\n        stored_count = 0;\n        arm_base = ZERO;\n        byte_count = ZERO;\n        emitted_count = ZERO;\n        length_capture = ZERO;\n        end_capture = ZERO;\n        eop_capture = 1'b0;\n        phase = PH_IDLE;\n        arm_seen = 1'b0;\n        start_seen = 1'b0;\n        scope_armed = 1'b0;\n        for (k = 0; k < DEPTH; k = k + 1) begin\n            data_mem[k] = {DATA_W{1'b0}};\n            last_mem[k] = 1'b0;\n        end\n    end\n\n    // Idle condition: arm_valid, start_valid, in_valid, out_ready,\n    // and done_ready are all low. Every register and array then holds.\n    always @(posedge clk) begin\n        case ({store_fire, pop})\n            2'b10: stored_count <= stored_count + 1'b1;\n            2'b01: stored_count <= stored_count - 1'b1;\n            default: stored_count <= stored_count;\n        endcase\n        if (store_fire) begin\n            data_mem[store_addr[INDEX_W-1:0]] <= staging_data;\n            last_mem[store_addr[INDEX_W-1:0]] <= staging_last;\n            store_addr <= store_addr + ONE;\n        end\n        case ({push, pop})\n            2'b10: used <= used + ONE;\n            2'b01: used <= used - ONE;\n            default: used <= used;\n        endcase\n\n        if (pop) begin\n            rd_addr <= rd_addr + ONE;\n            emitted_count <= emitted_count + ONE;\n        end\n\n        if (arm_fire) begin\n            phase <= PH_ARMED;\n            arm_seen <= 1'b1;\n            start_seen <= 1'b0;\n            arm_base <= rd_addr;\n            byte_count <= ZERO;\n            emitted_count <= ZERO;\n            // Q is the first accepted ARM operation; this never clears.\n            scope_armed <= 1'b1;\n        end\n\n        if (start_fire) begin\n            phase <= PH_WRITE;\n            start_seen <= 1'b1;\n        end\n\n        if (push) begin\n            wr_addr <= wr_addr + ONE;\n            byte_count <= byte_count + ONE;\n            if (in_last || (byte_count == LAST_COUNT)) begin\n                phase <= PH_DONE;\n                length_capture <= byte_count + ONE;\n                end_capture <= staging_tail + ONE;\n                eop_capture <= in_last;\n            end\n        end\n\n        if (done_fire) begin\n            phase <= PH_IDLE;\n            arm_seen <= 1'b0;\n            start_seen <= 1'b0;\n        end\n    end\n\n    // After the first ARM, START requires an arm record, and FINISH\n    // requires both earlier records and the corresponding buffer span.\n    assert property (\n        !scope_armed ||\n        (((phase != PH_WRITE) || arm_seen) &&\n         ((phase != PH_DONE) ||\n          (arm_seen && start_seen &&\n           (end_capture == (arm_base + length_capture)))))\n    );\nendmodule\n",
+  "new_inputs": [],
+  "parent_state_bits": 644,
+  "child_state_bits": 741,
+  "state_grew": true,
+  "new_identifiers": [
+   "CREDIT_W",
+   "ENTRIES",
+   "FULL_COUNT",
+   "INGRESS_DEPTH",
+   "PTR_W",
+   "SPAN_BYTES",
+   "base_addr",
+   "credit",
+   "data_q",
+   "enabled",
+   "ingress",
+   "ingress_credit",
+   "ingress_queued",
+   "j",
+   "last_q",
+   "new_span",
+   "packet_ingress_queue",
+   "queued",
+   "read_ptr",
+   "send",
+   "span_closed",
+   "staging_data",
+   "staging_last",
+   "staging_ready",
+   "staging_tail",
+   "staging_valid",
+   "store_addr",
+   "store_fire",
+   "stored_count",
+   "tail_addr",
+   "take",
+   "write_ptr"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2027-01-02_03h51m43s_t013_d0_014_d20072",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 2.4,
+   "reset": null,
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_03h51m43s_t013_d0_014_d20072/nothing_lost/nothing_lost_bmc_1d88a35d/job"
+  },
+  "freeze_check": {
+   "result": "moves",
+   "moved": 1741,
+   "still": 0,
+   "last_move": 1999,
+   "quiet": {
+    "bursts": [
+     1,
+     2,
+     4
+    ],
+    "stuck": false
+   },
+   "channels": [
+    {
+     "name": "arm",
+     "valid": "arm_valid",
+     "ready": "arm_ready",
+     "side": "in"
+    },
+    {
+     "name": "done",
+     "valid": "done_valid",
+     "ready": "done_ready",
+     "side": "out"
+    },
+    {
+     "name": "in",
+     "valid": "in_valid",
+     "ready": "in_ready",
+     "side": "in"
+    },
+    {
+     "name": "out",
+     "valid": "out_valid",
+     "ready": "out_ready",
+     "side": "out"
+    },
+    {
+     "name": "start",
+     "valid": "start_valid",
+     "ready": "start_ready",
+     "side": "in"
+    }
+   ]
+  },
+  "grade_wall_s": 147.4,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants, NOT_INDUCTIVE without",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 5.240044377000231,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_03h51m43s_t013_d0_014_d20072/with/packet_buffer_writer_prove_3ddcb57c/job",
+      "log_excerpt": "SBY  4:00:36 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY  4:00:36 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY  4:00:36 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY  4:00:36 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY  4:00:36 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY  4:00:36 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 9..\nSBY  4:00:36 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 10..\nSBY  4:00:37 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 10..\nSBY  4:00:37 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 11..\nSBY  4:00:37 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 11..\nSBY  4:00:37 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 12..\nSBY  4:00:37 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 12..\nSBY  4:00:37 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 13..\nSBY  4:00:37 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 13..\nSBY  4:00:37 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 14..\nSBY  4:00:37 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 14..\nSBY  4:00:37 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 15..\nSBY  4:00:37 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 15..\nSBY  4:00:38 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 16..\nSBY  4:00:38 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 16..\nSBY  4:00:38 [job] engine_0.induction: ##   0:00:01  Temporal induction successful.\nSBY  4:00:38 [job] engine_0.induction: ##   0:00:01  Status: passed\nSBY  4:00:38 [job] engine_0.induction: finished (returncode=0)\nSBY  4:00:38 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY  4:00:38 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 17..\nSBY  4:00:38 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 17..\nSBY  4:00:39 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 18..\nSBY  4:00:39 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 18..\nSBY  4:00:40 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 19..\nSBY  4:00:40 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 19..\nSBY  4:00:41 [job] engine_0.basecase: ##   0:00:04  Status: passed\nSBY  4:00:41 [job] engine_0.basecase: finished (returncode=0)\nSBY  4:00:41 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  4:00:41 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:05 (5)\nSBY  4:00:41 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:05 (5)\nSBY  4:00:41 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  4:00:41 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY  4:00:41 [job] summary: engine_0 did not produce any traces\nSBY  4:00:41 [job] summary: successful proof by k-induction.\nSBY  4:00:41 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_03h51m43s_t013_d0_014_d20072/with/packet_buffer_writer_prove_3ddcb57c/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.3645043299993631,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_03h51m43s_t013_d0_014_d20072/with/packet_buffer_writer_cover_72771ff7/job",
+      "log_excerpt": "SBY  4:00:42 [job] smt2: finished (returncode=0)\nSBY  4:00:42 [job] engine_0: starting process \"cd job; yosys-smtbmc -s yices --presat --unroll -c --noprogress -t 20  --append 0 --dump-vcd engine_0/trace%.vcd --dump-yw engine_0/trace%.yw --dump-vlogtb engine_0/trace%_tb.v --dump-smtc engine_0/trace%.smtc model/design_smt2.smt2\"\nSBY  4:00:42 [job] engine_0: ##   0:00:00  Solver: yices\nSBY  4:00:42 [job] engine_0: ##   0:00:00  Checking cover reachability in step 0..\nSBY  4:00:42 [job] engine_0: ##   0:00:00  Checking cover reachability in step 1..\nSBY  4:00:42 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY  4:00:42 [job] engine_0: ##   0:00:00  Reached cover statement in step 2 at packet_buffer_writer: packet_buffer_writer.sv:316.5-316.24 (_witness_.check_cover_packet_buffer_writer_sv_316_231)\nSBY  4:00:42 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace0.vcd\nSBY  4:00:42 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace0_tb.v\nSBY  4:00:42 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace0.smtc\nSBY  4:00:42 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace0.yw\nSBY  4:00:42 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY  4:00:42 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY  4:00:42 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY  4:00:42 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY  4:00:42 [job] engine_0: ##   0:00:00  Reached cover statement in step 5 at packet_buffer_writer: packet_buffer_writer.sv:317.5-317.61 (_witness_.check_cover_packet_buffer_writer_sv_317_232)\nSBY  4:00:42 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY  4:00:42 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY  4:00:42 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY  4:00:42 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY  4:00:42 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY  4:00:42 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY  4:00:42 [job] engine_0: ##   0:00:00  Reached cover statement in step 6 at packet_buffer_writer: packet_buffer_writer.sv:318.5-318.85 (_witness_.check_cover_packet_buffer_writer_sv_318_237)\nSBY  4:00:42 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY  4:00:42 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY  4:00:42 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY  4:00:42 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY  4:00:42 [job] engine_0: ##   0:00:00  Status: passed\nSBY  4:00:42 [job] engine_0: finished (returncode=0)\nSBY  4:00:42 [job] engine_0: Status returned by engine: pass\nSBY  4:00:42 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  4:00:42 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  4:00:42 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY  4:00:42 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY  4:00:42 [job] summary:   reached cover statement packet_buffer_writer._witness_.check_cover_packet_buffer_writer_sv_316_231 at packet_buffer_writer.sv:316.5-316.24 step 2\nSBY  4:00:42 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY  4:00:42 [job] summary:   reached cover statement packet_buffer_writer._witness_.check_cover_packet_buffer_writer_sv_317_232 at packet_buffer_writer.sv:317.5-317.61 step 5\nSBY  4:00:42 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY  4:00:42 [job] summary:   reached cover statement packet_buffer_writer._witness_.check_cover_packet_buffer_writer_sv_318_237 at packet_buffer_writer.sv:318.5-318.85 step 6\nSBY  4:00:42 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_03h51m43s_t013_d0_014_d20072/with/packet_buffer_writer_cover_72771ff7/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_03h51m43s_t013_d0_014_d20072/with/packet_buffer_writer_cover_72771ff7/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_03h51m43s_t013_d0_014_d20072/with/packet_buffer_writer_cover_72771ff7/job/engine_0/trace2.vcd"
+      ],
+      "reached_covers": [
+       "scope_armed",
+       "scope_armed && phase == PH_WRITE && used == 8'd2",
+       "scope_armed && phase == PH_DONE && length_capture == 8'd3 && eop_capture"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    arm_fire = 1\n    arm_ready = 1\n    arm_valid = 1\n    byte_count = 8'h00\n    clk = 1\n    data_mem<00> = 8'h00\n    done_end = 8'h00\n    done_eop = 0\n    done_fire = 0\n    done_length = 8'h00\n    done_ready = 0\n    done_valid = 0\n    end_capture = 8'h00\n    eop_capture = 0\n    in_data = 8'h00\n    in_last = 0\n    in_ready = 0\n    in_valid = 0\n    base_addr = 8'h00\n    clk = 1\n    credit = 7'h40\n    data_q<0> = 8'h00\n    enabled = 0\n    in_data = 8'h00\n    in_last = 0\n    in_ready = 0\n    in_valid = 0\n    j = 32'h00000008\n    last_q<0> = 0\n    new_span = 1\n    out_data = 8'h00\n    out_last = 0\n    out_ready = 1\n    out_valid = 0\n    queued = 4'h0\n    read_ptr = 3'h0\n    send = 0\n    span_closed = 0\n    tail_addr = 8'h00\n    take = 0\n    write_ptr = 3'h0\n    ingress_credit = 7'h40\n    ingress_queued = 4'h0\n    k = 32'h00000040\n    last_mem<00> = 0\n    length_capture = 8'h00\n    out_addr = 8'h00\n    out_data = 8'h00\n    out_last = 0\n    out_ready = 0\n    out_valid = 0\n    phase = 8'h00\n    pop = 0\n    push = 0\n    rd_addr = 8'h00\n    scope_armed = 0\n    staging_data = 8'h00\n    staging_last = 0\n    staging_ready = 1\n    staging_tail = 8'h00\n    staging_valid = 0\n    start_fire = 0\n    start_ready = 0\n    start_valid = 0\n    store_addr = 8'h00\n    store_fire = 0\n    stored_count = 7'h00\n    used = 8'h00\n  At cover reached (step 3):\n    arm_fire = 0\n    arm_ready = 0\n    arm_valid = 0\n    byte_count = 8'h00\n    clk = 1\n    data_mem<00> = 8'h00\n    done_end = 8'h00\n    done_eop = 0\n    done_fire = 0\n    done_length = 8'h00\n    done_ready = 0\n    done_valid = 0\n    end_capture = 8'h00\n    eop_capture = 0\n    in_data = 8'h00\n    in_last = 0\n    in_ready = 0\n    in_valid = 0\n    base_addr = 8'h00\n    clk = 1\n    credit = 7'h40\n    data_q<0> = 8'h00\n    enabled = 0\n    in_data = 8'h00\n    in_last = 0\n    in_ready = 0\n    in_valid = 0\n    j = 32'h00000008\n    last_q<0> = 0\n    new_span = 0\n    out_data = 8'h00\n    out_last = 0\n    out_ready = 1\n    out_valid = 0\n    queued = 4'h0\n    read_ptr = 3'h0\n    send = 0\n    span_closed = 0\n    tail_addr = 8'h00\n    take = 0\n    write_ptr = 3'h0\n    ingress_credit = 7'h40\n    ingress_queued = 4'h0\n    k = 32'h00000040\n    last_mem<00> = 0\n    length_capture = 8'h00\n    out_addr = 8'h00\n    out_data = 8'h00\n    out_last = 0\n    out_ready = 0\n    out_valid = 0\n    phase = 8'h01\n    pop = 0\n    push = 0\n    rd_addr = 8'h00\n    scope_armed = 1\n    staging_data = 8'h00\n    staging_last = 0\n    staging_ready = 1\n    staging_tail = 8'h00\n    staging_valid = 0\n    start_fire = 0\n    start_ready = 1\n    start_valid = 0\n    store_addr = 8'h00\n    store_fire = 0\n    stored_count = 7'h00\n    used = 8'h00",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_03h51m43s_t013_d0_014_d20072/with/packet_buffer_writer_cover_72771ff7/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 4,
+    "reason": "no bug to depth 20 but induction did not close with the supplied invariants (CTI trace in evidence); vacuity check not applicable (no antecedent)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 4,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 20.342391356000007,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_03h51m43s_t013_d0_014_d20072/without/packet_buffer_writer_prove_2fffb7e9/job",
+      "log_excerpt": "SBY  4:00:42 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY  4:00:42 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY  4:00:42 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 12..\nSBY  4:00:42 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY  4:00:42 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 12..\nSBY  4:00:42 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY  4:00:42 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY  4:00:42 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY  4:00:42 [job] engine_0.induction: ##   0:00:00  Assert failed in packet_buffer_writer: packet_buffer_writer.sv:284.8-294.6 (_witness_.check_assert_packet_buffer_writer_sv_284_175)\nSBY  4:00:42 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  4:00:42 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 13..\nSBY  4:00:42 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 13..\nSBY  4:00:42 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  4:00:42 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  4:00:42 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  4:00:43 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 14..\nSBY  4:00:43 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 14..\nSBY  4:00:43 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY  4:00:43 [job] engine_0.induction: finished (returncode=1)\nSBY  4:00:43 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  4:00:43 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 15..\nSBY  4:00:43 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 15..\nSBY  4:00:44 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 16..\nSBY  4:00:44 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 16..\nSBY  4:00:45 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 17..\nSBY  4:00:45 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 17..\nSBY  4:00:49 [job] engine_0.basecase: ##   0:00:07  Checking assumptions in step 18..\nSBY  4:00:50 [job] engine_0.basecase: ##   0:00:07  Checking assertions in step 18..\nSBY  4:00:55 [job] engine_0.basecase: ##   0:00:13  Checking assumptions in step 19..\nSBY  4:00:55 [job] engine_0.basecase: ##   0:00:13  Checking assertions in step 19..\nSBY  4:01:02 [job] engine_0.basecase: ##   0:00:20  Status: passed\nSBY  4:01:02 [job] engine_0.basecase: finished (returncode=0)\nSBY  4:01:02 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  4:01:02 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:20 (20)\nSBY  4:01:02 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:20 (20)\nSBY  4:01:02 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  4:01:02 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  4:01:02 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  4:01:02 [job] summary:   failed assertion packet_buffer_writer._witness_.check_assert_packet_buffer_writer_sv_284_175 at packet_buffer_writer.sv:284.8-294.6\nSBY  4:01:02 [job] DONE (UNKNOWN, rc=4)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_03h51m43s_t013_d0_014_d20072/without/packet_buffer_writer_prove_2fffb7e9/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "vacuity_check: not_applicable (no antecedent)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       284
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    arm_base = 8'h00\n    arm_fire = 0\n    arm_ready = 0\n    arm_seen = 1\n    arm_valid = 0\n    byte_count = 8'h75\n    clk = 1\n    data_mem<00> = 8'h00\n    data_mem<33> = 8'bxxxxxxxx\n    data_mem<34> = 8'h00\n    data_mem<35> = 8'h00\n    data_mem<36> = 8'h00\n    data_mem<37> = 8'h00\n    data_mem<38> = 8'h00\n    data_mem<39> = 8'h00\n    data_mem<3a> = 8'h00\n    data_mem<3b> = 8'h00\n    data_mem<3c> = 8'h00\n    data_mem<3d> = 8'h00\n    data_mem<3e> = 8'h00\n    data_mem<3f> = 8'h00\n    done_end = 8'h00\n    done_eop = 0\n    done_fire = 0\n    done_length = 8'h80\n    done_ready = 0\n    done_valid = 0\n    end_capture = 8'h00\n    eop_capture = 0\n    in_data = 8'h00\n    in_last = 0\n    in_ready = 1\n    in_valid = 0\n    base_addr = 8'hf3\n    clk = 1\n    credit = 7'h4a\n    data_q<0> = 8'h00\n    data_q<1> = 8'h00\n    data_q<2> = 8'h00\n    data_q<3> = 8'h00\n    data_q<4> = 8'h00\n    data_q<5> = 8'h00\n    data_q<6> = 8'h00\n    data_q<7> = 8'h00\n    enabled = 1\n    in_data = 8'h00\n    in_last = 0\n    in_ready = 1\n    in_valid = 0\n    j = 32'h00000008\n    last_q<0> = 0\n    last_q<1> = 0\n    last_q<2> = 0\n    last_q<3> = 0\n    last_q<4> = 0\n    last_q<5> = 0\n    last_q<6> = 0\n    last_q<7> = 0\n    new_span = 0\n    out_data = 8'h00\n    out_last = 0\n    out_ready = 1\n    out_valid = 1\n    queued = 4'h2\n    read_ptr = 3'h4\n    send = 1\n    span_closed = 0\n    tail_addr = 8'hf5\n    take = 0\n    write_ptr = 3'h2\n    ingress_credit = 7'h4a\n    ingress_queued = 4'h2\n    k = 32'h00000040\n    last_mem<00> = 0\n    last_mem<33> = x\n    last_mem<34> = 0\n    last_mem<35> = 0\n    last_mem<36> = 0\n    last_mem<37> = 0\n    last_mem<38> = 0\n    last_mem<39> = 0\n    last_mem<3a> = 0\n    last_mem<3b> = 0\n    last_mem<3c> = 0\n    last_mem<3d> = 0\n    last_mem<3e> = 0\n    last_mem<3f> = 0\n    length_capture = 8'h80\n    out_addr = 8'hf4\n    out_data = 8'h00\n    out_last = 0\n    out_ready = 0\n    out_valid = 0\n    phase = 8'h02\n    pop = 0\n    push = 0\n    rd_addr = 8'hf4\n    scope_armed = 1\n    staging_data = 8'h00\n    staging_last = 0\n    staging_ready = 1\n    staging_tail = 8'hf5\n    staging_valid = 1\n    start_fire = 0\n    start_ready = 0\n    start_seen = 0\n    start_valid = 0\n    store_addr = 8'hf3\n    store_fire = 1\n    stored_count = 7'h00\n    used = 8'h02\n  At failure (step 21):\n    arm_base = 8'h00\n    arm_fire = 0\n    arm_ready = 0\n    arm_seen = 1\n    arm_valid = 0\n    byte_count = 8'h80\n    clk = 1\n    data_mem<00> = 8'h00\n    data_mem<33> = 8'h00\n    data_mem<34> = 8'h00\n    data_mem<35> = 8'h00\n    data_mem<36> = 8'h00\n    data_mem<37> = 8'h00\n    data_mem<38> = 8'h00\n    data_mem<39> = 8'h00\n    data_mem<3a> = 8'h00\n    data_mem<3b> = 8'h00\n    data_mem<3c> = 8'h00\n    data_mem<3d> = 8'h00\n    data_mem<3e> = 8'h00\n    data_mem<3f> = 8'h00\n    done_end = 8'h00\n    done_eop = 1\n    done_fire = 0\n    done_length = 8'h80\n    done_ready = 0\n    done_valid = 1\n    end_capture = 8'h00\n    eop_capture = 1\n    in_data = 8'h00\n    in_last = 0\n    in_ready = 0\n    in_valid = 0\n    base_addr = 8'hff\n    clk = 1\n    credit = 7'h3f\n    data_q<0> = 8'h00\n    data_q<1> = 8'h00\n    data_q<2> = 8'h00\n    data_q<3> = 8'h00\n    data_q<4> = 8'h00\n    data_q<5> = 8'h00\n    data_q<6> = 8'h00\n    data_q<7> = 8'h00\n    enabled = 0\n    in_data = 8'h00\n    in_last = 0\n    in_ready = 0\n    in_valid = 0\n    j = 32'h00000008\n    last_q<0> = 0\n    last_q<1> = 0\n    last_q<2> = 0\n    last_q<3> = 0\n    last_q<4> = 1\n    last_q<5> = 0\n    last_q<6> = 0\n    last_q<7> = 0\n    new_span = 0\n    out_data = 8'h00\n    out_last = 0\n    out_ready = 1\n    out_valid = 1\n    queued = 4'h1\n    read_ptr = 3'h0\n    send = 1\n    span_closed = 1\n    tail_addr = 8'h00\n    take = 0\n    write_ptr = 3'h5\n    ingress_credit = 7'h3f\n    ingress_queued = 4'h1\n    k = 32'h00000040\n    last_mem<00> = 0\n    last_mem<33> = 0\n    last_mem<34> = 0\n    last_mem<35> = 0\n    last_mem<36> = 0\n    last_mem<37> = 0\n    last_mem<38> = 0\n    last_mem<39> = 0\n    last_mem<3a> = 0\n    last_mem<3b> = 0\n    last_mem<3c> = 0\n    last_mem<3d> = 0\n    last_mem<3e> = 0\n    last_mem<3f> = 0\n    length_capture = 8'h80\n    out_addr = 8'h00\n    out_data = 8'h00\n    out_last = 0\n    out_ready = 0\n    out_valid = 0\n    phase = 8'h03\n    pop = 0\n    push = 0\n    rd_addr = 8'h00\n    scope_armed = 1\n    staging_data = 8'h00\n    staging_last = 0\n    staging_ready = 1\n    staging_tail = 8'h00\n    staging_valid = 1\n    start_fire = 0\n    start_ready = 0\n    start_seen = 0\n    start_valid = 0\n    store_addr = 8'hff\n    store_fire = 1\n    stored_count = 7'h00\n    used = 8'h01",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_03h51m43s_t013_d0_014_d20072/without/packet_buffer_writer_prove_2fffb7e9/job/logfile.txt"
+     },
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "abc pdr",
+      "duration_s": 121.34638054300012,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_03h51m43s_t013_d0_014_d20072/without/packet_buffer_writer_pdr2nd_prove_d9dd2f19/job",
+      "log_excerpt": "SBY  4:02:44 [job] engine_0: 25 : ... 606 775 1357 1563 1606 1720 1743 2295 2947 1851 1389 ~34       991    56     48.52 sec  T/O =  0  PRV =  0\nSBY  4:02:44 [job] engine_0: 25 : ... 606 775 1357 1563 1606 1720 1745 2295 2947 1873 1435 ~34       941    56     48.63 sec  T/O =  0  PRV =  0\nSBY  4:02:44 [job] engine_0: 25 : ... 606 775 1358 1569 1613 1728 1758 2312 2964 1875 1435 ~34       954    56     48.85 sec  T/O =  0  PRV =  0\nSBY  4:02:45 [job] engine_0: 25 : ... 606 775 1358 1570 1623 1750 1785 2330 2964 1875 1435 ~34       976    56     49.12 sec  T/O =  0  PRV =  0\nSBY  4:02:45 [job] engine_0: 25 : ... 606 775 1358 1570 1623 1751 1791 2358 3011 1875 1435 ~34       992    56     49.34 sec  T/O =  0  PRV =  0\nSBY  4:02:45 [job] engine_0: 25 : ... 606 775 1359 1574 1628 1759 1803 2373 3034 1887 1435 ~34      1012    56     49.58 sec  T/O =  0  PRV =  0\nSBY  4:02:45 [job] engine_0: 25 : ... 606 775 1359 1574 1628 1759 1803 2375 3049 1954 1435 ~34      1028    56     49.77 sec  T/O =  0  PRV =  0\nSBY  4:02:46 [job] engine_0: 25 : ... 606 775 1361 1577 1633 1765 1816 2389 3066 1974 1435 ~34      1046    56     50.04 sec  T/O =  0  PRV =  0\nSBY  4:02:46 [job] engine_0: 25 : ... 606 775 1361 1577 1633 1765 1816 2389 3069 2012 1472 ~34      1049    56     50.23 sec  T/O =  0  PRV =  0\nSBY  4:02:46 [job] engine_0: 25 : ... 606 775 1361 1577 1633 1765 1816 2389 3071 2029 1536 ~34      1033    56     50.36 sec  T/O =  0  PRV =  0\nSBY  4:02:46 [job] engine_0: 25 : ... 606 775 1361 1577 1633 1765 1816 2389 3071 2035 1616 ~34       965    56     50.50 sec  T/O =  0  PRV =  0\nSBY  4:02:46 [job] engine_0: 25 : ... 606 775 1361 1577 1633 1765 1816 2389 3072 2047 1662 ~34       859    56     50.60 sec  T/O =  0  PRV =  0\nSBY  4:02:46 [job] engine_0: 25 : ... 606 775 1361 1577 1633 1769 1826 2409 3092 2049 1670 ~34       851    56     50.79 sec  T/O =  0  PRV =  0\nSBY  4:02:47 [job] engine_0: 25 : ... 606 775 1361 1577 1633 1769 1826 2411 3104 2098 1683 ~34       865    56     50.95 sec  T/O =  0  PRV =  0\nSBY  4:02:47 [job] engine_0: 25 : ... 606 775 1361 1577 1633 1769 1826 2411 3104 2112 1743 ~34       866    56     51.06 sec  T/O =  0  PRV =  0\nSBY  4:02:47 [job] engine_0: 25 : ... 606 775 1361 1577 1633 1769 1826 2411 3104 2130 1786 ~34       802    56     51.16 sec  T/O =  0  PRV =  0\nSBY  4:02:47 [job] engine_0: 25 : ... 606 775 1361 1577 1633 1769 1826 2411 3104 2138 1851 ~34       736    56     51.27 sec  T/O =  0  PRV =  0\nSBY  4:02:47 [job] engine_0: 25 : ... 606 775 1361 1577 1633 1769 1826 2411 3106 2156 1910 ~34       691    56     51.41 sec  T/O =  0  PRV =  0\nSBY  4:02:47 [job] engine_0: 25 : ... 606 775 1361 1577 1633 1769 1829 2418 3112 2172 1938 ~34       636    56     51.51 sec  T/O =  0  PRV =  0\nSBY  4:02:47 [job] engine_0: 25 : ... 606 775 1361 1577 1634 1772 1834 2423 3112 2182 1980 ~34       612    56     51.65 sec  T/O =  0  PRV =  0\nSBY  4:02:47 [job] engine_0: 25 : ... 606 775 1361 1577 1634 1772 1834 2425 3121 2207 2013 ~34       572    56     51.81 sec  T/O =  0  PRV =  0\nSBY  4:02:47 [job] engine_0: 25 : ... 606 775 1361 1577 1634 1772 1834 2425 3121 2213 2050 ~34       542    56     51.87 sec  T/O =  0  PRV =  0\nSBY  4:02:48 [job] engine_0: 25 : ... 606 775 1361 1577 1634 1775 1834 2426 3126 2228 2089 ~34       456    56     51.97 sec  T/O =  0  PRV =  0\nSBY  4:02:48 [job] engine_0: 25 : ... 606 779 1367 1595 1656 1788 1841 2429 3126 2228 2089 ~34       461    56     52.21 sec  T/O =  0  PRV =  0\nSBY  4:02:48 [job] engine_0: 25 : ... 606 780 1369 1603 1665 1815 1874 2429 3126 2230 2089 ~34       477    56     52.49 sec  T/O =  0  PRV =  0\nSBY  4:02:48 [job] engine_0: 25 : ... 606 780 1373 1611 1665 1818 1889 2475 3126 2231 2089 ~34       496    56     52.71 sec  T/O =  0  PRV =  0\nSBY  4:02:49 [job] engine_0: 25 : ... 606 780 1373 1612 1674 1830 1902 2502 3150 2231 2089 ~34       508    56     52.96 sec  T/O =  0  PRV =  0\nSBY  4:02:49 [job] engine_0: 25 : ... 606 780 1375 1617 1678 1832 1902 2505 3206 2239 2089 ~34       528    56     53.16 sec  T/O =  0  PRV =  0\nSBY  4:02:49 [job] engine_0: 25 : ... 606 780 1375 1617 1683 1840 1915 2520 3226 2268 2089 ~34       538    56     53.42 sec  T/O =  0  PRV =  0\nSBY  4:02:49 [job] engine_0: 25 : ... 606 780 1375 1617 1683 1840 1915 2520 3228 2287 2090 ~34       540    56     53.47 sec  T/O =  0  PRV =  0\nSBY  4:02:49 [job] engine_0: Timing out on output 0 in frame 25 (retrying in next anytime pass).\nSBY  4:02:49 [job] engine_0: 25 : ... 606 780 1375 1617 1683 1840 1915 2520 3228 2287 2090 ~34         0    56     53.47 sec  T/O =  1  PRV =  0\nSBY  4:02:54 [job] engine_0: 26 : ... 740 1309 1486 1447 1591 1554 2061 2514 2055 1517 1470 ~34        0    56     58.77 sec  T/O =  1  PRV =  0\nSBY  4:03:03 [job] Reached TIMEOUT (120 seconds). Terminating all subprocesses.\nSBY  4:03:03 [job] engine_0: terminating process\nSBY  4:03:03 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:02:01 (121)\nSBY  4:03:03 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  4:03:03 [job] summary: engine_0 (abc pdr) did not return a status\nSBY  4:03:03 [job] summary: engine_0 did not produce any traces\nSBY  4:03:03 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "pdr_second_opinion: inconclusive (rc=8) - NOT_INDUCTIVE retained; safe error direction is yield, not contamination"
+      ],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_03h51m43s_t013_d0_014_d20072/without/packet_buffer_writer_pdr2nd_prove_d9dd2f19/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "new_shapes": [
+   "( id + id ) == id",
+   "id == ( id + id ' ( id ) )"
+  ],
+  "grew_by": 0.85,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2027-01-02_run3_d1_007",
+  "label": "weak",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 7115,
+   "output": 149
+  },
+  "stop": "ok",
+  "parent_key": "2027-01-02_run3_d0_014",
+  "parent_label": "good",
+  "reason": "The step adds another buffer on the same data path without a distinct hardware function, and its helper facts describe only counts, credits, and addresses.",
+  "concern": "Checked that the added queue applies backpressure when full and continues draining after completion without depending on external output readiness.",
+  "stored_data_facts": false,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "Stream-to-memory writer: Accepts a packetized data stream and writes each packet to a memory buffer, recording packet length and end-of-packet status in buffer pointer, byte-count and length-capture registers."
+ ],
+ "parents": [
+  {
+   "id": "2027-01-02_run3_d0_014",
+   "invariants": [
+    "used <= CAPACITY",
+    "byte_count <= CAPACITY",
+    "emitted_count <= byte_count",
+    "length_capture <= CAPACITY",
+    "wr_addr == (rd_addr + used)",
+    "rd_addr == (arm_base + emitted_count)",
+    "byte_count == (emitted_count + used)",
+    "(phase == PH_IDLE) || arm_seen",
+    "((phase != PH_WRITE) && (phase != PH_DONE)) || start_seen",
+    "phase <= PH_DONE"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2027-01-02_run3_d0_014",
+  "verilog": "module packet_buffer_writer #(\n    parameter integer DEPTH = 64,\n    parameter integer DATA_W = 8,\n    parameter integer COUNT_W = 8\n) (\n    input  wire                   clk,\n\n    input  wire                   arm_valid,\n    output wire                   arm_ready,\n    input  wire                   start_valid,\n    output wire                   start_ready,\n\n    input  wire                   in_valid,\n    output wire                   in_ready,\n    input  wire [DATA_W-1:0]      in_data,\n    input  wire                   in_last,\n\n    output wire                   out_valid,\n    input  wire                   out_ready,\n    output wire [DATA_W-1:0]      out_data,\n    output wire                   out_last,\n    output wire [COUNT_W-1:0]     out_addr,\n\n    output wire                   done_valid,\n    input  wire                   done_ready,\n    output wire [COUNT_W-1:0]     done_length,\n    output wire [COUNT_W-1:0]     done_end,\n    output wire                   done_eop\n);\n    // Supported DEPTH values are powers of two, at least two,\n    // and small enough to be represented by COUNT_W bits.\n    localparam integer INDEX_W = $clog2(DEPTH);\n    localparam [COUNT_W-1:0] ZERO = {COUNT_W{1'b0}};\n    localparam [COUNT_W-1:0] ONE = {{(COUNT_W-1){1'b0}}, 1'b1};\n    localparam [COUNT_W-1:0] CAPACITY = COUNT_W'(DEPTH);\n    localparam [COUNT_W-1:0] LAST_COUNT = CAPACITY - ONE;\n\n    localparam [7:0] PH_IDLE  = 8'd0;\n    localparam [7:0] PH_ARMED = 8'd1;\n    localparam [7:0] PH_WRITE = 8'd2;\n    localparam [7:0] PH_DONE  = 8'd3;\n\n    reg [DATA_W-1:0] data_mem [0:DEPTH-1];\n    reg              last_mem [0:DEPTH-1];\n\n    // Extended byte addresses wrap naturally; their low bits select\n    // the circular buffer entries.\n    reg [COUNT_W-1:0] wr_addr;\n    reg [COUNT_W-1:0] rd_addr;\n    reg [COUNT_W-1:0] used;\n    reg [COUNT_W-1:0] arm_base;\n    reg [COUNT_W-1:0] byte_count;\n    reg [COUNT_W-1:0] emitted_count;\n    reg [COUNT_W-1:0] length_capture;\n    reg [COUNT_W-1:0] end_capture;\n    reg               eop_capture;\n\n    reg [7:0] phase;\n    reg       arm_seen;\n    reg       start_seen;\n    reg       scope_armed;\n\n    // ARM reserves an empty buffer span. START enables stream writes.\n    // EOP or exhaustion of the reservation finishes that span.\n    // Long packets can span reservations; done_eop distinguishes their\n    // final reservation from a full intermediate fragment.\n    assign arm_ready = (phase == PH_IDLE) && (used == ZERO);\n    assign start_ready = (phase == PH_ARMED);\n    assign in_ready = (phase == PH_WRITE) &&\n                      (used < CAPACITY) && (byte_count < CAPACITY);\n\n    // Cut-through draining never waits for EOP or another input beat.\n    assign out_valid = (used != ZERO);\n    assign out_data = data_mem[rd_addr[INDEX_W-1:0]];\n    assign out_last = last_mem[rd_addr[INDEX_W-1:0]];\n    assign out_addr = rd_addr;\n\n    assign done_valid = (phase == PH_DONE);\n    assign done_length = length_capture;\n    assign done_end = end_capture;\n    assign done_eop = eop_capture;\n\n    wire arm_fire = arm_valid && arm_ready;\n    wire start_fire = start_valid && start_ready;\n    wire push = in_valid && in_ready;\n    wire pop = out_valid && out_ready;\n    wire done_fire = done_valid && done_ready;\n\n    integer k;\n    initial begin\n        wr_addr = ZERO;\n        rd_addr = ZERO;\n        used = ZERO;\n        arm_base = ZERO;\n        byte_count = ZERO;\n        emitted_count = ZERO;\n        length_capture = ZERO;\n        end_capture = ZERO;\n        eop_capture = 1'b0;\n        phase = PH_IDLE;\n        arm_seen = 1'b0;\n        start_seen = 1'b0;\n        scope_armed = 1'b0;\n        for (k = 0; k < DEPTH; k = k + 1) begin\n            data_mem[k] = {DATA_W{1'b0}};\n            last_mem[k] = 1'b0;\n        end\n    end\n\n    // Idle condition: arm_valid, start_valid, in_valid, out_ready,\n    // and done_ready are all low. Every register and array then holds.\n    always @(posedge clk) begin\n        case ({push, pop})\n            2'b10: used <= used + ONE;\n            2'b01: used <= used - ONE;\n            default: used <= used;\n        endcase\n\n        if (pop) begin\n            rd_addr <= rd_addr + ONE;\n            emitted_count <= emitted_count + ONE;\n        end\n\n        if (arm_fire) begin\n            phase <= PH_ARMED;\n            arm_seen <= 1'b1;\n            start_seen <= 1'b0;\n            arm_base <= rd_addr;\n            byte_count <= ZERO;\n            emitted_count <= ZERO;\n            // Q is the first accepted ARM operation; this never clears.\n            scope_armed <= 1'b1;\n        end\n\n        if (start_fire) begin\n            phase <= PH_WRITE;\n            start_seen <= 1'b1;\n        end\n\n        if (push) begin\n            data_mem[wr_addr[INDEX_W-1:0]] <= in_data;\n            last_mem[wr_addr[INDEX_W-1:0]] <= in_last;\n            wr_addr <= wr_addr + ONE;\n            byte_count <= byte_count + ONE;\n            if (in_last || (byte_count == LAST_COUNT)) begin\n                phase <= PH_DONE;\n                length_capture <= byte_count + ONE;\n                end_capture <= wr_addr + ONE;\n                eop_capture <= in_last;\n            end\n        end\n\n        if (done_fire) begin\n            phase <= PH_IDLE;\n            arm_seen <= 1'b0;\n            start_seen <= 1'b0;\n        end\n    end\n\n    // After the first ARM, START requires an arm record, and FINISH\n    // requires both earlier records and the corresponding buffer span.\n    assert property (\n        !scope_armed ||\n        (((phase != PH_WRITE) || arm_seen) &&\n         ((phase != PH_DONE) ||\n          (arm_seen && start_seen &&\n           (end_capture == (arm_base + length_capture)))))\n    );\nendmodule\n"
+ },
+ "closest_logic": [
+  {
+   "id": "2027-01-02_run3_d0_014",
+   "verilog": "module packet_buffer_writer #(\n    parameter integer DEPTH = 64,\n    parameter integer DATA_W = 8,\n    parameter integer COUNT_W = 8\n) (\n    input  wire                   clk,\n\n    input  wire                   arm_valid,\n    output wire                   arm_ready,\n    input  wire                   start_valid,\n    output wire                   start_ready,\n\n    input  wire                   in_valid,\n    output wire                   in_ready,\n    input  wire [DATA_W-1:0]      in_data,\n    input  wire                   in_last,\n\n    output wire                   out_valid,\n    input  wire                   out_ready,\n    output wire [DATA_W-1:0]      out_data,\n    output wire                   out_last,\n    output wire [COUNT_W-1:0]     out_addr,\n\n    output wire                   done_valid,\n    input  wire                   done_ready,\n    output wire [COUNT_W-1:0]     done_length,\n    output wire [COUNT_W-1:0]     done_end,\n    output wire                   done_eop\n);\n    // Supported DEPTH values are powers of two, at least two,\n    // and small enough to be represented by COUNT_W bits.\n    localparam integer INDEX_W = $clog2(DEPTH);\n    localparam [COUNT_W-1:0] ZERO = {COUNT_W{1'b0}};\n    localparam [COUNT_W-1:0] ONE = {{(COUNT_W-1){1'b0}}, 1'b1};\n    localparam [COUNT_W-1:0] CAPACITY = COUNT_W'(DEPTH);\n    localparam [COUNT_W-1:0] LAST_COUNT = CAPACITY - ONE;\n\n    localparam [7:0] PH_IDLE  = 8'd0;\n    localparam [7:0] PH_ARMED = 8'd1;\n    localparam [7:0] PH_WRITE = 8'd2;\n    localparam [7:0] PH_DONE  = 8'd3;\n\n    reg [DATA_W-1:0] data_mem [0:DEPTH-1];\n    reg              last_mem [0:DEPTH-1];\n\n    // Extended byte addresses wrap naturally; their low bits select\n    // the circular buffer entries.\n    reg [COUNT_W-1:0] wr_addr;\n    reg [COUNT_W-1:0] rd_addr;\n    reg [COUNT_W-1:0] used;\n    reg [COUNT_W-1:0] arm_base;\n    reg [COUNT_W-1:0] byte_count;\n    reg [COUNT_W-1:0] emitted_count;\n    reg [COUNT_W-1:0] length_capture;\n    reg [COUNT_W-1:0] end_capture;\n    reg               eop_capture;\n\n    reg [7:0] phase;\n    reg       arm_seen;\n    reg       start_seen;\n    reg       scope_armed;\n\n    // ARM reserves an empty buffer span. START enables stream writes.\n    // EOP or exhaustion of the reservation finishes that span.\n    // Long packets can span reservations; done_eop distinguishes their\n    // final reservation from a full intermediate fragment.\n    assign arm_ready = (phase == PH_IDLE) && (used == ZERO);\n    assign start_ready = (phase == PH_ARMED);\n    assign in_ready = (phase == PH_WRITE) &&\n                      (used < CAPACITY) && (byte_count < CAPACITY);\n\n    // Cut-through draining never waits for EOP or another input beat.\n    assign out_valid = (used != ZERO);\n    assign out_data = data_mem[rd_addr[INDEX_W-1:0]];\n    assign out_last = last_mem[rd_addr[INDEX_W-1:0]];\n    assign out_addr = rd_addr;\n\n    assign done_valid = (phase == PH_DONE);\n    assign done_length = length_capture;\n    assign done_end = end_capture;\n    assign done_eop = eop_capture;\n\n    wire arm_fire = arm_valid && arm_ready;\n    wire start_fire = start_valid && start_ready;\n    wire push = in_valid && in_ready;\n    wire pop = out_valid && out_ready;\n    wire done_fire = done_valid && done_ready;\n\n    integer k;\n    initial begin\n        wr_addr = ZERO;\n        rd_addr = ZERO;\n        used = ZERO;\n        arm_base = ZERO;\n        byte_count = ZERO;\n        emitted_count = ZERO;\n        length_capture = ZERO;\n        end_capture = ZERO;\n        eop_capture = 1'b0;\n        phase = PH_IDLE;\n        arm_seen = 1'b0;\n        start_seen = 1'b0;\n        scope_armed = 1'b0;\n        for (k = 0; k < DEPTH; k = k + 1) begin\n            data_mem[k] = {DATA_W{1'b0}};\n            last_mem[k] = 1'b0;\n        end\n    end\n\n    // Idle condition: arm_valid, start_valid, in_valid, out_ready,\n    // and done_ready are all low. Every register and array then holds.\n    always @(posedge clk) begin\n        case ({push, pop})\n            2'b10: used <= used + ONE;\n            2'b01: used <= used - ONE;\n            default: used <= used;\n        endcase\n\n        if (pop) begin\n            rd_addr <= rd_addr + ONE;\n            emitted_count <= emitted_count + ONE;\n        end\n\n        if (arm_fire) begin\n            phase <= PH_ARMED;\n            arm_seen <= 1'b1;\n            start_seen <= 1'b0;\n            arm_base <= rd_addr;\n            byte_count <= ZERO;\n            emitted_count <= ZERO;\n            // Q is the first accepted ARM operation; this never clears.\n            scope_armed <= 1'b1;\n        end\n\n        if (start_fire) begin\n            phase <= PH_WRITE;\n            start_seen <= 1'b1;\n        end\n\n        if (push) begin\n            data_mem[wr_addr[INDEX_W-1:0]] <= in_data;\n            last_mem[wr_addr[INDEX_W-1:0]] <= in_last;\n            wr_addr <= wr_addr + ONE;\n            byte_count <= byte_count + ONE;\n            if (in_last || (byte_count == LAST_COUNT)) begin\n                phase <= PH_DONE;\n                length_capture <= byte_count + ONE;\n                end_capture <= wr_addr + ONE;\n                eop_capture <= in_last;\n            end\n        end\n\n        if (done_fire) begin\n            phase <= PH_IDLE;\n            arm_seen <= 1'b0;\n            start_seen <= 1'b0;\n        end\n    end\n\n    // After the first ARM, START requires an arm record, and FINISH\n    // requires both earlier records and the corresponding buffer span.\n    assert property (\n        !scope_armed ||\n        (((phase != PH_WRITE) || arm_seen) &&\n         ((phase != PH_DONE) ||\n          (arm_seen && start_seen &&\n           (end_capture == (arm_base + length_capture)))))\n    );\nendmodule\n",
+   "top_module": "packet_buffer_writer"
+  }
+ ]
+}

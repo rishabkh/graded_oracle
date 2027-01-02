@@ -1,0 +1,455 @@
+{
+ "row": {
+  "id": "2027-01-02_run3_d1_010",
+  "generation": 1,
+  "parent": "2027-01-02_run3_d0_013",
+  "parent2": null,
+  "source_extension_id": "2027-01-02_04h04m58s_t020",
+  "ext_type": "structural",
+  "move": "STORAGE",
+  "added": "Add a five-entry fully associative half-fold cache: cache_tag and cache_pair hold historical words and their half-word XOR folds; cache_valid identifies populated entries; cache_recent and cache_replace implement referenced-bit replacement; cache_slot and the observable cache_used output retain the...",
+  "content_hash": "91a8a762404e1dcc2368accefa42ad7ed485199570f20dcbe240826ca62b6e32",
+  "top_module": "feature_parity_deadline",
+  "clock": "clk",
+  "antecedents": [
+   "past_valid",
+   "window",
+   "pending",
+   "$stable(pending)"
+  ],
+  "sanity_covers": [
+   "past_valid && window && pending && phase == 64'd2",
+   "window && pending && phase == 64'd3 && ticks_left == 64'd1",
+   "window && out_valid && deadline_events == 64'd1"
+  ],
+  "verilog": "module feature_parity_deadline #(\n    parameter integer DATA_W = 64,\n    parameter integer COUNT_W = 64,\n    parameter [COUNT_W-1:0] RESPONSE_CYCLES = 64'd4,\n    parameter integer CACHE_DEPTH = 5\n) (\n    input  wire                   clk,\n    input  wire                   scope_open,\n    input  wire                   scope_close,\n    input  wire                   in_valid,\n    output wire                   in_ready,\n    input  wire [DATA_W-1:0]      in_data,\n    output reg                    out_valid,\n    input  wire                   out_ready,\n    output wire [DATA_W-1:0]      out_data,\n    output wire                   out_parity,\n    output wire [COUNT_W-1:0]     out_deadline_stamp,\n    output reg                    cache_used,\n    output wire [CACHE_DEPTH-1:0] cache_resident\n);\n    // Supported parameters: DATA_W is divisible by four, COUNT_W >= 3,\n    // and RESPONSE_CYCLES >= 4. Only one feature word is accepted at a time.\n    localparam [COUNT_W-1:0] C0 = {COUNT_W{1'b0}};\n    localparam [COUNT_W-1:0] C1 = {{(COUNT_W-1){1'b0}}, 1'b1};\n    localparam [COUNT_W-1:0] C2 = C1 + C1;\n    localparam [COUNT_W-1:0] C3 = C2 + C1;\n    localparam integer CACHE_PTR_W = $clog2(CACHE_DEPTH);\n    localparam [CACHE_PTR_W-1:0] CACHE_LAST = CACHE_DEPTH - 1;\n\n    reg [DATA_W-1:0] word_q;\n    reg [DATA_W-1:0] pair_q;\n    reg [DATA_W-1:0] quad_q;\n    reg              parity_q;\n    reg [COUNT_W-1:0] phase;\n    reg [COUNT_W-1:0] ticks_left;\n    reg [COUNT_W-1:0] deadline_events;\n    reg pending;\n    reg window;\n    reg past_valid;\n    reg [DATA_W-1:0] cache_tag [0:CACHE_DEPTH-1];\n    reg [DATA_W-1:0] cache_pair [0:CACHE_DEPTH-1];\n    reg [CACHE_DEPTH-1:0] cache_valid;\n    reg [CACHE_DEPTH-1:0] cache_recent;\n    reg [CACHE_PTR_W-1:0] cache_replace;\n    reg [CACHE_PTR_W-1:0] cache_slot;\n    reg cache_lookup_hit;\n    reg [CACHE_PTR_W-1:0] cache_lookup_slot;\n    reg cache_victim_found;\n    reg [CACHE_PTR_W-1:0] cache_victim;\n    integer cache_lookup_i;\n    integer cache_victim_i;\n    integer cache_scan;\n    integer cache_init_i;\n\n    // Registered XOR tree: 64 -> 32 -> 16 -> 1 at default width.\n    // Partial words retain the data-word width, with unused bits zeroed.\n    wire [DATA_W-1:0] pair_from_word;\n    wire [DATA_W-1:0] quad_from_pairs;\n    assign pair_from_word = {\n        {(DATA_W/2){1'b0}},\n        (word_q[DATA_W-1:DATA_W/2] ^ word_q[DATA_W/2-1:0])\n    };\n    assign quad_from_pairs = {\n        {(DATA_W-DATA_W/4){1'b0}},\n        (pair_q[DATA_W/2-1:DATA_W/4] ^ pair_q[DATA_W/4-1:0])\n    };\n\n    assign in_ready = !pending && !out_valid;\n    assign out_data = word_q;\n    assign out_parity = parity_q;\n    assign out_deadline_stamp = deadline_events;\n\n    wire accept = in_valid && in_ready;\n    wire retire = out_valid && out_ready;\n    wire service = pending && (!out_valid || out_ready);\n    wire cache_write = service && (phase == C0);\n    wire [CACHE_PTR_W-1:0] cache_write_slot = cache_used ? cache_slot : cache_victim;\n    wire [DATA_W-1:0] cached_quad;\n    assign cache_resident = cache_valid;\n    assign cached_quad = {\n        {(DATA_W-DATA_W/4){1'b0}},\n        (cache_pair[cache_slot][DATA_W/2-1:DATA_W/4] ^\n         cache_pair[cache_slot][DATA_W/4-1:0])\n    };\n    always @(*) begin\n        cache_lookup_hit = 1'b0;\n        cache_lookup_slot = {CACHE_PTR_W{1'b0}};\n        for (cache_lookup_i = 0; cache_lookup_i < CACHE_DEPTH; cache_lookup_i = cache_lookup_i + 1) begin\n            if (!cache_lookup_hit && cache_valid[cache_lookup_i] &&\n                (cache_tag[cache_lookup_i] == in_data)) begin\n                cache_lookup_hit = 1'b1;\n                cache_lookup_slot = cache_lookup_i[CACHE_PTR_W-1:0];\n            end\n        end\n    end\n    always @(*) begin\n        cache_victim = cache_replace;\n        cache_victim_found = 1'b0;\n        cache_scan = 0;\n        for (cache_victim_i = 0; cache_victim_i < CACHE_DEPTH; cache_victim_i = cache_victim_i + 1) begin\n            cache_scan = cache_replace + cache_victim_i;\n            if (cache_scan >= CACHE_DEPTH)\n                cache_scan = cache_scan - CACHE_DEPTH;\n            if (!cache_victim_found &&\n                (!cache_valid[cache_scan] || !cache_recent[cache_scan])) begin\n                cache_victim = cache_scan[CACHE_PTR_W-1:0];\n                cache_victim_found = 1'b1;\n            end\n        end\n    end\n\n    initial begin\n        word_q = {DATA_W{1'b0}};\n        pair_q = {DATA_W{1'b0}};\n        quad_q = {DATA_W{1'b0}};\n        parity_q = 1'b0;\n        phase = C0;\n        ticks_left = C0;\n        deadline_events = C0;\n        pending = 1'b0;\n        out_valid = 1'b0;\n        window = 1'b0;\n        past_valid = 1'b0;\n        cache_used = 1'b0;\n        cache_valid = {CACHE_DEPTH{1'b0}};\n        cache_recent = {CACHE_DEPTH{1'b0}};\n        cache_replace = {CACHE_PTR_W{1'b0}};\n        cache_slot = {CACHE_PTR_W{1'b0}};\n        for (cache_init_i = 0; cache_init_i < CACHE_DEPTH; cache_init_i = cache_init_i + 1) begin\n            cache_tag[cache_init_i] = {DATA_W{1'b0}};\n            cache_pair[cache_init_i] = {DATA_W{1'b0}};\n        end\n    end\n    always @(posedge clk) begin\n        if (accept && cache_lookup_hit)\n            cache_recent[cache_lookup_slot] <= 1'b1;\n        if (cache_write) begin\n            cache_valid[cache_write_slot] <= 1'b1;\n            cache_tag[cache_write_slot] <= word_q;\n            cache_pair[cache_write_slot] <= pair_from_word;\n            if (!cache_used) begin\n                if (!cache_victim_found)\n                    cache_recent <= {CACHE_DEPTH{1'b0}};\n                cache_recent[cache_victim] <= 1'b1;\n                if (cache_victim == CACHE_LAST)\n                    cache_replace <= {CACHE_PTR_W{1'b0}};\n                else\n                    cache_replace <= cache_victim + 1'b1;\n            end\n        end\n    end\n\n    always @(posedge clk) begin\n        // Latched between-scope window; closing has priority.\n        if (scope_close)\n            window <= 1'b0;\n        else if (scope_open)\n            window <= 1'b1;\n\n        if (accept || retire || service || scope_open || scope_close)\n            past_valid <= 1'b1;\n\n        if (retire)\n            out_valid <= 1'b0;\n\n        if (accept) begin\n            cache_used <= cache_lookup_hit;\n            cache_slot <= cache_lookup_slot;\n            word_q <= in_data;\n            pending <= 1'b1;\n            phase <= C0;\n            ticks_left <= RESPONSE_CYCLES;\n        end else if (service) begin\n            if (ticks_left != C0)\n                ticks_left <= ticks_left - C1;\n\n            // A deadline rollover is recorded even if validation fails.\n            if (ticks_left == C1)\n                deadline_events <= deadline_events + C1;\n\n            if (phase == C0) begin\n                if (cache_used) begin\n                    pair_q <= cache_pair[cache_slot];\n                    quad_q <= cached_quad;\n                    parity_q <= ^cached_quad;\n                    phase <= C3;\n                    ticks_left <= ticks_left - C3;\n                end else begin\n                pair_q <= pair_from_word;\n                phase <= C1;\n                end\n            end else if (phase == C1) begin\n                quad_q <= quad_from_pairs;\n                phase <= C2;\n            end else if (phase == C2) begin\n                parity_q <= ^quad_q;\n                phase <= C3;\n            end else if (phase == RESPONSE_CYCLES - C1) begin\n                // End-to-end parity validation qualifies publication.\n                if (parity_q == (^word_q)) begin\n                    pending <= 1'b0;\n                    out_valid <= 1'b1;\n                    ticks_left <= C0;\n                    phase <= C0;\n                end\n            end else begin\n                phase <= phase + C1;\n            end\n        end\n    end\n\n    // An outstanding request must not survive a deadline rollover.\n    // Successful completion changes pending, exempting that transition.\n    always @(posedge clk)\n        if (past_valid && window && pending && $stable(pending))\n            assert ($stable(deadline_events));\n    always @(posedge clk)\n        if (past_valid && service && cache_used && (phase == C0))\n            assert ((^cache_pair[cache_slot]) == (^word_q));\nendmodule\n",
+  "property": [
+   "$stable(deadline_events)",
+   "(^cache_pair[cache_slot]) == (^word_q)"
+  ],
+  "invariants": [
+   "phase < RESPONSE_CYCLES",
+   "ticks_left <= RESPONSE_CYCLES",
+   "!pending || (ticks_left == RESPONSE_CYCLES - phase)",
+   "!(pending && (phase >= C1)) || (pair_q == pair_from_word)",
+   "!(pending && (phase >= C2)) || (quad_q == quad_from_pairs)",
+   "!(pending && (phase >= C3)) || (parity_q == (^quad_q))",
+   "cache_replace < CACHE_DEPTH",
+   "cache_slot < CACHE_DEPTH",
+   "!(pending && cache_used) || (cache_valid[cache_slot] && (cache_tag[cache_slot] == word_q))",
+   "!cache_valid[0] || (cache_pair[0] == {{(DATA_W/2){1'b0}}, (cache_tag[0][DATA_W-1:DATA_W/2] ^ cache_tag[0][DATA_W/2-1:0])})",
+   "!cache_valid[1] || (cache_pair[1] == {{(DATA_W/2){1'b0}}, (cache_tag[1][DATA_W-1:DATA_W/2] ^ cache_tag[1][DATA_W/2-1:0])})",
+   "!cache_valid[2] || (cache_pair[2] == {{(DATA_W/2){1'b0}}, (cache_tag[2][DATA_W-1:DATA_W/2] ^ cache_tag[2][DATA_W/2-1:0])})",
+   "!cache_valid[3] || (cache_pair[3] == {{(DATA_W/2){1'b0}}, (cache_tag[3][DATA_W-1:DATA_W/2] ^ cache_tag[3][DATA_W/2-1:0])})",
+   "!cache_valid[4] || (cache_pair[4] == {{(DATA_W/2){1'b0}}, (cache_tag[4][DATA_W-1:DATA_W/2] ^ cache_tag[4][DATA_W/2-1:0])})"
+  ],
+  "metrics": {
+   "state_bits": 876,
+   "coi_ratio": 0.245,
+   "pdr_wall_s": null,
+   "engine_alone": "not_tried",
+   "without_main_s": 301.42309729800036,
+   "clause_count": 14,
+   "invariant_templates": [
+    "id < id",
+    "id <= id",
+    "! id || ( id == id - id )",
+    "! ( id && ( id >= id ) ) || ( id == id )",
+    "! ( id && ( id >= id ) ) || ( id == id )",
+    "! ( id && ( id >= id ) ) || ( id == ( ^ id ) )",
+    "id < id",
+    "id < id",
+    "! ( id && id ) || ( id [ id ] && ( id [ id ] == id ) )",
+    "! id [ N ] || ( id [ N ] == { { ( id / N ) { N } } , ( id [ N ] [ id - N : id / N ] ^ id [ N ] [ id / N - N : N ] ) } )",
+    "! id [ N ] || ( id [ N ] == { { ( id / N ) { N } } , ( id [ N ] [ id - N : id / N ] ^ id [ N ] [ id / N - N : N ] ) } )",
+    "! id [ N ] || ( id [ N ] == { { ( id / N ) { N } } , ( id [ N ] [ id - N : id / N ] ^ id [ N ] [ id / N - N : N ] ) } )",
+    "! id [ N ] || ( id [ N ] == { { ( id / N ) { N } } , ( id [ N ] [ id - N : id / N ] ^ id [ N ] [ id / N - N : N ] ) } )",
+    "! id [ N ] || ( id [ N ] == { { ( id / N ) { N } } , ( id [ N ] [ id - N : id / N ] ^ id [ N ] [ id / N - N : N ] ) } )"
+   ]
+  },
+  "invariants_compact": [
+   "phase < RESPONSE_CYCLES",
+   "ticks_left <= RESPONSE_CYCLES",
+   "!pending || (ticks_left == RESPONSE_CYCLES - phase)",
+   "!(pending && (phase >= C1)) || (pair_q == pair_from_word)",
+   "!(pending && (phase >= C2)) || (quad_q == quad_from_pairs)",
+   "!(pending && (phase >= C3)) || (parity_q == (^quad_q))",
+   "cache_replace < CACHE_DEPTH",
+   "cache_slot < CACHE_DEPTH",
+   "!(pending && cache_used) || (cache_valid[cache_slot] && (cache_tag[cache_slot] == word_q))",
+   "forall k in 0..4: !cache_valid[k] || (cache_pair[k] == {{(DATA_W/2){1'b0}}, (cache_tag[k][DATA_W-1:DATA_W/2] ^ cache_tag[k][DATA_W/2-1:0])})"
+  ]
+ },
+ "record": {
+  "extension_id": "2027-01-02_04h04m58s_t020",
+  "ext_type": "structural",
+  "move": "STORAGE",
+  "k": 1,
+  "parent_id": "2027-01-02_run3_d0_013",
+  "parent2_id": null,
+  "batch_task": 20,
+  "batch_attempt": 1,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "4a36c64f0a22",
+  "usage": {
+   "input": 6806,
+   "output": 12875
+  },
+  "new_state": "Add a five-entry fully associative half-fold cache: cache_tag and cache_pair hold historical words and their half-word XOR folds; cache_valid identifies populated entries; cache_recent and cache_replace implement referenced-bit replacement; cache_slot and the observable cache_used output retain the current lookup selection. A hit gates writes to pair_q, quad_q, parity_q, phase, and ticks_left, completing the reduction stages in one service beat. Every request refreshes its cache entry on its first service beat. The new assertion reads cache_pair and word_q and checks that a selected cached fold preserves the active word's parity.",
+  "coupling": "While a pending request uses the cache, its selected valid entry must be tagged with word_q, and every valid entry must contain the half-word XOR fold of its tag.",
+  "induction_gap": "At the default widths, take pending=1, out_valid=1, phase=C0, ticks_left=RESPONSE_CYCLES, word_q=0, pair_q=0, quad_q=0, parity_q=0, past_valid=1, window=1, deadline_events=0, cache_used=1, cache_slot=0, cache_replace=0, cache_valid=5'b00001, cache_recent=5'b00001, cache_tag[0]=0, and cache_pair[0]=64'd1. All parent invariants hold. With out_ready=0, in_valid=0, scope_open=0, and scope_close=0, this state can persist indefinitely: service is false and both assertions remain satisfied. Raising out_ready makes service true, and the new assertion fails at the next edge because the cached fold has odd parity while word_q has even parity. The state is unreachable because a valid cache entry cannot contain that fold for a zero tag.",
+  "why_parent_insufficient": "The parent clauses constrain only the active reduction pipeline and deadline bookkeeping. At phase C0 their three data-consistency guards are false, and none constrains cache contents or associates cache_slot with word_q. Consequently, they admit a selected cache entry containing an incorrect fold even when phase and ticks_left are consistent.",
+  "patch": "@@     parameter integer COUNT_W = 64, @@\n-     parameter [COUNT_W-1:0] RESPONSE_CYCLES = 64'd4\n+     parameter [COUNT_W-1:0] RESPONSE_CYCLES = 64'd4,\n+     parameter integer CACHE_DEPTH = 5\n@@     output wire                   out_parity, @@\n-     output wire [COUNT_W-1:0]     out_deadline_stamp\n+     output wire [COUNT_W-1:0]     out_deadline_stamp,\n+     output reg                    cache_used,\n+     output wire [CACHE_DEPTH-1:0] cache_resident\n@@     localparam [COUNT_W-1:0] C3 = C2 + C1; @@\n+     localparam integer CACHE_PTR_W = $clog2(CACHE_DEPTH);\n+     localparam [CACHE_PTR_W-1:0] CACHE_LAST = CACHE_DEPTH - 1;\n@@     reg past_valid; @@\n+     reg [DATA_W-1:0] cache_tag [0:CACHE_DEPTH-1];\n+     reg [DATA_W-1:0] cache_pair [0:CACHE_DEPTH-1];\n+     reg [CACHE_DEPTH-1:0] cache_valid;\n+     reg [CACHE_DEPTH-1:0] cache_recent;\n+     reg [CACHE_PTR_W-1:0] cache_replace;\n+     reg [CACHE_PTR_W-1:0] cache_slot;\n+     reg cache_lookup_hit;\n+     reg [CACHE_PTR_W-1:0] cache_lookup_slot;\n+     reg cache_victim_found;\n+     reg [CACHE_PTR_W-1:0] cache_victim;\n+     integer cache_lookup_i;\n+     integer cache_victim_i;\n+     integer cache_scan;\n+     integer cache_init_i;\n@@     wire service = pending && (!out_valid || out_ready); @@\n+     wire cache_write = service && (phase == C0);\n+     wire [CACHE_PTR_W-1:0] cache_write_slot = cache_used ? cache_slot : cache_victim;\n+     wire [DATA_W-1:0] cached_quad;\n+     assign cache_resident = cache_valid;\n+     assign cached_quad = {\n+         {(DATA_W-DATA_W/4){1'b0}},\n+         (cache_pair[cache_slot][DATA_W/2-1:DATA_W/4] ^\n+          cache_pair[cache_slot][DATA_W/4-1:0])\n+     };\n+     always @(*) begin\n+         cache_lookup_hit = 1'b0;\n+         cache_lookup_slot = {CACHE_PTR_W{1'b0}};\n+         for (cache_lookup_i = 0; cache_lookup_i < CACHE_DEPTH; cache_lookup_i = cache_lookup_i + 1) begin\n+             if (!cache_lookup_hit && cache_valid[cache_lookup_i] &&\n+                 (cache_tag[cache_lookup_i] == in_data)) begin\n+                 cache_lookup_hit = 1'b1;\n+                 cache_lookup_slot = cache_lookup_i[CACHE_PTR_W-1:0];\n+             end\n+         end\n+     end\n+     always @(*) begin\n+         cache_victim = cache_replace;\n+         cache_victim_found = 1'b0;\n+         cache_scan = 0;\n+         for (cache_victim_i = 0; cache_victim_i < CACHE_DEPTH; cache_victim_i = cache_victim_i + 1) begin\n+             cache_scan = cache_replace + cache_victim_i;\n+             if (cache_scan >= CACHE_DEPTH)\n+                 cache_scan = cache_scan - CACHE_DEPTH;\n+             if (!cache_victim_found &&\n+                 (!cache_valid[cache_scan] || !cache_recent[cache_scan])) begin\n+                 cache_victim = cache_scan[CACHE_PTR_W-1:0];\n+                 cache_victim_found = 1'b1;\n+             end\n+         end\n+     end\n@@         past_valid = 1'b0; @@\n+         cache_used = 1'b0;\n+         cache_valid = {CACHE_DEPTH{1'b0}};\n+         cache_recent = {CACHE_DEPTH{1'b0}};\n+         cache_replace = {CACHE_PTR_W{1'b0}};\n+         cache_slot = {CACHE_PTR_W{1'b0}};\n+         for (cache_init_i = 0; cache_init_i < CACHE_DEPTH; cache_init_i = cache_init_i + 1) begin\n+             cache_tag[cache_init_i] = {DATA_W{1'b0}};\n+             cache_pair[cache_init_i] = {DATA_W{1'b0}};\n+         end\n=     end\n+     always @(posedge clk) begin\n+         if (accept && cache_lookup_hit)\n+             cache_recent[cache_lookup_slot] <= 1'b1;\n+         if (cache_write) begin\n+             cache_valid[cache_write_slot] <= 1'b1;\n+             cache_tag[cache_write_slot] <= word_q;\n+             cache_pair[cache_write_slot] <= pair_from_word;\n+             if (!cache_used) begin\n+                 if (!cache_victim_found)\n+                     cache_recent <= {CACHE_DEPTH{1'b0}};\n+                 cache_recent[cache_victim] <= 1'b1;\n+                 if (cache_victim == CACHE_LAST)\n+                     cache_replace <= {CACHE_PTR_W{1'b0}};\n+                 else\n+                     cache_replace <= cache_victim + 1'b1;\n+             end\n+         end\n+     end\n@@         if (accept) begin @@\n+             cache_used <= cache_lookup_hit;\n+             cache_slot <= cache_lookup_slot;\n@@             if (phase == C0) begin @@\n+                 if (cache_used) begin\n+                     pair_q <= cache_pair[cache_slot];\n+                     quad_q <= cached_quad;\n+                     parity_q <= ^cached_quad;\n+                     phase <= C3;\n+                     ticks_left <= ticks_left - C3;\n+                 end else begin\n=                 pair_q <= pair_from_word;\n=                 phase <= C1;\n+                 end\n@@             assert ($stable(deadline_events)); @@\n+     always @(posedge clk)\n+         if (past_valid && service && cache_used && (phase == C0))\n+             assert ((^cache_pair[cache_slot]) == (^word_q));",
+  "dispositions": [
+   {
+    "reason": "The accelerated path advances directly to C3, which remains below RESPONSE_CYCLES.",
+    "status": "kept",
+    "clause": "phase < RESPONSE_CYCLES",
+    "replaced_by": []
+   },
+   {
+    "reason": "The accelerated path subtracts three service cycles from the initialized deadline budget.",
+    "status": "kept",
+    "clause": "ticks_left <= RESPONSE_CYCLES",
+    "replaced_by": []
+   },
+   {
+    "reason": "The accelerated path advances phase and consumes the matching number of ticks together.",
+    "status": "kept",
+    "clause": "!pending || (ticks_left == RESPONSE_CYCLES - phase)",
+    "replaced_by": []
+   },
+   {
+    "reason": "A cache hit restores the correct half-word fold before advancing phase.",
+    "status": "kept",
+    "clause": "!(pending && (phase >= C1)) || (pair_q == pair_from_word)",
+    "replaced_by": []
+   },
+   {
+    "reason": "The accelerated path computes quad_q from the selected cached fold.",
+    "status": "kept",
+    "clause": "!(pending && (phase >= C2)) || (quad_q == quad_from_pairs)",
+    "replaced_by": []
+   },
+   {
+    "reason": "The accelerated path loads parity_q from the same quad value loaded into quad_q.",
+    "status": "kept",
+    "clause": "!(pending && (phase >= C3)) || (parity_q == (^quad_q))",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "cache_write",
+    "held": "0",
+    "inputs": [
+     {
+      "offer": "pending && (phase == C0)",
+      "ready": "!out_valid || out_ready"
+     }
+    ],
+    "flush": "",
+    "name": "half-fold cache writes"
+   },
+   {
+    "delivered": "retire",
+    "held": "(pending ? 2'd1 : 2'd0) + (out_valid ? 2'd1 : 2'd0)",
+    "inputs": [
+     {
+      "offer": "in_valid",
+      "ready": "in_ready"
+     }
+    ],
+    "flush": "",
+    "name": "feature requests through cached service"
+   }
+  ],
+  "invariants": [
+   "phase < RESPONSE_CYCLES",
+   "ticks_left <= RESPONSE_CYCLES",
+   "!pending || (ticks_left == RESPONSE_CYCLES - phase)",
+   "!(pending && (phase >= C1)) || (pair_q == pair_from_word)",
+   "!(pending && (phase >= C2)) || (quad_q == quad_from_pairs)",
+   "!(pending && (phase >= C3)) || (parity_q == (^quad_q))",
+   "cache_replace < CACHE_DEPTH",
+   "cache_slot < CACHE_DEPTH",
+   "!(pending && cache_used) || (cache_valid[cache_slot] && (cache_tag[cache_slot] == word_q))",
+   "!cache_valid[0] || (cache_pair[0] == {{(DATA_W/2){1'b0}}, (cache_tag[0][DATA_W-1:DATA_W/2] ^ cache_tag[0][DATA_W/2-1:0])})",
+   "!cache_valid[1] || (cache_pair[1] == {{(DATA_W/2){1'b0}}, (cache_tag[1][DATA_W-1:DATA_W/2] ^ cache_tag[1][DATA_W/2-1:0])})",
+   "!cache_valid[2] || (cache_pair[2] == {{(DATA_W/2){1'b0}}, (cache_tag[2][DATA_W-1:DATA_W/2] ^ cache_tag[2][DATA_W/2-1:0])})",
+   "!cache_valid[3] || (cache_pair[3] == {{(DATA_W/2){1'b0}}, (cache_tag[3][DATA_W-1:DATA_W/2] ^ cache_tag[3][DATA_W/2-1:0])})",
+   "!cache_valid[4] || (cache_pair[4] == {{(DATA_W/2){1'b0}}, (cache_tag[4][DATA_W-1:DATA_W/2] ^ cache_tag[4][DATA_W/2-1:0])})"
+  ],
+  "invariants_compact": [
+   "phase < RESPONSE_CYCLES",
+   "ticks_left <= RESPONSE_CYCLES",
+   "!pending || (ticks_left == RESPONSE_CYCLES - phase)",
+   "!(pending && (phase >= C1)) || (pair_q == pair_from_word)",
+   "!(pending && (phase >= C2)) || (quad_q == quad_from_pairs)",
+   "!(pending && (phase >= C3)) || (parity_q == (^quad_q))",
+   "cache_replace < CACHE_DEPTH",
+   "cache_slot < CACHE_DEPTH",
+   "!(pending && cache_used) || (cache_valid[cache_slot] && (cache_tag[cache_slot] == word_q))",
+   "forall k in 0..4: !cache_valid[k] || (cache_pair[k] == {{(DATA_W/2){1'b0}}, (cache_tag[k][DATA_W-1:DATA_W/2] ^ cache_tag[k][DATA_W/2-1:0])})"
+  ],
+  "child_verilog": "module feature_parity_deadline #(\n    parameter integer DATA_W = 64,\n    parameter integer COUNT_W = 64,\n    parameter [COUNT_W-1:0] RESPONSE_CYCLES = 64'd4,\n    parameter integer CACHE_DEPTH = 5\n) (\n    input  wire                   clk,\n    input  wire                   scope_open,\n    input  wire                   scope_close,\n    input  wire                   in_valid,\n    output wire                   in_ready,\n    input  wire [DATA_W-1:0]      in_data,\n    output reg                    out_valid,\n    input  wire                   out_ready,\n    output wire [DATA_W-1:0]      out_data,\n    output wire                   out_parity,\n    output wire [COUNT_W-1:0]     out_deadline_stamp,\n    output reg                    cache_used,\n    output wire [CACHE_DEPTH-1:0] cache_resident\n);\n    // Supported parameters: DATA_W is divisible by four, COUNT_W >= 3,\n    // and RESPONSE_CYCLES >= 4. Only one feature word is accepted at a time.\n    localparam [COUNT_W-1:0] C0 = {COUNT_W{1'b0}};\n    localparam [COUNT_W-1:0] C1 = {{(COUNT_W-1){1'b0}}, 1'b1};\n    localparam [COUNT_W-1:0] C2 = C1 + C1;\n    localparam [COUNT_W-1:0] C3 = C2 + C1;\n    localparam integer CACHE_PTR_W = $clog2(CACHE_DEPTH);\n    localparam [CACHE_PTR_W-1:0] CACHE_LAST = CACHE_DEPTH - 1;\n\n    reg [DATA_W-1:0] word_q;\n    reg [DATA_W-1:0] pair_q;\n    reg [DATA_W-1:0] quad_q;\n    reg              parity_q;\n    reg [COUNT_W-1:0] phase;\n    reg [COUNT_W-1:0] ticks_left;\n    reg [COUNT_W-1:0] deadline_events;\n    reg pending;\n    reg window;\n    reg past_valid;\n    reg [DATA_W-1:0] cache_tag [0:CACHE_DEPTH-1];\n    reg [DATA_W-1:0] cache_pair [0:CACHE_DEPTH-1];\n    reg [CACHE_DEPTH-1:0] cache_valid;\n    reg [CACHE_DEPTH-1:0] cache_recent;\n    reg [CACHE_PTR_W-1:0] cache_replace;\n    reg [CACHE_PTR_W-1:0] cache_slot;\n    reg cache_lookup_hit;\n    reg [CACHE_PTR_W-1:0] cache_lookup_slot;\n    reg cache_victim_found;\n    reg [CACHE_PTR_W-1:0] cache_victim;\n    integer cache_lookup_i;\n    integer cache_victim_i;\n    integer cache_scan;\n    integer cache_init_i;\n\n    // Registered XOR tree: 64 -> 32 -> 16 -> 1 at default width.\n    // Partial words retain the data-word width, with unused bits zeroed.\n    wire [DATA_W-1:0] pair_from_word;\n    wire [DATA_W-1:0] quad_from_pairs;\n    assign pair_from_word = {\n        {(DATA_W/2){1'b0}},\n        (word_q[DATA_W-1:DATA_W/2] ^ word_q[DATA_W/2-1:0])\n    };\n    assign quad_from_pairs = {\n        {(DATA_W-DATA_W/4){1'b0}},\n        (pair_q[DATA_W/2-1:DATA_W/4] ^ pair_q[DATA_W/4-1:0])\n    };\n\n    assign in_ready = !pending && !out_valid;\n    assign out_data = word_q;\n    assign out_parity = parity_q;\n    assign out_deadline_stamp = deadline_events;\n\n    wire accept = in_valid && in_ready;\n    wire retire = out_valid && out_ready;\n    wire service = pending && (!out_valid || out_ready);\n    wire cache_write = service && (phase == C0);\n    wire [CACHE_PTR_W-1:0] cache_write_slot = cache_used ? cache_slot : cache_victim;\n    wire [DATA_W-1:0] cached_quad;\n    assign cache_resident = cache_valid;\n    assign cached_quad = {\n        {(DATA_W-DATA_W/4){1'b0}},\n        (cache_pair[cache_slot][DATA_W/2-1:DATA_W/4] ^\n         cache_pair[cache_slot][DATA_W/4-1:0])\n    };\n    always @(*) begin\n        cache_lookup_hit = 1'b0;\n        cache_lookup_slot = {CACHE_PTR_W{1'b0}};\n        for (cache_lookup_i = 0; cache_lookup_i < CACHE_DEPTH; cache_lookup_i = cache_lookup_i + 1) begin\n            if (!cache_lookup_hit && cache_valid[cache_lookup_i] &&\n                (cache_tag[cache_lookup_i] == in_data)) begin\n                cache_lookup_hit = 1'b1;\n                cache_lookup_slot = cache_lookup_i[CACHE_PTR_W-1:0];\n            end\n        end\n    end\n    always @(*) begin\n        cache_victim = cache_replace;\n        cache_victim_found = 1'b0;\n        cache_scan = 0;\n        for (cache_victim_i = 0; cache_victim_i < CACHE_DEPTH; cache_victim_i = cache_victim_i + 1) begin\n            cache_scan = cache_replace + cache_victim_i;\n            if (cache_scan >= CACHE_DEPTH)\n                cache_scan = cache_scan - CACHE_DEPTH;\n            if (!cache_victim_found &&\n                (!cache_valid[cache_scan] || !cache_recent[cache_scan])) begin\n                cache_victim = cache_scan[CACHE_PTR_W-1:0];\n                cache_victim_found = 1'b1;\n            end\n        end\n    end\n\n    initial begin\n        word_q = {DATA_W{1'b0}};\n        pair_q = {DATA_W{1'b0}};\n        quad_q = {DATA_W{1'b0}};\n        parity_q = 1'b0;\n        phase = C0;\n        ticks_left = C0;\n        deadline_events = C0;\n        pending = 1'b0;\n        out_valid = 1'b0;\n        window = 1'b0;\n        past_valid = 1'b0;\n        cache_used = 1'b0;\n        cache_valid = {CACHE_DEPTH{1'b0}};\n        cache_recent = {CACHE_DEPTH{1'b0}};\n        cache_replace = {CACHE_PTR_W{1'b0}};\n        cache_slot = {CACHE_PTR_W{1'b0}};\n        for (cache_init_i = 0; cache_init_i < CACHE_DEPTH; cache_init_i = cache_init_i + 1) begin\n            cache_tag[cache_init_i] = {DATA_W{1'b0}};\n            cache_pair[cache_init_i] = {DATA_W{1'b0}};\n        end\n    end\n    always @(posedge clk) begin\n        if (accept && cache_lookup_hit)\n            cache_recent[cache_lookup_slot] <= 1'b1;\n        if (cache_write) begin\n            cache_valid[cache_write_slot] <= 1'b1;\n            cache_tag[cache_write_slot] <= word_q;\n            cache_pair[cache_write_slot] <= pair_from_word;\n            if (!cache_used) begin\n                if (!cache_victim_found)\n                    cache_recent <= {CACHE_DEPTH{1'b0}};\n                cache_recent[cache_victim] <= 1'b1;\n                if (cache_victim == CACHE_LAST)\n                    cache_replace <= {CACHE_PTR_W{1'b0}};\n                else\n                    cache_replace <= cache_victim + 1'b1;\n            end\n        end\n    end\n\n    always @(posedge clk) begin\n        // Latched between-scope window; closing has priority.\n        if (scope_close)\n            window <= 1'b0;\n        else if (scope_open)\n            window <= 1'b1;\n\n        if (accept || retire || service || scope_open || scope_close)\n            past_valid <= 1'b1;\n\n        if (retire)\n            out_valid <= 1'b0;\n\n        if (accept) begin\n            cache_used <= cache_lookup_hit;\n            cache_slot <= cache_lookup_slot;\n            word_q <= in_data;\n            pending <= 1'b1;\n            phase <= C0;\n            ticks_left <= RESPONSE_CYCLES;\n        end else if (service) begin\n            if (ticks_left != C0)\n                ticks_left <= ticks_left - C1;\n\n            // A deadline rollover is recorded even if validation fails.\n            if (ticks_left == C1)\n                deadline_events <= deadline_events + C1;\n\n            if (phase == C0) begin\n                if (cache_used) begin\n                    pair_q <= cache_pair[cache_slot];\n                    quad_q <= cached_quad;\n                    parity_q <= ^cached_quad;\n                    phase <= C3;\n                    ticks_left <= ticks_left - C3;\n                end else begin\n                pair_q <= pair_from_word;\n                phase <= C1;\n                end\n            end else if (phase == C1) begin\n                quad_q <= quad_from_pairs;\n                phase <= C2;\n            end else if (phase == C2) begin\n                parity_q <= ^quad_q;\n                phase <= C3;\n            end else if (phase == RESPONSE_CYCLES - C1) begin\n                // End-to-end parity validation qualifies publication.\n                if (parity_q == (^word_q)) begin\n                    pending <= 1'b0;\n                    out_valid <= 1'b1;\n                    ticks_left <= C0;\n                    phase <= C0;\n                end\n            end else begin\n                phase <= phase + C1;\n            end\n        end\n    end\n\n    // An outstanding request must not survive a deadline rollover.\n    // Successful completion changes pending, exempting that transition.\n    always @(posedge clk)\n        if (past_valid && window && pending && $stable(pending))\n            assert ($stable(deadline_events));\n    always @(posedge clk)\n        if (past_valid && service && cache_used && (phase == C0))\n            assert ((^cache_pair[cache_slot]) == (^word_q));\nendmodule\n",
+  "new_inputs": [],
+  "own_property": "(^cache_pair[cache_slot]) == (^word_q)",
+  "p2_new_ids": [
+   "cache_pair",
+   "cache_slot",
+   "word_q"
+  ],
+  "parent_state_bits": 374,
+  "child_state_bits": 876,
+  "state_grew": true,
+  "new_identifiers": [
+   "CACHE_DEPTH",
+   "CACHE_LAST",
+   "CACHE_PTR_W",
+   "cache_init_i",
+   "cache_lookup_hit",
+   "cache_lookup_i",
+   "cache_lookup_slot",
+   "cache_pair",
+   "cache_recent",
+   "cache_replace",
+   "cache_resident",
+   "cache_scan",
+   "cache_slot",
+   "cache_tag",
+   "cache_used",
+   "cache_valid",
+   "cache_victim",
+   "cache_victim_found",
+   "cache_victim_i",
+   "cache_write",
+   "cache_write_slot",
+   "cached_quad",
+   "clog2",
+   "for"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2027-01-02_04h04m58s_t020_d0_013_7a4baa",
+  "nothing_lost": {
+   "result": "error",
+   "depth": 48,
+   "seconds": 1.4,
+   "reset": null,
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": "SBY  4:17:25 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  4:17:25 [job] summary: engine_0 (smtbmc yices) did not return a status\nSBY  4:17:25 [job] summary: engine_0 did not produce any traces\nSBY  4:17:25 [job] summary: engine_1 (abc bmc3) did not return a status\nSBY  4:17:25 [job] summary: engine_1 did not produce any traces\nSBY  4:17:25 [job] DONE (ERROR, rc=16)",
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_04h04m58s_t020_d0_013_7a4baa/nothing_lost/nothing_lost_bmc_9be39fd9/job"
+  },
+  "freeze_check": {
+   "result": "moves",
+   "moved": 733,
+   "still": 0,
+   "last_move": 1999,
+   "quiet": {
+    "bursts": [
+     1,
+     2,
+     4
+    ],
+    "stuck": false
+   },
+   "channels": [
+    {
+     "name": "in",
+     "valid": "in_valid",
+     "ready": "in_ready",
+     "side": "in"
+    },
+    {
+     "name": "out",
+     "valid": "out_valid",
+     "ready": "out_ready",
+     "side": "out"
+    }
+   ]
+  },
+  "p2_unaided_tier": "TIMEOUT",
+  "p2_unaided_result": {
+   "tier": 1,
+   "reason": "prove run hit sby timeout (300s)",
+   "runs": [
+    {
+     "mode": "prove",
+     "rc": 8,
+     "depth": 20,
+     "engine": "smtbmc yices",
+     "duration_s": 301.85275123800056,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_04h04m58s_t020_d0_013_7a4baa/p2_alone/feature_parity_deadline_prove_4b184067/job",
+     "log_excerpt": "SBY  4:17:27 [job] engine_0.induction: ##   0:00:00  Trying induction in step 9..\nSBY  4:17:27 [job] engine_0.induction: ##   0:00:00  Trying induction in step 8..\nSBY  4:17:27 [job] engine_0.induction: ##   0:00:00  Trying induction in step 7..\nSBY  4:17:27 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY  4:17:27 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY  4:17:27 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY  4:17:27 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY  4:17:27 [job] engine_0.induction: ##   0:00:01  Trying induction in step 2..\nSBY  4:17:27 [job] engine_0.induction: ##   0:00:01  Trying induction in step 1..\nSBY  4:17:27 [job] engine_0.induction: ##   0:00:01  Trying induction in step 0..\nSBY  4:17:27 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 9..\nSBY  4:17:27 [job] engine_0.induction: ##   0:00:01  Temporal induction failed!\nSBY  4:17:27 [job] engine_0.induction: ##   0:00:01  Assert failed in feature_parity_deadline: feature_parity_deadline.sv:219.13-219.60 (_witness_.check_assert_feature_parity_deadline_sv_219_199)\nSBY  4:17:27 [job] engine_0.induction: ##   0:00:01  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  4:17:28 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 9..\nSBY  4:17:28 [job] engine_0.induction: ##   0:00:01  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  4:17:28 [job] engine_0.induction: ##   0:00:01  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  4:17:28 [job] engine_0.induction: ##   0:00:01  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  4:17:28 [job] engine_0.induction: ##   0:00:01  Status: failed\nSBY  4:17:28 [job] engine_0.induction: finished (returncode=1)\nSBY  4:17:28 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  4:17:28 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 10..\nSBY  4:17:28 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 10..\nSBY  4:17:47 [job] engine_0.basecase: ##   0:00:20  Checking assumptions in step 11..\nSBY  4:17:47 [job] engine_0.basecase: ##   0:00:20  Checking assertions in step 11..\nSBY  4:18:01 [job] engine_0.basecase: ##   0:00:35  Checking assumptions in step 12..\nSBY  4:18:02 [job] engine_0.basecase: ##   0:00:35  Checking assertions in step 12..\nSBY  4:18:31 [job] engine_0.basecase: ##   0:01:05  Checking assumptions in step 13..\nSBY  4:18:31 [job] engine_0.basecase: ##   0:01:05  Checking assertions in step 13..\nSBY  4:18:55 [job] engine_0.basecase: ##   0:01:29  Checking assumptions in step 14..\nSBY  4:18:55 [job] engine_0.basecase: ##   0:01:29  Checking assertions in step 14..\nSBY  4:19:55 [job] engine_0.basecase: ##   0:02:29  waiting for solver (1 minute)\nSBY  4:22:27 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY  4:22:27 [job] engine_0.basecase: terminating process\nSBY  4:22:27 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY  4:22:27 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY  4:22:27 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  4:22:27 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  4:22:27 [job] summary:   failed assertion feature_parity_deadline._witness_.check_assert_feature_parity_deadline_sv_219_199 at feature_parity_deadline.sv:219.13-219.60\nSBY  4:22:27 [job] DONE (TIMEOUT, rc=8)",
+     "trace_paths": [
+      "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_04h04m58s_t020_d0_013_7a4baa/p2_alone/feature_parity_deadline_prove_4b184067/job/engine_0/trace_induct.vcd"
+     ],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": "sby",
+     "notes": [
+      "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)"
+     ],
+     "failed_assert_lines": [
+      219
+     ],
+     "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    accept = 0\n    cache_init_i = 32'h00000005\n    cache_lookup_hit = 0\n    cache_lookup_i = 32'h00000005\n    cache_lookup_slot = 3'h0\n    cache_pair<0> = 64'h8000000000000000\n    cache_pair<2> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    cache_pair<4> = 64'h8000000000000000\n    cache_recent = 5'h00\n    cache_replace = 3'h0\n    cache_resident = 5'h01\n    cache_scan = 32'h00000004\n    cache_slot = 3'h4\n    cache_tag<0> = 64'h0000000000000000\n    cache_tag<1> = 64'h8000000000000000\n    cache_tag<2> = 64'h8000000000000000\n    cache_tag<3> = 64'h8000000000000000\n    cache_tag<4> = 64'h8000000000000000\n    cache_used = 0\n    cache_valid = 5'h01\n    cache_victim = 3'h0\n    cache_victim_found = 1\n    cache_victim_i = 32'h00000005\n    cache_write = 0\n    cache_write_slot = 3'h0\n    cached_quad = 16'h0000\n    clk = 1\n    deadline_events = 64'h0000000000000000\n    in_data = 64'hc000000000000000\n    in_ready = 1\n    in_valid = 0\n    out_data = 64'h0000000000000000\n    out_deadline_stamp = 64'h0000000000000000\n    out_parity = 1\n    out_ready = 0\n    out_valid = 0\n    pair_from_word = 32'h00000000\n    pair_q = 64'h0000000000000000\n    parity_q = 1\n    past_valid = 0\n    pending = 0\n    phase = 64'h0000000000000000\n    quad_from_pairs = 16'h0000\n    quad_q = 64'h0000000000000000\n    retire = 0\n    scope_close = 0\n    scope_open = 0\n    service = 0\n    ticks_left = 64'h0000000000000000\n    word_q = 64'h0000000000000000\n  At failure (step 21):\n    accept = 0\n    cache_init_i = 32'h00000005\n    cache_lookup_hit = 1\n    cache_lookup_i = 32'h00000005\n    cache_lookup_slot = 3'h0\n    cache_pair<0> = 64'h0000000000000000\n    cache_pair<2> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    cache_pair<4> = 64'h8000000000000000\n    cache_recent = 5'h01\n    cache_replace = 3'h0\n    cache_resident = 5'h01\n    cache_scan = 32'h00000004\n    cache_slot = 3'h0\n    cache_tag<0> = 64'h0000000000000000\n    cache_tag<1> = 64'h8000000000000000\n    cache_tag<2> = 64'h8000000000000000\n    cache_tag<3> = 64'h8000000000000000\n    cache_tag<4> = 64'h8000000000000000\n    cache_used = 1\n    cache_valid = 5'h01\n    cache_victim = 3'h1\n    cache_victim_found = 1\n    cache_victim_i = 32'h00000005\n    cache_write = 0\n    cache_write_slot = 3'h0\n    cached_quad = 16'h0000\n    clk = 1\n    deadline_events = 64'h0000000000000000\n    in_data = 64'h0000000000000000\n    in_ready = 0\n    in_valid = 0\n    out_data = 64'h0000000000000000\n    out_deadline_stamp = 64'h0000000000000000\n    out_parity = 0\n    out_ready = 0\n    out_valid = 0\n    pair_from_word = 32'h00000000\n    pair_q = 64'h8000000000000000\n    parity_q = 0\n    past_valid = 1\n    pending = 1\n    phase = 64'h0000000000000003\n    quad_from_pairs = 16'h0000\n    quad_q = 64'h0000000000000000\n    retire = 0\n    scope_close = 0\n    scope_open = 0\n    service = 1\n    ticks_left = 64'h0000000000000001\n    word_q = 64'h0000000000000000",
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_04h04m58s_t020_d0_013_7a4baa/p2_alone/feature_parity_deadline_prove_4b184067/job/logfile.txt"
+    }
+   ]
+  },
+  "grade_wall_s": 403.17,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 100.40695979099928,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_04h04m58s_t020_d0_013_7a4baa/with/feature_parity_deadline_prove_c3a0e6bf/job",
+      "log_excerpt": "SBY  4:22:30 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 7..\nSBY  4:22:30 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 7..\nSBY  4:22:30 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 8..\nSBY  4:22:30 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 8..\nSBY  4:22:32 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 9..\nSBY  4:22:32 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 9..\nSBY  4:22:34 [job] engine_0.basecase: ##   0:00:06  Checking assumptions in step 10..\nSBY  4:22:34 [job] engine_0.basecase: ##   0:00:06  Checking assertions in step 10..\nSBY  4:22:39 [job] engine_0.basecase: ##   0:00:10  Checking assumptions in step 11..\nSBY  4:22:39 [job] engine_0.basecase: ##   0:00:10  Checking assertions in step 11..\nSBY  4:22:41 [job] engine_0.basecase: ##   0:00:12  Checking assumptions in step 12..\nSBY  4:22:41 [job] engine_0.basecase: ##   0:00:12  Checking assertions in step 12..\nSBY  4:22:43 [job] engine_0.basecase: ##   0:00:14  Checking assumptions in step 13..\nSBY  4:22:43 [job] engine_0.basecase: ##   0:00:14  Checking assertions in step 13..\nSBY  4:22:48 [job] engine_0.basecase: ##   0:00:19  Checking assumptions in step 14..\nSBY  4:22:49 [job] engine_0.basecase: ##   0:00:20  Checking assertions in step 14..\nSBY  4:22:54 [job] engine_0.basecase: ##   0:00:25  Checking assumptions in step 15..\nSBY  4:22:54 [job] engine_0.basecase: ##   0:00:25  Checking assertions in step 15..\nSBY  4:22:57 [job] engine_0.induction: ##   0:00:28  Temporal induction successful.\nSBY  4:22:57 [job] engine_0.induction: ##   0:00:28  Status: passed\nSBY  4:22:57 [job] engine_0.induction: finished (returncode=0)\nSBY  4:22:57 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY  4:23:02 [job] engine_0.basecase: ##   0:00:34  Checking assumptions in step 16..\nSBY  4:23:03 [job] engine_0.basecase: ##   0:00:34  Checking assertions in step 16..\nSBY  4:23:19 [job] engine_0.basecase: ##   0:00:51  Checking assumptions in step 17..\nSBY  4:23:20 [job] engine_0.basecase: ##   0:00:51  Checking assertions in step 17..\nSBY  4:23:35 [job] engine_0.basecase: ##   0:01:07  Checking assumptions in step 18..\nSBY  4:23:36 [job] engine_0.basecase: ##   0:01:07  Checking assertions in step 18..\nSBY  4:23:49 [job] engine_0.basecase: ##   0:01:20  Checking assumptions in step 19..\nSBY  4:23:50 [job] engine_0.basecase: ##   0:01:21  Checking assertions in step 19..\nSBY  4:24:08 [job] engine_0.basecase: ##   0:01:39  Status: passed\nSBY  4:24:08 [job] engine_0.basecase: finished (returncode=0)\nSBY  4:24:08 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  4:24:08 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:01:40 (100)\nSBY  4:24:08 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:01:35 (95)\nSBY  4:24:08 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  4:24:08 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY  4:24:08 [job] summary: engine_0 did not produce any traces\nSBY  4:24:08 [job] summary: successful proof by k-induction.\nSBY  4:24:08 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_04h04m58s_t020_d0_013_7a4baa/with/feature_parity_deadline_prove_c3a0e6bf/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 1.0955410819997269,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_04h04m58s_t020_d0_013_7a4baa/with/feature_parity_deadline_cover_70d25831/job",
+      "log_excerpt": "SBY  4:24:09 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY  4:24:09 [job] engine_0: ##   0:00:00  Reached cover statement in step 4 at feature_parity_deadline: feature_parity_deadline.sv:243.5-243.62 (_witness_.check_cover_feature_parity_deadline_sv_243_317)\nSBY  4:24:09 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace3.vcd\nSBY  4:24:09 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace3_tb.v\nSBY  4:24:09 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace3.smtc\nSBY  4:24:09 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace3.yw\nSBY  4:24:09 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY  4:24:09 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY  4:24:09 [job] engine_0: ##   0:00:00  Reached cover statement in step 5 at feature_parity_deadline: feature_parity_deadline.sv:244.5-244.71 (_witness_.check_cover_feature_parity_deadline_sv_244_322)\nSBY  4:24:09 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace4.vcd\nSBY  4:24:09 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace4_tb.v\nSBY  4:24:09 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace4.smtc\nSBY  4:24:09 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace4.yw\nSBY  4:24:09 [job] engine_0: ##   0:00:00  Checking cover reachability in step 5..\nSBY  4:24:09 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY  4:24:09 [job] engine_0: ##   0:00:00  Reached cover statement in step 6 at feature_parity_deadline: feature_parity_deadline.sv:245.5-245.60 (_witness_.check_cover_feature_parity_deadline_sv_245_328)\nSBY  4:24:09 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace5.vcd\nSBY  4:24:09 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace5_tb.v\nSBY  4:24:09 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace5.smtc\nSBY  4:24:09 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace5.yw\nSBY  4:24:09 [job] engine_0: ##   0:00:00  Status: passed\nSBY  4:24:09 [job] engine_0: finished (returncode=0)\nSBY  4:24:09 [job] engine_0: Status returned by engine: pass\nSBY  4:24:09 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  4:24:09 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  4:24:09 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY  4:24:09 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY  4:24:09 [job] summary:   reached cover statement feature_parity_deadline._witness_.check_cover_feature_parity_deadline_sv_242_315 at feature_parity_deadline.sv:242.5-242.29 step 1\nSBY  4:24:09 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY  4:24:09 [job] summary:   reached cover statement feature_parity_deadline._witness_.check_cover_feature_parity_deadline_sv_239_312 at feature_parity_deadline.sv:239.5-239.23 step 2\nSBY  4:24:09 [job] summary:   reached cover statement feature_parity_deadline._witness_.check_cover_feature_parity_deadline_sv_240_313 at feature_parity_deadline.sv:240.5-240.19 step 2\nSBY  4:24:09 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY  4:24:09 [job] summary:   reached cover statement feature_parity_deadline._witness_.check_cover_feature_parity_deadline_sv_241_314 at feature_parity_deadline.sv:241.5-241.20 step 2\nSBY  4:24:09 [job] summary: cover trace: job/engine_0/trace3.vcd\nSBY  4:24:09 [job] summary:   reached cover statement feature_parity_deadline._witness_.check_cover_feature_parity_deadline_sv_243_317 at feature_parity_deadline.sv:243.5-243.62 step 4\nSBY  4:24:09 [job] summary: cover trace: job/engine_0/trace4.vcd\nSBY  4:24:09 [job] summary:   reached cover statement feature_parity_deadline._witness_.check_cover_feature_parity_deadline_sv_244_322 at feature_parity_deadline.sv:244.5-244.71 step 5\nSBY  4:24:09 [job] summary: and 1 further trace\nSBY  4:24:09 [job] summary: see job/PASS for a complete summary\nSBY  4:24:09 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_04h04m58s_t020_d0_013_7a4baa/with/feature_parity_deadline_cover_70d25831/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_04h04m58s_t020_d0_013_7a4baa/with/feature_parity_deadline_cover_70d25831/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_04h04m58s_t020_d0_013_7a4baa/with/feature_parity_deadline_cover_70d25831/job/engine_0/trace2.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_04h04m58s_t020_d0_013_7a4baa/with/feature_parity_deadline_cover_70d25831/job/engine_0/trace3.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_04h04m58s_t020_d0_013_7a4baa/with/feature_parity_deadline_cover_70d25831/job/engine_0/trace4.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_04h04m58s_t020_d0_013_7a4baa/with/feature_parity_deadline_cover_70d25831/job/engine_0/trace5.vcd"
+      ],
+      "reached_covers": [
+       "past_valid",
+       "window",
+       "pending",
+       "$stable(pending)",
+       "past_valid && window && pending && phase == 64'd2",
+       "window && pending && phase == 64'd3 && ticks_left == 64'd1",
+       "window && out_valid && deadline_events == 64'd1"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    anyinit_procdff_654 = 0\n    accept = 0\n    cache_init_i = 32'h00000005\n    cache_lookup_hit = 0\n    cache_lookup_i = 32'h00000005\n    cache_lookup_slot = 3'h0\n    cache_pair<0> = 64'h0000000000000000\n    cache_pair<1> = 64'h0000000000000000\n    cache_pair<2> = 64'h0000000000000000\n    cache_pair<3> = 64'h0000000000000000\n    cache_pair<4> = 64'h0000000000000000\n    cache_recent = 5'h00\n    cache_replace = 3'h0\n    cache_resident = 5'h00\n    cache_scan = 32'h00000004\n    cache_slot = 3'h0\n    cache_tag<0> = 64'h0000000000000000\n    cache_tag<1> = 64'h0000000000000000\n    cache_tag<2> = 64'h0000000000000000\n    cache_tag<3> = 64'h0000000000000000\n    cache_tag<4> = 64'h0000000000000000\n    cache_used = 0\n    cache_valid = 5'h00\n    cache_victim = 3'h0\n    cache_victim_found = 1\n    cache_victim_i = 32'h00000005\n    cache_write = 0\n    cache_write_slot = 3'h0\n    cached_quad = 16'h0000\n    clk = 1\n    deadline_events = 64'h0000000000000000\n    in_data = 64'h0000000000000000\n    in_ready = 1\n    in_valid = 0\n    out_data = 64'h0000000000000000\n    out_deadline_stamp = 64'h0000000000000000\n    out_parity = 0\n    out_ready = 0\n    out_valid = 0\n    pair_from_word = 32'h00000000\n    pair_q = 64'h0000000000000000\n    parity_q = 0\n    past_valid = 0\n    pending = 0\n    phase = 64'h0000000000000000\n    quad_from_pairs = 16'h0000\n    quad_q = 64'h0000000000000000\n    retire = 0\n    scope_close = 0\n    scope_open = 0\n    service = 0\n    ticks_left = 64'h0000000000000000\n    window = 0\n    word_q = 64'h0000000000000000\n  At cover reached (step 2):\n    anyinit_procdff_654 = 0\n    accept = 0\n    cache_init_i = 32'h00000005\n    cache_lookup_hit = 0\n    cache_lookup_i = 32'h00000005\n    cache_lookup_slot = 3'h0\n    cache_pair<0> = 64'h0000000000000000\n    cache_pair<1> = 64'h0000000000000000\n    cache_pair<2> = 64'h0000000000000000\n    cache_pair<3> = 64'h0000000000000000\n    cache_pair<4> = 64'h0000000000000000\n    cache_recent = 5'h00\n    cache_replace = 3'h0\n    cache_resident = 5'h00\n    cache_scan = 32'h00000004\n    cache_slot = 3'h0\n    cache_tag<0> = 64'h0000000000000000\n    cache_tag<1> = 64'h0000000000000000\n    cache_tag<2> = 64'h0000000000000000\n    cache_tag<3> = 64'h0000000000000000\n    cache_tag<4> = 64'h0000000000000000\n    cache_used = 0\n    cache_valid = 5'h00\n    cache_victim = 3'h0\n    cache_victim_found = 1\n    cache_victim_i = 32'h00000005\n    cache_write = 0\n    cache_write_slot = 3'h0\n    cached_quad = 16'h0000\n    clk = 1\n    deadline_events = 64'h0000000000000000\n    in_data = 64'h0000000000000000\n    in_ready = 1\n    in_valid = 0\n    out_data = 64'h0000000000000000\n    out_deadline_stamp = 64'h0000000000000000\n    out_parity = 0\n    out_ready = 0\n    out_valid = 0\n    pair_from_word = 32'h00000000\n    pair_q = 64'h0000000000000000\n    parity_q = 0\n    past_valid = 0\n    pending = 0\n    phase = 64'h0000000000000000\n    quad_from_pairs = 16'h0000\n    quad_q = 64'h0000000000000000\n    retire = 0\n    scope_close = 0\n    scope_open = 0\n    service = 0\n    ticks_left = 64'h0000000000000000\n    window = 0\n    word_q = 64'h0000000000000000",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_04h04m58s_t020_d0_013_7a4baa/with/feature_parity_deadline_cover_70d25831/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 1,
+    "reason": "prove run hit sby timeout (300s)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 301.42309729800036,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_04h04m58s_t020_d0_013_7a4baa/without/feature_parity_deadline_prove_1104644c/job",
+      "log_excerpt": "SBY  4:24:10 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY  4:24:10 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY  4:24:10 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY  4:24:10 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY  4:24:11 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY  4:24:11 [job] engine_0.induction: ##   0:00:01  Trying induction in step 0..\nSBY  4:24:11 [job] engine_0.induction: ##   0:00:01  Temporal induction failed!\nSBY  4:24:11 [job] engine_0.induction: ##   0:00:01  Assert failed in feature_parity_deadline: feature_parity_deadline.sv:219.13-219.60 (_witness_.check_assert_feature_parity_deadline_sv_219_203)\nSBY  4:24:11 [job] engine_0.induction: ##   0:00:01  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  4:24:11 [job] engine_0.induction: ##   0:00:01  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  4:24:11 [job] engine_0.induction: ##   0:00:01  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  4:24:11 [job] engine_0.induction: ##   0:00:01  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  4:24:11 [job] engine_0.induction: ##   0:00:01  Status: failed\nSBY  4:24:11 [job] engine_0.induction: finished (returncode=1)\nSBY  4:24:11 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  4:24:17 [job] engine_0.basecase: ##   0:00:06  Checking assumptions in step 7..\nSBY  4:24:17 [job] engine_0.basecase: ##   0:00:06  Checking assertions in step 7..\nSBY  4:24:18 [job] engine_0.basecase: ##   0:00:08  Checking assumptions in step 8..\nSBY  4:24:18 [job] engine_0.basecase: ##   0:00:08  Checking assertions in step 8..\nSBY  4:24:27 [job] engine_0.basecase: ##   0:00:17  Checking assumptions in step 9..\nSBY  4:24:27 [job] engine_0.basecase: ##   0:00:17  Checking assertions in step 9..\nSBY  4:24:40 [job] engine_0.basecase: ##   0:00:30  Checking assumptions in step 10..\nSBY  4:24:40 [job] engine_0.basecase: ##   0:00:30  Checking assertions in step 10..\nSBY  4:25:09 [job] engine_0.basecase: ##   0:00:59  Checking assumptions in step 11..\nSBY  4:25:09 [job] engine_0.basecase: ##   0:00:59  Checking assertions in step 11..\nSBY  4:25:21 [job] engine_0.basecase: ##   0:01:11  Checking assumptions in step 12..\nSBY  4:25:21 [job] engine_0.basecase: ##   0:01:11  Checking assertions in step 12..\nSBY  4:26:21 [job] engine_0.basecase: ##   0:02:11  Checking assumptions in step 13..\nSBY  4:26:21 [job] engine_0.basecase: ##   0:02:11  Checking assertions in step 13..\nSBY  4:27:21 [job] engine_0.basecase: ##   0:03:11  waiting for solver (1 minute)\nSBY  4:29:03 [job] engine_0.basecase: ##   0:04:52  Checking assumptions in step 14..\nSBY  4:29:03 [job] engine_0.basecase: ##   0:04:53  Checking assertions in step 14..\nSBY  4:29:11 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY  4:29:11 [job] engine_0.basecase: terminating process\nSBY  4:29:11 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY  4:29:11 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:01 (1)\nSBY  4:29:11 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  4:29:11 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  4:29:11 [job] summary:   failed assertion feature_parity_deadline._witness_.check_assert_feature_parity_deadline_sv_219_203 at feature_parity_deadline.sv:219.13-219.60\nSBY  4:29:11 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_04h04m58s_t020_d0_013_7a4baa/without/feature_parity_deadline_prove_1104644c/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": "sby",
+      "notes": [
+       "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       219
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    anyinit_procdff_530 = 1\n    anyinit_procdff_531 = 64'h0000000000000000\n    accept = 0\n    cache_init_i = 32'h00000005\n    cache_lookup_hit = 0\n    cache_lookup_i = 32'h00000005\n    cache_lookup_slot = 3'h0\n    cache_pair<0> = 64'h8000000000000000\n    cache_pair<2> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    cache_pair<4> = 64'h8000000000000000\n    cache_recent = 5'h00\n    cache_replace = 3'h0\n    cache_resident = 5'h01\n    cache_scan = 32'h00000004\n    cache_slot = 3'h4\n    cache_tag<0> = 64'h0000000000000000\n    cache_tag<1> = 64'h8000000000000000\n    cache_tag<2> = 64'h8000000000000000\n    cache_tag<3> = 64'h8000000000000000\n    cache_tag<4> = 64'h8000000000000000\n    cache_used = 0\n    cache_valid = 5'h01\n    cache_victim = 3'h0\n    cache_victim_found = 1\n    cache_victim_i = 32'h00000005\n    cache_write = 0\n    cache_write_slot = 3'h0\n    cached_quad = 16'h0000\n    clk = 1\n    deadline_events = 64'hffffffffffffffff\n    in_data = 64'hc000000000000000\n    in_ready = 0\n    in_valid = 0\n    out_data = 64'h0000000000000000\n    out_deadline_stamp = 64'hffffffffffffffff\n    out_parity = 0\n    out_ready = 0\n    out_valid = 1\n    pair_from_word = 32'h00000000\n    pair_q = 64'h0000000000000000\n    parity_q = 0\n    past_valid = 1\n    pending = 0\n    phase = 64'h0000000000000003\n    quad_from_pairs = 16'h0000\n    quad_q = 64'h0000000000000000\n    retire = 0\n    scope_close = 0\n    scope_open = 0\n    service = 0\n    ticks_left = 64'h0000000000000000\n    window = 0\n    word_q = 64'h0000000000000000\n  At failure (step 21):\n    anyinit_procdff_530 = 1\n    anyinit_procdff_531 = 64'hffffffffffffffff\n    accept = 0\n    cache_init_i = 32'h00000005\n    cache_lookup_hit = 1\n    cache_lookup_i = 32'h00000005\n    cache_lookup_slot = 3'h0\n    cache_pair<0> = 64'h0000000000000000\n    cache_pair<2> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    cache_pair<4> = 64'h8000000000000000\n    cache_recent = 5'h01\n    cache_replace = 3'h0\n    cache_resident = 5'h01\n    cache_scan = 32'h00000004\n    cache_slot = 3'h0\n    cache_tag<0> = 64'h0000000000000000\n    cache_tag<1> = 64'h8000000000000000\n    cache_tag<2> = 64'h8000000000000000\n    cache_tag<3> = 64'h8000000000000000\n    cache_tag<4> = 64'h8000000000000000\n    cache_used = 1\n    cache_valid = 5'h01\n    cache_victim = 3'h1\n    cache_victim_found = 1\n    cache_victim_i = 32'h00000005\n    cache_write = 0\n    cache_write_slot = 3'h0\n    cached_quad = 16'h0000\n    clk = 1\n    deadline_events = 64'hffffffffffffffff\n    in_data = 64'h0000000000000000\n    in_ready = 0\n    in_valid = 0\n    out_data = 64'h0000000000000000\n    out_deadline_stamp = 64'hffffffffffffffff\n    out_parity = 0\n    out_ready = 0\n    out_valid = 0\n    pair_from_word = 32'h00000000\n    pair_q = 64'h8000000000000000\n    parity_q = 0\n    past_valid = 1\n    pending = 1\n    phase = 64'h0000000000000003\n    quad_from_pairs = 16'h0000\n    quad_q = 64'h0000000000000000\n    retire = 0\n    scope_close = 0\n    scope_open = 0\n    service = 1\n    ticks_left = 64'h0000000000000001\n    window = 0\n    word_q = 64'h0000000000000000",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_04h04m58s_t020_d0_013_7a4baa/without/feature_parity_deadline_prove_1104644c/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "new_shapes": [
+   "! ( id && id ) || ( id [ id ] && ( id [ id ] == id ) )",
+   "! id [ N ] || ( id [ N ] == { { ( id / N ) { N } } , ( id [ N ] [ id - N : id / N ] ^ id [ N ] [ id / N - N : N ] ) } )"
+  ],
+  "grew_by": 1.342,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2027-01-02_run3_d1_010",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 6168,
+   "output": 251
+  },
+  "stop": "ok",
+  "parent_key": "2027-01-02_run3_d0_013",
+  "parent_label": "good",
+  "reason": "The associative cache reuses stored results with sensible replacement logic and facts linking each cached result to its original word.",
+  "concern": "Checked that cache hits preserve parity and deadline counts, while stalled outputs block new inputs and remain unchanged.",
+  "stored_data_facts": true,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "Parity tree: Reduces a data word to a single parity bit through an XOR tree, with an optional output register."
+ ],
+ "parents": [
+  {
+   "id": "2027-01-02_run3_d0_013",
+   "invariants": [
+    "phase < RESPONSE_CYCLES",
+    "ticks_left <= RESPONSE_CYCLES",
+    "!pending || (ticks_left == RESPONSE_CYCLES - phase)",
+    "!(pending && (phase >= C1)) || (pair_q == pair_from_word)",
+    "!(pending && (phase >= C2)) || (quad_q == quad_from_pairs)",
+    "!(pending && (phase >= C3)) || (parity_q == (^quad_q))"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2027-01-02_run3_d0_013",
+  "verilog": "module feature_parity_deadline #(\n    parameter integer DATA_W = 64,\n    parameter integer COUNT_W = 64,\n    parameter [COUNT_W-1:0] RESPONSE_CYCLES = 64'd4\n) (\n    input  wire                   clk,\n    input  wire                   scope_open,\n    input  wire                   scope_close,\n    input  wire                   in_valid,\n    output wire                   in_ready,\n    input  wire [DATA_W-1:0]      in_data,\n    output reg                    out_valid,\n    input  wire                   out_ready,\n    output wire [DATA_W-1:0]      out_data,\n    output wire                   out_parity,\n    output wire [COUNT_W-1:0]     out_deadline_stamp\n);\n    // Supported parameters: DATA_W is divisible by four, COUNT_W >= 3,\n    // and RESPONSE_CYCLES >= 4. Only one feature word is accepted at a time.\n    localparam [COUNT_W-1:0] C0 = {COUNT_W{1'b0}};\n    localparam [COUNT_W-1:0] C1 = {{(COUNT_W-1){1'b0}}, 1'b1};\n    localparam [COUNT_W-1:0] C2 = C1 + C1;\n    localparam [COUNT_W-1:0] C3 = C2 + C1;\n\n    reg [DATA_W-1:0] word_q;\n    reg [DATA_W-1:0] pair_q;\n    reg [DATA_W-1:0] quad_q;\n    reg              parity_q;\n    reg [COUNT_W-1:0] phase;\n    reg [COUNT_W-1:0] ticks_left;\n    reg [COUNT_W-1:0] deadline_events;\n    reg pending;\n    reg window;\n    reg past_valid;\n\n    // Registered XOR tree: 64 -> 32 -> 16 -> 1 at default width.\n    // Partial words retain the data-word width, with unused bits zeroed.\n    wire [DATA_W-1:0] pair_from_word;\n    wire [DATA_W-1:0] quad_from_pairs;\n    assign pair_from_word = {\n        {(DATA_W/2){1'b0}},\n        (word_q[DATA_W-1:DATA_W/2] ^ word_q[DATA_W/2-1:0])\n    };\n    assign quad_from_pairs = {\n        {(DATA_W-DATA_W/4){1'b0}},\n        (pair_q[DATA_W/2-1:DATA_W/4] ^ pair_q[DATA_W/4-1:0])\n    };\n\n    assign in_ready = !pending && !out_valid;\n    assign out_data = word_q;\n    assign out_parity = parity_q;\n    assign out_deadline_stamp = deadline_events;\n\n    wire accept = in_valid && in_ready;\n    wire retire = out_valid && out_ready;\n    wire service = pending && (!out_valid || out_ready);\n\n    initial begin\n        word_q = {DATA_W{1'b0}};\n        pair_q = {DATA_W{1'b0}};\n        quad_q = {DATA_W{1'b0}};\n        parity_q = 1'b0;\n        phase = C0;\n        ticks_left = C0;\n        deadline_events = C0;\n        pending = 1'b0;\n        out_valid = 1'b0;\n        window = 1'b0;\n        past_valid = 1'b0;\n    end\n\n    always @(posedge clk) begin\n        // Latched between-scope window; closing has priority.\n        if (scope_close)\n            window <= 1'b0;\n        else if (scope_open)\n            window <= 1'b1;\n\n        if (accept || retire || service || scope_open || scope_close)\n            past_valid <= 1'b1;\n\n        if (retire)\n            out_valid <= 1'b0;\n\n        if (accept) begin\n            word_q <= in_data;\n            pending <= 1'b1;\n            phase <= C0;\n            ticks_left <= RESPONSE_CYCLES;\n        end else if (service) begin\n            if (ticks_left != C0)\n                ticks_left <= ticks_left - C1;\n\n            // A deadline rollover is recorded even if validation fails.\n            if (ticks_left == C1)\n                deadline_events <= deadline_events + C1;\n\n            if (phase == C0) begin\n                pair_q <= pair_from_word;\n                phase <= C1;\n            end else if (phase == C1) begin\n                quad_q <= quad_from_pairs;\n                phase <= C2;\n            end else if (phase == C2) begin\n                parity_q <= ^quad_q;\n                phase <= C3;\n            end else if (phase == RESPONSE_CYCLES - C1) begin\n                // End-to-end parity validation qualifies publication.\n                if (parity_q == (^word_q)) begin\n                    pending <= 1'b0;\n                    out_valid <= 1'b1;\n                    ticks_left <= C0;\n                    phase <= C0;\n                end\n            end else begin\n                phase <= phase + C1;\n            end\n        end\n    end\n\n    // An outstanding request must not survive a deadline rollover.\n    // Successful completion changes pending, exempting that transition.\n    always @(posedge clk)\n        if (past_valid && window && pending && $stable(pending))\n            assert ($stable(deadline_events));\nendmodule\n"
+ },
+ "closest_logic": [
+  {
+   "id": "2027-01-02_run3_d0_013",
+   "verilog": "module feature_parity_deadline #(\n    parameter integer DATA_W = 64,\n    parameter integer COUNT_W = 64,\n    parameter [COUNT_W-1:0] RESPONSE_CYCLES = 64'd4\n) (\n    input  wire                   clk,\n    input  wire                   scope_open,\n    input  wire                   scope_close,\n    input  wire                   in_valid,\n    output wire                   in_ready,\n    input  wire [DATA_W-1:0]      in_data,\n    output reg                    out_valid,\n    input  wire                   out_ready,\n    output wire [DATA_W-1:0]      out_data,\n    output wire                   out_parity,\n    output wire [COUNT_W-1:0]     out_deadline_stamp\n);\n    // Supported parameters: DATA_W is divisible by four, COUNT_W >= 3,\n    // and RESPONSE_CYCLES >= 4. Only one feature word is accepted at a time.\n    localparam [COUNT_W-1:0] C0 = {COUNT_W{1'b0}};\n    localparam [COUNT_W-1:0] C1 = {{(COUNT_W-1){1'b0}}, 1'b1};\n    localparam [COUNT_W-1:0] C2 = C1 + C1;\n    localparam [COUNT_W-1:0] C3 = C2 + C1;\n\n    reg [DATA_W-1:0] word_q;\n    reg [DATA_W-1:0] pair_q;\n    reg [DATA_W-1:0] quad_q;\n    reg              parity_q;\n    reg [COUNT_W-1:0] phase;\n    reg [COUNT_W-1:0] ticks_left;\n    reg [COUNT_W-1:0] deadline_events;\n    reg pending;\n    reg window;\n    reg past_valid;\n\n    // Registered XOR tree: 64 -> 32 -> 16 -> 1 at default width.\n    // Partial words retain the data-word width, with unused bits zeroed.\n    wire [DATA_W-1:0] pair_from_word;\n    wire [DATA_W-1:0] quad_from_pairs;\n    assign pair_from_word = {\n        {(DATA_W/2){1'b0}},\n        (word_q[DATA_W-1:DATA_W/2] ^ word_q[DATA_W/2-1:0])\n    };\n    assign quad_from_pairs = {\n        {(DATA_W-DATA_W/4){1'b0}},\n        (pair_q[DATA_W/2-1:DATA_W/4] ^ pair_q[DATA_W/4-1:0])\n    };\n\n    assign in_ready = !pending && !out_valid;\n    assign out_data = word_q;\n    assign out_parity = parity_q;\n    assign out_deadline_stamp = deadline_events;\n\n    wire accept = in_valid && in_ready;\n    wire retire = out_valid && out_ready;\n    wire service = pending && (!out_valid || out_ready);\n\n    initial begin\n        word_q = {DATA_W{1'b0}};\n        pair_q = {DATA_W{1'b0}};\n        quad_q = {DATA_W{1'b0}};\n        parity_q = 1'b0;\n        phase = C0;\n        ticks_left = C0;\n        deadline_events = C0;\n        pending = 1'b0;\n        out_valid = 1'b0;\n        window = 1'b0;\n        past_valid = 1'b0;\n    end\n\n    always @(posedge clk) begin\n        // Latched between-scope window; closing has priority.\n        if (scope_close)\n            window <= 1'b0;\n        else if (scope_open)\n            window <= 1'b1;\n\n        if (accept || retire || service || scope_open || scope_close)\n            past_valid <= 1'b1;\n\n        if (retire)\n            out_valid <= 1'b0;\n\n        if (accept) begin\n            word_q <= in_data;\n            pending <= 1'b1;\n            phase <= C0;\n            ticks_left <= RESPONSE_CYCLES;\n        end else if (service) begin\n            if (ticks_left != C0)\n                ticks_left <= ticks_left - C1;\n\n            // A deadline rollover is recorded even if validation fails.\n            if (ticks_left == C1)\n                deadline_events <= deadline_events + C1;\n\n            if (phase == C0) begin\n                pair_q <= pair_from_word;\n                phase <= C1;\n            end else if (phase == C1) begin\n                quad_q <= quad_from_pairs;\n                phase <= C2;\n            end else if (phase == C2) begin\n                parity_q <= ^quad_q;\n                phase <= C3;\n            end else if (phase == RESPONSE_CYCLES - C1) begin\n                // End-to-end parity validation qualifies publication.\n                if (parity_q == (^word_q)) begin\n                    pending <= 1'b0;\n                    out_valid <= 1'b1;\n                    ticks_left <= C0;\n                    phase <= C0;\n                end\n            end else begin\n                phase <= phase + C1;\n            end\n        end\n    end\n\n    // An outstanding request must not survive a deadline rollover.\n    // Successful completion changes pending, exempting that transition.\n    always @(posedge clk)\n        if (past_valid && window && pending && $stable(pending))\n            assert ($stable(deadline_events));\nendmodule\n",
+   "top_module": "feature_parity_deadline"
+  }
+ ]
+}

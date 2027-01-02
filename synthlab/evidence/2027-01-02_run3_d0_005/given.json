@@ -1,0 +1,377 @@
+{
+ "row": {
+  "id": "2027-01-02_run3_d0_005",
+  "generation": 0,
+  "parent": null,
+  "source_run_id": "2027-01-02_02h40m45s",
+  "source_attempt": 5,
+  "prompt_version": "nocap+size-params+plain-facts+no-async-reset-reads+explanation-after-design+senders-told-to-wait+items-delivered-unaided",
+  "readme_id": "ultraembedded/cores",
+  "construct": "LDPC variable-node processor: Sums channel log-likelihoods with incoming check messages to produce updated beliefs and hard decisions, keeping a per-node LLR memory and a posterior accumulator.",
+  "style": "state the property about the PREVIOUS cycle using $past, gated by a past-valid register so cycle zero is not judged: reg pv = 0; always @(posedge clk) pv <= 1; always @(posedge clk) if (pv) assert (out == $past(in));",
+  "pattern": "Universality: a relation between the design's registers holds in every reachable state",
+  "scope": "between Q and R: keep a window register, set by Q and cleared by R, and require the property only inside the window; the design must be able to open and close the window more than once. List the window register in antecedents.",
+  "top_module": "ldpc_variable_node64",
+  "clock": "clk",
+  "antecedents": [
+   "pv",
+   "window"
+  ],
+  "sanity_covers": [
+   "window && node_idx == 64'd0 && o_belief == 64'sd23",
+   "!window && state == IDLE && node_idx == 64'd1",
+   "window && node_idx == 64'd1"
+  ],
+  "verilog": "module ldpc_variable_node64 #(\n    parameter logic [63:0] NODES = 64'd2\n) (\n    input  wire               clk,\n    input  wire               i_ce,\n    input  wire               i_valid,\n    output wire               o_in_ready,\n    input  wire signed [63:0] i_channel_llr,\n    input  wire signed [63:0] i_check_a,\n    input  wire signed [63:0] i_check_b,\n    output wire               o_valid,\n    input  wire               i_out_ready,\n    output wire [63:0]        o_node,\n    output logic signed [63:0] o_belief,\n    output wire               o_hard_decision\n);\n\n    typedef enum logic [2:0] {\n        IDLE      = 3'd0,\n        ACCUM_A   = 3'd1,\n        ACCUM_B   = 3'd2,\n        STORE_LLR = 3'd3,\n        READ_LLR  = 3'd4,\n        PRESENT   = 3'd5\n    } state_t;\n\n    state_t state;\n    logic [63:0] node_idx;\n    logic signed [63:0] channel_llr [0:NODES-64'd1];\n    logic signed [63:0] check_a     [0:NODES-64'd1];\n    logic signed [63:0] check_b     [0:NODES-64'd1];\n    logic signed [63:0] llr_mem     [0:NODES-64'd1];\n    logic signed [63:0] partial_sum;\n    logic signed [63:0] posterior;\n    logic window;\n    logic pv;\n    integer j;\n\n    initial begin\n        state       = IDLE;\n        node_idx    = 64'd0;\n        partial_sum = 64'sd0;\n        posterior   = 64'sd0;\n        o_belief    = 64'sd0;\n        window      = 1'b0;\n        pv          = 1'b0;\n        for (j = 32'd0; j < NODES; j = j + 32'd1) begin\n            channel_llr[j] = 64'sd0;\n            check_a[j]     = 64'sd0;\n            check_b[j]     = 64'sd0;\n            llr_mem[j]     = 64'sd0;\n        end\n    end\n\n    // Both interfaces qualify transfers with the global clock enable.\n    assign o_in_ready = i_ce && (state == IDLE);\n    assign o_valid = i_ce && window;\n    assign o_node = node_idx;\n    assign o_hard_decision = o_belief[63];\n\n    // Each accepted bundle updates the next node in round-robin order.\n    // LLR additions use signed, wrapping 64-bit arithmetic.\n    always @(posedge clk) begin\n        if (i_ce) begin\n            pv <= 1'b1;\n            case (state)\n                IDLE: begin\n                    if (i_valid) begin\n                        channel_llr[node_idx] <= i_channel_llr;\n                        check_a[node_idx] <= i_check_a;\n                        check_b[node_idx] <= i_check_b;\n                        state <= ACCUM_A;\n                    end\n                end\n\n                ACCUM_A: begin\n                    partial_sum <= channel_llr[node_idx] + check_a[node_idx];\n                    state <= ACCUM_B;\n                end\n\n                ACCUM_B: begin\n                    posterior <= partial_sum + check_b[node_idx];\n                    state <= STORE_LLR;\n                end\n\n                STORE_LLR: begin\n                    llr_mem[node_idx] <= posterior;\n                    state <= READ_LLR;\n                end\n\n                READ_LLR: begin\n                    o_belief <= llr_mem[node_idx];\n                    window <= 1'b1;\n                    state <= PRESENT;\n                end\n\n                PRESENT: begin\n                    o_belief <= llr_mem[node_idx];\n                    if (i_out_ready) begin\n                        window <= 1'b0;\n                        state <= IDLE;\n                        if (node_idx == NODES - 64'd1)\n                            node_idx <= 64'd0;\n                        else\n                            node_idx <= node_idx + 64'd1;\n                    end\n                end\n\n                default: begin\n                    state <= IDLE;\n                    window <= 1'b0;\n                end\n            endcase\n        end\n    end\n\n    // The latched window opens on readback and closes on output acceptance.\n    // During that window, the belief matches the previous cycle's node inputs.\n    always @(posedge clk) begin\n        if (pv && window)\n            assert (o_belief == $past(channel_llr[node_idx]\n                                    + check_a[node_idx]\n                                    + check_b[node_idx]));\n    end\n\nendmodule\n",
+  "property": [
+   "o_belief == $past(channel_llr[node_idx]\n                                    + check_a[node_idx]\n                                    + check_b[node_idx])"
+  ],
+  "invariants": [
+   "node_idx < NODES",
+   "(state == IDLE) || (state == ACCUM_A) || (state == ACCUM_B) || (state == STORE_LLR) || (state == READ_LLR) || (state == PRESENT)",
+   "window == (state == PRESENT)",
+   "((state != ACCUM_B) && (state != STORE_LLR) && (state != READ_LLR) && (state != PRESENT)) || (partial_sum == channel_llr[node_idx] + check_a[node_idx])",
+   "((state != STORE_LLR) && (state != READ_LLR) && (state != PRESENT)) || (posterior == partial_sum + check_b[node_idx])",
+   "((state != READ_LLR) && (state != PRESENT)) || (llr_mem[node_idx] == posterior)",
+   "(state != PRESENT) || (o_belief == llr_mem[node_idx])"
+  ],
+  "metrics": {
+   "state_bits": 837,
+   "coi_ratio": 0.151,
+   "pdr_wall_s": null,
+   "engine_alone": "not_tried",
+   "clause_count": 7,
+   "invariant_templates": [
+    "id < id",
+    "( id == id ) || ( id == id ) || ( id == id ) || ( id == id ) || ( id == id ) || ( id == id )",
+    "id == ( id == id )",
+    "( ( id != id ) && ( id != id ) && ( id != id ) && ( id != id ) ) || ( id == id [ id ] + id [ id ] )",
+    "( ( id != id ) && ( id != id ) && ( id != id ) ) || ( id == id + id [ id ] )",
+    "( ( id != id ) && ( id != id ) ) || ( id [ id ] == id )",
+    "( id != id ) || ( id == id [ id ] )"
+   ]
+  },
+  "constructs_file": "kinds_after_0.txt",
+  "scale": "Make the design's counters and data words 64-bit (wider only where a count needs more); if it stores several items, give that storage 2 entries.",
+  "seed_weights": "even",
+  "model": "openai:gpt-6.1-sol",
+  "trait": "named states: name the states of the design's controller with typedef enum, declared inside the module with an explicit width, such as typedef enum logic [1:0] {IDLE, BUSY, DONE} state_t; give the state register an initial value, write the state names, not numbers, in the logic, the property and the invariants, and if the width allows codes no state uses, include an invariant ruling them out, as for any unreachable value.",
+  "parent2": null
+ },
+ "record": {
+  "run_id": "2027-01-02_02h40m45s",
+  "cmd": "pilot",
+  "attempt": 5,
+  "graded": true,
+  "timestamp": "2027-01-02T02:40:45.612922+00:00",
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "served_model": null,
+  "temperature": "n/a: removed from the API on this model; effort + seed rotation are the diversity knobs",
+  "prompt_version": "nocap+size-params+plain-facts+no-async-reset-reads+explanation-after-design+senders-told-to-wait+items-delivered-unaided",
+  "readme_id": "ultraembedded/cores",
+  "construct": "LDPC variable-node processor: Sums channel log-likelihoods with incoming check messages to produce updated beliefs and hard decisions, keeping a per-node LLR memory and a posterior accumulator.",
+  "style": "state the property about the PREVIOUS cycle using $past, gated by a past-valid register so cycle zero is not judged: reg pv = 0; always @(posedge clk) pv <= 1; always @(posedge clk) if (pv) assert (out == $past(in));",
+  "pattern": "Universality: a relation between the design's registers holds in every reachable state",
+  "scope": "between Q and R: keep a window register, set by Q and cleared by R, and require the property only inside the window; the design must be able to open and close the window more than once. List the window register in antecedents.",
+  "trait": "named states: name the states of the design's controller with typedef enum, declared inside the module with an explicit width, such as typedef enum logic [1:0] {IDLE, BUSY, DONE} state_t; give the state register an initial value, write the state names, not numbers, in the logic, the property and the invariants, and if the width allows codes no state uses, include an invariant ruling them out, as for any unreachable value.",
+  "exemplar_id": "D_timer64",
+  "seed": 2893935139,
+  "patterns_file": "patterns.txt",
+  "exemplars_file": "exemplars.json",
+  "traits_file": "design_traits.txt",
+  "scales_file": "scales_real_hardware.txt",
+  "question_sha": "ff9de02fd0c3",
+  "asking": "4a36c64f0a22",
+  "constructs_file": "kinds_after_0.txt",
+  "scale": "Make the design's counters and data words 64-bit (wider only where a count needs more); if it stores several items, give that storage 2 entries.",
+  "seed_weights": "even",
+  "repairs_allowed": 2,
+  "mode": "initiate",
+  "usage": {
+   "input": 4714,
+   "output": 11208
+  },
+  "proof_dir": "initiator_proofs/2027-01-02_02h40m45s_a005",
+  "history": [
+   {
+    "verdict": "NECESSARY",
+    "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+    "result": {
+     "verdict": "NecessityVerdict.NECESSARY",
+     "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+     "with_invariants": {
+      "tier": 6,
+      "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+      "runs": [
+       {
+        "mode": "prove",
+        "rc": 0,
+        "depth": 20,
+        "engine": "smtbmc yices",
+        "duration_s": 89.07343762599999,
+        "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a005/r0/with/ldpc_variable_node64_prove_3ca17c16/job",
+        "log_excerpt": "SBY  2:46:44 [job] engine_0.induction: finished (returncode=0)\nSBY  2:46:44 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY  2:46:45 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 6..\nSBY  2:46:45 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 6..\nSBY  2:46:46 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 7..\nSBY  2:46:46 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 7..\nSBY  2:46:49 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 8..\nSBY  2:46:49 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 8..\nSBY  2:46:50 [job] engine_0.basecase: ##   0:00:06  Checking assumptions in step 9..\nSBY  2:46:51 [job] engine_0.basecase: ##   0:00:07  Checking assertions in step 9..\nSBY  2:46:53 [job] engine_0.basecase: ##   0:00:09  Checking assumptions in step 10..\nSBY  2:46:54 [job] engine_0.basecase: ##   0:00:10  Checking assertions in step 10..\nSBY  2:46:57 [job] engine_0.basecase: ##   0:00:13  Checking assumptions in step 11..\nSBY  2:46:58 [job] engine_0.basecase: ##   0:00:14  Checking assertions in step 11..\nSBY  2:47:04 [job] engine_0.basecase: ##   0:00:20  Checking assumptions in step 12..\nSBY  2:47:04 [job] engine_0.basecase: ##   0:00:20  Checking assertions in step 12..\nSBY  2:47:06 [job] engine_0.basecase: ##   0:00:22  Checking assumptions in step 13..\nSBY  2:47:07 [job] engine_0.basecase: ##   0:00:23  Checking assertions in step 13..\nSBY  2:47:15 [job] engine_0.basecase: ##   0:00:31  Checking assumptions in step 14..\nSBY  2:47:16 [job] engine_0.basecase: ##   0:00:32  Checking assertions in step 14..\nSBY  2:47:21 [job] engine_0.basecase: ##   0:00:36  Checking assumptions in step 15..\nSBY  2:47:21 [job] engine_0.basecase: ##   0:00:37  Checking assertions in step 15..\nSBY  2:47:25 [job] engine_0.basecase: ##   0:00:41  Checking assumptions in step 16..\nSBY  2:47:26 [job] engine_0.basecase: ##   0:00:42  Checking assertions in step 16..\nSBY  2:47:36 [job] engine_0.basecase: ##   0:00:52  Checking assumptions in step 17..\nSBY  2:47:36 [job] engine_0.basecase: ##   0:00:52  Checking assertions in step 17..\nSBY  2:47:48 [job] engine_0.basecase: ##   0:01:04  Checking assumptions in step 18..\nSBY  2:47:51 [job] engine_0.basecase: ##   0:01:06  Checking assertions in step 18..\nSBY  2:47:53 [job] engine_0.basecase: ##   0:01:09  Checking assumptions in step 19..\nSBY  2:47:54 [job] engine_0.basecase: ##   0:01:10  Checking assertions in step 19..\nSBY  2:48:12 [job] engine_0.basecase: ##   0:01:28  Status: passed\nSBY  2:48:12 [job] engine_0.basecase: finished (returncode=0)\nSBY  2:48:12 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  2:48:12 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:01:28 (88)\nSBY  2:48:12 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:01:28 (88)\nSBY  2:48:12 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  2:48:12 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY  2:48:12 [job] summary: engine_0 did not produce any traces\nSBY  2:48:12 [job] summary: successful proof by k-induction.\nSBY  2:48:12 [job] DONE (PASS, rc=0)",
+        "trace_paths": [],
+        "reached_covers": [],
+        "unreached_covers": [],
+        "timeout_source": null,
+        "notes": [],
+        "failed_assert_lines": [],
+        "trace_text": null,
+        "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a005/r0/with/ldpc_variable_node64_prove_3ca17c16/job/logfile.txt"
+       },
+       {
+        "mode": "cover",
+        "rc": 0,
+        "depth": 20,
+        "engine": "smtbmc yices",
+        "duration_s": 0.5511514079999529,
+        "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a005/r0/with/ldpc_variable_node64_cover_0365d65b/job",
+        "log_excerpt": "SBY  2:48:13 [job] engine_0: ##   0:00:00  Reached cover statement in step 6 at ldpc_variable_node64: ldpc_variable_node64.sv:139.5-139.19 (_witness_.check_cover_ldpc_variable_node64_sv_139_138)\nSBY  2:48:13 [job] engine_0: ##   0:00:00  Reached cover statement in step 6 at ldpc_variable_node64: ldpc_variable_node64.sv:140.5-140.63 (_witness_.check_cover_ldpc_variable_node64_sv_140_139)\nSBY  2:48:13 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY  2:48:13 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY  2:48:13 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY  2:48:13 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY  2:48:13 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY  2:48:13 [job] engine_0: ##   0:00:00  Checking cover reachability in step 7..\nSBY  2:48:13 [job] engine_0: ##   0:00:00  Reached cover statement in step 7 at ldpc_variable_node64: ldpc_variable_node64.sv:141.5-141.58 (_witness_.check_cover_ldpc_variable_node64_sv_141_144)\nSBY  2:48:13 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY  2:48:13 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY  2:48:13 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY  2:48:13 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY  2:48:13 [job] engine_0: ##   0:00:00  Checking cover reachability in step 7..\nSBY  2:48:13 [job] engine_0: ##   0:00:00  Checking cover reachability in step 8..\nSBY  2:48:13 [job] engine_0: ##   0:00:00  Checking cover reachability in step 9..\nSBY  2:48:13 [job] engine_0: ##   0:00:00  Checking cover reachability in step 10..\nSBY  2:48:13 [job] engine_0: ##   0:00:00  Checking cover reachability in step 11..\nSBY  2:48:13 [job] engine_0: ##   0:00:00  Checking cover reachability in step 12..\nSBY  2:48:13 [job] engine_0: ##   0:00:00  Reached cover statement in step 12 at ldpc_variable_node64: ldpc_variable_node64.sv:142.5-142.40 (_witness_.check_cover_ldpc_variable_node64_sv_142_150)\nSBY  2:48:13 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace3.vcd\nSBY  2:48:13 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace3_tb.v\nSBY  2:48:13 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace3.smtc\nSBY  2:48:13 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace3.yw\nSBY  2:48:13 [job] engine_0: ##   0:00:00  Status: passed\nSBY  2:48:13 [job] engine_0: finished (returncode=0)\nSBY  2:48:13 [job] engine_0: Status returned by engine: pass\nSBY  2:48:13 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  2:48:13 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  2:48:13 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY  2:48:13 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY  2:48:13 [job] summary:   reached cover statement ldpc_variable_node64._witness_.check_cover_ldpc_variable_node64_sv_138_137 at ldpc_variable_node64.sv:138.5-138.15 step 2\nSBY  2:48:13 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY  2:48:13 [job] summary:   reached cover statement ldpc_variable_node64._witness_.check_cover_ldpc_variable_node64_sv_139_138 at ldpc_variable_node64.sv:139.5-139.19 step 6\nSBY  2:48:13 [job] summary:   reached cover statement ldpc_variable_node64._witness_.check_cover_ldpc_variable_node64_sv_140_139 at ldpc_variable_node64.sv:140.5-140.63 step 6\nSBY  2:48:13 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY  2:48:13 [job] summary:   reached cover statement ldpc_variable_node64._witness_.check_cover_ldpc_variable_node64_sv_141_144 at ldpc_variable_node64.sv:141.5-141.58 step 7\nSBY  2:48:13 [job] summary: cover trace: job/engine_0/trace3.vcd\nSBY  2:48:13 [job] summary:   reached cover statement ldpc_variable_node64._witness_.check_cover_ldpc_variable_node64_sv_142_150 at ldpc_variable_node64.sv:142.5-142.40 step 12\nSBY  2:48:13 [job] DONE (PASS, rc=0)",
+        "trace_paths": [
+         "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a005/r0/with/ldpc_variable_node64_cover_0365d65b/job/engine_0/trace0.vcd",
+         "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a005/r0/with/ldpc_variable_node64_cover_0365d65b/job/engine_0/trace1.vcd",
+         "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a005/r0/with/ldpc_variable_node64_cover_0365d65b/job/engine_0/trace2.vcd",
+         "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a005/r0/with/ldpc_variable_node64_cover_0365d65b/job/engine_0/trace3.vcd"
+        ],
+        "reached_covers": [
+         "pv",
+         "window",
+         "window && node_idx == 64'd0 && o_belief == 64'sd23",
+         "!window && state == IDLE && node_idx == 64'd1",
+         "window && node_idx == 64'd1"
+        ],
+        "unreached_covers": [],
+        "timeout_source": null,
+        "notes": [],
+        "failed_assert_lines": [],
+        "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    channel_llr<0> = 64'h0000000000000000\n    check_a<0> = 64'h0000000000000000\n    check_b<0> = 64'h0000000000000000\n    clk = 1\n    i_ce = 1\n    i_channel_llr = 64'h0000000000000000\n    i_check_a = 64'h0000000000000000\n    i_check_b = 64'h0000000000000000\n    i_out_ready = 0\n    i_valid = 0\n    j = 32'h00000002\n    llr_mem<0> = 64'h0000000000000000\n    node_idx = 64'h0000000000000000\n    o_belief = 64'h0000000000000000\n    o_hard_decision = 0\n    o_in_ready = 1\n    o_node = 64'h0000000000000000\n    o_valid = 0\n    partial_sum = 64'h0000000000000000\n    posterior = 64'h0000000000000000\n    pv = 0\n    state = 3'h0\n    window = 0\n  At cover reached (step 3):\n    channel_llr<0> = 64'h0000000000000000\n    check_a<0> = 64'h0000000000000000\n    check_b<0> = 64'h0000000000000000\n    clk = 1\n    i_ce = 0\n    i_channel_llr = 64'h0000000000000000\n    i_check_a = 64'h0000000000000000\n    i_check_b = 64'h0000000000000000\n    i_out_ready = 0\n    i_valid = 0\n    j = 32'h00000002\n    llr_mem<0> = 64'h0000000000000000\n    node_idx = 64'h0000000000000000\n    o_belief = 64'h0000000000000000\n    o_hard_decision = 0\n    o_in_ready = 0\n    o_node = 64'h0000000000000000\n    o_valid = 0\n    partial_sum = 64'h0000000000000000\n    posterior = 64'h0000000000000000\n    pv = 1\n    state = 3'h0\n    window = 0",
+        "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a005/r0/with/ldpc_variable_node64_cover_0365d65b/job/logfile.txt"
+       }
+      ]
+     },
+     "without_invariants": {
+      "tier": 1,
+      "reason": "prove run hit sby timeout (300s)",
+      "runs": [
+       {
+        "mode": "prove",
+        "rc": 8,
+        "depth": 20,
+        "engine": "smtbmc yices",
+        "duration_s": 301.498772623,
+        "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a005/r0/without/ldpc_variable_node64_prove_984c1ca3/job",
+        "log_excerpt": "SBY  2:48:14 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 6..\nSBY  2:48:14 [job] engine_0.induction: ##   0:00:00  Trying induction in step 11..\nSBY  2:48:14 [job] engine_0.induction: ##   0:00:00  Trying induction in step 10..\nSBY  2:48:14 [job] engine_0.induction: ##   0:00:00  Trying induction in step 9..\nSBY  2:48:14 [job] engine_0.induction: ##   0:00:00  Trying induction in step 8..\nSBY  2:48:14 [job] engine_0.induction: ##   0:00:00  Trying induction in step 7..\nSBY  2:48:14 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY  2:48:14 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY  2:48:14 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY  2:48:14 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY  2:48:14 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY  2:48:14 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY  2:48:14 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY  2:48:14 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY  2:48:14 [job] engine_0.induction: ##   0:00:00  Assert failed in ldpc_variable_node64: ldpc_variable_node64.sv:121.13-123.58 (_witness_.check_assert_ldpc_variable_node64_sv_121_76)\nSBY  2:48:14 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  2:48:14 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  2:48:14 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  2:48:14 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  2:48:14 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY  2:48:14 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY  2:48:14 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY  2:48:14 [job] engine_0.induction: finished (returncode=1)\nSBY  2:48:14 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  2:48:30 [job] engine_0.basecase: ##   0:00:17  Checking assumptions in step 8..\nSBY  2:48:31 [job] engine_0.basecase: ##   0:00:17  Checking assertions in step 8..\nSBY  2:49:31 [job] engine_0.basecase: ##   0:01:17  waiting for solver (1 minute)\nSBY  2:49:36 [job] engine_0.basecase: ##   0:01:22  Checking assumptions in step 9..\nSBY  2:49:36 [job] engine_0.basecase: ##   0:01:22  Checking assertions in step 9..\nSBY  2:50:36 [job] engine_0.basecase: ##   0:02:22  waiting for solver (1 minute)\nSBY  2:53:07 [job] engine_0.basecase: ##   0:04:53  Checking assumptions in step 10..\nSBY  2:53:08 [job] engine_0.basecase: ##   0:04:54  Checking assertions in step 10..\nSBY  2:53:15 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY  2:53:15 [job] engine_0.basecase: terminating process\nSBY  2:53:15 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY  2:53:15 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  2:53:15 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  2:53:15 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  2:53:15 [job] summary:   failed assertion ldpc_variable_node64._witness_.check_assert_ldpc_variable_node64_sv_121_76 at ldpc_variable_node64.sv:121.13-123.58\nSBY  2:53:15 [job] DONE (TIMEOUT, rc=8)",
+        "trace_paths": [
+         "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a005/r0/without/ldpc_variable_node64_prove_984c1ca3/job/engine_0/trace_induct.vcd"
+        ],
+        "reached_covers": [],
+        "unreached_covers": [],
+        "timeout_source": "sby",
+        "notes": [
+         "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)",
+         "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+        ],
+        "failed_assert_lines": [
+         121
+        ],
+        "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    anyinit_procdff_456 = 64'h8000000000000000\n    channel_llr<0> = 64'h8000000000000000\n    channel_llr<1> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    check_a<0> = 64'h0000000000000000\n    check_a<1> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    check_b<0> = 64'h0000000000000000\n    check_b<1> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    clk = 1\n    i_ce = 0\n    i_channel_llr = 64'h0000000000000000\n    i_check_a = 64'h0000000000000000\n    i_check_b = 64'h0000000000000000\n    i_out_ready = 0\n    i_valid = 0\n    j = 32'h00000002\n    llr_mem<0> = 64'h0000000000000000\n    node_idx = 64'h0000000000000000\n    o_belief = 64'h0000000000000000\n    o_hard_decision = 0\n    o_in_ready = 0\n    o_node = 64'h0000000000000000\n    o_valid = 0\n    partial_sum = 64'h0000000000000000\n    posterior = 64'h0000000000000000\n    pv = 1\n    state = 3'h4\n    window = 0\n  At failure (step 21):\n    anyinit_procdff_456 = 64'h8000000000000000\n    channel_llr<0> = 64'h8000000000000000\n    channel_llr<1> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    check_a<0> = 64'h0000000000000000\n    check_a<1> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    check_b<0> = 64'h0000000000000000\n    check_b<1> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    clk = 1\n    i_ce = 0\n    i_channel_llr = 64'h0000000000000000\n    i_check_a = 64'h0000000000000000\n    i_check_b = 64'h0000000000000000\n    i_out_ready = 0\n    i_valid = 0\n    j = 32'h00000002\n    llr_mem<0> = 64'h0000000000000000\n    node_idx = 64'h0000000000000000\n    o_belief = 64'h0000000000000000\n    o_hard_decision = 0\n    o_in_ready = 0\n    o_node = 64'h0000000000000000\n    o_valid = 0\n    partial_sum = 64'h0000000000000000\n    posterior = 64'h0000000000000000\n    pv = 1\n    state = 3'h5\n    window = 1",
+        "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a005/r0/without/ldpc_variable_node64_prove_984c1ca3/job/logfile.txt"
+       }
+      ]
+     }
+    },
+    "grade_wall_s": 391.28,
+    "freeze_check": {
+     "result": "moves",
+     "moved": 285,
+     "still": 0,
+     "last_move": 1999,
+     "quiet": {
+      "bursts": [
+       1,
+       2,
+       4
+      ],
+      "stuck": false
+     },
+     "channels": [
+      {
+       "name": "i",
+       "valid": "i_valid",
+       "ready": "o_in_ready",
+       "side": "in"
+      },
+      {
+       "name": "o",
+       "valid": "o_valid",
+       "ready": "i_out_ready",
+       "side": "out"
+      }
+     ]
+    },
+    "design": "{\"sanity_covers\": [\"window && node_idx == 64'd0 && o_belief == 64'sd23\", \"!window && state == IDLE && node_idx == 64'd1\", \"window && node_idx == 64'd1\"], \"cti_explanation\": \"With a constant prehistory of this state, the property holds because o_belief is 23, matching the previous channel-plus-check sum; R is false because posterior is 99 rather than 23 and o_belief differs from llr_mem[0]. Holding i_ce low preserves this state indefinitely, while one enabled cycle with i_out_ready low copies 99 into o_belief and violates the next sampled assertion.\", \"cti_state\": [{\"signal\": \"state\", \"value\": \"PRESENT\"}, {\"signal\": \"node_idx\", \"value\": \"64'd0\"}, {\"signal\": \"pv\", \"value\": \"1'b1\"}, {\"signal\": \"window\", \"value\": \"1'b1\"}, {\"signal\": \"partial_sum\", \"value\": \"64'sd12\"}, {\"signal\": \"posterior\", \"value\": \"64'sd99\"}, {\"signal\": \"o_belief\", \"value\": \"64'sd23\"}, {\"signal\": \"channel_llr[0]\", \"value\": \"64'sd5\"}, {\"signal\": \"channel_llr[1]\", \"value\": \"64'sd0\"}, {\"signal\": \"check_a[0]\", \"value\": \"64'sd7\"}, {\"signal\": \"check_a[1]\", \"value\": \"64'sd0\"}, {\"signal\": \"check_b[0]\", \"value\": \"64'sd11\"}, {\"signal\": \"check_b[1]\", \"value\": \"64'sd0\"}, {\"signal\": \"llr_mem[0]\", \"value\": \"64'sd99\"}, {\"signal\": \"llr_mem[1]\", \"value\": \"64'sd0\"}], \"antecedents\": [\"pv\", \"window\"], \"invariants\": [\"node_idx < NODES\", \"(state == IDLE) || (state == ACCUM_A) || (state == ACCUM_B) || (state == STORE_LLR) || (state == READ_LLR) || (state == PRESENT)\", \"window == (state == PRESENT)\", \"((state != ACCUM_B) && (state != STORE_LLR) && (state != READ_LLR) && (state != PRESENT)) || (partial_sum == channel_llr[node_idx] + check_a[node_idx])\", \"((state != STORE_LLR) && (state != READ_LLR) && (state != PRESENT)) || (posterior == partial_sum + check_b[node_idx])\", \"((state != READ_LLR) && (state != PRESENT)) || (llr_mem[node_idx] == posterior)\", \"(state != PRESENT) || (o_belief == llr_mem[node_idx])\"], \"top_module\": \"ldpc_variable_node64\", \"clock\": \"clk\", \"verilog\": \"module ldpc_variable_node64 #(\\n    parameter logic [63:0] NODES = 64'd2\\n) (\\n    input  wire               clk,\\n    input  wire               i_ce,\\n    input  wire               i_valid,\\n    output wire               o_in_ready,\\n    input  wire signed [63:0] i_channel_llr,\\n    input  wire signed [63:0] i_check_a,\\n    input  wire signed [63:0] i_check_b,\\n    output wire               o_valid,\\n    input  wire               i_out_ready,\\n    output wire [63:0]        o_node,\\n    output logic signed [63:0] o_belief,\\n    output wire               o_hard_decision\\n);\\n\\n    typedef enum logic [2:0] {\\n        IDLE      = 3'd0,\\n        ACCUM_A   = 3'd1,\\n        ACCUM_B   = 3'd2,\\n        STORE_LLR = 3'd3,\\n        READ_LLR  = 3'd4,\\n        PRESENT   = 3'd5\\n    } state_t;\\n\\n    state_t state;\\n    logic [63:0] node_idx;\\n    logic signed [63:0] channel_llr [0:NODES-64'd1];\\n    logic signed [63:0] check_a     [0:NODES-64'd1];\\n    logic signed [63:0] check_b     [0:NODES-64'd1];\\n    logic signed [63:0] llr_mem     [0:NODES-64'd1];\\n    logic signed [63:0] partial_sum;\\n    logic signed [63:0] posterior;\\n    logic window;\\n    logic pv;\\n    integer j;\\n\\n    initial begin\\n        state       = IDLE;\\n        node_idx    = 64'd0;\\n        partial_sum = 64'sd0;\\n        posterior   = 64'sd0;\\n        o_belief    = 64'sd0;\\n        window      = 1'b0;\\n        pv          = 1'b0;\\n        for (j = 32'd0; j < NODES; j = j + 32'd1) begin\\n            channel_llr[j] = 64'sd0;\\n            check_a[j]     = 64'sd0;\\n            check_b[j]     = 64'sd0;\\n            llr_mem[j]     = 64'sd0;\\n        end\\n    end\\n\\n    // Both interfaces qualify transfers with the global clock enable.\\n    assign o_in_ready = i_ce && (state == IDLE);\\n    assign o_valid = i_ce && window;\\n    assign o_node = node_idx;\\n    assign o_hard_decision = o_belief[63];\\n\\n    // Each accepted bundle updates the next node in round-robin order.\\n    // LLR additions use signed, wrapping 64-bit arithmetic.\\n    always @(posedge clk) begin\\n        if (i_ce) begin\\n            pv <= 1'b1;\\n            case (state)\\n                IDLE: begin\\n                    if (i_valid) begin\\n                        channel_llr[node_idx] <= i_channel_llr;\\n                        check_a[node_idx] <= i_check_a;\\n                        check_b[node_idx] <= i_check_b;\\n                        state <= ACCUM_A;\\n                    end\\n                end\\n\\n                ACCUM_A: begin\\n                    partial_sum <= channel_llr[node_idx] + check_a[node_idx];\\n                    state <= ACCUM_B;\\n                end\\n\\n                ACCUM_B: begin\\n                    posterior <= partial_sum + check_b[node_idx];\\n                    state <= STORE_LLR;\\n                end\\n\\n                STORE_LLR: begin\\n                    llr_mem[node_idx] <= posterior;\\n                    state <= READ_LLR;\\n                end\\n\\n                READ_LLR: begin\\n                    o_belief <= llr_mem[node_idx];\\n                    window <= 1'b1;\\n                    state <= PRESENT;\\n                end\\n\\n                PRESENT: begin\\n                    o_belief <= llr_mem[node_idx];\\n                    if (i_out_ready) begin\\n                        window <= 1'b0;\\n                        state <= IDLE;\\n                        if (node_idx == NODES - 64'd1)\\n                            node_idx <= 64'd0;\\n                        else\\n                            node_idx <= node_idx + 64'd1;\\n                    end\\n                end\\n\\n                default: begin\\n                    state <= IDLE;\\n                    window <= 1'b0;\\n                end\\n            endcase\\n        end\\n    end\\n\\n    // The latched window opens on readback and closes on output acceptance.\\n    // During that window, the belief matches the previous cycle's node inputs.\\n    always @(posedge clk) begin\\n        if (pv && window)\\n            assert (o_belief == $past(channel_llr[node_idx]\\n                                    + check_a[node_idx]\\n                                    + check_b[node_idx]));\\n    end\\n\\nendmodule\\n\"}",
+    "call": {
+     "usage": {
+      "input": 4714,
+      "output": 11208
+     },
+     "stop": "ok",
+     "seconds": 228.37,
+     "batch_id": null,
+     "custom_id": null
+    },
+    "proof_dir": "initiator_proofs/2027-01-02_02h40m45s_a005/r0"
+   }
+  ],
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 89.07343762599999,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a005/r0/with/ldpc_variable_node64_prove_3ca17c16/job",
+      "log_excerpt": "SBY  2:46:44 [job] engine_0.induction: finished (returncode=0)\nSBY  2:46:44 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY  2:46:45 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 6..\nSBY  2:46:45 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 6..\nSBY  2:46:46 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 7..\nSBY  2:46:46 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 7..\nSBY  2:46:49 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 8..\nSBY  2:46:49 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 8..\nSBY  2:46:50 [job] engine_0.basecase: ##   0:00:06  Checking assumptions in step 9..\nSBY  2:46:51 [job] engine_0.basecase: ##   0:00:07  Checking assertions in step 9..\nSBY  2:46:53 [job] engine_0.basecase: ##   0:00:09  Checking assumptions in step 10..\nSBY  2:46:54 [job] engine_0.basecase: ##   0:00:10  Checking assertions in step 10..\nSBY  2:46:57 [job] engine_0.basecase: ##   0:00:13  Checking assumptions in step 11..\nSBY  2:46:58 [job] engine_0.basecase: ##   0:00:14  Checking assertions in step 11..\nSBY  2:47:04 [job] engine_0.basecase: ##   0:00:20  Checking assumptions in step 12..\nSBY  2:47:04 [job] engine_0.basecase: ##   0:00:20  Checking assertions in step 12..\nSBY  2:47:06 [job] engine_0.basecase: ##   0:00:22  Checking assumptions in step 13..\nSBY  2:47:07 [job] engine_0.basecase: ##   0:00:23  Checking assertions in step 13..\nSBY  2:47:15 [job] engine_0.basecase: ##   0:00:31  Checking assumptions in step 14..\nSBY  2:47:16 [job] engine_0.basecase: ##   0:00:32  Checking assertions in step 14..\nSBY  2:47:21 [job] engine_0.basecase: ##   0:00:36  Checking assumptions in step 15..\nSBY  2:47:21 [job] engine_0.basecase: ##   0:00:37  Checking assertions in step 15..\nSBY  2:47:25 [job] engine_0.basecase: ##   0:00:41  Checking assumptions in step 16..\nSBY  2:47:26 [job] engine_0.basecase: ##   0:00:42  Checking assertions in step 16..\nSBY  2:47:36 [job] engine_0.basecase: ##   0:00:52  Checking assumptions in step 17..\nSBY  2:47:36 [job] engine_0.basecase: ##   0:00:52  Checking assertions in step 17..\nSBY  2:47:48 [job] engine_0.basecase: ##   0:01:04  Checking assumptions in step 18..\nSBY  2:47:51 [job] engine_0.basecase: ##   0:01:06  Checking assertions in step 18..\nSBY  2:47:53 [job] engine_0.basecase: ##   0:01:09  Checking assumptions in step 19..\nSBY  2:47:54 [job] engine_0.basecase: ##   0:01:10  Checking assertions in step 19..\nSBY  2:48:12 [job] engine_0.basecase: ##   0:01:28  Status: passed\nSBY  2:48:12 [job] engine_0.basecase: finished (returncode=0)\nSBY  2:48:12 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  2:48:12 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:01:28 (88)\nSBY  2:48:12 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:01:28 (88)\nSBY  2:48:12 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  2:48:12 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY  2:48:12 [job] summary: engine_0 did not produce any traces\nSBY  2:48:12 [job] summary: successful proof by k-induction.\nSBY  2:48:12 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a005/r0/with/ldpc_variable_node64_prove_3ca17c16/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.5511514079999529,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a005/r0/with/ldpc_variable_node64_cover_0365d65b/job",
+      "log_excerpt": "SBY  2:48:13 [job] engine_0: ##   0:00:00  Reached cover statement in step 6 at ldpc_variable_node64: ldpc_variable_node64.sv:139.5-139.19 (_witness_.check_cover_ldpc_variable_node64_sv_139_138)\nSBY  2:48:13 [job] engine_0: ##   0:00:00  Reached cover statement in step 6 at ldpc_variable_node64: ldpc_variable_node64.sv:140.5-140.63 (_witness_.check_cover_ldpc_variable_node64_sv_140_139)\nSBY  2:48:13 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace1.vcd\nSBY  2:48:13 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY  2:48:13 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY  2:48:13 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY  2:48:13 [job] engine_0: ##   0:00:00  Checking cover reachability in step 6..\nSBY  2:48:13 [job] engine_0: ##   0:00:00  Checking cover reachability in step 7..\nSBY  2:48:13 [job] engine_0: ##   0:00:00  Reached cover statement in step 7 at ldpc_variable_node64: ldpc_variable_node64.sv:141.5-141.58 (_witness_.check_cover_ldpc_variable_node64_sv_141_144)\nSBY  2:48:13 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY  2:48:13 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY  2:48:13 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY  2:48:13 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY  2:48:13 [job] engine_0: ##   0:00:00  Checking cover reachability in step 7..\nSBY  2:48:13 [job] engine_0: ##   0:00:00  Checking cover reachability in step 8..\nSBY  2:48:13 [job] engine_0: ##   0:00:00  Checking cover reachability in step 9..\nSBY  2:48:13 [job] engine_0: ##   0:00:00  Checking cover reachability in step 10..\nSBY  2:48:13 [job] engine_0: ##   0:00:00  Checking cover reachability in step 11..\nSBY  2:48:13 [job] engine_0: ##   0:00:00  Checking cover reachability in step 12..\nSBY  2:48:13 [job] engine_0: ##   0:00:00  Reached cover statement in step 12 at ldpc_variable_node64: ldpc_variable_node64.sv:142.5-142.40 (_witness_.check_cover_ldpc_variable_node64_sv_142_150)\nSBY  2:48:13 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace3.vcd\nSBY  2:48:13 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace3_tb.v\nSBY  2:48:13 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace3.smtc\nSBY  2:48:13 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace3.yw\nSBY  2:48:13 [job] engine_0: ##   0:00:00  Status: passed\nSBY  2:48:13 [job] engine_0: finished (returncode=0)\nSBY  2:48:13 [job] engine_0: Status returned by engine: pass\nSBY  2:48:13 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  2:48:13 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  2:48:13 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY  2:48:13 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY  2:48:13 [job] summary:   reached cover statement ldpc_variable_node64._witness_.check_cover_ldpc_variable_node64_sv_138_137 at ldpc_variable_node64.sv:138.5-138.15 step 2\nSBY  2:48:13 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY  2:48:13 [job] summary:   reached cover statement ldpc_variable_node64._witness_.check_cover_ldpc_variable_node64_sv_139_138 at ldpc_variable_node64.sv:139.5-139.19 step 6\nSBY  2:48:13 [job] summary:   reached cover statement ldpc_variable_node64._witness_.check_cover_ldpc_variable_node64_sv_140_139 at ldpc_variable_node64.sv:140.5-140.63 step 6\nSBY  2:48:13 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY  2:48:13 [job] summary:   reached cover statement ldpc_variable_node64._witness_.check_cover_ldpc_variable_node64_sv_141_144 at ldpc_variable_node64.sv:141.5-141.58 step 7\nSBY  2:48:13 [job] summary: cover trace: job/engine_0/trace3.vcd\nSBY  2:48:13 [job] summary:   reached cover statement ldpc_variable_node64._witness_.check_cover_ldpc_variable_node64_sv_142_150 at ldpc_variable_node64.sv:142.5-142.40 step 12\nSBY  2:48:13 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a005/r0/with/ldpc_variable_node64_cover_0365d65b/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a005/r0/with/ldpc_variable_node64_cover_0365d65b/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a005/r0/with/ldpc_variable_node64_cover_0365d65b/job/engine_0/trace2.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a005/r0/with/ldpc_variable_node64_cover_0365d65b/job/engine_0/trace3.vcd"
+      ],
+      "reached_covers": [
+       "pv",
+       "window",
+       "window && node_idx == 64'd0 && o_belief == 64'sd23",
+       "!window && state == IDLE && node_idx == 64'd1",
+       "window && node_idx == 64'd1"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    channel_llr<0> = 64'h0000000000000000\n    check_a<0> = 64'h0000000000000000\n    check_b<0> = 64'h0000000000000000\n    clk = 1\n    i_ce = 1\n    i_channel_llr = 64'h0000000000000000\n    i_check_a = 64'h0000000000000000\n    i_check_b = 64'h0000000000000000\n    i_out_ready = 0\n    i_valid = 0\n    j = 32'h00000002\n    llr_mem<0> = 64'h0000000000000000\n    node_idx = 64'h0000000000000000\n    o_belief = 64'h0000000000000000\n    o_hard_decision = 0\n    o_in_ready = 1\n    o_node = 64'h0000000000000000\n    o_valid = 0\n    partial_sum = 64'h0000000000000000\n    posterior = 64'h0000000000000000\n    pv = 0\n    state = 3'h0\n    window = 0\n  At cover reached (step 3):\n    channel_llr<0> = 64'h0000000000000000\n    check_a<0> = 64'h0000000000000000\n    check_b<0> = 64'h0000000000000000\n    clk = 1\n    i_ce = 0\n    i_channel_llr = 64'h0000000000000000\n    i_check_a = 64'h0000000000000000\n    i_check_b = 64'h0000000000000000\n    i_out_ready = 0\n    i_valid = 0\n    j = 32'h00000002\n    llr_mem<0> = 64'h0000000000000000\n    node_idx = 64'h0000000000000000\n    o_belief = 64'h0000000000000000\n    o_hard_decision = 0\n    o_in_ready = 0\n    o_node = 64'h0000000000000000\n    o_valid = 0\n    partial_sum = 64'h0000000000000000\n    posterior = 64'h0000000000000000\n    pv = 1\n    state = 3'h0\n    window = 0",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a005/r0/with/ldpc_variable_node64_cover_0365d65b/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 1,
+    "reason": "prove run hit sby timeout (300s)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 301.498772623,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a005/r0/without/ldpc_variable_node64_prove_984c1ca3/job",
+      "log_excerpt": "SBY  2:48:14 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 6..\nSBY  2:48:14 [job] engine_0.induction: ##   0:00:00  Trying induction in step 11..\nSBY  2:48:14 [job] engine_0.induction: ##   0:00:00  Trying induction in step 10..\nSBY  2:48:14 [job] engine_0.induction: ##   0:00:00  Trying induction in step 9..\nSBY  2:48:14 [job] engine_0.induction: ##   0:00:00  Trying induction in step 8..\nSBY  2:48:14 [job] engine_0.induction: ##   0:00:00  Trying induction in step 7..\nSBY  2:48:14 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY  2:48:14 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY  2:48:14 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY  2:48:14 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY  2:48:14 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY  2:48:14 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY  2:48:14 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY  2:48:14 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY  2:48:14 [job] engine_0.induction: ##   0:00:00  Assert failed in ldpc_variable_node64: ldpc_variable_node64.sv:121.13-123.58 (_witness_.check_assert_ldpc_variable_node64_sv_121_76)\nSBY  2:48:14 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  2:48:14 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  2:48:14 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  2:48:14 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  2:48:14 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY  2:48:14 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY  2:48:14 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY  2:48:14 [job] engine_0.induction: finished (returncode=1)\nSBY  2:48:14 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  2:48:30 [job] engine_0.basecase: ##   0:00:17  Checking assumptions in step 8..\nSBY  2:48:31 [job] engine_0.basecase: ##   0:00:17  Checking assertions in step 8..\nSBY  2:49:31 [job] engine_0.basecase: ##   0:01:17  waiting for solver (1 minute)\nSBY  2:49:36 [job] engine_0.basecase: ##   0:01:22  Checking assumptions in step 9..\nSBY  2:49:36 [job] engine_0.basecase: ##   0:01:22  Checking assertions in step 9..\nSBY  2:50:36 [job] engine_0.basecase: ##   0:02:22  waiting for solver (1 minute)\nSBY  2:53:07 [job] engine_0.basecase: ##   0:04:53  Checking assumptions in step 10..\nSBY  2:53:08 [job] engine_0.basecase: ##   0:04:54  Checking assertions in step 10..\nSBY  2:53:15 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY  2:53:15 [job] engine_0.basecase: terminating process\nSBY  2:53:15 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY  2:53:15 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  2:53:15 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  2:53:15 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  2:53:15 [job] summary:   failed assertion ldpc_variable_node64._witness_.check_assert_ldpc_variable_node64_sv_121_76 at ldpc_variable_node64.sv:121.13-123.58\nSBY  2:53:15 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a005/r0/without/ldpc_variable_node64_prove_984c1ca3/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": "sby",
+      "notes": [
+       "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       121
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    anyinit_procdff_456 = 64'h8000000000000000\n    channel_llr<0> = 64'h8000000000000000\n    channel_llr<1> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    check_a<0> = 64'h0000000000000000\n    check_a<1> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    check_b<0> = 64'h0000000000000000\n    check_b<1> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    clk = 1\n    i_ce = 0\n    i_channel_llr = 64'h0000000000000000\n    i_check_a = 64'h0000000000000000\n    i_check_b = 64'h0000000000000000\n    i_out_ready = 0\n    i_valid = 0\n    j = 32'h00000002\n    llr_mem<0> = 64'h0000000000000000\n    node_idx = 64'h0000000000000000\n    o_belief = 64'h0000000000000000\n    o_hard_decision = 0\n    o_in_ready = 0\n    o_node = 64'h0000000000000000\n    o_valid = 0\n    partial_sum = 64'h0000000000000000\n    posterior = 64'h0000000000000000\n    pv = 1\n    state = 3'h4\n    window = 0\n  At failure (step 21):\n    anyinit_procdff_456 = 64'h8000000000000000\n    channel_llr<0> = 64'h8000000000000000\n    channel_llr<1> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    check_a<0> = 64'h0000000000000000\n    check_a<1> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    check_b<0> = 64'h0000000000000000\n    check_b<1> = 64'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n    clk = 1\n    i_ce = 0\n    i_channel_llr = 64'h0000000000000000\n    i_check_a = 64'h0000000000000000\n    i_check_b = 64'h0000000000000000\n    i_out_ready = 0\n    i_valid = 0\n    j = 32'h00000002\n    llr_mem<0> = 64'h0000000000000000\n    node_idx = 64'h0000000000000000\n    o_belief = 64'h0000000000000000\n    o_hard_decision = 0\n    o_in_ready = 0\n    o_node = 64'h0000000000000000\n    o_valid = 0\n    partial_sum = 64'h0000000000000000\n    posterior = 64'h0000000000000000\n    pv = 1\n    state = 3'h5\n    window = 1",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a005/r0/without/ldpc_variable_node64_prove_984c1ca3/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "grade_wall_s": 391.28,
+  "repair_attempts": 0,
+  "freeze_check": {
+   "result": "moves",
+   "moved": 285,
+   "still": 0,
+   "last_move": 1999,
+   "quiet": {
+    "bursts": [
+     1,
+     2,
+     4
+    ],
+    "stuck": false
+   },
+   "channels": [
+    {
+     "name": "i",
+     "valid": "i_valid",
+     "ready": "o_in_ready",
+     "side": "in"
+    },
+    {
+     "name": "o",
+     "valid": "o_valid",
+     "ready": "i_out_ready",
+     "side": "out"
+    }
+   ]
+  },
+  "raw_json": "{\"sanity_covers\": [\"window && node_idx == 64'd0 && o_belief == 64'sd23\", \"!window && state == IDLE && node_idx == 64'd1\", \"window && node_idx == 64'd1\"], \"cti_explanation\": \"With a constant prehistory of this state, the property holds because o_belief is 23, matching the previous channel-plus-check sum; R is false because posterior is 99 rather than 23 and o_belief differs from llr_mem[0]. Holding i_ce low preserves this state indefinitely, while one enabled cycle with i_out_ready low copies 99 into o_belief and violates the next sampled assertion.\", \"cti_state\": [{\"signal\": \"state\", \"value\": \"PRESENT\"}, {\"signal\": \"node_idx\", \"value\": \"64'd0\"}, {\"signal\": \"pv\", \"value\": \"1'b1\"}, {\"signal\": \"window\", \"value\": \"1'b1\"}, {\"signal\": \"partial_sum\", \"value\": \"64'sd12\"}, {\"signal\": \"posterior\", \"value\": \"64'sd99\"}, {\"signal\": \"o_belief\", \"value\": \"64'sd23\"}, {\"signal\": \"channel_llr[0]\", \"value\": \"64'sd5\"}, {\"signal\": \"channel_llr[1]\", \"value\": \"64'sd0\"}, {\"signal\": \"check_a[0]\", \"value\": \"64'sd7\"}, {\"signal\": \"check_a[1]\", \"value\": \"64'sd0\"}, {\"signal\": \"check_b[0]\", \"value\": \"64'sd11\"}, {\"signal\": \"check_b[1]\", \"value\": \"64'sd0\"}, {\"signal\": \"llr_mem[0]\", \"value\": \"64'sd99\"}, {\"signal\": \"llr_mem[1]\", \"value\": \"64'sd0\"}], \"antecedents\": [\"pv\", \"window\"], \"invariants\": [\"node_idx < NODES\", \"(state == IDLE) || (state == ACCUM_A) || (state == ACCUM_B) || (state == STORE_LLR) || (state == READ_LLR) || (state == PRESENT)\", \"window == (state == PRESENT)\", \"((state != ACCUM_B) && (state != STORE_LLR) && (state != READ_LLR) && (state != PRESENT)) || (partial_sum == channel_llr[node_idx] + check_a[node_idx])\", \"((state != STORE_LLR) && (state != READ_LLR) && (state != PRESENT)) || (posterior == partial_sum + check_b[node_idx])\", \"((state != READ_LLR) && (state != PRESENT)) || (llr_mem[node_idx] == posterior)\", \"(state != PRESENT) || (o_belief == llr_mem[node_idx])\"], \"top_module\": \"ldpc_variable_node64\", \"clock\": \"clk\", \"verilog\": \"module ldpc_variable_node64 #(\\n    parameter logic [63:0] NODES = 64'd2\\n) (\\n    input  wire               clk,\\n    input  wire               i_ce,\\n    input  wire               i_valid,\\n    output wire               o_in_ready,\\n    input  wire signed [63:0] i_channel_llr,\\n    input  wire signed [63:0] i_check_a,\\n    input  wire signed [63:0] i_check_b,\\n    output wire               o_valid,\\n    input  wire               i_out_ready,\\n    output wire [63:0]        o_node,\\n    output logic signed [63:0] o_belief,\\n    output wire               o_hard_decision\\n);\\n\\n    typedef enum logic [2:0] {\\n        IDLE      = 3'd0,\\n        ACCUM_A   = 3'd1,\\n        ACCUM_B   = 3'd2,\\n        STORE_LLR = 3'd3,\\n        READ_LLR  = 3'd4,\\n        PRESENT   = 3'd5\\n    } state_t;\\n\\n    state_t state;\\n    logic [63:0] node_idx;\\n    logic signed [63:0] channel_llr [0:NODES-64'd1];\\n    logic signed [63:0] check_a     [0:NODES-64'd1];\\n    logic signed [63:0] check_b     [0:NODES-64'd1];\\n    logic signed [63:0] llr_mem     [0:NODES-64'd1];\\n    logic signed [63:0] partial_sum;\\n    logic signed [63:0] posterior;\\n    logic window;\\n    logic pv;\\n    integer j;\\n\\n    initial begin\\n        state       = IDLE;\\n        node_idx    = 64'd0;\\n        partial_sum = 64'sd0;\\n        posterior   = 64'sd0;\\n        o_belief    = 64'sd0;\\n        window      = 1'b0;\\n        pv          = 1'b0;\\n        for (j = 32'd0; j < NODES; j = j + 32'd1) begin\\n            channel_llr[j] = 64'sd0;\\n            check_a[j]     = 64'sd0;\\n            check_b[j]     = 64'sd0;\\n            llr_mem[j]     = 64'sd0;\\n        end\\n    end\\n\\n    // Both interfaces qualify transfers with the global clock enable.\\n    assign o_in_ready = i_ce && (state == IDLE);\\n    assign o_valid = i_ce && window;\\n    assign o_node = node_idx;\\n    assign o_hard_decision = o_belief[63];\\n\\n    // Each accepted bundle updates the next node in round-robin order.\\n    // LLR additions use signed, wrapping 64-bit arithmetic.\\n    always @(posedge clk) begin\\n        if (i_ce) begin\\n            pv <= 1'b1;\\n            case (state)\\n                IDLE: begin\\n                    if (i_valid) begin\\n                        channel_llr[node_idx] <= i_channel_llr;\\n                        check_a[node_idx] <= i_check_a;\\n                        check_b[node_idx] <= i_check_b;\\n                        state <= ACCUM_A;\\n                    end\\n                end\\n\\n                ACCUM_A: begin\\n                    partial_sum <= channel_llr[node_idx] + check_a[node_idx];\\n                    state <= ACCUM_B;\\n                end\\n\\n                ACCUM_B: begin\\n                    posterior <= partial_sum + check_b[node_idx];\\n                    state <= STORE_LLR;\\n                end\\n\\n                STORE_LLR: begin\\n                    llr_mem[node_idx] <= posterior;\\n                    state <= READ_LLR;\\n                end\\n\\n                READ_LLR: begin\\n                    o_belief <= llr_mem[node_idx];\\n                    window <= 1'b1;\\n                    state <= PRESENT;\\n                end\\n\\n                PRESENT: begin\\n                    o_belief <= llr_mem[node_idx];\\n                    if (i_out_ready) begin\\n                        window <= 1'b0;\\n                        state <= IDLE;\\n                        if (node_idx == NODES - 64'd1)\\n                            node_idx <= 64'd0;\\n                        else\\n                            node_idx <= node_idx + 64'd1;\\n                    end\\n                end\\n\\n                default: begin\\n                    state <= IDLE;\\n                    window <= 1'b0;\\n                end\\n            endcase\\n        end\\n    end\\n\\n    // The latched window opens on readback and closes on output acceptance.\\n    // During that window, the belief matches the previous cycle's node inputs.\\n    always @(posedge clk) begin\\n        if (pv && window)\\n            assert (o_belief == $past(channel_llr[node_idx]\\n                                    + check_a[node_idx]\\n                                    + check_b[node_idx]));\\n    end\\n\\nendmodule\\n\"}"
+ },
+ "label": {
+  "key": "2027-01-02_run3_d0_005",
+  "label": "weak",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 2458,
+   "output": 379
+  },
+  "stop": "ok",
+  "reason": "This is a three-input adder stretched across several states, with per-node memories whose previous contents are never reused.",
+  "concern": "Backpressure is handled correctly, but every node's stored values are overwritten before reuse, making the arrays unnecessary storage along a single processing path.",
+  "stored_data_facts": true,
+  "parent_key": null
+ },
+ "kinds": [
+  "LDPC variable-node processor: Sums channel log-likelihoods with incoming check messages to produce updated beliefs and hard decisions, keeping a per-node LLR memory and a posterior accumulator."
+ ],
+ "parents": [],
+ "closest": {
+  "id": "2027-01-01_run2_d0_000",
+  "verilog": "module way_prediction_bridge #(\n    parameter logic [31:0] ENTRIES = 32'd4,\n    parameter logic [31:0] WAYS = 32'd4\n) (\n    input  wire        clk,\n    input  wire        ce,\n    input  wire        sync_marker,\n\n    input  wire        request_valid,\n    output wire        request_ready,\n    input  wire [31:0] request_pc,\n    input  wire [31:0] request_resolved_way,\n    input  wire [31:0] request_bank_xor,\n    input  wire [31:0] request_lane_xor,\n    input  wire [31:0] request_model_xor,\n\n    output wire        response_valid,\n    input  wire        response_ready,\n    output reg  [31:0] predicted_way,\n    output reg  [31:0] route_tag,\n    output wire        fast_grant,\n    output wire        replay_grant\n);\n\n    typedef enum logic [1:0] {\n        IDLE     = 2'b00,\n        LOOKUP   = 2'b01,\n        RESPONSE = 2'b10\n    } state_t;\n\n    state_t state;\n    reg [31:0] prediction [0:ENTRIES-32'd1];\n    reg [31:0] resolved_way;\n    reg [31:0] bank_xor_q;\n    reg [31:0] lane_xor_q;\n    reg [31:0] model_xor_q;\n    reg [31:0] bank_tag;\n    reg [31:0] lane_tag;\n    reg fast_q;\n    reg replay_q;\n    reg before_sync;\n    reg past_valid;\n\n    wire [31:0] request_slot;\n    wire [31:0] normalized_way;\n    wire [31:0] table_guess;\n    wire [31:0] incoming_bank_tag;\n    wire [31:0] incoming_lane_tag;\n    wire [31:0] incoming_route_tag;\n    wire [31:0] decoded_way;\n\n    assign request_slot = request_pc % ENTRIES;\n    assign normalized_way = request_resolved_way % WAYS;\n    assign table_guess = prediction[request_slot];\n\n    // Three independently registered namespaces used by the routing bridge.\n    assign incoming_bank_tag = table_guess ^ request_bank_xor;\n    assign incoming_lane_tag = incoming_bank_tag ^ request_lane_xor;\n    assign incoming_route_tag = incoming_lane_tag ^ request_model_xor;\n\n    assign decoded_way = ((route_tag ^ model_xor_q) ^ lane_xor_q)\n                         ^ bank_xor_q;\n\n    assign request_ready = ce && (state == IDLE);\n    assign response_valid = (state == RESPONSE);\n    assign fast_grant = response_valid && fast_q;\n    assign replay_grant = response_valid && replay_q;\n\n    initial begin\n        state = IDLE;\n        predicted_way = 32'd0;\n        resolved_way = 32'd0;\n        bank_xor_q = 32'd0;\n        lane_xor_q = 32'd0;\n        model_xor_q = 32'd0;\n        bank_tag = 32'd0;\n        lane_tag = 32'd0;\n        route_tag = 32'd0;\n        fast_q = 1'b0;\n        replay_q = 1'b0;\n        before_sync = 1'b1;\n        past_valid = 1'b0;\n    end\n\n    genvar entry_number;\n    generate\n        for (entry_number = 32'd0;\n             entry_number < ENTRIES;\n             entry_number = entry_number + 32'd1) begin : initialize_table\n            initial prediction[entry_number] = 32'd0;\n        end\n    endgenerate\n\n    // Each accepted event looks up the old prediction and trains that entry\n    // with its resolved way. The response reports the old prediction.\n    always @(posedge clk) begin\n        if (ce) begin\n            past_valid <= 1'b1;\n            if (sync_marker)\n                before_sync <= 1'b0;\n\n            case (state)\n                IDLE: begin\n                    if (request_valid) begin\n                        predicted_way <= table_guess;\n                        resolved_way <= normalized_way;\n                        bank_xor_q <= request_bank_xor;\n                        lane_xor_q <= request_lane_xor;\n                        model_xor_q <= request_model_xor;\n                        bank_tag <= incoming_bank_tag;\n                        lane_tag <= incoming_lane_tag;\n                        route_tag <= incoming_route_tag;\n                        prediction[request_slot] <= normalized_way;\n                        fast_q <= 1'b0;\n                        replay_q <= 1'b0;\n                        state <= LOOKUP;\n                    end\n                end\n\n                LOOKUP: begin\n                    // Local cache decoding uses the logical prediction.\n                    fast_q <= (predicted_way == resolved_way);\n                    // The model-side replay decoder uses the routed tag.\n                    replay_q <= (decoded_way != resolved_way);\n                    state <= RESPONSE;\n                end\n\n                RESPONSE: begin\n                    // Valid is independent of ready, and metadata stays stable\n                    // until the receiver accepts this response.\n                    if (response_ready) begin\n                        fast_q <= 1'b0;\n                        replay_q <= 1'b0;\n                        state <= IDLE;\n                    end\n                end\n\n                default: begin\n                    state <= IDLE;\n                    fast_q <= 1'b0;\n                    replay_q <= 1'b0;\n                end\n            endcase\n        end\n    end\n\n    // Before the first synchronization marker, a newly offered response\n    // must never grant both the predicted fast path and the replay path.\n    always @(posedge clk) begin\n        if (past_valid && before_sync && state == RESPONSE\n            && $rose(response_valid))\n            assert (!(fast_grant && replay_grant));\n    end\nendmodule\n"
+ },
+ "closest_logic": [
+  {
+   "id": "2026-12-31_run2_d0_007",
+   "verilog": "module peer_round_robin_cam #(\n    parameter integer DEPTH = 32'd16\n) (\n    input  wire        clk,\n    input  wire        i_ce,\n    input  wire        scope_end,\n    input  wire        in_valid,\n    output wire        in_ready,\n    input  wire [31:0] in_peer,\n    output wire        out_valid,\n    input  wire        out_ready,\n    output wire [31:0] out_peer,\n    output wire [31:0] out_slot\n);\n    localparam [31:0] ENTRY_COUNT = DEPTH;\n    localparam [31:0] REPLY_LIMIT = ENTRY_COUNT + 32'd1;\n\n    typedef enum logic [1:0] {\n        IDLE   = 2'b00,\n        LOOKUP = 2'b01,\n        EMIT   = 2'b10,\n        HOLD   = 2'b11\n    } state_t;\n\n    state_t state;\n    reg scope_open;\n    reg [31:0] keys [0:DEPTH-1];\n    reg [DEPTH-1:0] valid_bits;\n    reg [31:0] insert_ptr;\n    reg [31:0] scan_ptr;\n    reg [31:0] pending_peer;\n    reg [31:0] lookup_left;\n    reg [31:0] reply_left;\n    reg [31:0] result_peer;\n    reg [31:0] result_slot;\n\n    wire [31:0] next_insert;\n    wire [31:0] next_scan;\n    wire [31:0] last_slot;\n    wire [31:0] steps_to_witness;\n    wire [DEPTH-1:0] matches;\n\n    assign next_insert = (insert_ptr == ENTRY_COUNT - 32'd1)\n                       ? 32'd0 : insert_ptr + 32'd1;\n    assign next_scan = (scan_ptr == ENTRY_COUNT - 32'd1)\n                     ? 32'd0 : scan_ptr + 32'd1;\n    assign last_slot = (insert_ptr == 32'd0)\n                     ? ENTRY_COUNT - 32'd1 : insert_ptr - 32'd1;\n    assign steps_to_witness = (last_slot >= scan_ptr)\n                            ? last_slot - scan_ptr + 32'd1\n                            : ENTRY_COUNT - scan_ptr + last_slot + 32'd1;\n\n    // Fully associative comparison, followed by a rotating serial\n    // selection of a matching slot.\n    genvar g;\n    generate\n        for (g = 32'd0; g < DEPTH; g = g + 32'd1) begin : compare_slots\n            assign matches[g] = valid_bits[g] &&\n                                (keys[g] == pending_peer);\n        end\n    endgenerate\n\n    // i_ce qualifies both interfaces as well as every state update.\n    // A response never depends on out_ready becoming high.\n    assign in_ready = i_ce && (state == IDLE);\n    assign out_valid = i_ce && (state == HOLD);\n    assign out_peer = result_peer;\n    assign out_slot = result_slot;\n\n    integer init_i;\n    initial begin\n        state = IDLE;\n        scope_open = 1'b1;\n        valid_bits = {DEPTH{1'b0}};\n        insert_ptr = 32'd0;\n        scan_ptr = 32'd0;\n        pending_peer = 32'd0;\n        lookup_left = 32'd0;\n        reply_left = 32'd0;\n        result_peer = 32'd0;\n        result_slot = 32'd0;\n        for (init_i = 32'd0; init_i < DEPTH;\n             init_i = init_i + 32'd1)\n            keys[init_i] = 32'd0;\n    end\n\n    // An accepted enrollment replaces one rotating CAM slot. Its\n    // readback response is selected autonomously, then held until taken.\n    // Deadlines count enabled cycles; backpressure after out_valid is\n    // asserted does not count as an outstanding computation.\n    always @(posedge clk) begin\n        if (i_ce) begin\n            if (scope_end)\n                scope_open <= 1'b0;\n\n            case (state)\n                IDLE: begin\n                    if (in_valid) begin\n                        keys[insert_ptr] <= in_peer;\n                        valid_bits[insert_ptr] <= 1'b1;\n                        pending_peer <= in_peer;\n                        insert_ptr <= next_insert;\n                        scan_ptr <= next_insert;\n                        lookup_left <= ENTRY_COUNT;\n                        reply_left <= REPLY_LIMIT;\n                        state <= LOOKUP;\n                    end\n                end\n\n                LOOKUP: begin\n                    lookup_left <= lookup_left - 32'd1;\n                    reply_left <= reply_left - 32'd1;\n                    if (matches[scan_ptr]) begin\n                        result_peer <= keys[scan_ptr];\n                        result_slot <= scan_ptr;\n                        state <= EMIT;\n                    end else begin\n                        scan_ptr <= next_scan;\n                    end\n                end\n\n                EMIT: begin\n                    reply_left <= reply_left - 32'd1;\n                    state <= HOLD;\n                end\n\n                HOLD: begin\n                    if (out_ready)\n                        state <= IDLE;\n                end\n            endcase\n        end\n    end\n\n    // Search must finish before its countdown expires.\n    always @(posedge clk)\n        if (scope_open && state == LOOKUP)\n            assert (lookup_left != 32'd0);\n\n    // The complete response must become available before its deadline.\n    always @(posedge clk)\n        if (scope_open && (state == LOOKUP || state == EMIT))\n            assert (reply_left != 32'd0);\nendmodule\n",
+   "top_module": "peer_round_robin_cam"
+  }
+ ]
+}

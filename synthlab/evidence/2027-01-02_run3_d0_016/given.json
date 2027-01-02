@@ -1,0 +1,344 @@
+{
+ "row": {
+  "id": "2027-01-02_run3_d0_016",
+  "generation": 0,
+  "parent": null,
+  "source_run_id": "2027-01-02_02h40m45s",
+  "source_attempt": 17,
+  "prompt_version": "nocap+size-params+plain-facts+no-async-reset-reads+explanation-after-design+senders-told-to-wait+items-delivered-unaided",
+  "readme_id": "OSCC-Project/AiEDA",
+  "construct": "Color space converter: Applies a fixed matrix transform between color representations, keeping coefficient registers and an optional output pipeline register.",
+  "style": "state the property as a plain right-now fact in a combinational block: always @(*) assert (expr);",
+  "pattern": "Bounded Existence, at most k: a counter or an occupancy never exceeds a bound SMALLER than its width allows, so the bound is a real fact about reachable states and not a width truism",
+  "scope": "globally: the property applies in every reachable state, with no arming register",
+  "top_module": "color_matrix_stream_buffer",
+  "clock": "clk",
+  "antecedents": [],
+  "sanity_covers": [
+   "pending_words == 16'd3",
+   "(red_count == 16'd0) && (green_count == 16'd1) && (blue_count == 16'd1)",
+   "(red_count == 16'd32) && (green_count == 16'd32) && (blue_count == 16'd32)"
+  ],
+  "verilog": "module color_matrix_stream_buffer #(\n    parameter integer WORD_W = 16,\n    parameter integer DEPTH = 32\n) (\n    input  wire                  clk,\n    input  wire                  i_valid,\n    output wire                  o_ready,\n    input  wire [WORD_W-1:0]     i_r,\n    input  wire [WORD_W-1:0]     i_g,\n    input  wire [WORD_W-1:0]     i_b,\n\n    output wire                  o_red_valid,\n    input  wire                  i_red_ready,\n    output wire [WORD_W-1:0]     o_red_data,\n    output wire                  o_green_valid,\n    input  wire                  i_green_ready,\n    output wire [WORD_W-1:0]     o_green_data,\n    output wire                  o_blue_valid,\n    input  wire                  i_blue_ready,\n    output wire [WORD_W-1:0]     o_blue_data,\n    output wire [WORD_W-1:0]     o_queued_words\n);\n    // DEPTH is a power of two, at least two, with 3*DEPTH < 2**WORD_W.\n    // Output streams carry the three transformed components independently.\n    // Arithmetic is modulo 2**WORD_W: these are unnormalized matrix results.\n    localparam integer ADDR_W = $clog2(DEPTH);\n    localparam [WORD_W-1:0] ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] ONE = WORD_W'(1);\n    localparam [WORD_W-1:0] TWO = WORD_W'(2);\n    localparam [WORD_W-1:0] THREE = WORD_W'(3);\n    localparam [WORD_W-1:0] NEG_ONE = {WORD_W{1'b1}};\n    localparam [WORD_W-1:0] CAPACITY = WORD_W'(DEPTH);\n    localparam [WORD_W-1:0] MAX_PENDING = WORD_W'(3 * DEPTH);\n\n    // Fixed coefficient registers implement:\n    //   component 0 =  R + 2G + B\n    //   component 1 =  R      - B\n    //   component 2 = -R + 2G - B\n    reg [WORD_W-1:0] c00, c01, c02;\n    reg [WORD_W-1:0] c10, c11, c12;\n    reg [WORD_W-1:0] c20, c21, c22;\n\n    reg [WORD_W-1:0] red_mem   [0:DEPTH-1];\n    reg [WORD_W-1:0] green_mem [0:DEPTH-1];\n    reg [WORD_W-1:0] blue_mem  [0:DEPTH-1];\n\n    reg [WORD_W-1:0] accepted_pixels;\n    reg [WORD_W-1:0] red_emitted, green_emitted, blue_emitted;\n    reg [WORD_W-1:0] red_count, green_count, blue_count;\n    reg [WORD_W-1:0] pending_words;\n\n    wire [ADDR_W-1:0] write_addr = accepted_pixels[ADDR_W-1:0];\n    wire [ADDR_W-1:0] red_addr = red_emitted[ADDR_W-1:0];\n    wire [ADDR_W-1:0] green_addr = green_emitted[ADDR_W-1:0];\n    wire [ADDR_W-1:0] blue_addr = blue_emitted[ADDR_W-1:0];\n\n    wire [WORD_W-1:0] converted_red =\n        c00 * i_r + c01 * i_g + c02 * i_b;\n    wire [WORD_W-1:0] converted_green =\n        c10 * i_r + c11 * i_g + c12 * i_b;\n    wire [WORD_W-1:0] converted_blue =\n        c20 * i_r + c21 * i_g + c22 * i_b;\n\n    // A pixel is accepted only when all three component queues have space.\n    assign o_ready = (red_count < CAPACITY) &&\n                     (green_count < CAPACITY) &&\n                     (blue_count < CAPACITY);\n    wire take_pixel = i_valid && o_ready;\n\n    assign o_red_valid = (red_count != ZERO);\n    assign o_green_valid = (green_count != ZERO);\n    assign o_blue_valid = (blue_count != ZERO);\n    wire red_pop = o_red_valid && i_red_ready;\n    wire green_pop = o_green_valid && i_green_ready;\n    wire blue_pop = o_blue_valid && i_blue_ready;\n\n    assign o_red_data = red_mem[red_addr];\n    assign o_green_data = green_mem[green_addr];\n    assign o_blue_data = blue_mem[blue_addr];\n    assign o_queued_words = pending_words;\n\n    integer n;\n    initial begin\n        c00 = ONE;     c01 = TWO;  c02 = ONE;\n        c10 = ONE;     c11 = ZERO; c12 = NEG_ONE;\n        c20 = NEG_ONE; c21 = TWO;  c22 = NEG_ONE;\n        accepted_pixels = ZERO;\n        red_emitted = ZERO;\n        green_emitted = ZERO;\n        blue_emitted = ZERO;\n        red_count = ZERO;\n        green_count = ZERO;\n        blue_count = ZERO;\n        pending_words = ZERO;\n        for (n = 0; n < DEPTH; n = n + 1) begin\n            red_mem[n] = ZERO;\n            green_mem[n] = ZERO;\n            blue_mem[n] = ZERO;\n        end\n    end\n\n    always @(posedge clk) begin\n        if (take_pixel) begin\n            red_mem[write_addr] <= converted_red;\n            green_mem[write_addr] <= converted_green;\n            blue_mem[write_addr] <= converted_blue;\n            accepted_pixels <= accepted_pixels + ONE;\n        end\n        if (red_pop)\n            red_emitted <= red_emitted + ONE;\n        if (green_pop)\n            green_emitted <= green_emitted + ONE;\n        if (blue_pop)\n            blue_emitted <= blue_emitted + ONE;\n\n        red_count <= red_count + (take_pixel ? ONE : ZERO)\n                               - (red_pop ? ONE : ZERO);\n        green_count <= green_count + (take_pixel ? ONE : ZERO)\n                                   - (green_pop ? ONE : ZERO);\n        blue_count <= blue_count + (take_pixel ? ONE : ZERO)\n                                 - (blue_pop ? ONE : ZERO);\n        pending_words <= pending_words + (take_pixel ? THREE : ZERO)\n                                       - (red_pop ? ONE : ZERO)\n                                       - (green_pop ? ONE : ZERO)\n                                       - (blue_pop ? ONE : ZERO);\n    end\n\n    // With i_valid and all three ready inputs low, every register holds.\n    // The total number of buffered transformed components never exceeds\n    // the combined capacity of the three component queues.\n    always @(*) assert (pending_words <= MAX_PENDING);\nendmodule",
+  "property": [
+   "pending_words <= MAX_PENDING"
+  ],
+  "invariants": [
+   "red_count == (accepted_pixels - red_emitted)",
+   "green_count == (accepted_pixels - green_emitted)",
+   "blue_count == (accepted_pixels - blue_emitted)",
+   "pending_words == (accepted_pixels + accepted_pixels + accepted_pixels - red_emitted - green_emitted - blue_emitted)",
+   "red_count <= CAPACITY",
+   "green_count <= CAPACITY",
+   "blue_count <= CAPACITY"
+  ],
+  "metrics": {
+   "state_bits": 1556,
+   "coi_ratio": 0.167,
+   "pdr_wall_s": null,
+   "engine_alone": "not_tried",
+   "clause_count": 7,
+   "invariant_templates": [
+    "id == ( id - id )",
+    "id == ( id - id )",
+    "id == ( id - id )",
+    "id == ( id + id + id - id - id - id )",
+    "id <= id",
+    "id <= id",
+    "id <= id"
+   ]
+  },
+  "constructs_file": "kinds_after_0.txt",
+  "scale": "Make the design's counters and data words 16-bit (wider only where a count needs more); if it stores several items, give that storage 32 entries.",
+  "seed_weights": "even",
+  "model": "openai:gpt-6.1-sol",
+  "trait": "valid/ready handshake: give the main input or the main output a valid/ready handshake with back-pressure: an item moves only on a cycle when valid and ready are both high; as the sender, the design holds valid and its data steady until the item moves; as the receiver, it lowers ready when it cannot take more instead of dropping data. With the incoming valid and ready held low nothing moves: that is the idle condition.",
+  "parent2": null
+ },
+ "record": {
+  "run_id": "2027-01-02_02h40m45s",
+  "cmd": "pilot",
+  "attempt": 17,
+  "graded": true,
+  "timestamp": "2027-01-02T02:40:45.614889+00:00",
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "served_model": null,
+  "temperature": "n/a: removed from the API on this model; effort + seed rotation are the diversity knobs",
+  "prompt_version": "nocap+size-params+plain-facts+no-async-reset-reads+explanation-after-design+senders-told-to-wait+items-delivered-unaided",
+  "readme_id": "OSCC-Project/AiEDA",
+  "construct": "Color space converter: Applies a fixed matrix transform between color representations, keeping coefficient registers and an optional output pipeline register.",
+  "style": "state the property as a plain right-now fact in a combinational block: always @(*) assert (expr);",
+  "pattern": "Bounded Existence, at most k: a counter or an occupancy never exceeds a bound SMALLER than its width allows, so the bound is a real fact about reachable states and not a width truism",
+  "scope": "globally: the property applies in every reachable state, with no arming register",
+  "trait": "valid/ready handshake: give the main input or the main output a valid/ready handshake with back-pressure: an item moves only on a cycle when valid and ready are both high; as the sender, the design holds valid and its data steady until the item moves; as the receiver, it lowers ready when it cannot take more instead of dropping data. With the incoming valid and ready held low nothing moves: that is the idle condition.",
+  "exemplar_id": "C_kitest",
+  "seed": 2893935139,
+  "patterns_file": "patterns.txt",
+  "exemplars_file": "exemplars.json",
+  "traits_file": "design_traits.txt",
+  "scales_file": "scales_real_hardware.txt",
+  "question_sha": "ff9de02fd0c3",
+  "asking": "4a36c64f0a22",
+  "constructs_file": "kinds_after_0.txt",
+  "scale": "Make the design's counters and data words 16-bit (wider only where a count needs more); if it stores several items, give that storage 32 entries.",
+  "seed_weights": "even",
+  "repairs_allowed": 2,
+  "mode": "initiate",
+  "usage": {
+   "input": 4506,
+   "output": 11740
+  },
+  "proof_dir": "initiator_proofs/2027-01-02_02h40m45s_a017",
+  "history": [
+   {
+    "verdict": "NECESSARY",
+    "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+    "result": {
+     "verdict": "NecessityVerdict.NECESSARY",
+     "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+     "with_invariants": {
+      "tier": 6,
+      "reason": "proven by k-induction at depth 20; vacuity check not applicable (no antecedent)",
+      "runs": [
+       {
+        "mode": "prove",
+        "rc": 0,
+        "depth": 20,
+        "engine": "smtbmc yices",
+        "duration_s": 71.869367904,
+        "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a017/r0/with/color_matrix_stream_buffer_prove_a89f61ed/job",
+        "log_excerpt": "SBY  3:00:03 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY  3:00:03 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY  3:00:04 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 8..\nSBY  3:00:04 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 8..\nSBY  3:00:05 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 9..\nSBY  3:00:05 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 9..\nSBY  3:00:07 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 10..\nSBY  3:00:07 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 10..\nSBY  3:00:11 [job] engine_0.induction: ##   0:00:08  Temporal induction successful.\nSBY  3:00:11 [job] engine_0.induction: ##   0:00:08  Status: passed\nSBY  3:00:11 [job] engine_0.induction: finished (returncode=0)\nSBY  3:00:11 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY  3:00:11 [job] engine_0.basecase: ##   0:00:08  Checking assumptions in step 11..\nSBY  3:00:11 [job] engine_0.basecase: ##   0:00:08  Checking assertions in step 11..\nSBY  3:00:16 [job] engine_0.basecase: ##   0:00:13  Checking assumptions in step 12..\nSBY  3:00:16 [job] engine_0.basecase: ##   0:00:13  Checking assertions in step 12..\nSBY  3:00:17 [job] engine_0.basecase: ##   0:00:14  Checking assumptions in step 13..\nSBY  3:00:17 [job] engine_0.basecase: ##   0:00:14  Checking assertions in step 13..\nSBY  3:00:21 [job] engine_0.basecase: ##   0:00:18  Checking assumptions in step 14..\nSBY  3:00:21 [job] engine_0.basecase: ##   0:00:18  Checking assertions in step 14..\nSBY  3:00:43 [job] engine_0.basecase: ##   0:00:41  Checking assumptions in step 15..\nSBY  3:00:43 [job] engine_0.basecase: ##   0:00:41  Checking assertions in step 15..\nSBY  3:00:58 [job] engine_0.basecase: ##   0:00:55  Checking assumptions in step 16..\nSBY  3:00:58 [job] engine_0.basecase: ##   0:00:55  Checking assertions in step 16..\nSBY  3:01:01 [job] engine_0.basecase: ##   0:00:58  Checking assumptions in step 17..\nSBY  3:01:01 [job] engine_0.basecase: ##   0:00:58  Checking assertions in step 17..\nSBY  3:01:04 [job] engine_0.basecase: ##   0:01:01  Checking assumptions in step 18..\nSBY  3:01:04 [job] engine_0.basecase: ##   0:01:01  Checking assertions in step 18..\nSBY  3:01:08 [job] engine_0.basecase: ##   0:01:06  Checking assumptions in step 19..\nSBY  3:01:08 [job] engine_0.basecase: ##   0:01:06  Checking assertions in step 19..\nSBY  3:01:14 [job] engine_0.basecase: ##   0:01:11  Status: passed\nSBY  3:01:14 [job] engine_0.basecase: finished (returncode=0)\nSBY  3:01:14 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  3:01:14 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:01:11 (71)\nSBY  3:01:14 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:01:15 (75)\nSBY  3:01:14 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  3:01:14 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY  3:01:14 [job] summary: engine_0 did not produce any traces\nSBY  3:01:14 [job] summary: successful proof by k-induction.\nSBY  3:01:14 [job] DONE (PASS, rc=0)",
+        "trace_paths": [],
+        "reached_covers": [],
+        "unreached_covers": [],
+        "timeout_source": null,
+        "notes": [
+         "vacuity_check: not_applicable (no antecedent)"
+        ],
+        "failed_assert_lines": [],
+        "trace_text": null,
+        "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a017/r0/with/color_matrix_stream_buffer_prove_a89f61ed/job/logfile.txt"
+       }
+      ]
+     },
+     "without_invariants": {
+      "tier": 1,
+      "reason": "prove run hit sby timeout (300s)",
+      "runs": [
+       {
+        "mode": "prove",
+        "rc": 8,
+        "depth": 20,
+        "engine": "smtbmc yices",
+        "duration_s": 301.5721861290001,
+        "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a017/r0/without/color_matrix_stream_buffer_prove_5766303c/job",
+        "log_excerpt": "SBY  3:01:14 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 6..\nSBY  3:01:14 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY  3:01:14 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 6..\nSBY  3:01:14 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY  3:01:14 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY  3:01:14 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY  3:01:14 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY  3:01:14 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY  3:01:14 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY  3:01:14 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY  3:01:14 [job] engine_0.induction: ##   0:00:00  Assert failed in color_matrix_stream_buffer: color_matrix_stream_buffer.sv:131.17-131.54 (_witness_.check_assert_color_matrix_stream_buffer_sv_131_175)\nSBY  3:01:14 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  3:01:14 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY  3:01:14 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY  3:01:14 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  3:01:14 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  3:01:14 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  3:01:14 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY  3:01:14 [job] engine_0.induction: finished (returncode=1)\nSBY  3:01:14 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  3:01:14 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY  3:01:14 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY  3:01:15 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 9..\nSBY  3:01:15 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 9..\nSBY  3:01:18 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 10..\nSBY  3:01:18 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 10..\nSBY  3:01:56 [job] engine_0.basecase: ##   0:00:41  Checking assumptions in step 11..\nSBY  3:01:56 [job] engine_0.basecase: ##   0:00:41  Checking assertions in step 11..\nSBY  3:02:56 [job] engine_0.basecase: ##   0:01:41  waiting for solver (1 minute)\nSBY  3:03:05 [job] engine_0.basecase: ##   0:01:51  Checking assumptions in step 12..\nSBY  3:03:05 [job] engine_0.basecase: ##   0:01:51  Checking assertions in step 12..\nSBY  3:04:05 [job] engine_0.basecase: ##   0:02:51  waiting for solver (1 minute)\nSBY  3:06:15 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY  3:06:15 [job] engine_0.basecase: terminating process\nSBY  3:06:15 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY  3:06:15 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  3:06:15 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  3:06:15 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  3:06:15 [job] summary:   failed assertion color_matrix_stream_buffer._witness_.check_assert_color_matrix_stream_buffer_sv_131_175 at color_matrix_stream_buffer.sv:131.17-131.54\nSBY  3:06:15 [job] DONE (TIMEOUT, rc=8)",
+        "trace_paths": [
+         "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a017/r0/without/color_matrix_stream_buffer_prove_5766303c/job/engine_0/trace_induct.vcd"
+        ],
+        "reached_covers": [],
+        "unreached_covers": [],
+        "timeout_source": "sby",
+        "notes": [
+         "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)"
+        ],
+        "failed_assert_lines": [
+         131
+        ],
+        "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    accepted_pixels = 16'h0000\n    blue_addr = 5'h00\n    blue_count = 16'h0010\n    blue_emitted = 16'h0000\n    blue_mem<00> = 16'h0000\n    blue_pop = 0\n    c00 = 16'h0001\n    c01 = 16'h0002\n    c02 = 16'h0001\n    c10 = 16'h0001\n    c11 = 16'h0000\n    c12 = 16'hffff\n    c20 = 16'hffff\n    c21 = 16'h0002\n    c22 = 16'hffff\n    clk = 1\n    converted_blue = 16'h0000\n    converted_green = 16'h0000\n    converted_red = 16'h0000\n    green_addr = 5'h00\n    green_count = 16'h0010\n    green_emitted = 16'h0000\n    green_mem<00> = 16'h0000\n    green_mem<01> = 16'h0000\n    green_pop = 0\n    i_b = 16'h0000\n    i_blue_ready = 0\n    i_g = 16'h0000\n    i_green_ready = 0\n    i_r = 16'h0000\n    i_red_ready = 0\n    i_valid = 0\n    n = 32'h00000020\n    o_blue_data = 16'h0000\n    o_blue_valid = 1\n    o_green_data = 16'h0000\n    o_green_valid = 1\n    o_queued_words = 16'h0000\n    o_ready = 1\n    o_red_data = 16'h0000\n    o_red_valid = 1\n    pending_words = 16'h0000\n    red_addr = 5'h00\n    red_count = 16'h0010\n    red_emitted = 16'h0000\n    red_mem<00> = 16'h0000\n    red_mem<01> = 16'h0000\n    red_pop = 0\n    take_pixel = 0\n    write_addr = 5'h00\n  At failure (step 21):\n    accepted_pixels = 16'h0000\n    blue_addr = 5'h00\n    blue_count = 16'h0010\n    blue_emitted = 16'h0000\n    blue_mem<00> = 16'h0000\n    blue_pop = 0\n    c00 = 16'h0001\n    c01 = 16'h0002\n    c02 = 16'h0001\n    c10 = 16'h0001\n    c11 = 16'h0000\n    c12 = 16'hffff\n    c20 = 16'hffff\n    c21 = 16'h0002\n    c22 = 16'hffff\n    clk = 1\n    converted_blue = 16'h0000\n    converted_green = 16'h0000\n    converted_red = 16'h0000\n    green_addr = 5'h01\n    green_count = 16'h000f\n    green_emitted = 16'h0001\n    green_mem<00> = 16'h0000\n    green_mem<01> = 16'h0000\n    green_pop = 0\n    i_b = 16'h0000\n    i_blue_ready = 0\n    i_g = 16'h0000\n    i_green_ready = 0\n    i_r = 16'h0000\n    i_red_ready = 0\n    i_valid = 0\n    n = 32'h00000020\n    o_blue_data = 16'h0000\n    o_blue_valid = 1\n    o_green_data = 16'h0000\n    o_green_valid = 1\n    o_queued_words = 16'hfffe\n    o_ready = 1\n    o_red_data = 16'h0000\n    o_red_valid = 1\n    pending_words = 16'hfffe\n    red_addr = 5'h01\n    red_count = 16'h000f\n    red_emitted = 16'h0001\n    red_mem<00> = 16'h0000\n    red_mem<01> = 16'h0000\n    red_pop = 0\n    take_pixel = 0\n    write_addr = 5'h00",
+        "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a017/r0/without/color_matrix_stream_buffer_prove_5766303c/job/logfile.txt"
+       }
+      ]
+     }
+    },
+    "grade_wall_s": 373.52,
+    "freeze_check": {
+     "result": "moves",
+     "moved": 1477,
+     "still": 0,
+     "last_move": 1999,
+     "quiet": {
+      "bursts": [
+       1,
+       2,
+       4
+      ],
+      "stuck": false
+     },
+     "channels": [
+      {
+       "name": "i",
+       "valid": "i_valid",
+       "ready": "o_ready",
+       "side": "in"
+      },
+      {
+       "name": "o_blue",
+       "valid": "o_blue_valid",
+       "ready": "i_blue_ready",
+       "side": "out"
+      },
+      {
+       "name": "o_green",
+       "valid": "o_green_valid",
+       "ready": "i_green_ready",
+       "side": "out"
+      },
+      {
+       "name": "o_red",
+       "valid": "o_red_valid",
+       "ready": "i_red_ready",
+       "side": "out"
+      }
+     ]
+    },
+    "design": "{\"sanity_covers\": [\"pending_words == 16'd3\", \"(red_count == 16'd0) && (green_count == 16'd1) && (blue_count == 16'd1)\", \"(red_count == 16'd32) && (green_count == 16'd32) && (blue_count == 16'd32)\"], \"cti_explanation\": \"With all three queue counts zero, pending_words equal to 96 satisfies P but the three per-channel conservation relations are false: each accepted-minus-emitted difference is 32. Holding i_valid and all output-ready inputs low preserves this state indefinitely; accepting one pixel with all output-ready inputs low increases pending_words to 99, violating P.\", \"cti_state\": [{\"signal\": \"pending_words\", \"value\": \"16'd96\"}, {\"signal\": \"accepted_pixels\", \"value\": \"16'd32\"}, {\"signal\": \"red_emitted\", \"value\": \"16'd0\"}, {\"signal\": \"green_emitted\", \"value\": \"16'd0\"}, {\"signal\": \"blue_emitted\", \"value\": \"16'd0\"}, {\"signal\": \"red_count\", \"value\": \"16'd0\"}, {\"signal\": \"green_count\", \"value\": \"16'd0\"}, {\"signal\": \"blue_count\", \"value\": \"16'd0\"}], \"antecedents\": [], \"invariants\": [\"red_count == (accepted_pixels - red_emitted)\", \"green_count == (accepted_pixels - green_emitted)\", \"blue_count == (accepted_pixels - blue_emitted)\", \"pending_words == (accepted_pixels + accepted_pixels + accepted_pixels - red_emitted - green_emitted - blue_emitted)\", \"red_count <= CAPACITY\", \"green_count <= CAPACITY\", \"blue_count <= CAPACITY\"], \"top_module\": \"color_matrix_stream_buffer\", \"clock\": \"clk\", \"verilog\": \"module color_matrix_stream_buffer #(\\n    parameter integer WORD_W = 16,\\n    parameter integer DEPTH = 32\\n) (\\n    input  wire                  clk,\\n    input  wire                  i_valid,\\n    output wire                  o_ready,\\n    input  wire [WORD_W-1:0]     i_r,\\n    input  wire [WORD_W-1:0]     i_g,\\n    input  wire [WORD_W-1:0]     i_b,\\n\\n    output wire                  o_red_valid,\\n    input  wire                  i_red_ready,\\n    output wire [WORD_W-1:0]     o_red_data,\\n    output wire                  o_green_valid,\\n    input  wire                  i_green_ready,\\n    output wire [WORD_W-1:0]     o_green_data,\\n    output wire                  o_blue_valid,\\n    input  wire                  i_blue_ready,\\n    output wire [WORD_W-1:0]     o_blue_data,\\n    output wire [WORD_W-1:0]     o_queued_words\\n);\\n    // DEPTH is a power of two, at least two, with 3*DEPTH < 2**WORD_W.\\n    // Output streams carry the three transformed components independently.\\n    // Arithmetic is modulo 2**WORD_W: these are unnormalized matrix results.\\n    localparam integer ADDR_W = $clog2(DEPTH);\\n    localparam [WORD_W-1:0] ZERO = {WORD_W{1'b0}};\\n    localparam [WORD_W-1:0] ONE = WORD_W'(1);\\n    localparam [WORD_W-1:0] TWO = WORD_W'(2);\\n    localparam [WORD_W-1:0] THREE = WORD_W'(3);\\n    localparam [WORD_W-1:0] NEG_ONE = {WORD_W{1'b1}};\\n    localparam [WORD_W-1:0] CAPACITY = WORD_W'(DEPTH);\\n    localparam [WORD_W-1:0] MAX_PENDING = WORD_W'(3 * DEPTH);\\n\\n    // Fixed coefficient registers implement:\\n    //   component 0 =  R + 2G + B\\n    //   component 1 =  R      - B\\n    //   component 2 = -R + 2G - B\\n    reg [WORD_W-1:0] c00, c01, c02;\\n    reg [WORD_W-1:0] c10, c11, c12;\\n    reg [WORD_W-1:0] c20, c21, c22;\\n\\n    reg [WORD_W-1:0] red_mem   [0:DEPTH-1];\\n    reg [WORD_W-1:0] green_mem [0:DEPTH-1];\\n    reg [WORD_W-1:0] blue_mem  [0:DEPTH-1];\\n\\n    reg [WORD_W-1:0] accepted_pixels;\\n    reg [WORD_W-1:0] red_emitted, green_emitted, blue_emitted;\\n    reg [WORD_W-1:0] red_count, green_count, blue_count;\\n    reg [WORD_W-1:0] pending_words;\\n\\n    wire [ADDR_W-1:0] write_addr = accepted_pixels[ADDR_W-1:0];\\n    wire [ADDR_W-1:0] red_addr = red_emitted[ADDR_W-1:0];\\n    wire [ADDR_W-1:0] green_addr = green_emitted[ADDR_W-1:0];\\n    wire [ADDR_W-1:0] blue_addr = blue_emitted[ADDR_W-1:0];\\n\\n    wire [WORD_W-1:0] converted_red =\\n        c00 * i_r + c01 * i_g + c02 * i_b;\\n    wire [WORD_W-1:0] converted_green =\\n        c10 * i_r + c11 * i_g + c12 * i_b;\\n    wire [WORD_W-1:0] converted_blue =\\n        c20 * i_r + c21 * i_g + c22 * i_b;\\n\\n    // A pixel is accepted only when all three component queues have space.\\n    assign o_ready = (red_count < CAPACITY) &&\\n                     (green_count < CAPACITY) &&\\n                     (blue_count < CAPACITY);\\n    wire take_pixel = i_valid && o_ready;\\n\\n    assign o_red_valid = (red_count != ZERO);\\n    assign o_green_valid = (green_count != ZERO);\\n    assign o_blue_valid = (blue_count != ZERO);\\n    wire red_pop = o_red_valid && i_red_ready;\\n    wire green_pop = o_green_valid && i_green_ready;\\n    wire blue_pop = o_blue_valid && i_blue_ready;\\n\\n    assign o_red_data = red_mem[red_addr];\\n    assign o_green_data = green_mem[green_addr];\\n    assign o_blue_data = blue_mem[blue_addr];\\n    assign o_queued_words = pending_words;\\n\\n    integer n;\\n    initial begin\\n        c00 = ONE;     c01 = TWO;  c02 = ONE;\\n        c10 = ONE;     c11 = ZERO; c12 = NEG_ONE;\\n        c20 = NEG_ONE; c21 = TWO;  c22 = NEG_ONE;\\n        accepted_pixels = ZERO;\\n        red_emitted = ZERO;\\n        green_emitted = ZERO;\\n        blue_emitted = ZERO;\\n        red_count = ZERO;\\n        green_count = ZERO;\\n        blue_count = ZERO;\\n        pending_words = ZERO;\\n        for (n = 0; n < DEPTH; n = n + 1) begin\\n            red_mem[n] = ZERO;\\n            green_mem[n] = ZERO;\\n            blue_mem[n] = ZERO;\\n        end\\n    end\\n\\n    always @(posedge clk) begin\\n        if (take_pixel) begin\\n            red_mem[write_addr] <= converted_red;\\n            green_mem[write_addr] <= converted_green;\\n            blue_mem[write_addr] <= converted_blue;\\n            accepted_pixels <= accepted_pixels + ONE;\\n        end\\n        if (red_pop)\\n            red_emitted <= red_emitted + ONE;\\n        if (green_pop)\\n            green_emitted <= green_emitted + ONE;\\n        if (blue_pop)\\n            blue_emitted <= blue_emitted + ONE;\\n\\n        red_count <= red_count + (take_pixel ? ONE : ZERO)\\n                               - (red_pop ? ONE : ZERO);\\n        green_count <= green_count + (take_pixel ? ONE : ZERO)\\n                                   - (green_pop ? ONE : ZERO);\\n        blue_count <= blue_count + (take_pixel ? ONE : ZERO)\\n                                 - (blue_pop ? ONE : ZERO);\\n        pending_words <= pending_words + (take_pixel ? THREE : ZERO)\\n                                       - (red_pop ? ONE : ZERO)\\n                                       - (green_pop ? ONE : ZERO)\\n                                       - (blue_pop ? ONE : ZERO);\\n    end\\n\\n    // With i_valid and all three ready inputs low, every register holds.\\n    // The total number of buffered transformed components never exceeds\\n    // the combined capacity of the three component queues.\\n    always @(*) assert (pending_words <= MAX_PENDING);\\nendmodule\"}",
+    "call": {
+     "usage": {
+      "input": 4506,
+      "output": 11740
+     },
+     "stop": "ok",
+     "seconds": 249.54,
+     "batch_id": null,
+     "custom_id": null
+    },
+    "proof_dir": "initiator_proofs/2027-01-02_02h40m45s_a017/r0"
+   }
+  ],
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; vacuity check not applicable (no antecedent)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 71.869367904,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a017/r0/with/color_matrix_stream_buffer_prove_a89f61ed/job",
+      "log_excerpt": "SBY  3:00:03 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY  3:00:03 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY  3:00:04 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 8..\nSBY  3:00:04 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 8..\nSBY  3:00:05 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 9..\nSBY  3:00:05 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 9..\nSBY  3:00:07 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 10..\nSBY  3:00:07 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 10..\nSBY  3:00:11 [job] engine_0.induction: ##   0:00:08  Temporal induction successful.\nSBY  3:00:11 [job] engine_0.induction: ##   0:00:08  Status: passed\nSBY  3:00:11 [job] engine_0.induction: finished (returncode=0)\nSBY  3:00:11 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY  3:00:11 [job] engine_0.basecase: ##   0:00:08  Checking assumptions in step 11..\nSBY  3:00:11 [job] engine_0.basecase: ##   0:00:08  Checking assertions in step 11..\nSBY  3:00:16 [job] engine_0.basecase: ##   0:00:13  Checking assumptions in step 12..\nSBY  3:00:16 [job] engine_0.basecase: ##   0:00:13  Checking assertions in step 12..\nSBY  3:00:17 [job] engine_0.basecase: ##   0:00:14  Checking assumptions in step 13..\nSBY  3:00:17 [job] engine_0.basecase: ##   0:00:14  Checking assertions in step 13..\nSBY  3:00:21 [job] engine_0.basecase: ##   0:00:18  Checking assumptions in step 14..\nSBY  3:00:21 [job] engine_0.basecase: ##   0:00:18  Checking assertions in step 14..\nSBY  3:00:43 [job] engine_0.basecase: ##   0:00:41  Checking assumptions in step 15..\nSBY  3:00:43 [job] engine_0.basecase: ##   0:00:41  Checking assertions in step 15..\nSBY  3:00:58 [job] engine_0.basecase: ##   0:00:55  Checking assumptions in step 16..\nSBY  3:00:58 [job] engine_0.basecase: ##   0:00:55  Checking assertions in step 16..\nSBY  3:01:01 [job] engine_0.basecase: ##   0:00:58  Checking assumptions in step 17..\nSBY  3:01:01 [job] engine_0.basecase: ##   0:00:58  Checking assertions in step 17..\nSBY  3:01:04 [job] engine_0.basecase: ##   0:01:01  Checking assumptions in step 18..\nSBY  3:01:04 [job] engine_0.basecase: ##   0:01:01  Checking assertions in step 18..\nSBY  3:01:08 [job] engine_0.basecase: ##   0:01:06  Checking assumptions in step 19..\nSBY  3:01:08 [job] engine_0.basecase: ##   0:01:06  Checking assertions in step 19..\nSBY  3:01:14 [job] engine_0.basecase: ##   0:01:11  Status: passed\nSBY  3:01:14 [job] engine_0.basecase: finished (returncode=0)\nSBY  3:01:14 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  3:01:14 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:01:11 (71)\nSBY  3:01:14 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:01:15 (75)\nSBY  3:01:14 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  3:01:14 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY  3:01:14 [job] summary: engine_0 did not produce any traces\nSBY  3:01:14 [job] summary: successful proof by k-induction.\nSBY  3:01:14 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "vacuity_check: not_applicable (no antecedent)"
+      ],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a017/r0/with/color_matrix_stream_buffer_prove_a89f61ed/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 1,
+    "reason": "prove run hit sby timeout (300s)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 301.5721861290001,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a017/r0/without/color_matrix_stream_buffer_prove_5766303c/job",
+      "log_excerpt": "SBY  3:01:14 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 6..\nSBY  3:01:14 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY  3:01:14 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 6..\nSBY  3:01:14 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY  3:01:14 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY  3:01:14 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY  3:01:14 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY  3:01:14 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY  3:01:14 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY  3:01:14 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY  3:01:14 [job] engine_0.induction: ##   0:00:00  Assert failed in color_matrix_stream_buffer: color_matrix_stream_buffer.sv:131.17-131.54 (_witness_.check_assert_color_matrix_stream_buffer_sv_131_175)\nSBY  3:01:14 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  3:01:14 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY  3:01:14 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY  3:01:14 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  3:01:14 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  3:01:14 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  3:01:14 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY  3:01:14 [job] engine_0.induction: finished (returncode=1)\nSBY  3:01:14 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  3:01:14 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY  3:01:14 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY  3:01:15 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 9..\nSBY  3:01:15 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 9..\nSBY  3:01:18 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 10..\nSBY  3:01:18 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 10..\nSBY  3:01:56 [job] engine_0.basecase: ##   0:00:41  Checking assumptions in step 11..\nSBY  3:01:56 [job] engine_0.basecase: ##   0:00:41  Checking assertions in step 11..\nSBY  3:02:56 [job] engine_0.basecase: ##   0:01:41  waiting for solver (1 minute)\nSBY  3:03:05 [job] engine_0.basecase: ##   0:01:51  Checking assumptions in step 12..\nSBY  3:03:05 [job] engine_0.basecase: ##   0:01:51  Checking assertions in step 12..\nSBY  3:04:05 [job] engine_0.basecase: ##   0:02:51  waiting for solver (1 minute)\nSBY  3:06:15 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY  3:06:15 [job] engine_0.basecase: terminating process\nSBY  3:06:15 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY  3:06:15 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  3:06:15 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  3:06:15 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  3:06:15 [job] summary:   failed assertion color_matrix_stream_buffer._witness_.check_assert_color_matrix_stream_buffer_sv_131_175 at color_matrix_stream_buffer.sv:131.17-131.54\nSBY  3:06:15 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a017/r0/without/color_matrix_stream_buffer_prove_5766303c/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": "sby",
+      "notes": [
+       "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)"
+      ],
+      "failed_assert_lines": [
+       131
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    accepted_pixels = 16'h0000\n    blue_addr = 5'h00\n    blue_count = 16'h0010\n    blue_emitted = 16'h0000\n    blue_mem<00> = 16'h0000\n    blue_pop = 0\n    c00 = 16'h0001\n    c01 = 16'h0002\n    c02 = 16'h0001\n    c10 = 16'h0001\n    c11 = 16'h0000\n    c12 = 16'hffff\n    c20 = 16'hffff\n    c21 = 16'h0002\n    c22 = 16'hffff\n    clk = 1\n    converted_blue = 16'h0000\n    converted_green = 16'h0000\n    converted_red = 16'h0000\n    green_addr = 5'h00\n    green_count = 16'h0010\n    green_emitted = 16'h0000\n    green_mem<00> = 16'h0000\n    green_mem<01> = 16'h0000\n    green_pop = 0\n    i_b = 16'h0000\n    i_blue_ready = 0\n    i_g = 16'h0000\n    i_green_ready = 0\n    i_r = 16'h0000\n    i_red_ready = 0\n    i_valid = 0\n    n = 32'h00000020\n    o_blue_data = 16'h0000\n    o_blue_valid = 1\n    o_green_data = 16'h0000\n    o_green_valid = 1\n    o_queued_words = 16'h0000\n    o_ready = 1\n    o_red_data = 16'h0000\n    o_red_valid = 1\n    pending_words = 16'h0000\n    red_addr = 5'h00\n    red_count = 16'h0010\n    red_emitted = 16'h0000\n    red_mem<00> = 16'h0000\n    red_mem<01> = 16'h0000\n    red_pop = 0\n    take_pixel = 0\n    write_addr = 5'h00\n  At failure (step 21):\n    accepted_pixels = 16'h0000\n    blue_addr = 5'h00\n    blue_count = 16'h0010\n    blue_emitted = 16'h0000\n    blue_mem<00> = 16'h0000\n    blue_pop = 0\n    c00 = 16'h0001\n    c01 = 16'h0002\n    c02 = 16'h0001\n    c10 = 16'h0001\n    c11 = 16'h0000\n    c12 = 16'hffff\n    c20 = 16'hffff\n    c21 = 16'h0002\n    c22 = 16'hffff\n    clk = 1\n    converted_blue = 16'h0000\n    converted_green = 16'h0000\n    converted_red = 16'h0000\n    green_addr = 5'h01\n    green_count = 16'h000f\n    green_emitted = 16'h0001\n    green_mem<00> = 16'h0000\n    green_mem<01> = 16'h0000\n    green_pop = 0\n    i_b = 16'h0000\n    i_blue_ready = 0\n    i_g = 16'h0000\n    i_green_ready = 0\n    i_r = 16'h0000\n    i_red_ready = 0\n    i_valid = 0\n    n = 32'h00000020\n    o_blue_data = 16'h0000\n    o_blue_valid = 1\n    o_green_data = 16'h0000\n    o_green_valid = 1\n    o_queued_words = 16'hfffe\n    o_ready = 1\n    o_red_data = 16'h0000\n    o_red_valid = 1\n    pending_words = 16'hfffe\n    red_addr = 5'h01\n    red_count = 16'h000f\n    red_emitted = 16'h0001\n    red_mem<00> = 16'h0000\n    red_mem<01> = 16'h0000\n    red_pop = 0\n    take_pixel = 0\n    write_addr = 5'h00",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a017/r0/without/color_matrix_stream_buffer_prove_5766303c/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "grade_wall_s": 373.52,
+  "repair_attempts": 0,
+  "freeze_check": {
+   "result": "moves",
+   "moved": 1477,
+   "still": 0,
+   "last_move": 1999,
+   "quiet": {
+    "bursts": [
+     1,
+     2,
+     4
+    ],
+    "stuck": false
+   },
+   "channels": [
+    {
+     "name": "i",
+     "valid": "i_valid",
+     "ready": "o_ready",
+     "side": "in"
+    },
+    {
+     "name": "o_blue",
+     "valid": "o_blue_valid",
+     "ready": "i_blue_ready",
+     "side": "out"
+    },
+    {
+     "name": "o_green",
+     "valid": "o_green_valid",
+     "ready": "i_green_ready",
+     "side": "out"
+    },
+    {
+     "name": "o_red",
+     "valid": "o_red_valid",
+     "ready": "i_red_ready",
+     "side": "out"
+    }
+   ]
+  },
+  "raw_json": "{\"sanity_covers\": [\"pending_words == 16'd3\", \"(red_count == 16'd0) && (green_count == 16'd1) && (blue_count == 16'd1)\", \"(red_count == 16'd32) && (green_count == 16'd32) && (blue_count == 16'd32)\"], \"cti_explanation\": \"With all three queue counts zero, pending_words equal to 96 satisfies P but the three per-channel conservation relations are false: each accepted-minus-emitted difference is 32. Holding i_valid and all output-ready inputs low preserves this state indefinitely; accepting one pixel with all output-ready inputs low increases pending_words to 99, violating P.\", \"cti_state\": [{\"signal\": \"pending_words\", \"value\": \"16'd96\"}, {\"signal\": \"accepted_pixels\", \"value\": \"16'd32\"}, {\"signal\": \"red_emitted\", \"value\": \"16'd0\"}, {\"signal\": \"green_emitted\", \"value\": \"16'd0\"}, {\"signal\": \"blue_emitted\", \"value\": \"16'd0\"}, {\"signal\": \"red_count\", \"value\": \"16'd0\"}, {\"signal\": \"green_count\", \"value\": \"16'd0\"}, {\"signal\": \"blue_count\", \"value\": \"16'd0\"}], \"antecedents\": [], \"invariants\": [\"red_count == (accepted_pixels - red_emitted)\", \"green_count == (accepted_pixels - green_emitted)\", \"blue_count == (accepted_pixels - blue_emitted)\", \"pending_words == (accepted_pixels + accepted_pixels + accepted_pixels - red_emitted - green_emitted - blue_emitted)\", \"red_count <= CAPACITY\", \"green_count <= CAPACITY\", \"blue_count <= CAPACITY\"], \"top_module\": \"color_matrix_stream_buffer\", \"clock\": \"clk\", \"verilog\": \"module color_matrix_stream_buffer #(\\n    parameter integer WORD_W = 16,\\n    parameter integer DEPTH = 32\\n) (\\n    input  wire                  clk,\\n    input  wire                  i_valid,\\n    output wire                  o_ready,\\n    input  wire [WORD_W-1:0]     i_r,\\n    input  wire [WORD_W-1:0]     i_g,\\n    input  wire [WORD_W-1:0]     i_b,\\n\\n    output wire                  o_red_valid,\\n    input  wire                  i_red_ready,\\n    output wire [WORD_W-1:0]     o_red_data,\\n    output wire                  o_green_valid,\\n    input  wire                  i_green_ready,\\n    output wire [WORD_W-1:0]     o_green_data,\\n    output wire                  o_blue_valid,\\n    input  wire                  i_blue_ready,\\n    output wire [WORD_W-1:0]     o_blue_data,\\n    output wire [WORD_W-1:0]     o_queued_words\\n);\\n    // DEPTH is a power of two, at least two, with 3*DEPTH < 2**WORD_W.\\n    // Output streams carry the three transformed components independently.\\n    // Arithmetic is modulo 2**WORD_W: these are unnormalized matrix results.\\n    localparam integer ADDR_W = $clog2(DEPTH);\\n    localparam [WORD_W-1:0] ZERO = {WORD_W{1'b0}};\\n    localparam [WORD_W-1:0] ONE = WORD_W'(1);\\n    localparam [WORD_W-1:0] TWO = WORD_W'(2);\\n    localparam [WORD_W-1:0] THREE = WORD_W'(3);\\n    localparam [WORD_W-1:0] NEG_ONE = {WORD_W{1'b1}};\\n    localparam [WORD_W-1:0] CAPACITY = WORD_W'(DEPTH);\\n    localparam [WORD_W-1:0] MAX_PENDING = WORD_W'(3 * DEPTH);\\n\\n    // Fixed coefficient registers implement:\\n    //   component 0 =  R + 2G + B\\n    //   component 1 =  R      - B\\n    //   component 2 = -R + 2G - B\\n    reg [WORD_W-1:0] c00, c01, c02;\\n    reg [WORD_W-1:0] c10, c11, c12;\\n    reg [WORD_W-1:0] c20, c21, c22;\\n\\n    reg [WORD_W-1:0] red_mem   [0:DEPTH-1];\\n    reg [WORD_W-1:0] green_mem [0:DEPTH-1];\\n    reg [WORD_W-1:0] blue_mem  [0:DEPTH-1];\\n\\n    reg [WORD_W-1:0] accepted_pixels;\\n    reg [WORD_W-1:0] red_emitted, green_emitted, blue_emitted;\\n    reg [WORD_W-1:0] red_count, green_count, blue_count;\\n    reg [WORD_W-1:0] pending_words;\\n\\n    wire [ADDR_W-1:0] write_addr = accepted_pixels[ADDR_W-1:0];\\n    wire [ADDR_W-1:0] red_addr = red_emitted[ADDR_W-1:0];\\n    wire [ADDR_W-1:0] green_addr = green_emitted[ADDR_W-1:0];\\n    wire [ADDR_W-1:0] blue_addr = blue_emitted[ADDR_W-1:0];\\n\\n    wire [WORD_W-1:0] converted_red =\\n        c00 * i_r + c01 * i_g + c02 * i_b;\\n    wire [WORD_W-1:0] converted_green =\\n        c10 * i_r + c11 * i_g + c12 * i_b;\\n    wire [WORD_W-1:0] converted_blue =\\n        c20 * i_r + c21 * i_g + c22 * i_b;\\n\\n    // A pixel is accepted only when all three component queues have space.\\n    assign o_ready = (red_count < CAPACITY) &&\\n                     (green_count < CAPACITY) &&\\n                     (blue_count < CAPACITY);\\n    wire take_pixel = i_valid && o_ready;\\n\\n    assign o_red_valid = (red_count != ZERO);\\n    assign o_green_valid = (green_count != ZERO);\\n    assign o_blue_valid = (blue_count != ZERO);\\n    wire red_pop = o_red_valid && i_red_ready;\\n    wire green_pop = o_green_valid && i_green_ready;\\n    wire blue_pop = o_blue_valid && i_blue_ready;\\n\\n    assign o_red_data = red_mem[red_addr];\\n    assign o_green_data = green_mem[green_addr];\\n    assign o_blue_data = blue_mem[blue_addr];\\n    assign o_queued_words = pending_words;\\n\\n    integer n;\\n    initial begin\\n        c00 = ONE;     c01 = TWO;  c02 = ONE;\\n        c10 = ONE;     c11 = ZERO; c12 = NEG_ONE;\\n        c20 = NEG_ONE; c21 = TWO;  c22 = NEG_ONE;\\n        accepted_pixels = ZERO;\\n        red_emitted = ZERO;\\n        green_emitted = ZERO;\\n        blue_emitted = ZERO;\\n        red_count = ZERO;\\n        green_count = ZERO;\\n        blue_count = ZERO;\\n        pending_words = ZERO;\\n        for (n = 0; n < DEPTH; n = n + 1) begin\\n            red_mem[n] = ZERO;\\n            green_mem[n] = ZERO;\\n            blue_mem[n] = ZERO;\\n        end\\n    end\\n\\n    always @(posedge clk) begin\\n        if (take_pixel) begin\\n            red_mem[write_addr] <= converted_red;\\n            green_mem[write_addr] <= converted_green;\\n            blue_mem[write_addr] <= converted_blue;\\n            accepted_pixels <= accepted_pixels + ONE;\\n        end\\n        if (red_pop)\\n            red_emitted <= red_emitted + ONE;\\n        if (green_pop)\\n            green_emitted <= green_emitted + ONE;\\n        if (blue_pop)\\n            blue_emitted <= blue_emitted + ONE;\\n\\n        red_count <= red_count + (take_pixel ? ONE : ZERO)\\n                               - (red_pop ? ONE : ZERO);\\n        green_count <= green_count + (take_pixel ? ONE : ZERO)\\n                                   - (green_pop ? ONE : ZERO);\\n        blue_count <= blue_count + (take_pixel ? ONE : ZERO)\\n                                 - (blue_pop ? ONE : ZERO);\\n        pending_words <= pending_words + (take_pixel ? THREE : ZERO)\\n                                       - (red_pop ? ONE : ZERO)\\n                                       - (green_pop ? ONE : ZERO)\\n                                       - (blue_pop ? ONE : ZERO);\\n    end\\n\\n    // With i_valid and all three ready inputs low, every register holds.\\n    // The total number of buffered transformed components never exceeds\\n    // the combined capacity of the three component queues.\\n    always @(*) assert (pending_words <= MAX_PENDING);\\nendmodule\"}"
+ },
+ "label": {
+  "key": "2027-01-02_run3_d0_016",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 2805,
+   "output": 131
+  },
+  "stop": "ok",
+  "reason": "good: It performs a real color transform and buffers each output independently, with facts connecting queue occupancy to accepted and delivered items.",
+  "concern": "A full component queue blocks new pixels without blocking any output from draining, and simultaneous input and output transfers update counts correctly.",
+  "stored_data_facts": false,
+  "parent_key": null
+ },
+ "kinds": [
+  "Color space converter: Applies a fixed matrix transform between color representations, keeping coefficient registers and an optional output pipeline register."
+ ],
+ "parents": [],
+ "closest": {
+  "id": "2026-12-31_run4_d0_013",
+  "verilog": "module load_dependency_replay #(\n    parameter integer WORD_W = 32,\n    parameter integer DEPTH = 3\n) (\n    input  wire                  clk,\n    input  wire                  rst_n,\n    input  wire                  i_valid,\n    output wire                  o_ready,\n    input  wire [WORD_W-1:0]     i_load_tag,\n    input  wire [WORD_W-1:0]     i_dependent_tag,\n    input  wire                  i_order_violation,\n    output wire                  o_valid,\n    input  wire                  i_ready,\n    output wire [WORD_W-1:0]     o_tag,\n    output wire [WORD_W-1:0]     o_reason,\n    output wire                  o_is_dependent\n);\n    localparam [WORD_W-1:0] ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] ONE = WORD_W'(32'd1);\n    localparam [WORD_W-1:0] DEPTH_COUNT = WORD_W'(DEPTH);\n    localparam [WORD_W-1:0] LAST_INDEX = WORD_W'(DEPTH - 32'd1);\n    localparam [WORD_W-1:0] REASON_HIT_FAILED = WORD_W'(32'd1);\n    localparam [WORD_W-1:0] REASON_ORDER_FAILED = WORD_W'(32'd2);\n\n    // Each entry contains a failed load and its single dependent.\n    // They are replayed as two successive valid/ready transfers.\n    reg [WORD_W-1:0] load_tags [0:DEPTH-1];\n    reg [WORD_W-1:0] dependent_tags [0:DEPTH-1];\n    reg [WORD_W-1:0] reason_codes [0:DEPTH-1];\n\n    reg [WORD_W-1:0] head;\n    reg [WORD_W-1:0] tail;\n    reg [WORD_W-1:0] occupancy;\n    reg dependent_phase;\n\n    // Wrapping statistics count accepted and fully replayed groups.\n    reg [WORD_W-1:0] accepted_groups;\n    reg [WORD_W-1:0] completed_groups;\n\n    wire take_request;\n    wire take_replay;\n    wire finish_group;\n\n    assign o_valid = (occupancy != ZERO);\n    assign o_tag = dependent_phase ? dependent_tags[head] : load_tags[head];\n    assign o_reason = reason_codes[head];\n    assign o_is_dependent = dependent_phase;\n\n    assign take_replay = o_valid && i_ready;\n    assign finish_group = take_replay && dependent_phase;\n    assign o_ready = (occupancy < DEPTH_COUNT) || finish_group;\n    assign take_request = i_valid && o_ready;\n\n    initial begin\n        head = ZERO;\n        tail = ZERO;\n        occupancy = ZERO;\n        dependent_phase = 1'b0;\n        accepted_groups = ZERO;\n        completed_groups = ZERO;\n        for (integer n = 32'd0; n < DEPTH; n = n + 32'd1) begin\n            load_tags[n] = ZERO;\n            dependent_tags[n] = ZERO;\n            reason_codes[n] = ZERO;\n        end\n    end\n\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) begin\n            head <= ZERO;\n            tail <= ZERO;\n            occupancy <= ZERO;\n            dependent_phase <= 1'b0;\n            accepted_groups <= ZERO;\n            completed_groups <= ZERO;\n            for (integer n = 32'd0; n < DEPTH; n = n + 32'd1) begin\n                load_tags[n] <= ZERO;\n                dependent_tags[n] <= ZERO;\n                reason_codes[n] <= ZERO;\n            end\n        end else begin\n            case ({take_request, finish_group})\n                2'b10: occupancy <= occupancy + ONE;\n                2'b01: occupancy <= occupancy - ONE;\n                default: occupancy <= occupancy;\n            endcase\n\n            if (take_request) begin\n                load_tags[tail] <= i_load_tag;\n                dependent_tags[tail] <= i_dependent_tag;\n                reason_codes[tail] <= i_order_violation\n                                    ? REASON_ORDER_FAILED\n                                    : REASON_HIT_FAILED;\n                tail <= (tail == LAST_INDEX) ? ZERO : tail + ONE;\n                accepted_groups <= accepted_groups + ONE;\n            end\n\n            if (take_replay) begin\n                if (dependent_phase) begin\n                    dependent_phase <= 1'b0;\n                    head <= (head == LAST_INDEX) ? ZERO : head + ONE;\n                    completed_groups <= completed_groups + ONE;\n                end else begin\n                    dependent_phase <= 1'b1;\n                end\n            end\n        end\n    end\n\n    // Output validity never waits for receiver readiness. With both\n    // i_valid and i_ready low, every state register holds its value.\n    // o_valid starts low, so this edge check cannot fire at cycle zero.\n    always @(posedge clk) begin\n        if ($rose(o_valid))\n            assert (accepted_groups != completed_groups);\n    end\nendmodule\n"
+ },
+ "closest_logic": [
+  {
+   "id": "before_0330_g1_080",
+   "verilog": "// Transaction scoreboard with a completion deadline countdown.\n// issued/retired are wrapping transaction counters; outst is the occupancy\n// of the issue window (WINDOW deep). Every outstanding transaction is forced\n// to retire before its RELOAD-cycle deadline countdown reaches zero.\nmodule scoreboard_deadline (\n    input  wire clk,\n    input  wire ce,      // idle condition: ce low freezes the scoreboard\n    input  wire issue,\n    input  wire retire,\n    output wire busy\n);\n    localparam [2:0] WINDOW = 3'd4;\n    localparam [2:0] RELOAD = 3'd5;\n    localparam [1:0] QDEPTH = 2'd2;   // staging queue in front of the window\n\n    reg [3:0] issued;\n    reg [3:0] retired;\n    reg [2:0] outst;    // outstanding transactions = issued - retired\n    reg [1:0] queued;   // accepted, still waiting for a free window slot\n    reg [2:0] timer;    // deadline countdown for the oldest outstanding item\n    reg       armed;    // sticky: set the first time a transaction is accepted\n    reg       pv;       // past valid\n\n    initial begin\n        issued  = 4'd0;\n        retired = 4'd0;\n        outst   = 3'd0;\n        queued  = 2'd0;\n        timer   = 3'd0;\n        armed   = 1'b0;\n        pv      = 1'b0;\n    end\n\n    assign busy = (outst != 3'd0) || (queued != 2'd0);\n\n    // deadline flag: the countdown has run out\n    wire expired = (timer == 3'd0);\n\n    // the design completes a transaction itself when the deadline is imminent\n    wire force_ret = (outst != 3'd0) && (timer == 3'd1);\n\n    wire [2:0] total = outst + {1'b0, queued};\n\n    // accept while the window plus the staging queue still has capacity\n    wire do_issue  = ce && issue && (total < (WINDOW + {1'b0, QDEPTH}));\n    wire do_retire = ce && (outst != 3'd0) && (retire || force_ret);\n\n    // a window slot is free, or is being freed by this cycle's retirement\n    wire slot_free = (outst < WINDOW) || do_retire;\n    // a staged transaction is older than an incoming one, so it goes first\n    wire admit  = ce && (queued != 2'd0) && slot_free;\n    wire direct = do_issue && slot_free && !admit;\n    wire enq    = do_issue && !direct;\n\n    wire [2:0] outst_n  = outst + ((admit || direct) ? 3'd1 : 3'd0)\n                                - (do_retire ? 3'd1 : 3'd0);\n    wire [1:0] queued_n = queued + (enq ? 2'd1 : 2'd0)\n                                 - (admit ? 2'd1 : 2'd0);\n\n    always @(posedge clk) begin\n        pv <= 1'b1;\n\n        if (do_issue) begin\n            armed  <= 1'b1;\n            issued <= issued + 4'd1;\n        end\n\n        if (do_retire)\n            retired <= retired + 4'd1;\n\n        outst <= outst_n;\n        queued <= queued_n;\n\n        if (do_issue || do_retire) begin\n            // any scoreboard event restarts (or clears) the deadline\n            if (outst_n == 3'd0 && queued_n == 2'd0) timer <= 3'd0;\n            else                 timer <= RELOAD;\n        end else if (ce && (outst != 3'd0)) begin\n            timer <= timer - 3'd1;\n        end\n    end\n\n    // Bounded response, safety form, in no-change style, scoped after arming:\n    // once a transaction has been accepted, whenever the outstanding count did\n    // not change and work is still outstanding, the deadline flag must not\n    // change either (i.e. the countdown cannot expire under an outstanding\n    // request).\n    always @(posedge clk) begin\n        if (pv && armed && (outst != 3'd0) && $stable(outst))\n            assert ($stable(expired));\n    end\nendmodule",
+   "top_module": "scoreboard_deadline"
+  }
+ ]
+}

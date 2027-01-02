@@ -1,0 +1,431 @@
+{
+ "row": {
+  "id": "2027-01-02_run3_d1_009",
+  "generation": 1,
+  "parent": "2027-01-02_run3_d0_016",
+  "parent2": null,
+  "source_extension_id": "2027-01-02_04h03m11s_t015",
+  "ext_type": "structural",
+  "move": "PEER",
+  "added": "Add an independent RGB dot-product request lane sharing the existing red-row arithmetic datapath. Its four-entry peer_mem stores completed dot products, peer_count controls its input capacity and output valid, and peer_emitted addresses its independently drained output.",
+  "content_hash": "d5a25e910b1a0a3ed815b18875ef6f35574671d0d8c5639e8a04c04c9c8fca16",
+  "top_module": "color_matrix_stream_buffer",
+  "clock": "clk",
+  "antecedents": [],
+  "sanity_covers": [
+   "pending_words == 16'd3",
+   "(red_count == 16'd0) && (green_count == 16'd1) && (blue_count == 16'd1)",
+   "(red_count == 16'd32) && (green_count == 16'd32) && (blue_count == 16'd32)"
+  ],
+  "verilog": "module color_matrix_stream_buffer #(\n    parameter integer WORD_W = 16,\nparameter integer DEPTH = 32,\nparameter integer PEER_DEPTH = 4\n) (\n    input  wire                  clk,\n    input  wire                  i_valid,\n    output wire                  o_ready,\n    input  wire [WORD_W-1:0]     i_r,\n    input  wire [WORD_W-1:0]     i_g,\n    input  wire [WORD_W-1:0]     i_b,\n\n    output wire                  o_red_valid,\n    input  wire                  i_red_ready,\n    output wire [WORD_W-1:0]     o_red_data,\n    output wire                  o_green_valid,\n    input  wire                  i_green_ready,\n    output wire [WORD_W-1:0]     o_green_data,\n    output wire                  o_blue_valid,\n    input  wire                  i_blue_ready,\n    output wire [WORD_W-1:0]     o_blue_data,\noutput wire [WORD_W-1:0]     o_queued_words,\ninput  wire                  i_peer_valid,\noutput wire                  o_peer_ready,\ninput  wire [WORD_W-1:0]     i_peer_r,\ninput  wire [WORD_W-1:0]     i_peer_g,\ninput  wire [WORD_W-1:0]     i_peer_b,\noutput wire                  o_peer_valid,\ninput  wire                  i_peer_ready,\noutput wire [WORD_W-1:0]     o_peer_data,\noutput wire [WORD_W-1:0]     o_matrix_sequence,\noutput wire [$clog2(PEER_DEPTH+1)-1:0] o_peer_queued\n);\n    // DEPTH is a power of two, at least two, with 3*DEPTH < 2**WORD_W.\n    // Output streams carry the three transformed components independently.\n    // Arithmetic is modulo 2**WORD_W: these are unnormalized matrix results.\n    localparam integer ADDR_W = $clog2(DEPTH);\nlocalparam integer CHANNELS = 2;\nlocalparam integer PEER_ADDR_W = $clog2(PEER_DEPTH);\nlocalparam integer PEER_COUNT_W = $clog2(PEER_DEPTH + 1);\nlocalparam [WORD_W-1:0] TOTAL_CAPACITY = WORD_W'(3 * DEPTH + PEER_DEPTH);\n// PEER_DEPTH is a power of two; the combined capacity fits WORD_W.\n    localparam [WORD_W-1:0] ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] ONE = WORD_W'(1);\n    localparam [WORD_W-1:0] TWO = WORD_W'(2);\n    localparam [WORD_W-1:0] THREE = WORD_W'(3);\n    localparam [WORD_W-1:0] NEG_ONE = {WORD_W{1'b1}};\n    localparam [WORD_W-1:0] CAPACITY = WORD_W'(DEPTH);\n    localparam [WORD_W-1:0] MAX_PENDING = WORD_W'(3 * DEPTH);\n\n    // Fixed coefficient registers implement:\n    //   component 0 =  R + 2G + B\n    //   component 1 =  R      - B\n    //   component 2 = -R + 2G - B\n    reg [WORD_W-1:0] c00, c01, c02;\n    reg [WORD_W-1:0] c10, c11, c12;\n    reg [WORD_W-1:0] c20, c21, c22;\n\n    reg [WORD_W-1:0] red_mem   [0:DEPTH-1];\n    reg [WORD_W-1:0] green_mem [0:DEPTH-1];\n    reg [WORD_W-1:0] blue_mem  [0:DEPTH-1];\n\n    reg [WORD_W-1:0] accepted_pixels;\n    reg [WORD_W-1:0] red_emitted, green_emitted, blue_emitted;\n    reg [WORD_W-1:0] red_count, green_count, blue_count;\n    reg [WORD_W-1:0] pending_words;\nreg [WORD_W-1:0] peer_mem [0:PEER_DEPTH-1];\nreg [WORD_W-1:0] matrix_issued, peer_emitted;\nreg [PEER_COUNT_W-1:0] peer_count;\nreg [$clog2(CHANNELS)-1:0] matrix_turn;\n\n    wire [ADDR_W-1:0] write_addr = accepted_pixels[ADDR_W-1:0];\n    wire [ADDR_W-1:0] red_addr = red_emitted[ADDR_W-1:0];\n    wire [ADDR_W-1:0] green_addr = green_emitted[ADDR_W-1:0];\n    wire [ADDR_W-1:0] blue_addr = blue_emitted[ADDR_W-1:0];\n// Both requesters use the red-row dot product, with separate destinations.\nwire pixel_space = (red_count < CAPACITY) &&\n                   (green_count < CAPACITY) &&\n                   (blue_count < CAPACITY);\nwire peer_space = (peer_count < PEER_DEPTH);\nwire grant_peer = i_peer_valid && peer_space &&\n                  (!i_valid || !pixel_space || matrix_turn[0]);\nassign o_ready = pixel_space && !grant_peer;\nassign o_peer_ready = peer_space &&\n                      (!i_valid || !pixel_space || matrix_turn[0]);\nwire take_pixel = i_valid && o_ready;\nwire take_peer = i_peer_valid && o_peer_ready;\nwire [WORD_W-1:0] matrix_r = grant_peer ? i_peer_r : i_r;\nwire [WORD_W-1:0] matrix_g = grant_peer ? i_peer_g : i_g;\nwire [WORD_W-1:0] matrix_b = grant_peer ? i_peer_b : i_b;\n\n    wire [WORD_W-1:0] converted_red =\nc00 * matrix_r + c01 * matrix_g + c02 * matrix_b;\n    wire [WORD_W-1:0] converted_green =\n        c10 * i_r + c11 * i_g + c12 * i_b;\n    wire [WORD_W-1:0] converted_blue =\n        c20 * i_r + c21 * i_g + c22 * i_b;\n\n\n    assign o_red_valid = (red_count != ZERO);\n    assign o_green_valid = (green_count != ZERO);\n    assign o_blue_valid = (blue_count != ZERO);\n    wire red_pop = o_red_valid && i_red_ready;\n    wire green_pop = o_green_valid && i_green_ready;\n    wire blue_pop = o_blue_valid && i_blue_ready;\n\n    assign o_red_data = red_mem[red_addr];\n    assign o_green_data = green_mem[green_addr];\n    assign o_blue_data = blue_mem[blue_addr];\n    assign o_queued_words = pending_words;\nassign o_peer_valid = (peer_count != 0);\nwire peer_pop = o_peer_valid && i_peer_ready;\nwire [WORD_W-1:0] peer_issued = matrix_issued - accepted_pixels;\nwire [PEER_ADDR_W-1:0] peer_write_addr = peer_issued[PEER_ADDR_W-1:0];\nwire [PEER_ADDR_W-1:0] peer_read_addr = peer_emitted[PEER_ADDR_W-1:0];\nassign o_peer_data = peer_mem[peer_read_addr];\nassign o_matrix_sequence = matrix_issued;\nassign o_peer_queued = peer_count;\n\n    integer n;\n    initial begin\n        c00 = ONE;     c01 = TWO;  c02 = ONE;\n        c10 = ONE;     c11 = ZERO; c12 = NEG_ONE;\n        c20 = NEG_ONE; c21 = TWO;  c22 = NEG_ONE;\n        accepted_pixels = ZERO;\n        red_emitted = ZERO;\n        green_emitted = ZERO;\n        blue_emitted = ZERO;\n        red_count = ZERO;\n        green_count = ZERO;\n        blue_count = ZERO;\n        pending_words = ZERO;\nmatrix_issued = ZERO;\npeer_emitted = ZERO;\npeer_count = {PEER_COUNT_W{1'b0}};\nmatrix_turn = 0;\nfor (n = 0; n < PEER_DEPTH; n = n + 1)\n    peer_mem[n] = ZERO;\n        for (n = 0; n < DEPTH; n = n + 1) begin\n            red_mem[n] = ZERO;\n            green_mem[n] = ZERO;\n            blue_mem[n] = ZERO;\n        end\n    end\n\n    always @(posedge clk) begin\nif (take_pixel || take_peer) begin\n    matrix_issued <= matrix_issued + ONE;\n    matrix_turn <= take_pixel ? 1'b1 : 1'b0;\nend\nif (take_peer)\n    peer_mem[peer_write_addr] <= converted_red;\nif (peer_pop)\n    peer_emitted <= peer_emitted + ONE;\npeer_count <= peer_count + PEER_COUNT_W'(take_peer)\n                         - PEER_COUNT_W'(peer_pop);\n        if (take_pixel) begin\n            red_mem[write_addr] <= converted_red;\n            green_mem[write_addr] <= converted_green;\n            blue_mem[write_addr] <= converted_blue;\n            accepted_pixels <= accepted_pixels + ONE;\n        end\n        if (red_pop)\n            red_emitted <= red_emitted + ONE;\n        if (green_pop)\n            green_emitted <= green_emitted + ONE;\n        if (blue_pop)\n            blue_emitted <= blue_emitted + ONE;\n\n        red_count <= red_count + (take_pixel ? ONE : ZERO)\n                               - (red_pop ? ONE : ZERO);\n        green_count <= green_count + (take_pixel ? ONE : ZERO)\n                                   - (green_pop ? ONE : ZERO);\n        blue_count <= blue_count + (take_pixel ? ONE : ZERO)\n                                 - (blue_pop ? ONE : ZERO);\n        pending_words <= pending_words + (take_pixel ? THREE : ZERO)\n                                       - (red_pop ? ONE : ZERO)\n                                       - (green_pop ? ONE : ZERO)\n                                       - (blue_pop ? ONE : ZERO);\n    end\n\n// With i_valid and all three ready inputs low, the original lane holds.\n    // The total number of buffered transformed components never exceeds\n    // the combined capacity of the three component queues.\n    always @(*) assert (pending_words <= MAX_PENDING);\nalways @(*) assert ((matrix_issued + accepted_pixels + accepted_pixels\n                     - red_emitted - green_emitted - blue_emitted - peer_emitted)\n                    <= TOTAL_CAPACITY);\nendmodule",
+  "property": [
+   "pending_words <= MAX_PENDING",
+   "(matrix_issued + accepted_pixels + accepted_pixels\n                     - red_emitted - green_emitted - blue_emitted - peer_emitted)\n                    <= TOTAL_CAPACITY"
+  ],
+  "invariants": [
+   "red_count == (accepted_pixels - red_emitted)",
+   "green_count == (accepted_pixels - green_emitted)",
+   "blue_count == (accepted_pixels - blue_emitted)",
+   "pending_words == (accepted_pixels + accepted_pixels + accepted_pixels - red_emitted - green_emitted - blue_emitted)",
+   "red_count <= CAPACITY",
+   "green_count <= CAPACITY",
+   "blue_count <= CAPACITY",
+   "WORD_W'(peer_count) == (matrix_issued - accepted_pixels - peer_emitted)",
+   "peer_count <= PEER_DEPTH"
+  ],
+  "metrics": {
+   "state_bits": 1732,
+   "coi_ratio": 0.243,
+   "pdr_wall_s": null,
+   "engine_alone": "not_tried",
+   "without_main_s": 301.8329331880004,
+   "clause_count": 9,
+   "invariant_templates": [
+    "id == ( id - id )",
+    "id == ( id - id )",
+    "id == ( id - id )",
+    "id == ( id + id + id - id - id - id )",
+    "id <= id",
+    "id <= id",
+    "id <= id",
+    "id ' ( id ) == ( id - id - id )",
+    "id <= id"
+   ]
+  }
+ },
+ "record": {
+  "extension_id": "2027-01-02_04h03m11s_t015",
+  "ext_type": "structural",
+  "move": "PEER",
+  "k": 1,
+  "parent_id": "2027-01-02_run3_d0_016",
+  "parent2_id": null,
+  "batch_task": 15,
+  "batch_attempt": 2,
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "asking": "4a36c64f0a22",
+  "retry_lesson": "With every receiver that says ready only after it sees valid (allowed: a receiver may wait to see an item before taking it) on o_blue_valid/i_blue_ready, o_green_valid/i_green_ready, o_peer_red_valid/i_peer_red_ready, o_red_valid/i_red_ready, the design moved 58 items and then nothing moved from cycle 104 on, while new items were offered, for the rest of the 2000-cycle run. Something waits for a ready that only comes when another output already has an item: empty each output with its own ready, and keep taking items while the outputs are taken.",
+  "usage": {
+   "input": 7598,
+   "output": 10434
+  },
+  "new_state": "Add an independent RGB dot-product request lane sharing the existing red-row arithmetic datapath. Its four-entry peer_mem stores completed dot products, peer_count controls its input capacity and output valid, and peer_emitted addresses its independently drained output. matrix_turn round-robins eligible requests and gates the existing o_ready. matrix_issued supplies an observable shared issue sequence; subtracting accepted_pixels supplies the peer enqueue ordinal, avoiding a separate peer acceptance counter. The new assertion bounds all outstanding original component words plus peer results by their combined physical capacity. Peer output valid depends only on occupancy, and peer retirement depends only on that output's own ready, so a receiver waiting for valid cannot deadlock the lane.",
+  "coupling": "Modulo the word width, matrix_issued - accepted_pixels - peer_emitted must equal peer_count, coupling the shared issue sequence and original acceptance counter to the peer FIFO's occupancy and write address.",
+  "induction_gap": "At the default parameters, set matrix_issued=16'd100, accepted_pixels=0, all original emitted counters, component counts and pending_words to zero, peer_emitted=0, peer_count=0, and matrix_turn=0. Set coefficient registers to their initialized values and memories to zero. Every parent invariant and both assertions hold initially. With both input valids and all receiver readies low, every register holds indefinitely, including throughout twenty induction steps. Then offer one original pixel with i_valid=1 and i_peer_valid=0. It is accepted: matrix_issued becomes 101, accepted_pixels becomes 1, and pending_words becomes 3. The new assertion's outstanding-word expression becomes 103, exceeding TOTAL_CAPACITY=100. This state is unreachable because it violates the new peer occupancy coupling.",
+  "why_parent_insufficient": "All seven parent clauses hold in the stated starting state: every original accounting register is zero. They constrain neither matrix_issued nor its relationship to peer occupancy. They therefore permit an inflated shared issue sequence while both lanes appear empty. The peer occupancy bound also permits this state; the new coupling equality is what excludes it.",
+  "patch": "@@ parameter integer WORD_W = 16, @@\n- parameter integer DEPTH = 32\n+ parameter integer DEPTH = 32,\n+ parameter integer PEER_DEPTH = 4\n@@ output wire [WORD_W-1:0]     o_blue_data, @@\n- output wire [WORD_W-1:0]     o_queued_words\n+ output wire [WORD_W-1:0]     o_queued_words,\n+ input  wire                  i_peer_valid,\n+ output wire                  o_peer_ready,\n+ input  wire [WORD_W-1:0]     i_peer_r,\n+ input  wire [WORD_W-1:0]     i_peer_g,\n+ input  wire [WORD_W-1:0]     i_peer_b,\n+ output wire                  o_peer_valid,\n+ input  wire                  i_peer_ready,\n+ output wire [WORD_W-1:0]     o_peer_data,\n+ output wire [WORD_W-1:0]     o_matrix_sequence,\n+ output wire [$clog2(PEER_DEPTH+1)-1:0] o_peer_queued\n@@ localparam integer ADDR_W = $clog2(DEPTH); @@\n+ localparam integer CHANNELS = 2;\n+ localparam integer PEER_ADDR_W = $clog2(PEER_DEPTH);\n+ localparam integer PEER_COUNT_W = $clog2(PEER_DEPTH + 1);\n+ localparam [WORD_W-1:0] TOTAL_CAPACITY = WORD_W'(3 * DEPTH + PEER_DEPTH);\n+ // PEER_DEPTH is a power of two; the combined capacity fits WORD_W.\n@@ reg [WORD_W-1:0] pending_words; @@\n+ reg [WORD_W-1:0] peer_mem [0:PEER_DEPTH-1];\n+ reg [WORD_W-1:0] matrix_issued, peer_emitted;\n+ reg [PEER_COUNT_W-1:0] peer_count;\n+ reg [$clog2(CHANNELS)-1:0] matrix_turn;\n@@ wire [ADDR_W-1:0] blue_addr = blue_emitted[ADDR_W-1:0]; @@\n+ // Both requesters use the red-row dot product, with separate destinations.\n+ wire pixel_space = (red_count < CAPACITY) &&\n+                    (green_count < CAPACITY) &&\n+                    (blue_count < CAPACITY);\n+ wire peer_space = (peer_count < PEER_DEPTH);\n+ wire grant_peer = i_peer_valid && peer_space &&\n+                   (!i_valid || !pixel_space || matrix_turn[0]);\n+ assign o_ready = pixel_space && !grant_peer;\n+ assign o_peer_ready = peer_space &&\n+                       (!i_valid || !pixel_space || matrix_turn[0]);\n+ wire take_pixel = i_valid && o_ready;\n+ wire take_peer = i_peer_valid && o_peer_ready;\n+ wire [WORD_W-1:0] matrix_r = grant_peer ? i_peer_r : i_r;\n+ wire [WORD_W-1:0] matrix_g = grant_peer ? i_peer_g : i_g;\n+ wire [WORD_W-1:0] matrix_b = grant_peer ? i_peer_b : i_b;\n@@ wire [WORD_W-1:0] converted_red = @@\n- c00 * i_r + c01 * i_g + c02 * i_b;\n+ c00 * matrix_r + c01 * matrix_g + c02 * matrix_b;\n@@ c20 * i_r + c21 * i_g + c22 * i_b; @@\n- // A pixel is accepted only when all three component queues have space.\n- assign o_ready = (red_count < CAPACITY) &&\n- (green_count < CAPACITY) &&\n- (blue_count < CAPACITY);\n- wire take_pixel = i_valid && o_ready;\n@@ assign o_queued_words = pending_words; @@\n+ assign o_peer_valid = (peer_count != 0);\n+ wire peer_pop = o_peer_valid && i_peer_ready;\n+ wire [WORD_W-1:0] peer_issued = matrix_issued - accepted_pixels;\n+ wire [PEER_ADDR_W-1:0] peer_write_addr = peer_issued[PEER_ADDR_W-1:0];\n+ wire [PEER_ADDR_W-1:0] peer_read_addr = peer_emitted[PEER_ADDR_W-1:0];\n+ assign o_peer_data = peer_mem[peer_read_addr];\n+ assign o_matrix_sequence = matrix_issued;\n+ assign o_peer_queued = peer_count;\n@@ pending_words = ZERO; @@\n+ matrix_issued = ZERO;\n+ peer_emitted = ZERO;\n+ peer_count = {PEER_COUNT_W{1'b0}};\n+ matrix_turn = 0;\n+ for (n = 0; n < PEER_DEPTH; n = n + 1)\n+     peer_mem[n] = ZERO;\n@@ always @(posedge clk) begin @@\n+ if (take_pixel || take_peer) begin\n+     matrix_issued <= matrix_issued + ONE;\n+     matrix_turn <= take_pixel ? 1'b1 : 1'b0;\n+ end\n+ if (take_peer)\n+     peer_mem[peer_write_addr] <= converted_red;\n+ if (peer_pop)\n+     peer_emitted <= peer_emitted + ONE;\n+ peer_count <= peer_count + PEER_COUNT_W'(take_peer)\n+                          - PEER_COUNT_W'(peer_pop);\n- // With i_valid and all three ready inputs low, every register holds.\n+ // With i_valid and all three ready inputs low, the original lane holds.\n@@ always @(*) assert (pending_words <= MAX_PENDING); @@\n+ always @(*) assert ((matrix_issued + accepted_pixels + accepted_pixels\n+                      - red_emitted - green_emitted - blue_emitted - peer_emitted)\n+                     <= TOTAL_CAPACITY);",
+  "dispositions": [
+   {
+    "reason": "Original acceptance and red retirement accounting are unchanged.",
+    "status": "kept",
+    "clause": "red_count == (accepted_pixels - red_emitted)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Original acceptance and green retirement accounting are unchanged.",
+    "status": "kept",
+    "clause": "green_count == (accepted_pixels - green_emitted)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Original acceptance and blue retirement accounting are unchanged.",
+    "status": "kept",
+    "clause": "blue_count == (accepted_pixels - blue_emitted)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Peer operations never update the original component accounting.",
+    "status": "kept",
+    "clause": "pending_words == (accepted_pixels + accepted_pixels + accepted_pixels - red_emitted - green_emitted - blue_emitted)",
+    "replaced_by": []
+   },
+   {
+    "reason": "Arbitration can delay original acceptance but cannot bypass its capacity check.",
+    "status": "kept",
+    "clause": "red_count <= CAPACITY",
+    "replaced_by": []
+   },
+   {
+    "reason": "Arbitration can delay original acceptance but cannot bypass its capacity check.",
+    "status": "kept",
+    "clause": "green_count <= CAPACITY",
+    "replaced_by": []
+   },
+   {
+    "reason": "Arbitration can delay original acceptance but cannot bypass its capacity check.",
+    "status": "kept",
+    "clause": "blue_count <= CAPACITY",
+    "replaced_by": []
+   }
+  ],
+  "streams": [
+   {
+    "delivered": "(take_pixel ? 2'd1 : 2'd0) + (take_peer ? 2'd1 : 2'd0)",
+    "held": "0",
+    "inputs": [
+     {
+      "offer": "i_valid",
+      "ready": "o_ready"
+     },
+     {
+      "offer": "i_peer_valid",
+      "ready": "o_peer_ready"
+     }
+    ],
+    "flush": "",
+    "name": "shared matrix requests delivered into destination queues"
+   },
+   {
+    "delivered": "peer_pop",
+    "held": "peer_count",
+    "inputs": [
+     {
+      "offer": "i_peer_valid",
+      "ready": "o_peer_ready"
+     }
+    ],
+    "flush": "",
+    "name": "peer dot-product requests through result delivery"
+   }
+  ],
+  "invariants": [
+   "red_count == (accepted_pixels - red_emitted)",
+   "green_count == (accepted_pixels - green_emitted)",
+   "blue_count == (accepted_pixels - blue_emitted)",
+   "pending_words == (accepted_pixels + accepted_pixels + accepted_pixels - red_emitted - green_emitted - blue_emitted)",
+   "red_count <= CAPACITY",
+   "green_count <= CAPACITY",
+   "blue_count <= CAPACITY",
+   "WORD_W'(peer_count) == (matrix_issued - accepted_pixels - peer_emitted)",
+   "peer_count <= PEER_DEPTH"
+  ],
+  "child_verilog": "module color_matrix_stream_buffer #(\n    parameter integer WORD_W = 16,\nparameter integer DEPTH = 32,\nparameter integer PEER_DEPTH = 4\n) (\n    input  wire                  clk,\n    input  wire                  i_valid,\n    output wire                  o_ready,\n    input  wire [WORD_W-1:0]     i_r,\n    input  wire [WORD_W-1:0]     i_g,\n    input  wire [WORD_W-1:0]     i_b,\n\n    output wire                  o_red_valid,\n    input  wire                  i_red_ready,\n    output wire [WORD_W-1:0]     o_red_data,\n    output wire                  o_green_valid,\n    input  wire                  i_green_ready,\n    output wire [WORD_W-1:0]     o_green_data,\n    output wire                  o_blue_valid,\n    input  wire                  i_blue_ready,\n    output wire [WORD_W-1:0]     o_blue_data,\noutput wire [WORD_W-1:0]     o_queued_words,\ninput  wire                  i_peer_valid,\noutput wire                  o_peer_ready,\ninput  wire [WORD_W-1:0]     i_peer_r,\ninput  wire [WORD_W-1:0]     i_peer_g,\ninput  wire [WORD_W-1:0]     i_peer_b,\noutput wire                  o_peer_valid,\ninput  wire                  i_peer_ready,\noutput wire [WORD_W-1:0]     o_peer_data,\noutput wire [WORD_W-1:0]     o_matrix_sequence,\noutput wire [$clog2(PEER_DEPTH+1)-1:0] o_peer_queued\n);\n    // DEPTH is a power of two, at least two, with 3*DEPTH < 2**WORD_W.\n    // Output streams carry the three transformed components independently.\n    // Arithmetic is modulo 2**WORD_W: these are unnormalized matrix results.\n    localparam integer ADDR_W = $clog2(DEPTH);\nlocalparam integer CHANNELS = 2;\nlocalparam integer PEER_ADDR_W = $clog2(PEER_DEPTH);\nlocalparam integer PEER_COUNT_W = $clog2(PEER_DEPTH + 1);\nlocalparam [WORD_W-1:0] TOTAL_CAPACITY = WORD_W'(3 * DEPTH + PEER_DEPTH);\n// PEER_DEPTH is a power of two; the combined capacity fits WORD_W.\n    localparam [WORD_W-1:0] ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] ONE = WORD_W'(1);\n    localparam [WORD_W-1:0] TWO = WORD_W'(2);\n    localparam [WORD_W-1:0] THREE = WORD_W'(3);\n    localparam [WORD_W-1:0] NEG_ONE = {WORD_W{1'b1}};\n    localparam [WORD_W-1:0] CAPACITY = WORD_W'(DEPTH);\n    localparam [WORD_W-1:0] MAX_PENDING = WORD_W'(3 * DEPTH);\n\n    // Fixed coefficient registers implement:\n    //   component 0 =  R + 2G + B\n    //   component 1 =  R      - B\n    //   component 2 = -R + 2G - B\n    reg [WORD_W-1:0] c00, c01, c02;\n    reg [WORD_W-1:0] c10, c11, c12;\n    reg [WORD_W-1:0] c20, c21, c22;\n\n    reg [WORD_W-1:0] red_mem   [0:DEPTH-1];\n    reg [WORD_W-1:0] green_mem [0:DEPTH-1];\n    reg [WORD_W-1:0] blue_mem  [0:DEPTH-1];\n\n    reg [WORD_W-1:0] accepted_pixels;\n    reg [WORD_W-1:0] red_emitted, green_emitted, blue_emitted;\n    reg [WORD_W-1:0] red_count, green_count, blue_count;\n    reg [WORD_W-1:0] pending_words;\nreg [WORD_W-1:0] peer_mem [0:PEER_DEPTH-1];\nreg [WORD_W-1:0] matrix_issued, peer_emitted;\nreg [PEER_COUNT_W-1:0] peer_count;\nreg [$clog2(CHANNELS)-1:0] matrix_turn;\n\n    wire [ADDR_W-1:0] write_addr = accepted_pixels[ADDR_W-1:0];\n    wire [ADDR_W-1:0] red_addr = red_emitted[ADDR_W-1:0];\n    wire [ADDR_W-1:0] green_addr = green_emitted[ADDR_W-1:0];\n    wire [ADDR_W-1:0] blue_addr = blue_emitted[ADDR_W-1:0];\n// Both requesters use the red-row dot product, with separate destinations.\nwire pixel_space = (red_count < CAPACITY) &&\n                   (green_count < CAPACITY) &&\n                   (blue_count < CAPACITY);\nwire peer_space = (peer_count < PEER_DEPTH);\nwire grant_peer = i_peer_valid && peer_space &&\n                  (!i_valid || !pixel_space || matrix_turn[0]);\nassign o_ready = pixel_space && !grant_peer;\nassign o_peer_ready = peer_space &&\n                      (!i_valid || !pixel_space || matrix_turn[0]);\nwire take_pixel = i_valid && o_ready;\nwire take_peer = i_peer_valid && o_peer_ready;\nwire [WORD_W-1:0] matrix_r = grant_peer ? i_peer_r : i_r;\nwire [WORD_W-1:0] matrix_g = grant_peer ? i_peer_g : i_g;\nwire [WORD_W-1:0] matrix_b = grant_peer ? i_peer_b : i_b;\n\n    wire [WORD_W-1:0] converted_red =\nc00 * matrix_r + c01 * matrix_g + c02 * matrix_b;\n    wire [WORD_W-1:0] converted_green =\n        c10 * i_r + c11 * i_g + c12 * i_b;\n    wire [WORD_W-1:0] converted_blue =\n        c20 * i_r + c21 * i_g + c22 * i_b;\n\n\n    assign o_red_valid = (red_count != ZERO);\n    assign o_green_valid = (green_count != ZERO);\n    assign o_blue_valid = (blue_count != ZERO);\n    wire red_pop = o_red_valid && i_red_ready;\n    wire green_pop = o_green_valid && i_green_ready;\n    wire blue_pop = o_blue_valid && i_blue_ready;\n\n    assign o_red_data = red_mem[red_addr];\n    assign o_green_data = green_mem[green_addr];\n    assign o_blue_data = blue_mem[blue_addr];\n    assign o_queued_words = pending_words;\nassign o_peer_valid = (peer_count != 0);\nwire peer_pop = o_peer_valid && i_peer_ready;\nwire [WORD_W-1:0] peer_issued = matrix_issued - accepted_pixels;\nwire [PEER_ADDR_W-1:0] peer_write_addr = peer_issued[PEER_ADDR_W-1:0];\nwire [PEER_ADDR_W-1:0] peer_read_addr = peer_emitted[PEER_ADDR_W-1:0];\nassign o_peer_data = peer_mem[peer_read_addr];\nassign o_matrix_sequence = matrix_issued;\nassign o_peer_queued = peer_count;\n\n    integer n;\n    initial begin\n        c00 = ONE;     c01 = TWO;  c02 = ONE;\n        c10 = ONE;     c11 = ZERO; c12 = NEG_ONE;\n        c20 = NEG_ONE; c21 = TWO;  c22 = NEG_ONE;\n        accepted_pixels = ZERO;\n        red_emitted = ZERO;\n        green_emitted = ZERO;\n        blue_emitted = ZERO;\n        red_count = ZERO;\n        green_count = ZERO;\n        blue_count = ZERO;\n        pending_words = ZERO;\nmatrix_issued = ZERO;\npeer_emitted = ZERO;\npeer_count = {PEER_COUNT_W{1'b0}};\nmatrix_turn = 0;\nfor (n = 0; n < PEER_DEPTH; n = n + 1)\n    peer_mem[n] = ZERO;\n        for (n = 0; n < DEPTH; n = n + 1) begin\n            red_mem[n] = ZERO;\n            green_mem[n] = ZERO;\n            blue_mem[n] = ZERO;\n        end\n    end\n\n    always @(posedge clk) begin\nif (take_pixel || take_peer) begin\n    matrix_issued <= matrix_issued + ONE;\n    matrix_turn <= take_pixel ? 1'b1 : 1'b0;\nend\nif (take_peer)\n    peer_mem[peer_write_addr] <= converted_red;\nif (peer_pop)\n    peer_emitted <= peer_emitted + ONE;\npeer_count <= peer_count + PEER_COUNT_W'(take_peer)\n                         - PEER_COUNT_W'(peer_pop);\n        if (take_pixel) begin\n            red_mem[write_addr] <= converted_red;\n            green_mem[write_addr] <= converted_green;\n            blue_mem[write_addr] <= converted_blue;\n            accepted_pixels <= accepted_pixels + ONE;\n        end\n        if (red_pop)\n            red_emitted <= red_emitted + ONE;\n        if (green_pop)\n            green_emitted <= green_emitted + ONE;\n        if (blue_pop)\n            blue_emitted <= blue_emitted + ONE;\n\n        red_count <= red_count + (take_pixel ? ONE : ZERO)\n                               - (red_pop ? ONE : ZERO);\n        green_count <= green_count + (take_pixel ? ONE : ZERO)\n                                   - (green_pop ? ONE : ZERO);\n        blue_count <= blue_count + (take_pixel ? ONE : ZERO)\n                                 - (blue_pop ? ONE : ZERO);\n        pending_words <= pending_words + (take_pixel ? THREE : ZERO)\n                                       - (red_pop ? ONE : ZERO)\n                                       - (green_pop ? ONE : ZERO)\n                                       - (blue_pop ? ONE : ZERO);\n    end\n\n// With i_valid and all three ready inputs low, the original lane holds.\n    // The total number of buffered transformed components never exceeds\n    // the combined capacity of the three component queues.\n    always @(*) assert (pending_words <= MAX_PENDING);\nalways @(*) assert ((matrix_issued + accepted_pixels + accepted_pixels\n                     - red_emitted - green_emitted - blue_emitted - peer_emitted)\n                    <= TOTAL_CAPACITY);\nendmodule",
+  "new_inputs": [
+   "i_peer_b",
+   "i_peer_g",
+   "i_peer_r",
+   "i_peer_ready",
+   "i_peer_valid"
+  ],
+  "own_property": "(matrix_issued + accepted_pixels + accepted_pixels\n                     - red_emitted - green_emitted - blue_emitted - peer_emitted)\n                    <= TOTAL_CAPACITY",
+  "p2_new_ids": [
+   "accepted_pixels",
+   "blue_emitted",
+   "green_emitted",
+   "matrix_issued",
+   "peer_emitted",
+   "red_emitted"
+  ],
+  "parent_state_bits": 1556,
+  "child_state_bits": 1732,
+  "state_grew": true,
+  "new_identifiers": [
+   "CHANNELS",
+   "PEER_ADDR_W",
+   "PEER_COUNT_W",
+   "PEER_DEPTH",
+   "TOTAL_CAPACITY",
+   "grant_peer",
+   "i_peer_b",
+   "i_peer_g",
+   "i_peer_r",
+   "i_peer_ready",
+   "i_peer_valid",
+   "matrix_b",
+   "matrix_g",
+   "matrix_issued",
+   "matrix_r",
+   "matrix_turn",
+   "o_matrix_sequence",
+   "o_peer_data",
+   "o_peer_queued",
+   "o_peer_ready",
+   "o_peer_valid",
+   "peer_count",
+   "peer_emitted",
+   "peer_issued",
+   "peer_mem",
+   "peer_pop",
+   "peer_read_addr",
+   "peer_space",
+   "peer_write_addr",
+   "pixel_space",
+   "take_peer"
+  ],
+  "has_coupling_clause": true,
+  "proof_dir": "proofs/2027-01-02_04h03m11s_t015_d0_016_b3f7da",
+  "nothing_lost": {
+   "result": "nothing_lost",
+   "depth": 48,
+   "seconds": 1.2,
+   "reset": null,
+   "step": null,
+   "stream": null,
+   "input": null,
+   "checked_to": null,
+   "why": null,
+   "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_04h03m11s_t015_d0_016_b3f7da/nothing_lost/nothing_lost_bmc_c611ae91/job"
+  },
+  "freeze_check": {
+   "result": "moves",
+   "moved": 1533,
+   "still": 0,
+   "last_move": 1999,
+   "quiet": {
+    "bursts": [
+     1,
+     2,
+     4
+    ],
+    "stuck": false
+   },
+   "channels": [
+    {
+     "name": "i",
+     "valid": "i_valid",
+     "ready": "o_ready",
+     "side": "in"
+    },
+    {
+     "name": "i_peer",
+     "valid": "i_peer_valid",
+     "ready": "o_peer_ready",
+     "side": "in"
+    },
+    {
+     "name": "o_blue",
+     "valid": "o_blue_valid",
+     "ready": "i_blue_ready",
+     "side": "out"
+    },
+    {
+     "name": "o_green",
+     "valid": "o_green_valid",
+     "ready": "i_green_ready",
+     "side": "out"
+    },
+    {
+     "name": "o_peer",
+     "valid": "o_peer_valid",
+     "ready": "i_peer_ready",
+     "side": "out"
+    },
+    {
+     "name": "o_red",
+     "valid": "o_red_valid",
+     "ready": "i_red_ready",
+     "side": "out"
+    }
+   ]
+  },
+  "p2_unaided_tier": "TIMEOUT",
+  "p2_unaided_result": {
+   "tier": 1,
+   "reason": "prove run hit sby timeout (300s)",
+   "runs": [
+    {
+     "mode": "prove",
+     "rc": 8,
+     "depth": 20,
+     "engine": "smtbmc yices",
+     "duration_s": 301.23192396500053,
+     "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_04h03m11s_t015_d0_016_b3f7da/p2_alone/color_matrix_stream_buffer_prove_172f055c/job",
+     "log_excerpt": "SBY  4:06:51 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY  4:06:51 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY  4:06:51 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY  4:06:51 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY  4:06:51 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY  4:06:51 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY  4:06:51 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY  4:06:51 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY  4:06:51 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY  4:06:51 [job] engine_0.induction: ##   0:00:00  Assert failed in color_matrix_stream_buffer: color_matrix_stream_buffer.sv:186.13-188.39 (_witness_.check_assert_color_matrix_stream_buffer_sv_186_216)\nSBY  4:06:51 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  4:06:51 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY  4:06:51 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY  4:06:51 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  4:06:51 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  4:06:51 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  4:06:51 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY  4:06:51 [job] engine_0.induction: finished (returncode=1)\nSBY  4:06:51 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  4:06:51 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 9..\nSBY  4:06:51 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 9..\nSBY  4:06:52 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 10..\nSBY  4:06:52 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 10..\nSBY  4:06:54 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 11..\nSBY  4:06:54 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 11..\nSBY  4:07:00 [job] engine_0.basecase: ##   0:00:09  Checking assumptions in step 12..\nSBY  4:07:00 [job] engine_0.basecase: ##   0:00:09  Checking assertions in step 12..\nSBY  4:07:27 [job] engine_0.basecase: ##   0:00:36  Checking assumptions in step 13..\nSBY  4:07:27 [job] engine_0.basecase: ##   0:00:36  Checking assertions in step 13..\nSBY  4:08:23 [job] engine_0.basecase: ##   0:01:32  Checking assumptions in step 14..\nSBY  4:08:23 [job] engine_0.basecase: ##   0:01:32  Checking assertions in step 14..\nSBY  4:09:23 [job] engine_0.basecase: ##   0:02:32  waiting for solver (1 minute)\nSBY  4:11:51 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY  4:11:51 [job] engine_0.basecase: terminating process\nSBY  4:11:51 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY  4:11:51 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  4:11:51 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  4:11:51 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  4:11:51 [job] summary:   failed assertion color_matrix_stream_buffer._witness_.check_assert_color_matrix_stream_buffer_sv_186_216 at color_matrix_stream_buffer.sv:186.13-188.39\nSBY  4:11:51 [job] DONE (TIMEOUT, rc=8)",
+     "trace_paths": [
+      "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_04h03m11s_t015_d0_016_b3f7da/p2_alone/color_matrix_stream_buffer_prove_172f055c/job/engine_0/trace_induct.vcd"
+     ],
+     "reached_covers": [],
+     "unreached_covers": [],
+     "timeout_source": "sby",
+     "notes": [
+      "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)"
+     ],
+     "failed_assert_lines": [
+      186
+     ],
+     "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    accepted_pixels = 16'h4001\n    blue_addr = 5'h1f\n    blue_count = 16'h0010\n    blue_emitted = 16'h3fff\n    blue_mem<00> = 16'bxxxxxxxxxxxxxxxx\n    blue_mem<1f> = 16'h0000\n    blue_pop = 0\n    c00 = 16'h0001\n    c01 = 16'h0002\n    c02 = 16'h0001\n    c10 = 16'h0001\n    c11 = 16'h0000\n    c12 = 16'hffff\n    c20 = 16'hffff\n    c21 = 16'h0002\n    c22 = 16'hffff\n    clk = 1\n    converted_blue = 16'h0000\n    converted_green = 16'h0000\n    converted_red = 16'h0000\n    grant_peer = 0\n    green_addr = 5'h01\n    green_count = 16'h8000\n    green_emitted = 16'ha001\n    green_mem<00> = 16'bxxxxxxxxxxxxxxxx\n    green_mem<01> = 16'h0000\n    green_mem<02> = 16'h0000\n    green_pop = 0\n    i_b = 16'h0000\n    i_blue_ready = 0\n    i_g = 16'h0000\n    i_green_ready = 0\n    i_peer_b = 16'h0000\n    i_peer_g = 16'h0000\n    i_peer_r = 16'h0000\n    i_peer_ready = 0\n    i_peer_valid = 0\n    i_r = 16'h0000\n    i_red_ready = 0\n    i_valid = 0\n    matrix_b = 16'h0000\n    matrix_g = 16'h0000\n    matrix_issued = 16'hbffe\n    matrix_r = 16'h0000\n    matrix_turn = 0\n    n = 32'h00000020\n    o_blue_data = 16'h0000\n    o_blue_valid = 1\n    o_green_data = 16'h0000\n    o_green_valid = 1\n    o_matrix_sequence = 16'hbffe\n    o_peer_data = 16'h0000\n    o_peer_queued = 3'h4\n    o_peer_ready = 0\n    o_peer_valid = 1\n    o_queued_words = 16'h0000\n    o_ready = 0\n    o_red_data = 16'h0000\n    o_red_valid = 1\n    peer_count = 3'h4\n    peer_emitted = 16'hffff\n    peer_issued = 16'h0001\n    peer_mem<0> = 16'h0000\n    peer_mem<3> = 16'h0000\n    peer_pop = 0\n    peer_read_addr = 2'h3\n    peer_space = 0\n    peer_write_addr = 2'h1\n    pending_words = 16'h0000\n    pixel_space = 0\n    red_addr = 5'h1f\n    red_count = 16'h0010\n    red_emitted = 16'h5fff\n    red_mem<00> = 16'h0000\n    red_mem<1f> = 16'h0000\n    red_pop = 0\n    take_peer = 0\n    take_pixel = 0\n    write_addr = 5'h01\n  At failure (step 21):\n    accepted_pixels = 16'h4001\n    blue_addr = 5'h1f\n    blue_count = 16'h0010\n    blue_emitted = 16'h3fff\n    blue_mem<00> = 16'bxxxxxxxxxxxxxxxx\n    blue_mem<1f> = 16'h0000\n    blue_pop = 0\n    c00 = 16'h0001\n    c01 = 16'h0002\n    c02 = 16'h0001\n    c10 = 16'h0001\n    c11 = 16'h0000\n    c12 = 16'hffff\n    c20 = 16'hffff\n    c21 = 16'h0002\n    c22 = 16'hffff\n    clk = 1\n    converted_blue = 16'h0000\n    converted_green = 16'h0000\n    converted_red = 16'h0000\n    grant_peer = 0\n    green_addr = 5'h02\n    green_count = 16'h7fff\n    green_emitted = 16'ha002\n    green_mem<00> = 16'bxxxxxxxxxxxxxxxx\n    green_mem<01> = 16'h0000\n    green_mem<02> = 16'h0000\n    green_pop = 0\n    i_b = 16'h0000\n    i_blue_ready = 0\n    i_g = 16'h0000\n    i_green_ready = 0\n    i_peer_b = 16'h0000\n    i_peer_g = 16'h0000\n    i_peer_r = 16'h0000\n    i_peer_ready = 0\n    i_peer_valid = 0\n    i_r = 16'h0000\n    i_red_ready = 0\n    i_valid = 0\n    matrix_b = 16'h0000\n    matrix_g = 16'h0000\n    matrix_issued = 16'hbffe\n    matrix_r = 16'h0000\n    matrix_turn = 0\n    n = 32'h00000020\n    o_blue_data = 16'h0000\n    o_blue_valid = 1\n    o_green_data = 16'h0000\n    o_green_valid = 1\n    o_matrix_sequence = 16'hbffe\n    o_peer_data = 16'h0000\n    o_peer_queued = 3'h3\n    o_peer_ready = 1\n    o_peer_valid = 1\n    o_queued_words = 16'hfffe\n    o_ready = 0\n    o_red_data = 16'h0000\n    o_red_valid = 1\n    peer_count = 3'h3\n    peer_emitted = 16'h0000\n    peer_issued = 16'h0001\n    peer_mem<0> = 16'h0000\n    peer_mem<3> = 16'h0000\n    peer_pop = 0\n    peer_read_addr = 2'h0\n    peer_space = 1\n    peer_write_addr = 2'h1\n    pending_words = 16'hfffe\n    pixel_space = 0\n    red_addr = 5'h00\n    red_count = 16'h000f\n    red_emitted = 16'h6000\n    red_mem<00> = 16'h0000\n    red_mem<1f> = 16'h0000\n    red_pop = 0\n    take_peer = 0\n    take_pixel = 0\n    write_addr = 5'h01",
+     "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_04h03m11s_t015_d0_016_b3f7da/p2_alone/color_matrix_stream_buffer_prove_172f055c/job/logfile.txt"
+    }
+   ]
+  },
+  "grade_wall_s": 330.0,
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; vacuity check not applicable (no antecedent)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 28.011056158999963,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_04h03m11s_t015_d0_016_b3f7da/with/color_matrix_stream_buffer_prove_e5286239/job",
+      "log_excerpt": "SBY  4:11:52 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY  4:11:52 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY  4:11:52 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY  4:11:52 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY  4:11:53 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 9..\nSBY  4:11:53 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 9..\nSBY  4:11:55 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 10..\nSBY  4:11:55 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 10..\nSBY  4:11:57 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 11..\nSBY  4:11:57 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 11..\nSBY  4:11:58 [job] engine_0.induction: ##   0:00:06  Temporal induction successful.\nSBY  4:11:58 [job] engine_0.induction: ##   0:00:06  Status: passed\nSBY  4:11:59 [job] engine_0.induction: finished (returncode=0)\nSBY  4:11:59 [job] engine_0.induction: Status returned by engine for induction: pass\nSBY  4:11:59 [job] engine_0.basecase: ##   0:00:06  Checking assumptions in step 12..\nSBY  4:11:59 [job] engine_0.basecase: ##   0:00:06  Checking assertions in step 12..\nSBY  4:11:59 [job] engine_0.basecase: ##   0:00:07  Checking assumptions in step 13..\nSBY  4:11:59 [job] engine_0.basecase: ##   0:00:07  Checking assertions in step 13..\nSBY  4:12:00 [job] engine_0.basecase: ##   0:00:08  Checking assumptions in step 14..\nSBY  4:12:00 [job] engine_0.basecase: ##   0:00:08  Checking assertions in step 14..\nSBY  4:12:02 [job] engine_0.basecase: ##   0:00:10  Checking assumptions in step 15..\nSBY  4:12:02 [job] engine_0.basecase: ##   0:00:10  Checking assertions in step 15..\nSBY  4:12:05 [job] engine_0.basecase: ##   0:00:13  Checking assumptions in step 16..\nSBY  4:12:05 [job] engine_0.basecase: ##   0:00:13  Checking assertions in step 16..\nSBY  4:12:13 [job] engine_0.basecase: ##   0:00:20  Checking assumptions in step 17..\nSBY  4:12:13 [job] engine_0.basecase: ##   0:00:20  Checking assertions in step 17..\nSBY  4:12:14 [job] engine_0.basecase: ##   0:00:22  Checking assumptions in step 18..\nSBY  4:12:14 [job] engine_0.basecase: ##   0:00:22  Checking assertions in step 18..\nSBY  4:12:16 [job] engine_0.basecase: ##   0:00:24  Checking assumptions in step 19..\nSBY  4:12:16 [job] engine_0.basecase: ##   0:00:24  Checking assertions in step 19..\nSBY  4:12:19 [job] engine_0.basecase: ##   0:00:27  Status: passed\nSBY  4:12:19 [job] engine_0.basecase: finished (returncode=0)\nSBY  4:12:19 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  4:12:19 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:27 (27)\nSBY  4:12:19 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:31 (31)\nSBY  4:12:19 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  4:12:19 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY  4:12:19 [job] summary: engine_0 did not produce any traces\nSBY  4:12:19 [job] summary: successful proof by k-induction.\nSBY  4:12:19 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [
+       "vacuity_check: not_applicable (no antecedent)"
+      ],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_04h03m11s_t015_d0_016_b3f7da/with/color_matrix_stream_buffer_prove_e5286239/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 1,
+    "reason": "prove run hit sby timeout (300s)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 301.8329331880004,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_04h03m11s_t015_d0_016_b3f7da/without/color_matrix_stream_buffer_prove_6a2ac1c9/job",
+      "log_excerpt": "SBY  4:12:20 [job] engine_0.induction: ##   0:00:00  Trying induction in step 8..\nSBY  4:12:20 [job] engine_0.induction: ##   0:00:00  Trying induction in step 7..\nSBY  4:12:20 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY  4:12:20 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY  4:12:20 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY  4:12:20 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY  4:12:20 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY  4:12:20 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY  4:12:20 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 6..\nSBY  4:12:20 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY  4:12:20 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY  4:12:20 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 6..\nSBY  4:12:20 [job] engine_0.induction: ##   0:00:00  Assert failed in color_matrix_stream_buffer: color_matrix_stream_buffer.sv:185.17-185.54 (_witness_.check_assert_color_matrix_stream_buffer_sv_185_215)\nSBY  4:12:20 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  4:12:20 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  4:12:20 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  4:12:20 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  4:12:20 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY  4:12:20 [job] engine_0.induction: finished (returncode=1)\nSBY  4:12:20 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  4:12:20 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 7..\nSBY  4:12:20 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 7..\nSBY  4:12:20 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 8..\nSBY  4:12:20 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 8..\nSBY  4:12:23 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 9..\nSBY  4:12:23 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 9..\nSBY  4:12:39 [job] engine_0.basecase: ##   0:00:19  Checking assumptions in step 10..\nSBY  4:12:39 [job] engine_0.basecase: ##   0:00:19  Checking assertions in step 10..\nSBY  4:13:39 [job] engine_0.basecase: ##   0:01:19  waiting for solver (1 minute)\nSBY  4:14:09 [job] engine_0.basecase: ##   0:01:49  Checking assumptions in step 11..\nSBY  4:14:09 [job] engine_0.basecase: ##   0:01:49  Checking assertions in step 11..\nSBY  4:15:09 [job] engine_0.basecase: ##   0:02:49  waiting for solver (1 minute)\nSBY  4:17:21 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY  4:17:21 [job] engine_0.basecase: terminating process\nSBY  4:17:21 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY  4:17:21 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  4:17:21 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  4:17:21 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  4:17:21 [job] summary:   failed assertion color_matrix_stream_buffer._witness_.check_assert_color_matrix_stream_buffer_sv_185_215 at color_matrix_stream_buffer.sv:185.17-185.54\nSBY  4:17:21 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_04h03m11s_t015_d0_016_b3f7da/without/color_matrix_stream_buffer_prove_6a2ac1c9/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": "sby",
+      "notes": [
+       "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)"
+      ],
+      "failed_assert_lines": [
+       185
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    accepted_pixels = 16'h7413\n    blue_addr = 5'h00\n    blue_count = 16'h0010\n    blue_emitted = 16'hd000\n    blue_mem<00> = 16'h0000\n    blue_mem<13> = 16'bxxxxxxxxxxxxxxxx\n    blue_pop = 0\n    c00 = 16'h0001\n    c01 = 16'h0002\n    c02 = 16'h0001\n    c10 = 16'h0001\n    c11 = 16'h0000\n    c12 = 16'hffff\n    c20 = 16'hffff\n    c21 = 16'h0002\n    c22 = 16'hffff\n    clk = 1\n    converted_blue = 16'h0000\n    converted_green = 16'h0000\n    converted_red = 16'h0000\n    grant_peer = 0\n    green_addr = 5'h00\n    green_count = 16'h0010\n    green_emitted = 16'h8000\n    green_mem<00> = 16'h0000\n    green_mem<13> = 16'bxxxxxxxxxxxxxxxx\n    green_pop = 0\n    i_b = 16'h0000\n    i_blue_ready = 0\n    i_g = 16'h0000\n    i_green_ready = 0\n    i_peer_b = 16'h0000\n    i_peer_g = 16'h0000\n    i_peer_r = 16'h0000\n    i_peer_ready = 0\n    i_peer_valid = 0\n    i_r = 16'h0000\n    i_red_ready = 0\n    i_valid = 0\n    matrix_b = 16'h0000\n    matrix_g = 16'h0000\n    matrix_issued = 16'h7fff\n    matrix_r = 16'h0000\n    matrix_turn = 0\n    n = 32'h00000020\n    o_blue_data = 16'h0000\n    o_blue_valid = 1\n    o_green_data = 16'h0000\n    o_green_valid = 1\n    o_matrix_sequence = 16'h7fff\n    o_peer_data = 16'h0000\n    o_peer_queued = 3'h2\n    o_peer_ready = 1\n    o_peer_valid = 1\n    o_queued_words = 16'h005e\n    o_ready = 1\n    o_red_data = 16'h0000\n    o_red_valid = 1\n    peer_count = 3'h2\n    peer_emitted = 16'h17ff\n    peer_issued = 16'h0000\n    peer_mem<0> = 16'h0000\n    peer_mem<3> = 16'h0000\n    peer_pop = 0\n    peer_read_addr = 2'h3\n    peer_space = 1\n    peer_write_addr = 2'h0\n    pending_words = 16'h005e\n    pixel_space = 1\n    red_addr = 5'h00\n    red_count = 16'h0010\n    red_emitted = 16'h0000\n    red_mem<00> = 16'h0000\n    red_mem<13> = 16'bxxxxxxxxxxxxxxxx\n    red_pop = 0\n    take_peer = 0\n    take_pixel = 0\n    write_addr = 5'h13\n  At failure (step 21):\n    accepted_pixels = 16'h7414\n    blue_addr = 5'h00\n    blue_count = 16'h0011\n    blue_emitted = 16'hd000\n    blue_mem<00> = 16'h0000\n    blue_mem<13> = 16'h0000\n    blue_pop = 0\n    c00 = 16'h0001\n    c01 = 16'h0002\n    c02 = 16'h0001\n    c10 = 16'h0001\n    c11 = 16'h0000\n    c12 = 16'hffff\n    c20 = 16'hffff\n    c21 = 16'h0002\n    c22 = 16'hffff\n    clk = 1\n    converted_blue = 16'h0000\n    converted_green = 16'h0000\n    converted_red = 16'h0000\n    grant_peer = 0\n    green_addr = 5'h00\n    green_count = 16'h0011\n    green_emitted = 16'h8000\n    green_mem<00> = 16'h0000\n    green_mem<13> = 16'h0000\n    green_pop = 0\n    i_b = 16'h0000\n    i_blue_ready = 0\n    i_g = 16'h0000\n    i_green_ready = 0\n    i_peer_b = 16'h0000\n    i_peer_g = 16'h0000\n    i_peer_r = 16'h0000\n    i_peer_ready = 0\n    i_peer_valid = 0\n    i_r = 16'h0000\n    i_red_ready = 0\n    i_valid = 0\n    matrix_b = 16'h0000\n    matrix_g = 16'h0000\n    matrix_issued = 16'h8000\n    matrix_r = 16'h0000\n    matrix_turn = 1\n    n = 32'h00000020\n    o_blue_data = 16'h0000\n    o_blue_valid = 1\n    o_green_data = 16'h0000\n    o_green_valid = 1\n    o_matrix_sequence = 16'h8000\n    o_peer_data = 16'h0000\n    o_peer_queued = 3'h1\n    o_peer_ready = 1\n    o_peer_valid = 1\n    o_queued_words = 16'h0061\n    o_ready = 1\n    o_red_data = 16'h0000\n    o_red_valid = 1\n    peer_count = 3'h1\n    peer_emitted = 16'h1800\n    peer_issued = 16'h0000\n    peer_mem<0> = 16'h0000\n    peer_mem<3> = 16'h0000\n    peer_pop = 0\n    peer_read_addr = 2'h0\n    peer_space = 1\n    peer_write_addr = 2'h0\n    pending_words = 16'h0061\n    pixel_space = 1\n    red_addr = 5'h00\n    red_count = 16'h0011\n    red_emitted = 16'h0000\n    red_mem<00> = 16'h0000\n    red_mem<13> = 16'h0000\n    red_pop = 0\n    take_peer = 0\n    take_pixel = 0\n    write_addr = 5'h14",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/grow/proofs/2027-01-02_04h03m11s_t015_d0_016_b3f7da/without/color_matrix_stream_buffer_prove_6a2ac1c9/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "new_shapes": [
+   "id ' ( id ) == ( id - id - id )"
+  ],
+  "grew_by": 0.594,
+  "gates": {
+   "failed": null,
+   "copied_share": 0.0
+  },
+  "moves": {
+   "ok": true,
+   "why": ""
+  }
+ },
+ "label": {
+  "key": "2027-01-02_run3_d1_009",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 6220,
+   "output": 127
+  },
+  "stop": "ok",
+  "parent_key": "2027-01-02_run3_d0_016",
+  "parent_label": "good",
+  "reason": "The added lane sensibly shares arithmetic with fair arbitration and independently buffers its results, with facts linking queue occupancy to accepted and delivered requests.",
+  "concern": "Checked that arbitration accepts only one requester per cycle, alternates under contention, and lets either output drain without waiting for the other.",
+  "stored_data_facts": false,
+  "inherited_from": ""
+ },
+ "kinds": [
+  "Color space converter: Applies a fixed matrix transform between color representations, keeping coefficient registers and an optional output pipeline register."
+ ],
+ "parents": [
+  {
+   "id": "2027-01-02_run3_d0_016",
+   "invariants": [
+    "red_count == (accepted_pixels - red_emitted)",
+    "green_count == (accepted_pixels - green_emitted)",
+    "blue_count == (accepted_pixels - blue_emitted)",
+    "pending_words == (accepted_pixels + accepted_pixels + accepted_pixels - red_emitted - green_emitted - blue_emitted)",
+    "red_count <= CAPACITY",
+    "green_count <= CAPACITY",
+    "blue_count <= CAPACITY"
+   ]
+  }
+ ],
+ "closest": {
+  "id": "2027-01-02_run3_d0_016",
+  "verilog": "module color_matrix_stream_buffer #(\n    parameter integer WORD_W = 16,\n    parameter integer DEPTH = 32\n) (\n    input  wire                  clk,\n    input  wire                  i_valid,\n    output wire                  o_ready,\n    input  wire [WORD_W-1:0]     i_r,\n    input  wire [WORD_W-1:0]     i_g,\n    input  wire [WORD_W-1:0]     i_b,\n\n    output wire                  o_red_valid,\n    input  wire                  i_red_ready,\n    output wire [WORD_W-1:0]     o_red_data,\n    output wire                  o_green_valid,\n    input  wire                  i_green_ready,\n    output wire [WORD_W-1:0]     o_green_data,\n    output wire                  o_blue_valid,\n    input  wire                  i_blue_ready,\n    output wire [WORD_W-1:0]     o_blue_data,\n    output wire [WORD_W-1:0]     o_queued_words\n);\n    // DEPTH is a power of two, at least two, with 3*DEPTH < 2**WORD_W.\n    // Output streams carry the three transformed components independently.\n    // Arithmetic is modulo 2**WORD_W: these are unnormalized matrix results.\n    localparam integer ADDR_W = $clog2(DEPTH);\n    localparam [WORD_W-1:0] ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] ONE = WORD_W'(1);\n    localparam [WORD_W-1:0] TWO = WORD_W'(2);\n    localparam [WORD_W-1:0] THREE = WORD_W'(3);\n    localparam [WORD_W-1:0] NEG_ONE = {WORD_W{1'b1}};\n    localparam [WORD_W-1:0] CAPACITY = WORD_W'(DEPTH);\n    localparam [WORD_W-1:0] MAX_PENDING = WORD_W'(3 * DEPTH);\n\n    // Fixed coefficient registers implement:\n    //   component 0 =  R + 2G + B\n    //   component 1 =  R      - B\n    //   component 2 = -R + 2G - B\n    reg [WORD_W-1:0] c00, c01, c02;\n    reg [WORD_W-1:0] c10, c11, c12;\n    reg [WORD_W-1:0] c20, c21, c22;\n\n    reg [WORD_W-1:0] red_mem   [0:DEPTH-1];\n    reg [WORD_W-1:0] green_mem [0:DEPTH-1];\n    reg [WORD_W-1:0] blue_mem  [0:DEPTH-1];\n\n    reg [WORD_W-1:0] accepted_pixels;\n    reg [WORD_W-1:0] red_emitted, green_emitted, blue_emitted;\n    reg [WORD_W-1:0] red_count, green_count, blue_count;\n    reg [WORD_W-1:0] pending_words;\n\n    wire [ADDR_W-1:0] write_addr = accepted_pixels[ADDR_W-1:0];\n    wire [ADDR_W-1:0] red_addr = red_emitted[ADDR_W-1:0];\n    wire [ADDR_W-1:0] green_addr = green_emitted[ADDR_W-1:0];\n    wire [ADDR_W-1:0] blue_addr = blue_emitted[ADDR_W-1:0];\n\n    wire [WORD_W-1:0] converted_red =\n        c00 * i_r + c01 * i_g + c02 * i_b;\n    wire [WORD_W-1:0] converted_green =\n        c10 * i_r + c11 * i_g + c12 * i_b;\n    wire [WORD_W-1:0] converted_blue =\n        c20 * i_r + c21 * i_g + c22 * i_b;\n\n    // A pixel is accepted only when all three component queues have space.\n    assign o_ready = (red_count < CAPACITY) &&\n                     (green_count < CAPACITY) &&\n                     (blue_count < CAPACITY);\n    wire take_pixel = i_valid && o_ready;\n\n    assign o_red_valid = (red_count != ZERO);\n    assign o_green_valid = (green_count != ZERO);\n    assign o_blue_valid = (blue_count != ZERO);\n    wire red_pop = o_red_valid && i_red_ready;\n    wire green_pop = o_green_valid && i_green_ready;\n    wire blue_pop = o_blue_valid && i_blue_ready;\n\n    assign o_red_data = red_mem[red_addr];\n    assign o_green_data = green_mem[green_addr];\n    assign o_blue_data = blue_mem[blue_addr];\n    assign o_queued_words = pending_words;\n\n    integer n;\n    initial begin\n        c00 = ONE;     c01 = TWO;  c02 = ONE;\n        c10 = ONE;     c11 = ZERO; c12 = NEG_ONE;\n        c20 = NEG_ONE; c21 = TWO;  c22 = NEG_ONE;\n        accepted_pixels = ZERO;\n        red_emitted = ZERO;\n        green_emitted = ZERO;\n        blue_emitted = ZERO;\n        red_count = ZERO;\n        green_count = ZERO;\n        blue_count = ZERO;\n        pending_words = ZERO;\n        for (n = 0; n < DEPTH; n = n + 1) begin\n            red_mem[n] = ZERO;\n            green_mem[n] = ZERO;\n            blue_mem[n] = ZERO;\n        end\n    end\n\n    always @(posedge clk) begin\n        if (take_pixel) begin\n            red_mem[write_addr] <= converted_red;\n            green_mem[write_addr] <= converted_green;\n            blue_mem[write_addr] <= converted_blue;\n            accepted_pixels <= accepted_pixels + ONE;\n        end\n        if (red_pop)\n            red_emitted <= red_emitted + ONE;\n        if (green_pop)\n            green_emitted <= green_emitted + ONE;\n        if (blue_pop)\n            blue_emitted <= blue_emitted + ONE;\n\n        red_count <= red_count + (take_pixel ? ONE : ZERO)\n                               - (red_pop ? ONE : ZERO);\n        green_count <= green_count + (take_pixel ? ONE : ZERO)\n                                   - (green_pop ? ONE : ZERO);\n        blue_count <= blue_count + (take_pixel ? ONE : ZERO)\n                                 - (blue_pop ? ONE : ZERO);\n        pending_words <= pending_words + (take_pixel ? THREE : ZERO)\n                                       - (red_pop ? ONE : ZERO)\n                                       - (green_pop ? ONE : ZERO)\n                                       - (blue_pop ? ONE : ZERO);\n    end\n\n    // With i_valid and all three ready inputs low, every register holds.\n    // The total number of buffered transformed components never exceeds\n    // the combined capacity of the three component queues.\n    always @(*) assert (pending_words <= MAX_PENDING);\nendmodule"
+ },
+ "closest_logic": [
+  {
+   "id": "2027-01-02_run3_d0_016",
+   "verilog": "module color_matrix_stream_buffer #(\n    parameter integer WORD_W = 16,\n    parameter integer DEPTH = 32\n) (\n    input  wire                  clk,\n    input  wire                  i_valid,\n    output wire                  o_ready,\n    input  wire [WORD_W-1:0]     i_r,\n    input  wire [WORD_W-1:0]     i_g,\n    input  wire [WORD_W-1:0]     i_b,\n\n    output wire                  o_red_valid,\n    input  wire                  i_red_ready,\n    output wire [WORD_W-1:0]     o_red_data,\n    output wire                  o_green_valid,\n    input  wire                  i_green_ready,\n    output wire [WORD_W-1:0]     o_green_data,\n    output wire                  o_blue_valid,\n    input  wire                  i_blue_ready,\n    output wire [WORD_W-1:0]     o_blue_data,\n    output wire [WORD_W-1:0]     o_queued_words\n);\n    // DEPTH is a power of two, at least two, with 3*DEPTH < 2**WORD_W.\n    // Output streams carry the three transformed components independently.\n    // Arithmetic is modulo 2**WORD_W: these are unnormalized matrix results.\n    localparam integer ADDR_W = $clog2(DEPTH);\n    localparam [WORD_W-1:0] ZERO = {WORD_W{1'b0}};\n    localparam [WORD_W-1:0] ONE = WORD_W'(1);\n    localparam [WORD_W-1:0] TWO = WORD_W'(2);\n    localparam [WORD_W-1:0] THREE = WORD_W'(3);\n    localparam [WORD_W-1:0] NEG_ONE = {WORD_W{1'b1}};\n    localparam [WORD_W-1:0] CAPACITY = WORD_W'(DEPTH);\n    localparam [WORD_W-1:0] MAX_PENDING = WORD_W'(3 * DEPTH);\n\n    // Fixed coefficient registers implement:\n    //   component 0 =  R + 2G + B\n    //   component 1 =  R      - B\n    //   component 2 = -R + 2G - B\n    reg [WORD_W-1:0] c00, c01, c02;\n    reg [WORD_W-1:0] c10, c11, c12;\n    reg [WORD_W-1:0] c20, c21, c22;\n\n    reg [WORD_W-1:0] red_mem   [0:DEPTH-1];\n    reg [WORD_W-1:0] green_mem [0:DEPTH-1];\n    reg [WORD_W-1:0] blue_mem  [0:DEPTH-1];\n\n    reg [WORD_W-1:0] accepted_pixels;\n    reg [WORD_W-1:0] red_emitted, green_emitted, blue_emitted;\n    reg [WORD_W-1:0] red_count, green_count, blue_count;\n    reg [WORD_W-1:0] pending_words;\n\n    wire [ADDR_W-1:0] write_addr = accepted_pixels[ADDR_W-1:0];\n    wire [ADDR_W-1:0] red_addr = red_emitted[ADDR_W-1:0];\n    wire [ADDR_W-1:0] green_addr = green_emitted[ADDR_W-1:0];\n    wire [ADDR_W-1:0] blue_addr = blue_emitted[ADDR_W-1:0];\n\n    wire [WORD_W-1:0] converted_red =\n        c00 * i_r + c01 * i_g + c02 * i_b;\n    wire [WORD_W-1:0] converted_green =\n        c10 * i_r + c11 * i_g + c12 * i_b;\n    wire [WORD_W-1:0] converted_blue =\n        c20 * i_r + c21 * i_g + c22 * i_b;\n\n    // A pixel is accepted only when all three component queues have space.\n    assign o_ready = (red_count < CAPACITY) &&\n                     (green_count < CAPACITY) &&\n                     (blue_count < CAPACITY);\n    wire take_pixel = i_valid && o_ready;\n\n    assign o_red_valid = (red_count != ZERO);\n    assign o_green_valid = (green_count != ZERO);\n    assign o_blue_valid = (blue_count != ZERO);\n    wire red_pop = o_red_valid && i_red_ready;\n    wire green_pop = o_green_valid && i_green_ready;\n    wire blue_pop = o_blue_valid && i_blue_ready;\n\n    assign o_red_data = red_mem[red_addr];\n    assign o_green_data = green_mem[green_addr];\n    assign o_blue_data = blue_mem[blue_addr];\n    assign o_queued_words = pending_words;\n\n    integer n;\n    initial begin\n        c00 = ONE;     c01 = TWO;  c02 = ONE;\n        c10 = ONE;     c11 = ZERO; c12 = NEG_ONE;\n        c20 = NEG_ONE; c21 = TWO;  c22 = NEG_ONE;\n        accepted_pixels = ZERO;\n        red_emitted = ZERO;\n        green_emitted = ZERO;\n        blue_emitted = ZERO;\n        red_count = ZERO;\n        green_count = ZERO;\n        blue_count = ZERO;\n        pending_words = ZERO;\n        for (n = 0; n < DEPTH; n = n + 1) begin\n            red_mem[n] = ZERO;\n            green_mem[n] = ZERO;\n            blue_mem[n] = ZERO;\n        end\n    end\n\n    always @(posedge clk) begin\n        if (take_pixel) begin\n            red_mem[write_addr] <= converted_red;\n            green_mem[write_addr] <= converted_green;\n            blue_mem[write_addr] <= converted_blue;\n            accepted_pixels <= accepted_pixels + ONE;\n        end\n        if (red_pop)\n            red_emitted <= red_emitted + ONE;\n        if (green_pop)\n            green_emitted <= green_emitted + ONE;\n        if (blue_pop)\n            blue_emitted <= blue_emitted + ONE;\n\n        red_count <= red_count + (take_pixel ? ONE : ZERO)\n                               - (red_pop ? ONE : ZERO);\n        green_count <= green_count + (take_pixel ? ONE : ZERO)\n                                   - (green_pop ? ONE : ZERO);\n        blue_count <= blue_count + (take_pixel ? ONE : ZERO)\n                                 - (blue_pop ? ONE : ZERO);\n        pending_words <= pending_words + (take_pixel ? THREE : ZERO)\n                                       - (red_pop ? ONE : ZERO)\n                                       - (green_pop ? ONE : ZERO)\n                                       - (blue_pop ? ONE : ZERO);\n    end\n\n    // With i_valid and all three ready inputs low, every register holds.\n    // The total number of buffered transformed components never exceeds\n    // the combined capacity of the three component queues.\n    always @(*) assert (pending_words <= MAX_PENDING);\nendmodule",
+   "top_module": "color_matrix_stream_buffer"
+  }
+ ]
+}

@@ -1,0 +1,375 @@
+{
+ "row": {
+  "id": "2027-01-02_run3_d0_003",
+  "generation": 0,
+  "parent": null,
+  "source_run_id": "2027-01-02_02h40m45s",
+  "source_attempt": 10,
+  "prompt_version": "nocap+size-params+plain-facts+no-async-reset-reads+explanation-after-design+senders-told-to-wait+items-delivered-unaided",
+  "readme_id": "ultraembedded/usb2sniffer",
+  "construct": "Carry-save sum-equality checker: Tests whether the sum of two operands equals a target value without a carry-propagating addition, using per-bit carry prediction logic, with the target held in a register and a latched equality flag.",
+  "style": "state the property as a plain right-now fact in a combinational block: always @(*) assert (expr);",
+  "pattern": "Precedence: if something is observed now, something else must have happened earlier - keep a shadow register recording the earlier event or value, and assert the relation between the shadow and the present state",
+  "scope": "after Q until R: keep a window register set by Q and cleared by R, where R may never arrive, so the property must hold from Q onwards whether or not the window ever closes. List the window register in antecedents.",
+  "top_module": "capture_sum_check",
+  "clock": "clk",
+  "antecedents": [
+   "capture_window",
+   "o_rsp_valid"
+  ],
+  "sanity_covers": [
+   "capture_window && state == PREPARE && accept_pending",
+   "capture_window && o_rsp_valid && equal_q && accept_pending",
+   "capture_window && o_rsp_valid && !equal_q && accept_pending"
+  ],
+  "verilog": "module capture_sum_check #(\n    parameter integer WORD_W = 64\n) (\n    input  wire                  clk,\n    input  wire                  i_ce,\n    input  wire                  i_open_window,\n    input  wire                  i_close_window,\n    input  wire                  i_req_valid,\n    output wire                  o_req_ready,\n    input  wire [WORD_W-1:0]     i_a,\n    input  wire [WORD_W-1:0]     i_b,\n    input  wire [WORD_W-1:0]     i_target,\n    output wire                  o_rsp_valid,\n    input  wire                  i_rsp_ready,\n    output wire                  o_equal\n);\n    // WORD_W must be at least two. Each request checks two captured\n    // byte-count components against a target, with overflow rejected.\n    localparam logic [WORD_W-1:0] ZERO = {WORD_W{1'b0}};\n\n    typedef enum logic [1:0] {\n        IDLE    = 2'b00,\n        PREPARE = 2'b01,\n        CHECK   = 2'b10,\n        REPORT  = 2'b11\n    } state_t;\n\n    state_t state;\n    logic capture_window;\n    logic accept_pending;\n\n    // Shadows record the earlier request-acceptance event and its values.\n    logic [WORD_W-1:0] saved_a, saved_b, saved_target;\n\n    // Registered carry-save rails and registered target.\n    logic [WORD_W-1:0] cs_xor, cs_gen, target_q;\n    logic equal_q;\n\n    // The target predicts each required carry-in independently.\n    // Local generate/propagate logic predicts the corresponding carry-out.\n    // Comparing neighboring predictions requires no carry-propagating sum.\n    wire [WORD_W-1:0] required_cin = cs_xor ^ target_q;\n    wire [WORD_W-1:0] predicted_cout =\n        cs_gen | (cs_xor & required_cin);\n    wire work_match =\n        (required_cin == {predicted_cout[WORD_W-2:0], 1'b0}) &&\n        !predicted_cout[WORD_W-1];\n\n    // Classify the values saved at the earlier acceptance event.\n    wire [WORD_W-1:0] history_xor = saved_a ^ saved_b;\n    wire [WORD_W-1:0] history_gen = saved_a & saved_b;\n    wire [WORD_W-1:0] history_cin = history_xor ^ saved_target;\n    wire [WORD_W-1:0] history_cout =\n        history_gen | (history_xor & history_cin);\n    wire history_match =\n        (history_cin == {history_cout[WORD_W-2:0], 1'b0}) &&\n        !history_cout[WORD_W-1];\n\n    // Clock enable qualifies both external handshakes. No transfer is\n    // advertised while frozen; a pending response remains stored.\n    assign o_req_ready = i_ce && (state == IDLE);\n    assign o_rsp_valid = i_ce && (state == REPORT);\n    assign o_equal = equal_q;\n\n    initial begin\n        state = IDLE;\n        capture_window = 1'b0;\n        accept_pending = 1'b0;\n        saved_a = ZERO;\n        saved_b = ZERO;\n        saved_target = ZERO;\n        cs_xor = ZERO;\n        cs_gen = ZERO;\n        target_q = ZERO;\n        equal_q = 1'b0;\n    end\n\n    always @(posedge clk) begin\n        if (i_ce) begin\n            // Closing wins if both scope events occur together.\n            if (i_close_window)\n                capture_window <= 1'b0;\n            else if (i_open_window)\n                capture_window <= 1'b1;\n\n            case (state)\n                IDLE: begin\n                    if (i_req_valid) begin\n                        saved_a <= i_a;\n                        saved_b <= i_b;\n                        saved_target <= i_target;\n                        accept_pending <= 1'b1;\n                        state <= PREPARE;\n                    end\n                end\n\n                PREPARE: begin\n                    cs_xor <= saved_a ^ saved_b;\n                    cs_gen <= saved_a & saved_b;\n                    target_q <= saved_target;\n                    state <= CHECK;\n                end\n\n                CHECK: begin\n                    equal_q <= work_match;\n                    state <= REPORT;\n                end\n\n                REPORT: begin\n                    if (i_rsp_ready) begin\n                        accept_pending <= 1'b0;\n                        state <= IDLE;\n                    end\n                end\n            endcase\n        end\n    end\n\n    // During the latched capture scope, every observed decision must\n    // have a preceding acceptance with the corresponding saved values.\n    always @(*) begin\n        if (capture_window && o_rsp_valid)\n            assert (accept_pending && (equal_q == history_match));\n    end\nendmodule\n",
+  "property": [
+   "accept_pending && (equal_q == history_match)"
+  ],
+  "invariants": [
+   "(state == IDLE) || (state == PREPARE) || (cs_xor == (saved_a ^ saved_b))",
+   "(state == IDLE) || (state == PREPARE) || (cs_gen == (saved_a & saved_b))",
+   "(state == IDLE) || (state == PREPARE) || (target_q == saved_target)",
+   "(state != REPORT) || (equal_q == work_match)",
+   "(state == IDLE) || accept_pending"
+  ],
+  "metrics": {
+   "state_bits": 389,
+   "coi_ratio": 0.2,
+   "pdr_wall_s": null,
+   "engine_alone": "not_tried",
+   "clause_count": 5,
+   "invariant_templates": [
+    "( id == id ) || ( id == id ) || ( id == ( id ^ id ) )",
+    "( id == id ) || ( id == id ) || ( id == ( id & id ) )",
+    "( id == id ) || ( id == id ) || ( id == id )",
+    "( id != id ) || ( id == id )",
+    "( id == id ) || id"
+   ]
+  },
+  "constructs_file": "kinds_after_0.txt",
+  "scale": "Make the design's counters and data words 64-bit (wider only where a count needs more); if it stores several items, give that storage 64 entries.",
+  "seed_weights": "even",
+  "model": "openai:gpt-6.1-sol",
+  "trait": "named states: name the states of the design's controller with typedef enum, declared inside the module with an explicit width, such as typedef enum logic [1:0] {IDLE, BUSY, DONE} state_t; give the state register an initial value, write the state names, not numbers, in the logic, the property and the invariants, and if the width allows codes no state uses, include an invariant ruling them out, as for any unreachable value.",
+  "parent2": null
+ },
+ "record": {
+  "run_id": "2027-01-02_02h40m45s",
+  "cmd": "pilot",
+  "attempt": 10,
+  "graded": true,
+  "timestamp": "2027-01-02T02:40:45.613810+00:00",
+  "model": "openai:gpt-6.1-sol",
+  "effort": "high",
+  "served_model": null,
+  "temperature": "n/a: removed from the API on this model; effort + seed rotation are the diversity knobs",
+  "prompt_version": "nocap+size-params+plain-facts+no-async-reset-reads+explanation-after-design+senders-told-to-wait+items-delivered-unaided",
+  "readme_id": "ultraembedded/usb2sniffer",
+  "construct": "Carry-save sum-equality checker: Tests whether the sum of two operands equals a target value without a carry-propagating addition, using per-bit carry prediction logic, with the target held in a register and a latched equality flag.",
+  "style": "state the property as a plain right-now fact in a combinational block: always @(*) assert (expr);",
+  "pattern": "Precedence: if something is observed now, something else must have happened earlier - keep a shadow register recording the earlier event or value, and assert the relation between the shadow and the present state",
+  "scope": "after Q until R: keep a window register set by Q and cleared by R, where R may never arrive, so the property must hold from Q onwards whether or not the window ever closes. List the window register in antecedents.",
+  "trait": "named states: name the states of the design's controller with typedef enum, declared inside the module with an explicit width, such as typedef enum logic [1:0] {IDLE, BUSY, DONE} state_t; give the state register an initial value, write the state names, not numbers, in the logic, the property and the invariants, and if the width allows codes no state uses, include an invariant ruling them out, as for any unreachable value.",
+  "exemplar_id": "D_timer64",
+  "seed": 2893935139,
+  "patterns_file": "patterns.txt",
+  "exemplars_file": "exemplars.json",
+  "traits_file": "design_traits.txt",
+  "scales_file": "scales_real_hardware.txt",
+  "question_sha": "ff9de02fd0c3",
+  "asking": "4a36c64f0a22",
+  "constructs_file": "kinds_after_0.txt",
+  "scale": "Make the design's counters and data words 64-bit (wider only where a count needs more); if it stores several items, give that storage 64 entries.",
+  "seed_weights": "even",
+  "repairs_allowed": 2,
+  "mode": "initiate",
+  "usage": {
+   "input": 4739,
+   "output": 10564
+  },
+  "proof_dir": "initiator_proofs/2027-01-02_02h40m45s_a010",
+  "history": [
+   {
+    "verdict": "NECESSARY",
+    "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+    "result": {
+     "verdict": "NecessityVerdict.NECESSARY",
+     "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+     "with_invariants": {
+      "tier": 6,
+      "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+      "runs": [
+       {
+        "mode": "prove",
+        "rc": 0,
+        "depth": 20,
+        "engine": "smtbmc yices",
+        "duration_s": 6.822415902000046,
+        "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a010/r0/with/capture_sum_check_prove_109fadfc/job",
+        "log_excerpt": "SBY  2:46:22 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 5..\nSBY  2:46:22 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 5..\nSBY  2:46:23 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 6..\nSBY  2:46:23 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 6..\nSBY  2:46:23 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 7..\nSBY  2:46:23 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 7..\nSBY  2:46:23 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 8..\nSBY  2:46:23 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 8..\nSBY  2:46:23 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 9..\nSBY  2:46:23 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 9..\nSBY  2:46:24 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 10..\nSBY  2:46:24 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 10..\nSBY  2:46:24 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 11..\nSBY  2:46:24 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 11..\nSBY  2:46:24 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 12..\nSBY  2:46:25 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 12..\nSBY  2:46:25 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 13..\nSBY  2:46:25 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 13..\nSBY  2:46:25 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 14..\nSBY  2:46:26 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 14..\nSBY  2:46:26 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 15..\nSBY  2:46:26 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 15..\nSBY  2:46:26 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 16..\nSBY  2:46:27 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 16..\nSBY  2:46:27 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 17..\nSBY  2:46:27 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 17..\nSBY  2:46:27 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 18..\nSBY  2:46:27 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 18..\nSBY  2:46:28 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 19..\nSBY  2:46:28 [job] engine_0.basecase: ##   0:00:06  Checking assertions in step 19..\nSBY  2:46:28 [job] engine_0.basecase: ##   0:00:06  Status: passed\nSBY  2:46:28 [job] engine_0.basecase: finished (returncode=0)\nSBY  2:46:28 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  2:46:28 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:06 (6)\nSBY  2:46:28 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:07 (7)\nSBY  2:46:28 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  2:46:28 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY  2:46:28 [job] summary: engine_0 did not produce any traces\nSBY  2:46:28 [job] summary: successful proof by k-induction.\nSBY  2:46:28 [job] DONE (PASS, rc=0)",
+        "trace_paths": [],
+        "reached_covers": [],
+        "unreached_covers": [],
+        "timeout_source": null,
+        "notes": [],
+        "failed_assert_lines": [],
+        "trace_text": null,
+        "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a010/r0/with/capture_sum_check_prove_109fadfc/job/logfile.txt"
+       },
+       {
+        "mode": "cover",
+        "rc": 0,
+        "depth": 20,
+        "engine": "smtbmc yices",
+        "duration_s": 0.3009569839999813,
+        "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a010/r0/with/capture_sum_check_cover_5499feec/job",
+        "log_excerpt": "SBY  2:46:29 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY  2:46:29 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY  2:46:29 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY  2:46:29 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY  2:46:29 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY  2:46:29 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY  2:46:29 [job] engine_0: ##   0:00:00  Reached cover statement in step 4 at capture_sum_check: capture_sum_check.sv:136.5-136.24 (_witness_.check_cover_capture_sum_check_sv_136_57)\nSBY  2:46:29 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY  2:46:29 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY  2:46:29 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY  2:46:29 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY  2:46:29 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY  2:46:29 [job] engine_0: ##   0:00:00  Reached cover statement in step 4 at capture_sum_check: capture_sum_check.sv:139.5-139.72 (_witness_.check_cover_capture_sum_check_sv_139_66)\nSBY  2:46:29 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace3.vcd\nSBY  2:46:29 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace3_tb.v\nSBY  2:46:29 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace3.smtc\nSBY  2:46:29 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace3.yw\nSBY  2:46:29 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY  2:46:29 [job] engine_0: ##   0:00:00  Reached cover statement in step 4 at capture_sum_check: capture_sum_check.sv:138.5-138.71 (_witness_.check_cover_capture_sum_check_sv_138_62)\nSBY  2:46:29 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace4.vcd\nSBY  2:46:29 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace4_tb.v\nSBY  2:46:29 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace4.smtc\nSBY  2:46:29 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace4.yw\nSBY  2:46:29 [job] engine_0: ##   0:00:00  Status: passed\nSBY  2:46:29 [job] engine_0: finished (returncode=0)\nSBY  2:46:29 [job] engine_0: Status returned by engine: pass\nSBY  2:46:29 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  2:46:29 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  2:46:29 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY  2:46:29 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY  2:46:29 [job] summary:   reached cover statement capture_sum_check._witness_.check_cover_capture_sum_check_sv_135_56 at capture_sum_check.sv:135.5-135.27 step 2\nSBY  2:46:29 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY  2:46:29 [job] summary:   reached cover statement capture_sum_check._witness_.check_cover_capture_sum_check_sv_137_58 at capture_sum_check.sv:137.5-137.65 step 2\nSBY  2:46:29 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY  2:46:29 [job] summary:   reached cover statement capture_sum_check._witness_.check_cover_capture_sum_check_sv_136_57 at capture_sum_check.sv:136.5-136.24 step 4\nSBY  2:46:29 [job] summary: cover trace: job/engine_0/trace3.vcd\nSBY  2:46:29 [job] summary:   reached cover statement capture_sum_check._witness_.check_cover_capture_sum_check_sv_139_66 at capture_sum_check.sv:139.5-139.72 step 4\nSBY  2:46:29 [job] summary: cover trace: job/engine_0/trace4.vcd\nSBY  2:46:29 [job] summary:   reached cover statement capture_sum_check._witness_.check_cover_capture_sum_check_sv_138_62 at capture_sum_check.sv:138.5-138.71 step 4\nSBY  2:46:29 [job] DONE (PASS, rc=0)",
+        "trace_paths": [
+         "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a010/r0/with/capture_sum_check_cover_5499feec/job/engine_0/trace0.vcd",
+         "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a010/r0/with/capture_sum_check_cover_5499feec/job/engine_0/trace1.vcd",
+         "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a010/r0/with/capture_sum_check_cover_5499feec/job/engine_0/trace2.vcd",
+         "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a010/r0/with/capture_sum_check_cover_5499feec/job/engine_0/trace3.vcd",
+         "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a010/r0/with/capture_sum_check_cover_5499feec/job/engine_0/trace4.vcd"
+        ],
+        "reached_covers": [
+         "capture_window",
+         "o_rsp_valid",
+         "capture_window && state == PREPARE && accept_pending",
+         "capture_window && o_rsp_valid && equal_q && accept_pending",
+         "capture_window && o_rsp_valid && !equal_q && accept_pending"
+        ],
+        "unreached_covers": [],
+        "timeout_source": null,
+        "notes": [],
+        "failed_assert_lines": [],
+        "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    accept_pending = 0\n    capture_window = 0\n    clk = 1\n    cs_gen = 64'h0000000000000000\n    cs_xor = 64'h0000000000000000\n    equal_q = 0\n    history_gen = 64'h0000000000000000\n    history_xor = 64'h0000000000000000\n    i_a = 64'h0000000000000000\n    i_b = 64'h0000000000000000\n    i_ce = 1\n    i_close_window = 0\n    i_open_window = 1\n    i_req_valid = 0\n    i_rsp_ready = 0\n    i_target = 64'h0000000000000000\n    o_equal = 0\n    o_req_ready = 1\n    o_rsp_valid = 0\n    predicted_cout = 64'h0000000000000000\n    required_cin = 64'h0000000000000000\n    saved_a = 64'h0000000000000000\n    saved_b = 64'h0000000000000000\n    saved_target = 64'h0000000000000000\n    state = 2'h0\n    target_q = 64'h0000000000000000\n    work_match = 1\n  At cover reached (step 3):\n    accept_pending = 0\n    capture_window = 1\n    clk = 1\n    cs_gen = 64'h0000000000000000\n    cs_xor = 64'h0000000000000000\n    equal_q = 0\n    history_gen = 64'h0000000000000000\n    history_xor = 64'h0000000000000000\n    i_a = 64'h0000000000000000\n    i_b = 64'h0000000000000000\n    i_ce = 0\n    i_close_window = 0\n    i_open_window = 0\n    i_req_valid = 0\n    i_rsp_ready = 0\n    i_target = 64'h0000000000000000\n    o_equal = 0\n    o_req_ready = 0\n    o_rsp_valid = 0\n    predicted_cout = 64'h0000000000000000\n    required_cin = 64'h0000000000000000\n    saved_a = 64'h0000000000000000\n    saved_b = 64'h0000000000000000\n    saved_target = 64'h0000000000000000\n    state = 2'h0\n    target_q = 64'h0000000000000000\n    work_match = 1",
+        "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a010/r0/with/capture_sum_check_cover_5499feec/job/logfile.txt"
+       }
+      ]
+     },
+     "without_invariants": {
+      "tier": 1,
+      "reason": "prove run hit sby timeout (300s)",
+      "runs": [
+       {
+        "mode": "prove",
+        "rc": 8,
+        "depth": 20,
+        "engine": "smtbmc yices",
+        "duration_s": 301.62288403800005,
+        "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a010/r0/without/capture_sum_check_prove_ac279362/job",
+        "log_excerpt": "SBY  2:46:29 [job] engine_0.induction: ##   0:00:00  Trying induction in step 8..\nSBY  2:46:29 [job] engine_0.induction: ##   0:00:00  Trying induction in step 7..\nSBY  2:46:29 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY  2:46:29 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY  2:46:29 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY  2:46:29 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 4..\nSBY  2:46:29 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY  2:46:29 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 4..\nSBY  2:46:29 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY  2:46:29 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY  2:46:29 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY  2:46:29 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY  2:46:29 [job] engine_0.induction: ##   0:00:00  Assert failed in capture_sum_check: capture_sum_check.sv:123.13-123.66 (_witness_.check_assert_capture_sum_check_sv_123_24)\nSBY  2:46:29 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  2:46:29 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  2:46:29 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  2:46:29 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  2:46:29 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY  2:46:29 [job] engine_0.induction: finished (returncode=1)\nSBY  2:46:29 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  2:46:30 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 5..\nSBY  2:46:30 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 5..\nSBY  2:46:31 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 6..\nSBY  2:46:31 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 6..\nSBY  2:46:36 [job] engine_0.basecase: ##   0:00:06  Checking assumptions in step 7..\nSBY  2:46:36 [job] engine_0.basecase: ##   0:00:06  Checking assertions in step 7..\nSBY  2:46:49 [job] engine_0.basecase: ##   0:00:19  Checking assumptions in step 8..\nSBY  2:46:49 [job] engine_0.basecase: ##   0:00:19  Checking assertions in step 8..\nSBY  2:47:49 [job] engine_0.basecase: ##   0:01:19  waiting for solver (1 minute)\nSBY  2:47:54 [job] engine_0.basecase: ##   0:01:25  Checking assumptions in step 9..\nSBY  2:47:54 [job] engine_0.basecase: ##   0:01:25  Checking assertions in step 9..\nSBY  2:48:54 [job] engine_0.basecase: ##   0:02:25  waiting for solver (1 minute)\nSBY  2:51:31 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY  2:51:31 [job] engine_0.basecase: terminating process\nSBY  2:51:31 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY  2:51:31 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  2:51:31 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  2:51:31 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  2:51:31 [job] summary:   failed assertion capture_sum_check._witness_.check_assert_capture_sum_check_sv_123_24 at capture_sum_check.sv:123.13-123.66\nSBY  2:51:31 [job] DONE (TIMEOUT, rc=8)",
+        "trace_paths": [
+         "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a010/r0/without/capture_sum_check_prove_ac279362/job/engine_0/trace_induct.vcd"
+        ],
+        "reached_covers": [],
+        "unreached_covers": [],
+        "timeout_source": "sby",
+        "notes": [
+         "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)",
+         "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+        ],
+        "failed_assert_lines": [
+         123
+        ],
+        "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    accept_pending = 0\n    capture_window = 1\n    clk = 1\n    cs_gen = 64'h0000000000000000\n    cs_xor = 64'h0000000000000000\n    equal_q = 0\n    history_cin = 64'h0000000000000000\n    history_cout = 64'h0000000000000000\n    history_gen = 64'h0000000000000000\n    history_match = 1\n    history_xor = 64'h0000000000000000\n    i_a = 64'h0000000000000000\n    i_b = 64'h0000000000000000\n    i_ce = 0\n    i_close_window = 0\n    i_open_window = 0\n    i_req_valid = 0\n    i_rsp_ready = 0\n    i_target = 64'h0000000000000000\n    o_equal = 0\n    o_req_ready = 0\n    o_rsp_valid = 0\n    predicted_cout = 64'h0000000000000000\n    required_cin = 64'h0000000000000000\n    saved_a = 64'h0000000000000000\n    saved_b = 64'h0000000000000000\n    saved_target = 64'h0000000000000000\n    state = 2'h3\n    target_q = 64'h0000000000000000\n    work_match = 1\n  At failure (step 21):\n    accept_pending = 0\n    capture_window = 1\n    clk = 1\n    cs_gen = 64'h0000000000000000\n    cs_xor = 64'h0000000000000000\n    equal_q = 0\n    history_cin = 64'h0000000000000000\n    history_cout = 64'h0000000000000000\n    history_gen = 64'h0000000000000000\n    history_match = 1\n    history_xor = 64'h0000000000000000\n    i_a = 64'h0000000000000000\n    i_b = 64'h0000000000000000\n    i_ce = 1\n    i_close_window = 0\n    i_open_window = 0\n    i_req_valid = 0\n    i_rsp_ready = 0\n    i_target = 64'h0000000000000000\n    o_equal = 0\n    o_req_ready = 0\n    o_rsp_valid = 1\n    predicted_cout = 64'h0000000000000000\n    required_cin = 64'h0000000000000000\n    saved_a = 64'h0000000000000000\n    saved_b = 64'h0000000000000000\n    saved_target = 64'h0000000000000000\n    state = 2'h3\n    target_q = 64'h0000000000000000\n    work_match = 1",
+        "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a010/r0/without/capture_sum_check_prove_ac279362/job/logfile.txt"
+       }
+      ]
+     }
+    },
+    "grade_wall_s": 308.86,
+    "freeze_check": {
+     "result": "moves",
+     "moved": 377,
+     "still": 2,
+     "last_move": 1997,
+     "quiet": {
+      "bursts": [
+       1,
+       2,
+       4
+      ],
+      "stuck": false
+     },
+     "channels": [
+      {
+       "name": "i_req",
+       "valid": "i_req_valid",
+       "ready": "o_req_ready",
+       "side": "in"
+      },
+      {
+       "name": "o_rsp",
+       "valid": "o_rsp_valid",
+       "ready": "i_rsp_ready",
+       "side": "out"
+      }
+     ]
+    },
+    "design": "{\"sanity_covers\": [\"capture_window && state == PREPARE && accept_pending\", \"capture_window && o_rsp_valid && equal_q && accept_pending\", \"capture_window && o_rsp_valid && !equal_q && accept_pending\"], \"cti_explanation\": \"In CHECK, P is vacuous, but the carry-save XOR relation is false because cs_xor is 1 while saved_a XOR saved_b is 0; the other invariants hold. This state can stall indefinitely with i_ce low, then one enabled step with the window left open enters REPORT and latches equal_q=1, contradicting history_match=0 for the saved request (0,0,1).\", \"cti_state\": [{\"signal\": \"state\", \"value\": \"CHECK\"}, {\"signal\": \"capture_window\", \"value\": \"1'b1\"}, {\"signal\": \"accept_pending\", \"value\": \"1'b1\"}, {\"signal\": \"saved_a\", \"value\": \"64'd0\"}, {\"signal\": \"saved_b\", \"value\": \"64'd0\"}, {\"signal\": \"saved_target\", \"value\": \"64'd1\"}, {\"signal\": \"cs_xor\", \"value\": \"64'd1\"}, {\"signal\": \"cs_gen\", \"value\": \"64'd0\"}, {\"signal\": \"target_q\", \"value\": \"64'd1\"}, {\"signal\": \"equal_q\", \"value\": \"1'b0\"}, {\"signal\": \"work_match\", \"value\": \"1'b1\"}, {\"signal\": \"history_match\", \"value\": \"1'b0\"}, {\"signal\": \"o_rsp_valid\", \"value\": \"1'b0\"}, {\"signal\": \"i_ce\", \"value\": \"1'b0\"}, {\"signal\": \"i_open_window\", \"value\": \"1'b0\"}, {\"signal\": \"i_close_window\", \"value\": \"1'b0\"}, {\"signal\": \"i_req_valid\", \"value\": \"1'b0\"}, {\"signal\": \"i_rsp_ready\", \"value\": \"1'b0\"}], \"antecedents\": [\"capture_window\", \"o_rsp_valid\"], \"invariants\": [\"(state == IDLE) || (state == PREPARE) || (cs_xor == (saved_a ^ saved_b))\", \"(state == IDLE) || (state == PREPARE) || (cs_gen == (saved_a & saved_b))\", \"(state == IDLE) || (state == PREPARE) || (target_q == saved_target)\", \"(state != REPORT) || (equal_q == work_match)\", \"(state == IDLE) || accept_pending\"], \"top_module\": \"capture_sum_check\", \"clock\": \"clk\", \"verilog\": \"module capture_sum_check #(\\n    parameter integer WORD_W = 64\\n) (\\n    input  wire                  clk,\\n    input  wire                  i_ce,\\n    input  wire                  i_open_window,\\n    input  wire                  i_close_window,\\n    input  wire                  i_req_valid,\\n    output wire                  o_req_ready,\\n    input  wire [WORD_W-1:0]     i_a,\\n    input  wire [WORD_W-1:0]     i_b,\\n    input  wire [WORD_W-1:0]     i_target,\\n    output wire                  o_rsp_valid,\\n    input  wire                  i_rsp_ready,\\n    output wire                  o_equal\\n);\\n    // WORD_W must be at least two. Each request checks two captured\\n    // byte-count components against a target, with overflow rejected.\\n    localparam logic [WORD_W-1:0] ZERO = {WORD_W{1'b0}};\\n\\n    typedef enum logic [1:0] {\\n        IDLE    = 2'b00,\\n        PREPARE = 2'b01,\\n        CHECK   = 2'b10,\\n        REPORT  = 2'b11\\n    } state_t;\\n\\n    state_t state;\\n    logic capture_window;\\n    logic accept_pending;\\n\\n    // Shadows record the earlier request-acceptance event and its values.\\n    logic [WORD_W-1:0] saved_a, saved_b, saved_target;\\n\\n    // Registered carry-save rails and registered target.\\n    logic [WORD_W-1:0] cs_xor, cs_gen, target_q;\\n    logic equal_q;\\n\\n    // The target predicts each required carry-in independently.\\n    // Local generate/propagate logic predicts the corresponding carry-out.\\n    // Comparing neighboring predictions requires no carry-propagating sum.\\n    wire [WORD_W-1:0] required_cin = cs_xor ^ target_q;\\n    wire [WORD_W-1:0] predicted_cout =\\n        cs_gen | (cs_xor & required_cin);\\n    wire work_match =\\n        (required_cin == {predicted_cout[WORD_W-2:0], 1'b0}) &&\\n        !predicted_cout[WORD_W-1];\\n\\n    // Classify the values saved at the earlier acceptance event.\\n    wire [WORD_W-1:0] history_xor = saved_a ^ saved_b;\\n    wire [WORD_W-1:0] history_gen = saved_a & saved_b;\\n    wire [WORD_W-1:0] history_cin = history_xor ^ saved_target;\\n    wire [WORD_W-1:0] history_cout =\\n        history_gen | (history_xor & history_cin);\\n    wire history_match =\\n        (history_cin == {history_cout[WORD_W-2:0], 1'b0}) &&\\n        !history_cout[WORD_W-1];\\n\\n    // Clock enable qualifies both external handshakes. No transfer is\\n    // advertised while frozen; a pending response remains stored.\\n    assign o_req_ready = i_ce && (state == IDLE);\\n    assign o_rsp_valid = i_ce && (state == REPORT);\\n    assign o_equal = equal_q;\\n\\n    initial begin\\n        state = IDLE;\\n        capture_window = 1'b0;\\n        accept_pending = 1'b0;\\n        saved_a = ZERO;\\n        saved_b = ZERO;\\n        saved_target = ZERO;\\n        cs_xor = ZERO;\\n        cs_gen = ZERO;\\n        target_q = ZERO;\\n        equal_q = 1'b0;\\n    end\\n\\n    always @(posedge clk) begin\\n        if (i_ce) begin\\n            // Closing wins if both scope events occur together.\\n            if (i_close_window)\\n                capture_window <= 1'b0;\\n            else if (i_open_window)\\n                capture_window <= 1'b1;\\n\\n            case (state)\\n                IDLE: begin\\n                    if (i_req_valid) begin\\n                        saved_a <= i_a;\\n                        saved_b <= i_b;\\n                        saved_target <= i_target;\\n                        accept_pending <= 1'b1;\\n                        state <= PREPARE;\\n                    end\\n                end\\n\\n                PREPARE: begin\\n                    cs_xor <= saved_a ^ saved_b;\\n                    cs_gen <= saved_a & saved_b;\\n                    target_q <= saved_target;\\n                    state <= CHECK;\\n                end\\n\\n                CHECK: begin\\n                    equal_q <= work_match;\\n                    state <= REPORT;\\n                end\\n\\n                REPORT: begin\\n                    if (i_rsp_ready) begin\\n                        accept_pending <= 1'b0;\\n                        state <= IDLE;\\n                    end\\n                end\\n            endcase\\n        end\\n    end\\n\\n    // During the latched capture scope, every observed decision must\\n    // have a preceding acceptance with the corresponding saved values.\\n    always @(*) begin\\n        if (capture_window && o_rsp_valid)\\n            assert (accept_pending && (equal_q == history_match));\\n    end\\nendmodule\\n\"}",
+    "call": {
+     "usage": {
+      "input": 4739,
+      "output": 10564
+     },
+     "stop": "ok",
+     "seconds": 207.05,
+     "batch_id": null,
+     "custom_id": null
+    },
+    "proof_dir": "initiator_proofs/2027-01-02_02h40m45s_a010/r0"
+   }
+  ],
+  "verdict": "NECESSARY",
+  "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+  "result": {
+   "verdict": "NecessityVerdict.NECESSARY",
+   "reason": "strengthening is load-bearing: PROVEN with invariants; without them induction failed before the base case timed out (CTI in evidence)",
+   "with_invariants": {
+    "tier": 6,
+    "reason": "proven by k-induction at depth 20; all antecedent(s) reachable",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 6.822415902000046,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a010/r0/with/capture_sum_check_prove_109fadfc/job",
+      "log_excerpt": "SBY  2:46:22 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 5..\nSBY  2:46:22 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 5..\nSBY  2:46:23 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 6..\nSBY  2:46:23 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 6..\nSBY  2:46:23 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 7..\nSBY  2:46:23 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 7..\nSBY  2:46:23 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 8..\nSBY  2:46:23 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 8..\nSBY  2:46:23 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 9..\nSBY  2:46:23 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 9..\nSBY  2:46:24 [job] engine_0.basecase: ##   0:00:01  Checking assumptions in step 10..\nSBY  2:46:24 [job] engine_0.basecase: ##   0:00:01  Checking assertions in step 10..\nSBY  2:46:24 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 11..\nSBY  2:46:24 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 11..\nSBY  2:46:24 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 12..\nSBY  2:46:25 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 12..\nSBY  2:46:25 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 13..\nSBY  2:46:25 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 13..\nSBY  2:46:25 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 14..\nSBY  2:46:26 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 14..\nSBY  2:46:26 [job] engine_0.basecase: ##   0:00:03  Checking assumptions in step 15..\nSBY  2:46:26 [job] engine_0.basecase: ##   0:00:03  Checking assertions in step 15..\nSBY  2:46:26 [job] engine_0.basecase: ##   0:00:04  Checking assumptions in step 16..\nSBY  2:46:27 [job] engine_0.basecase: ##   0:00:04  Checking assertions in step 16..\nSBY  2:46:27 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 17..\nSBY  2:46:27 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 17..\nSBY  2:46:27 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 18..\nSBY  2:46:27 [job] engine_0.basecase: ##   0:00:05  Checking assertions in step 18..\nSBY  2:46:28 [job] engine_0.basecase: ##   0:00:05  Checking assumptions in step 19..\nSBY  2:46:28 [job] engine_0.basecase: ##   0:00:06  Checking assertions in step 19..\nSBY  2:46:28 [job] engine_0.basecase: ##   0:00:06  Status: passed\nSBY  2:46:28 [job] engine_0.basecase: finished (returncode=0)\nSBY  2:46:28 [job] engine_0.basecase: Status returned by engine for basecase: pass\nSBY  2:46:28 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:06 (6)\nSBY  2:46:28 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:07 (7)\nSBY  2:46:28 [job] summary: engine_0 (smtbmc yices) returned pass for basecase\nSBY  2:46:28 [job] summary: engine_0 (smtbmc yices) returned pass for induction\nSBY  2:46:28 [job] summary: engine_0 did not produce any traces\nSBY  2:46:28 [job] summary: successful proof by k-induction.\nSBY  2:46:28 [job] DONE (PASS, rc=0)",
+      "trace_paths": [],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": null,
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a010/r0/with/capture_sum_check_prove_109fadfc/job/logfile.txt"
+     },
+     {
+      "mode": "cover",
+      "rc": 0,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 0.3009569839999813,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a010/r0/with/capture_sum_check_cover_5499feec/job",
+      "log_excerpt": "SBY  2:46:29 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace1_tb.v\nSBY  2:46:29 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace1.smtc\nSBY  2:46:29 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace1.yw\nSBY  2:46:29 [job] engine_0: ##   0:00:00  Checking cover reachability in step 2..\nSBY  2:46:29 [job] engine_0: ##   0:00:00  Checking cover reachability in step 3..\nSBY  2:46:29 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY  2:46:29 [job] engine_0: ##   0:00:00  Reached cover statement in step 4 at capture_sum_check: capture_sum_check.sv:136.5-136.24 (_witness_.check_cover_capture_sum_check_sv_136_57)\nSBY  2:46:29 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace2.vcd\nSBY  2:46:29 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace2_tb.v\nSBY  2:46:29 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace2.smtc\nSBY  2:46:29 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace2.yw\nSBY  2:46:29 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY  2:46:29 [job] engine_0: ##   0:00:00  Reached cover statement in step 4 at capture_sum_check: capture_sum_check.sv:139.5-139.72 (_witness_.check_cover_capture_sum_check_sv_139_66)\nSBY  2:46:29 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace3.vcd\nSBY  2:46:29 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace3_tb.v\nSBY  2:46:29 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace3.smtc\nSBY  2:46:29 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace3.yw\nSBY  2:46:29 [job] engine_0: ##   0:00:00  Checking cover reachability in step 4..\nSBY  2:46:29 [job] engine_0: ##   0:00:00  Reached cover statement in step 4 at capture_sum_check: capture_sum_check.sv:138.5-138.71 (_witness_.check_cover_capture_sum_check_sv_138_62)\nSBY  2:46:29 [job] engine_0: ##   0:00:00  Writing trace to VCD file: engine_0/trace4.vcd\nSBY  2:46:29 [job] engine_0: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace4_tb.v\nSBY  2:46:29 [job] engine_0: ##   0:00:00  Writing trace to constraints file: engine_0/trace4.smtc\nSBY  2:46:29 [job] engine_0: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace4.yw\nSBY  2:46:29 [job] engine_0: ##   0:00:00  Status: passed\nSBY  2:46:29 [job] engine_0: finished (returncode=0)\nSBY  2:46:29 [job] engine_0: Status returned by engine: pass\nSBY  2:46:29 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  2:46:29 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  2:46:29 [job] summary: engine_0 (smtbmc yices) returned pass\nSBY  2:46:29 [job] summary: cover trace: job/engine_0/trace0.vcd\nSBY  2:46:29 [job] summary:   reached cover statement capture_sum_check._witness_.check_cover_capture_sum_check_sv_135_56 at capture_sum_check.sv:135.5-135.27 step 2\nSBY  2:46:29 [job] summary: cover trace: job/engine_0/trace1.vcd\nSBY  2:46:29 [job] summary:   reached cover statement capture_sum_check._witness_.check_cover_capture_sum_check_sv_137_58 at capture_sum_check.sv:137.5-137.65 step 2\nSBY  2:46:29 [job] summary: cover trace: job/engine_0/trace2.vcd\nSBY  2:46:29 [job] summary:   reached cover statement capture_sum_check._witness_.check_cover_capture_sum_check_sv_136_57 at capture_sum_check.sv:136.5-136.24 step 4\nSBY  2:46:29 [job] summary: cover trace: job/engine_0/trace3.vcd\nSBY  2:46:29 [job] summary:   reached cover statement capture_sum_check._witness_.check_cover_capture_sum_check_sv_139_66 at capture_sum_check.sv:139.5-139.72 step 4\nSBY  2:46:29 [job] summary: cover trace: job/engine_0/trace4.vcd\nSBY  2:46:29 [job] summary:   reached cover statement capture_sum_check._witness_.check_cover_capture_sum_check_sv_138_62 at capture_sum_check.sv:138.5-138.71 step 4\nSBY  2:46:29 [job] DONE (PASS, rc=0)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a010/r0/with/capture_sum_check_cover_5499feec/job/engine_0/trace0.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a010/r0/with/capture_sum_check_cover_5499feec/job/engine_0/trace1.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a010/r0/with/capture_sum_check_cover_5499feec/job/engine_0/trace2.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a010/r0/with/capture_sum_check_cover_5499feec/job/engine_0/trace3.vcd",
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a010/r0/with/capture_sum_check_cover_5499feec/job/engine_0/trace4.vcd"
+      ],
+      "reached_covers": [
+       "capture_window",
+       "o_rsp_valid",
+       "capture_window && state == PREPARE && accept_pending",
+       "capture_window && o_rsp_valid && equal_q && accept_pending",
+       "capture_window && o_rsp_valid && !equal_q && accept_pending"
+      ],
+      "unreached_covers": [],
+      "timeout_source": null,
+      "notes": [],
+      "failed_assert_lines": [],
+      "trace_text": "Trace summary (trace0.vcd):\n  At start state (step 0):\n    accept_pending = 0\n    capture_window = 0\n    clk = 1\n    cs_gen = 64'h0000000000000000\n    cs_xor = 64'h0000000000000000\n    equal_q = 0\n    history_gen = 64'h0000000000000000\n    history_xor = 64'h0000000000000000\n    i_a = 64'h0000000000000000\n    i_b = 64'h0000000000000000\n    i_ce = 1\n    i_close_window = 0\n    i_open_window = 1\n    i_req_valid = 0\n    i_rsp_ready = 0\n    i_target = 64'h0000000000000000\n    o_equal = 0\n    o_req_ready = 1\n    o_rsp_valid = 0\n    predicted_cout = 64'h0000000000000000\n    required_cin = 64'h0000000000000000\n    saved_a = 64'h0000000000000000\n    saved_b = 64'h0000000000000000\n    saved_target = 64'h0000000000000000\n    state = 2'h0\n    target_q = 64'h0000000000000000\n    work_match = 1\n  At cover reached (step 3):\n    accept_pending = 0\n    capture_window = 1\n    clk = 1\n    cs_gen = 64'h0000000000000000\n    cs_xor = 64'h0000000000000000\n    equal_q = 0\n    history_gen = 64'h0000000000000000\n    history_xor = 64'h0000000000000000\n    i_a = 64'h0000000000000000\n    i_b = 64'h0000000000000000\n    i_ce = 0\n    i_close_window = 0\n    i_open_window = 0\n    i_req_valid = 0\n    i_rsp_ready = 0\n    i_target = 64'h0000000000000000\n    o_equal = 0\n    o_req_ready = 0\n    o_rsp_valid = 0\n    predicted_cout = 64'h0000000000000000\n    required_cin = 64'h0000000000000000\n    saved_a = 64'h0000000000000000\n    saved_b = 64'h0000000000000000\n    saved_target = 64'h0000000000000000\n    state = 2'h0\n    target_q = 64'h0000000000000000\n    work_match = 1",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a010/r0/with/capture_sum_check_cover_5499feec/job/logfile.txt"
+     }
+    ]
+   },
+   "without_invariants": {
+    "tier": 1,
+    "reason": "prove run hit sby timeout (300s)",
+    "runs": [
+     {
+      "mode": "prove",
+      "rc": 8,
+      "depth": 20,
+      "engine": "smtbmc yices",
+      "duration_s": 301.62288403800005,
+      "workdir": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a010/r0/without/capture_sum_check_prove_ac279362/job",
+      "log_excerpt": "SBY  2:46:29 [job] engine_0.induction: ##   0:00:00  Trying induction in step 8..\nSBY  2:46:29 [job] engine_0.induction: ##   0:00:00  Trying induction in step 7..\nSBY  2:46:29 [job] engine_0.induction: ##   0:00:00  Trying induction in step 6..\nSBY  2:46:29 [job] engine_0.induction: ##   0:00:00  Trying induction in step 5..\nSBY  2:46:29 [job] engine_0.induction: ##   0:00:00  Trying induction in step 4..\nSBY  2:46:29 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 4..\nSBY  2:46:29 [job] engine_0.induction: ##   0:00:00  Trying induction in step 3..\nSBY  2:46:29 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 4..\nSBY  2:46:29 [job] engine_0.induction: ##   0:00:00  Trying induction in step 2..\nSBY  2:46:29 [job] engine_0.induction: ##   0:00:00  Trying induction in step 1..\nSBY  2:46:29 [job] engine_0.induction: ##   0:00:00  Trying induction in step 0..\nSBY  2:46:29 [job] engine_0.induction: ##   0:00:00  Temporal induction failed!\nSBY  2:46:29 [job] engine_0.induction: ##   0:00:00  Assert failed in capture_sum_check: capture_sum_check.sv:123.13-123.66 (_witness_.check_assert_capture_sum_check_sv_123_24)\nSBY  2:46:29 [job] engine_0.induction: ##   0:00:00  Writing trace to VCD file: engine_0/trace_induct.vcd\nSBY  2:46:29 [job] engine_0.induction: ##   0:00:00  Writing trace to Verilog testbench: engine_0/trace_induct_tb.v\nSBY  2:46:29 [job] engine_0.induction: ##   0:00:00  Writing trace to constraints file: engine_0/trace_induct.smtc\nSBY  2:46:29 [job] engine_0.induction: ##   0:00:00  Writing trace to Yosys witness file: engine_0/trace_induct.yw\nSBY  2:46:29 [job] engine_0.induction: ##   0:00:00  Status: failed\nSBY  2:46:29 [job] engine_0.induction: finished (returncode=1)\nSBY  2:46:29 [job] engine_0.induction: Status returned by engine for induction: FAIL\nSBY  2:46:30 [job] engine_0.basecase: ##   0:00:00  Checking assumptions in step 5..\nSBY  2:46:30 [job] engine_0.basecase: ##   0:00:00  Checking assertions in step 5..\nSBY  2:46:31 [job] engine_0.basecase: ##   0:00:02  Checking assumptions in step 6..\nSBY  2:46:31 [job] engine_0.basecase: ##   0:00:02  Checking assertions in step 6..\nSBY  2:46:36 [job] engine_0.basecase: ##   0:00:06  Checking assumptions in step 7..\nSBY  2:46:36 [job] engine_0.basecase: ##   0:00:06  Checking assertions in step 7..\nSBY  2:46:49 [job] engine_0.basecase: ##   0:00:19  Checking assumptions in step 8..\nSBY  2:46:49 [job] engine_0.basecase: ##   0:00:19  Checking assertions in step 8..\nSBY  2:47:49 [job] engine_0.basecase: ##   0:01:19  waiting for solver (1 minute)\nSBY  2:47:54 [job] engine_0.basecase: ##   0:01:25  Checking assumptions in step 9..\nSBY  2:47:54 [job] engine_0.basecase: ##   0:01:25  Checking assertions in step 9..\nSBY  2:48:54 [job] engine_0.basecase: ##   0:02:25  waiting for solver (1 minute)\nSBY  2:51:31 [job] Reached TIMEOUT (300 seconds). Terminating all subprocesses.\nSBY  2:51:31 [job] engine_0.basecase: terminating process\nSBY  2:51:31 [job] summary: Elapsed clock time [H:MM:SS (secs)]: 0:05:01 (301)\nSBY  2:51:31 [job] summary: Elapsed process time [H:MM:SS (secs)]: 0:00:00 (0)\nSBY  2:51:31 [job] summary: engine_0 (smtbmc yices) returned FAIL for induction\nSBY  2:51:31 [job] summary: counterexample trace [induction]: job/engine_0/trace_induct.vcd\nSBY  2:51:31 [job] summary:   failed assertion capture_sum_check._witness_.check_assert_capture_sum_check_sv_123_24 at capture_sum_check.sv:123.13-123.66\nSBY  2:51:31 [job] DONE (TIMEOUT, rc=8)",
+      "trace_paths": [
+       "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a010/r0/without/capture_sum_check_prove_ac279362/job/engine_0/trace_induct.vcd"
+      ],
+      "reached_covers": [],
+      "unreached_covers": [],
+      "timeout_source": "sby",
+      "notes": [
+       "induction_failed_before_timeout: induction returned FAIL before the base case finished \u2014 definitive 'did not prove' for necessity (CTI in evidence)",
+       "antecedent(s) deliberately stripped for the without-run \u2014 vacuity was checked on the with-run"
+      ],
+      "failed_assert_lines": [
+       123
+      ],
+      "trace_text": "Trace summary (trace_induct.vcd):\n  At start state (step 0):\n    accept_pending = 0\n    capture_window = 1\n    clk = 1\n    cs_gen = 64'h0000000000000000\n    cs_xor = 64'h0000000000000000\n    equal_q = 0\n    history_cin = 64'h0000000000000000\n    history_cout = 64'h0000000000000000\n    history_gen = 64'h0000000000000000\n    history_match = 1\n    history_xor = 64'h0000000000000000\n    i_a = 64'h0000000000000000\n    i_b = 64'h0000000000000000\n    i_ce = 0\n    i_close_window = 0\n    i_open_window = 0\n    i_req_valid = 0\n    i_rsp_ready = 0\n    i_target = 64'h0000000000000000\n    o_equal = 0\n    o_req_ready = 0\n    o_rsp_valid = 0\n    predicted_cout = 64'h0000000000000000\n    required_cin = 64'h0000000000000000\n    saved_a = 64'h0000000000000000\n    saved_b = 64'h0000000000000000\n    saved_target = 64'h0000000000000000\n    state = 2'h3\n    target_q = 64'h0000000000000000\n    work_match = 1\n  At failure (step 21):\n    accept_pending = 0\n    capture_window = 1\n    clk = 1\n    cs_gen = 64'h0000000000000000\n    cs_xor = 64'h0000000000000000\n    equal_q = 0\n    history_cin = 64'h0000000000000000\n    history_cout = 64'h0000000000000000\n    history_gen = 64'h0000000000000000\n    history_match = 1\n    history_xor = 64'h0000000000000000\n    i_a = 64'h0000000000000000\n    i_b = 64'h0000000000000000\n    i_ce = 1\n    i_close_window = 0\n    i_open_window = 0\n    i_req_valid = 0\n    i_rsp_ready = 0\n    i_target = 64'h0000000000000000\n    o_equal = 0\n    o_req_ready = 0\n    o_rsp_valid = 1\n    predicted_cout = 64'h0000000000000000\n    required_cin = 64'h0000000000000000\n    saved_a = 64'h0000000000000000\n    saved_b = 64'h0000000000000000\n    saved_target = 64'h0000000000000000\n    state = 2'h3\n    target_q = 64'h0000000000000000\n    work_match = 1",
+      "log_path": "/home/user/graded_oracle/runs/synthlab/2027-01-02_run3/initiator_proofs/2027-01-02_02h40m45s_a010/r0/without/capture_sum_check_prove_ac279362/job/logfile.txt"
+     }
+    ]
+   }
+  },
+  "grade_wall_s": 308.86,
+  "repair_attempts": 0,
+  "freeze_check": {
+   "result": "moves",
+   "moved": 377,
+   "still": 2,
+   "last_move": 1997,
+   "quiet": {
+    "bursts": [
+     1,
+     2,
+     4
+    ],
+    "stuck": false
+   },
+   "channels": [
+    {
+     "name": "i_req",
+     "valid": "i_req_valid",
+     "ready": "o_req_ready",
+     "side": "in"
+    },
+    {
+     "name": "o_rsp",
+     "valid": "o_rsp_valid",
+     "ready": "i_rsp_ready",
+     "side": "out"
+    }
+   ]
+  },
+  "raw_json": "{\"sanity_covers\": [\"capture_window && state == PREPARE && accept_pending\", \"capture_window && o_rsp_valid && equal_q && accept_pending\", \"capture_window && o_rsp_valid && !equal_q && accept_pending\"], \"cti_explanation\": \"In CHECK, P is vacuous, but the carry-save XOR relation is false because cs_xor is 1 while saved_a XOR saved_b is 0; the other invariants hold. This state can stall indefinitely with i_ce low, then one enabled step with the window left open enters REPORT and latches equal_q=1, contradicting history_match=0 for the saved request (0,0,1).\", \"cti_state\": [{\"signal\": \"state\", \"value\": \"CHECK\"}, {\"signal\": \"capture_window\", \"value\": \"1'b1\"}, {\"signal\": \"accept_pending\", \"value\": \"1'b1\"}, {\"signal\": \"saved_a\", \"value\": \"64'd0\"}, {\"signal\": \"saved_b\", \"value\": \"64'd0\"}, {\"signal\": \"saved_target\", \"value\": \"64'd1\"}, {\"signal\": \"cs_xor\", \"value\": \"64'd1\"}, {\"signal\": \"cs_gen\", \"value\": \"64'd0\"}, {\"signal\": \"target_q\", \"value\": \"64'd1\"}, {\"signal\": \"equal_q\", \"value\": \"1'b0\"}, {\"signal\": \"work_match\", \"value\": \"1'b1\"}, {\"signal\": \"history_match\", \"value\": \"1'b0\"}, {\"signal\": \"o_rsp_valid\", \"value\": \"1'b0\"}, {\"signal\": \"i_ce\", \"value\": \"1'b0\"}, {\"signal\": \"i_open_window\", \"value\": \"1'b0\"}, {\"signal\": \"i_close_window\", \"value\": \"1'b0\"}, {\"signal\": \"i_req_valid\", \"value\": \"1'b0\"}, {\"signal\": \"i_rsp_ready\", \"value\": \"1'b0\"}], \"antecedents\": [\"capture_window\", \"o_rsp_valid\"], \"invariants\": [\"(state == IDLE) || (state == PREPARE) || (cs_xor == (saved_a ^ saved_b))\", \"(state == IDLE) || (state == PREPARE) || (cs_gen == (saved_a & saved_b))\", \"(state == IDLE) || (state == PREPARE) || (target_q == saved_target)\", \"(state != REPORT) || (equal_q == work_match)\", \"(state == IDLE) || accept_pending\"], \"top_module\": \"capture_sum_check\", \"clock\": \"clk\", \"verilog\": \"module capture_sum_check #(\\n    parameter integer WORD_W = 64\\n) (\\n    input  wire                  clk,\\n    input  wire                  i_ce,\\n    input  wire                  i_open_window,\\n    input  wire                  i_close_window,\\n    input  wire                  i_req_valid,\\n    output wire                  o_req_ready,\\n    input  wire [WORD_W-1:0]     i_a,\\n    input  wire [WORD_W-1:0]     i_b,\\n    input  wire [WORD_W-1:0]     i_target,\\n    output wire                  o_rsp_valid,\\n    input  wire                  i_rsp_ready,\\n    output wire                  o_equal\\n);\\n    // WORD_W must be at least two. Each request checks two captured\\n    // byte-count components against a target, with overflow rejected.\\n    localparam logic [WORD_W-1:0] ZERO = {WORD_W{1'b0}};\\n\\n    typedef enum logic [1:0] {\\n        IDLE    = 2'b00,\\n        PREPARE = 2'b01,\\n        CHECK   = 2'b10,\\n        REPORT  = 2'b11\\n    } state_t;\\n\\n    state_t state;\\n    logic capture_window;\\n    logic accept_pending;\\n\\n    // Shadows record the earlier request-acceptance event and its values.\\n    logic [WORD_W-1:0] saved_a, saved_b, saved_target;\\n\\n    // Registered carry-save rails and registered target.\\n    logic [WORD_W-1:0] cs_xor, cs_gen, target_q;\\n    logic equal_q;\\n\\n    // The target predicts each required carry-in independently.\\n    // Local generate/propagate logic predicts the corresponding carry-out.\\n    // Comparing neighboring predictions requires no carry-propagating sum.\\n    wire [WORD_W-1:0] required_cin = cs_xor ^ target_q;\\n    wire [WORD_W-1:0] predicted_cout =\\n        cs_gen | (cs_xor & required_cin);\\n    wire work_match =\\n        (required_cin == {predicted_cout[WORD_W-2:0], 1'b0}) &&\\n        !predicted_cout[WORD_W-1];\\n\\n    // Classify the values saved at the earlier acceptance event.\\n    wire [WORD_W-1:0] history_xor = saved_a ^ saved_b;\\n    wire [WORD_W-1:0] history_gen = saved_a & saved_b;\\n    wire [WORD_W-1:0] history_cin = history_xor ^ saved_target;\\n    wire [WORD_W-1:0] history_cout =\\n        history_gen | (history_xor & history_cin);\\n    wire history_match =\\n        (history_cin == {history_cout[WORD_W-2:0], 1'b0}) &&\\n        !history_cout[WORD_W-1];\\n\\n    // Clock enable qualifies both external handshakes. No transfer is\\n    // advertised while frozen; a pending response remains stored.\\n    assign o_req_ready = i_ce && (state == IDLE);\\n    assign o_rsp_valid = i_ce && (state == REPORT);\\n    assign o_equal = equal_q;\\n\\n    initial begin\\n        state = IDLE;\\n        capture_window = 1'b0;\\n        accept_pending = 1'b0;\\n        saved_a = ZERO;\\n        saved_b = ZERO;\\n        saved_target = ZERO;\\n        cs_xor = ZERO;\\n        cs_gen = ZERO;\\n        target_q = ZERO;\\n        equal_q = 1'b0;\\n    end\\n\\n    always @(posedge clk) begin\\n        if (i_ce) begin\\n            // Closing wins if both scope events occur together.\\n            if (i_close_window)\\n                capture_window <= 1'b0;\\n            else if (i_open_window)\\n                capture_window <= 1'b1;\\n\\n            case (state)\\n                IDLE: begin\\n                    if (i_req_valid) begin\\n                        saved_a <= i_a;\\n                        saved_b <= i_b;\\n                        saved_target <= i_target;\\n                        accept_pending <= 1'b1;\\n                        state <= PREPARE;\\n                    end\\n                end\\n\\n                PREPARE: begin\\n                    cs_xor <= saved_a ^ saved_b;\\n                    cs_gen <= saved_a & saved_b;\\n                    target_q <= saved_target;\\n                    state <= CHECK;\\n                end\\n\\n                CHECK: begin\\n                    equal_q <= work_match;\\n                    state <= REPORT;\\n                end\\n\\n                REPORT: begin\\n                    if (i_rsp_ready) begin\\n                        accept_pending <= 1'b0;\\n                        state <= IDLE;\\n                    end\\n                end\\n            endcase\\n        end\\n    end\\n\\n    // During the latched capture scope, every observed decision must\\n    // have a preceding acceptance with the corresponding saved values.\\n    always @(*) begin\\n        if (capture_window && o_rsp_valid)\\n            assert (accept_pending && (equal_q == history_match));\\n    end\\nendmodule\\n\"}"
+ },
+ "label": {
+  "key": "2027-01-02_run3_d0_003",
+  "label": "good",
+  "first_pass": "openai:gpt-6.1-sol, reading only",
+  "effort": "medium",
+  "usage": {
+   "input": 2375,
+   "output": 146
+  },
+  "stop": "ok",
+  "reason": "This is a functional arithmetic checker whose helper facts connect the stored operands and target to the intermediate calculation and final result.",
+  "concern": "The response is advertised independently of receiver readiness and held until accepted, while new requests are blocked during processing and response stalls.",
+  "stored_data_facts": true,
+  "parent_key": null
+ },
+ "kinds": [
+  "Carry-save sum-equality checker: Tests whether the sum of two operands equals a target value without a carry-propagating addition, using per-bit carry prediction logic, with the target held in a register and a latched equality flag."
+ ],
+ "parents": [],
+ "closest": {
+  "id": "2026-12-31_run2_d0_005",
+  "verilog": "module sample_lineage_stage #(\n    parameter integer WORD_W = 32\n) (\n    input  wire                  clk,\n    input  wire                  i_ce,\n    input  wire                  i_flush,\n    output wire                  flush_ready,\n    input  wire                  in_valid,\n    output wire                  in_ready,\n    input  wire [WORD_W-1:0]     in_data,\n    input  wire                  in_scope_q,\n    output wire                  out_valid,\n    input  wire                  out_ready,\n    output wire [WORD_W-1:0]     out_data,\n    output wire [WORD_W-1:0]     out_arm_stamp,\n    output wire [WORD_W-1:0]     out_start_stamp\n);\n\n    localparam logic [WORD_W-1:0] ZERO = {WORD_W{1'b0}};\n    localparam logic [WORD_W-1:0] ONE = {{(WORD_W-1){1'b0}}, 1'b1};\n\n    typedef enum logic [1:0] {\n        IDLE    = 2'b00,\n        ARMED   = 2'b01,\n        STARTED = 2'b10,\n        DONE    = 2'b11\n    } state_t;\n\n    state_t state;\n    logic pv;\n    logic scope_armed;\n    logic [WORD_W-1:0] arm_seq;\n    logic [WORD_W-1:0] start_seq;\n    logic [WORD_W-1:0] finish_seq;\n\n    // One outstanding sample, with registered provenance control and data.\n    logic [WORD_W-1:0] pipe_data;\n    logic [WORD_W-1:0] arm_stamp;\n    logic [WORD_W-1:0] start_stamp;\n    logic pipe_armed;\n    logic pipe_started;\n\n    initial begin\n        state = IDLE;\n        pv = 1'b0;\n        scope_armed = 1'b0;\n        arm_seq = ZERO;\n        start_seq = ZERO;\n        finish_seq = ZERO;\n        pipe_data = ZERO;\n        arm_stamp = ZERO;\n        start_stamp = ZERO;\n        pipe_armed = 1'b0;\n        pipe_started = 1'b0;\n    end\n\n    // A flush is accepted only for an empty slot. It cannot cancel a sample.\n    assign flush_ready = i_ce && (state == IDLE);\n    assign in_ready = i_ce && (state == IDLE) && !i_flush;\n    assign out_valid = (state == DONE);\n    assign out_data = pipe_data;\n    assign out_arm_stamp = arm_stamp;\n    assign out_start_stamp = start_stamp;\n\n    wire accept = in_valid && in_ready;\n    wire flush_take = i_flush && flush_ready;\n    wire start_event = i_ce && (state == ARMED);\n    wire finish_event = out_valid && out_ready;\n    wire stage_flush = flush_take || finish_event;\n\n    // Internal progress uses i_ce. An already offered output can always retire.\n    // Every register holds when i_ce == 0 and out_ready == 0.\n    always @(posedge clk) begin\n        if (i_ce || finish_event) begin\n            pv <= 1'b1;\n            case (state)\n                IDLE: begin\n                    if (accept) begin\n                        state <= ARMED;\n                        arm_seq <= arm_seq + ONE;\n                        // Q: acceptance of the first scope-marked sample.\n                        if (in_scope_q)\n                            scope_armed <= 1'b1;\n                    end\n                end\n                ARMED: begin\n                    if (i_ce) begin\n                        state <= STARTED;\n                        start_seq <= start_seq + ONE;\n                    end\n                end\n                STARTED: begin\n                    if (i_ce)\n                        state <= DONE;\n                end\n                DONE: begin\n                    if (finish_event) begin\n                        state <= IDLE;\n                        finish_seq <= finish_seq + ONE;\n                    end\n                end\n            endcase\n        end\n    end\n\n    // Enabled pipeline register: capture data and ARM control, then latch START\n    // provenance. All arithmetic stamps and event serials wrap modulo WORD_W.\n    always @(posedge clk) begin\n        if (stage_flush) begin\n            pipe_data <= ZERO;\n            arm_stamp <= ZERO;\n            start_stamp <= ZERO;\n            pipe_armed <= 1'b0;\n            pipe_started <= 1'b0;\n        end else if (accept) begin\n            pipe_data <= in_data;\n            arm_stamp <= in_data + arm_seq + ONE;\n            start_stamp <= ZERO;\n            pipe_armed <= 1'b1;\n            pipe_started <= 1'b0;\n        end else if (start_event) begin\n            start_stamp <= arm_stamp + start_seq + ONE;\n            pipe_started <= 1'b1;\n        end\n    end\n\n    // START requires its earlier ARM record. FINISH requires matching earlier\n    // ARM and START records for this sample and this event serial.\n    wire chain_precedence =\n        (!start_event ||\n            (pipe_armed &&\n             (arm_seq == (start_seq + ONE)) &&\n             (arm_stamp == (pipe_data + arm_seq)))) &&\n        (!finish_event ||\n            (pipe_armed && pipe_started &&\n             (arm_seq == start_seq) &&\n             (start_seq == (finish_seq + ONE)) &&\n             (start_stamp == (pipe_data + arm_seq + start_seq))));\n\n    always @(posedge clk)\n        if (pv && scope_armed)\n            assert ($past(chain_precedence));\n\nendmodule\n"
+ },
+ "closest_logic": [
+  {
+   "id": "before_1981_p0_179",
+   "verilog": "module serial_completion_broadcast #(\n    parameter integer DATA_WIDTH = 64,\n    parameter integer TAG_WIDTH = 64\n) (\n    input  wire                  clk,\n    input  wire                  i_ce,\n    input  wire                  completion_valid,\n    input  wire [TAG_WIDTH-1:0]   completion_tag,\n    input  wire [DATA_WIDTH-1:0]  completion_value,\n    output wire                  completion_ready,\n    output wire                  bus_valid,\n    output reg  [TAG_WIDTH-1:0]   bus_tag,\n    output reg  [DATA_WIDTH-1:0]  bus_value\n);\n    typedef enum logic [1:0] {\n        IDLE      = 2'b00,\n        QUEUED    = 2'b01,\n        BROADCAST = 2'b10\n    } state_t;\n\n    state_t state;\n    reg armed;\n    reg [TAG_WIDTH-1:0] pending_tag;\n    reg [DATA_WIDTH-1:0] pending_value;\n\n    // Historical record of the earlier accepted completion.\n    reg [TAG_WIDTH-1:0] prior_complete_tag;\n    reg [DATA_WIDTH-1:0] prior_complete_value;\n\n    assign completion_ready = (state == IDLE);\n    assign bus_valid = (state == BROADCAST);\n\n    initial begin\n        state = IDLE;\n        armed = 1'b0;\n        pending_tag = {TAG_WIDTH{1'b0}};\n        pending_value = {DATA_WIDTH{1'b0}};\n        prior_complete_tag = {TAG_WIDTH{1'b0}};\n        prior_complete_value = {DATA_WIDTH{1'b0}};\n        bus_tag = {TAG_WIDTH{1'b0}};\n        bus_value = {DATA_WIDTH{1'b0}};\n    end\n\n    // A single holding slot decouples completion capture from bus broadcast.\n    always @(posedge clk) begin\n        if (i_ce) begin\n            case (state)\n                IDLE: begin\n                    if (completion_valid) begin\n                        pending_tag <= completion_tag;\n                        pending_value <= completion_value;\n                        prior_complete_tag <= completion_tag;\n                        prior_complete_value <= completion_value;\n                        // Q: the first accepted completion permanently arms checking.\n                        armed <= 1'b1;\n                        state <= QUEUED;\n                    end\n                end\n                QUEUED: begin\n                    bus_tag <= pending_tag;\n                    bus_value <= pending_value;\n                    state <= BROADCAST;\n                end\n                BROADCAST: begin\n                    state <= IDLE;\n                end\n            endcase\n        end\n    end\n\n    // After Q, each observed broadcast must match an earlier completion.\n    always @(posedge clk) begin\n        if (armed && (state == BROADCAST)) begin\n            assert (bus_tag == prior_complete_tag);\n            assert (bus_value == prior_complete_value);\n        end\n    end\nendmodule",
+   "top_module": "serial_completion_broadcast"
+  }
+ ]
+}
